@@ -21,11 +21,13 @@ import { formatLimits } from "../lib/format";
 import type { Data } from "../lib/store";
 import { useRouteParams } from "../lib/store";
 import type { Route } from "../routes";
+import { api, ApiError } from "../lib/api";
 import {
   Badge,
   Button,
   EmptyState,
   InfoTip,
+  Menu,
   ScoreMeter,
   useToast,
 } from "../components/ui";
@@ -58,9 +60,11 @@ interface ModelEntry {
 export function Targets({
   data,
   navigate,
+  refreshSoon,
 }: {
   data: Data;
   navigate: (route: Route, params?: Record<string, string>) => void;
+  refreshSoon?: () => void;
 }) {
   const toast = useToast();
   const [query, setQuery] = useState("");
@@ -136,11 +140,17 @@ export function Targets({
   const entries = useMemo<ModelEntry[]>(() => {
     const accounts = new Map(data.accounts.map((account) => [account.id, account]));
     const groupNames = new Map(data.groups.map((group) => [group.id, group.name]));
+    // O(T) 预先按 logical_model_id 建桶，避免 O(M × T) 反复扫描全量目标表。
+    const targetsByModel = new Map<string, DispatchTarget[]>();
+    for (const target of data.targets) {
+      const bucket = targetsByModel.get(target.logical_model_id);
+      if (bucket) bucket.push(target);
+      else targetsByModel.set(target.logical_model_id, [target]);
+    }
 
     return data.models
       .map((model) => {
-        const raw = data.targets
-          .filter((target) => target.logical_model_id === model.id)
+        const raw = (targetsByModel.get(model.id) ?? [])
           .map<Omit<ResolvedTarget, "layer" | "share">>((target) => ({
             target,
             account: accounts.get(target.account_id),
@@ -187,6 +197,45 @@ export function Targets({
       })
       .filter((entry) => entry.targets.length > 0);
   }, [data]);
+
+  const handleClearTargetFaults = useCallback(
+    async (target: DispatchTarget) => {
+      try {
+        const res = await api.clearTargetFaults(target.id);
+        toast.success(res.notice);
+        refreshSoon?.();
+      } catch (err) {
+        toast.error(err instanceof ApiError ? err.message : "清除冷却失败");
+      }
+    },
+    [refreshSoon, toast],
+  );
+
+  const handleResetTargetPerf = useCallback(
+    async (target: DispatchTarget) => {
+      try {
+        const res = await api.resetTargetPerf(target.id);
+        toast.success(res.notice);
+        refreshSoon?.();
+      } catch (err) {
+        toast.error(err instanceof ApiError ? err.message : "重置评分样本失败");
+      }
+    },
+    [refreshSoon, toast],
+  );
+
+  const handleClearTargetSticky = useCallback(
+    async (target: DispatchTarget) => {
+      try {
+        const res = await api.clearSticky({ target_id: target.id });
+        toast.success(res.notice);
+        refreshSoon?.();
+      } catch (err) {
+        toast.error(err instanceof ApiError ? err.message : "清空粘性绑定失败");
+      }
+    },
+    [refreshSoon, toast],
+  );
 
   const visible = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
@@ -266,21 +315,6 @@ export function Targets({
       )}
 
       <section className="section">
-        <header className="section-head">
-          <h2 className="section-title">调度视图</h2>
-          <span className="section-desc">
-            目标自动生成 · 人工优先级只在账号上 · 同值同层，层内按评分分配
-          </span>
-          <div className="section-actions">
-            <Button
-              size="sm"
-              icon={<IconSettings size={13} />}
-              onClick={() => navigate("accounts")}
-            >
-              去账号配置模型
-            </Button>
-          </div>
-        </header>
         <div className="section-body">
         {targetTotal === 0 ? (
           <EmptyState
@@ -352,15 +386,20 @@ export function Targets({
                   {allVisibleExpanded ? "全部收起" : "全部展开"}
                 </Button>
               )}
-              {/* 调度视图是只读的全局视图：这里必须能看出"手上拿的是不是全量"。
-                  列表在数据层已翻页取全，所以正常显示"已全部加载"；
-                  万一服务端没给全，立刻退化成"已加载 N/共 M"。 */}
               <span className="toolbar-count tabular">
-                {visible.length} / {entries.length} 个模型 · {targetTotal} 个目标 ·{" "}
-                {data.targets.length >= data.totals.targets
-                  ? "已全部加载"
-                  : `已加载 ${data.targets.length}/${data.totals.targets}`}
+                {visible.length} / {entries.length} 个模型 · {targetTotal} 个目标
+                {data.targets.length < data.totals.targets
+                  ? ` · 已加载 ${data.targets.length}/${data.totals.targets}`
+                  : ""}
               </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<IconSettings size={13} />}
+                onClick={() => navigate("accounts")}
+              >
+                配置模型
+              </Button>
             </div>
 
             {visible.length === 0 ? (
@@ -368,6 +407,7 @@ export function Targets({
             ) : (
               visibleGroups.map((group) => {
                 const groupEntries = entriesByGroup.get(group.id) ?? [];
+                const autoExpand = deferredQuery.trim().length > 0;
                 return (
                   <section key={group.id} className="routing-group-block">
                     <header className="routing-group-head">
@@ -383,8 +423,11 @@ export function Targets({
                           entry={entry}
                           highlight={highlight}
                           navigate={navigate}
-                          expanded={expandedModels.has(entry.model.id)}
+                          expanded={autoExpand || expandedModels.has(entry.model.id)}
                           onToggle={toggleModel}
+                          onClearFaults={handleClearTargetFaults}
+                          onResetPerf={handleResetTargetPerf}
+                          onClearSticky={handleClearTargetSticky}
                         />
                       ))}
                     </div>
@@ -441,6 +484,9 @@ const ModelBlock = memo(function ModelBlock({
   navigate,
   expanded,
   onToggle,
+  onClearFaults,
+  onResetPerf,
+  onClearSticky,
 }: {
   entry: ModelEntry;
   highlight: string | null;
@@ -448,10 +494,20 @@ const ModelBlock = memo(function ModelBlock({
   /** 默认折叠；展开状态由父级统一持有，刷新数据不丢。 */
   expanded: boolean;
   onToggle: (modelId: string) => void;
+  onClearFaults: (target: DispatchTarget) => void;
+  onResetPerf: (target: DispatchTarget) => void;
+  onClearSticky: (target: DispatchTarget) => void;
 }) {
   const { model, aliases, targets } = entry;
   const handleToggle = () => onToggle(model.id);
   const issueCount = targets.filter(({ target, account }) => targetHasIssue(target, account)).length;
+  const activeCount = targets.filter(
+    ({ target, account }) =>
+      target.enabled &&
+      account?.enabled !== false &&
+      target.status === "active" &&
+      target.pause_reason === null,
+  ).length;
   const layers = [...new Set(targets.map((item) => item.layer))]
     .sort((a, b) => a - b)
     .map((layer) => ({
@@ -459,11 +515,7 @@ const ModelBlock = memo(function ModelBlock({
       priority: targets.find((item) => item.layer === layer)?.target.priority ?? 0,
       targets: targets.filter((item) => item.layer === layer),
     }));
-  // 折叠时卡片头部要能替代表格："几个账号能用、现在忙不忙"。
-  //
-  // 并发容量按"有限的那部分"求和，另给出不限的个数：只写一个分母会把
-  // "6 个账号里 1 个不限、其余 5 个已经被打满"显示成 忙/∞，正好把这张表
-  // 最想回答的问题答错。
+  const primaryLeader = layers[0]?.targets[0];
   const busy = targets.reduce((sum, { target }) => sum + target.inflight, 0);
   const capped = targets.filter(
     ({ target }) => target.effective_limits.max_concurrency !== null,
@@ -505,6 +557,11 @@ const ModelBlock = memo(function ModelBlock({
             {model.listed ? "已上架" : "未上架"}
           </Badge>
           {issueCount > 0 && <Badge tone="warn">{issueCount} 个异常</Badge>}
+          {!expanded && primaryLeader?.account && primaryLeader.share > 0 && (
+            <span className="text-faint" style={{ fontSize: 12 }}>
+              主力 {primaryLeader.account.name} ({Math.round(primaryLeader.share * 100)}%)
+            </span>
+          )}
         </div>
         {aliases.length > 0 && (
           <div className="routing-model-alias-row">
@@ -519,14 +576,13 @@ const ModelBlock = memo(function ModelBlock({
         <div className="spacer" />
         <div className="routing-model-stats">
           <span className="routing-model-stat">
+            <b>{activeCount}</b>
+            <span>/{targets.length} 活跃</span>
+          </span>
+          <span className="routing-model-stat">
             <b>{layers.length}</b>
             <span>层</span>
           </span>
-          <span className="routing-model-stat">
-            <b>{targets.length}</b>
-            <span>个上游账号</span>
-          </span>
-          {/* 折叠时这就是唯一的"忙不忙"信号，展开后与表格里的并发容量对齐。 */}
           <span
             className="routing-model-stat"
             title={
@@ -552,36 +608,58 @@ const ModelBlock = memo(function ModelBlock({
               <span className="routing-layer-priority">账号优先级 {layer.priority}</span>
               <span className="routing-layer-note">
                 {index === 0
-                  ? "日常流量都走这一层；同一层内按综合评分分配"
+                  ? "日常流量都走这一层；同层按 Scoring v2（Softmax + UCB + 实时并发削峰）分配"
                   : "上一层全部不可用（停用 / 冷却 / 额度耗尽）时才会使用"}
               </span>
             </div>
             <div className="table-wrap">
               <table className="data routing-table" style={{ tableLayout: "fixed" }}>
                 <colgroup>
-                  <col style={{ width: "24%" }} />
-                  <col style={{ width: "8%" }} />
+                  <col style={{ width: "22%" }} />
+                  <col style={{ width: "7%" }} />
                   <col style={{ width: "18%" }} />
-                  <col style={{ width: "13%" }} />
-                  <col style={{ width: "12%" }} />
-                  <col style={{ width: "16%" }} />
-                  <col style={{ width: "9%" }} />
+                  <col style={{ width: "14%" }} />
+                  <col style={{ width: "14%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "10%" }} />
+                  <col style={{ width: "4%" }} />
                 </colgroup>
                 <thead>
                   <tr>
                     <th>上游账号 / 上游模型名</th>
                     <th>有效倍率</th>
                     <th>综合评分</th>
-                    <th>可用性</th>
-                    <th>首字 / 速度</th>
-                    <th title="当前并发 / 并发上限；下面一行是 RPM / TPM 限制">当前并发</th>
-                    <th title="层内按调度器同一把抽签权重（评分^8 + 探索口粮）归一化的期望占比；强粘性命中不参与抽签，短窗口实际占比可能偏离。">
+                    <th>可用性 / 诊断</th>
+                    <th>延迟 / 速度 / 缓存</th>
+                    <th title="当前并发（目标 / 账号总在途）/ 并发上限；下面一行是 RPM / TPM 限制">并发</th>
+                    <th title="Scoring v2 实时期望占比：平移不变 Softmax exp(10·Δs) + UCB 冷启动 + 实时在途并发阻尼；悬停可对比阻尼前理论份额。">
                       预计分配
                     </th>
+                    <th aria-label="操作" />
                   </tr>
                 </thead>
                 <tbody>
-                  {layer.targets.map(({ target, account, share }) => (
+                  {layer.targets.map(({ target, account, share }) => {
+                    const score = target.score;
+                    const contrib = score?.effective_contribution ?? score?.contribution;
+                    const damping = score?.inflight_damping ?? 1;
+                    const baseShare = target.base_share ?? share;
+                    const hasDampingShift =
+                      damping < 0.98 && Math.abs(baseShare - share) >= 0.015;
+                    const latencyMs =
+                      target.first_token_ms ?? target.total_ms;
+                    const latencyIsTotal =
+                      target.first_token_ms == null && target.total_ms != null;
+                    const latencyDev = latencyIsTotal
+                      ? score?.total_dev_ms
+                      : score?.first_token_dev_ms;
+                    const hasFault =
+                      target.status === "cooldown" ||
+                      target.status === "half_open" ||
+                      (target.consecutive_failures ?? 0) > 0 ||
+                      target.last_error_code != null;
+
+                    return (
                     <tr
                       key={target.id}
                       data-target-id={target.id}
@@ -613,21 +691,54 @@ const ModelBlock = memo(function ModelBlock({
                       </td>
                       <td className="mono">{account?.effective_multiplier ?? "—"}</td>
                       <td>
-                        {target.score ? (
+                        {score ? (
                           <span className="row" style={{ gap: 4 }}>
-                            <ScoreMeter score={target.score} />
-                            <InfoTip label={`查看「${account?.name ?? ""}」的评分明细`}>
+                            <ScoreMeter score={score} />
+                            <InfoTip label={`查看「${account?.name ?? ""}」的 Scoring v2 评分明细`}>
                               <span className="stack" style={{ gap: 4 }}>
-                                <span>倍率 {target.score.multiplier.toFixed(2)}</span>
-                                <span>可靠性 {target.score.reliability.toFixed(2)}</span>
-                                <span>缓存命中率 {target.score.cache_hit.toFixed(2)}</span>
-                                <span>输出速度 {target.score.throughput.toFixed(2)}</span>
-                                <span>首字延迟 {target.score.first_token.toFixed(2)}</span>
                                 <span>
-                                  综合 {target.score.total.toFixed(2)} · 有效样本{" "}
-                                  {target.score.effective_samples.toFixed(1)}/
-                                  {target.score.warm_threshold}
-                                  {target.score.warm ? "" : "（冷启动）"}
+                                  倍率 {score.multiplier.toFixed(2)}（贡献{" "}
+                                  {(contrib?.multiplier ?? 0).toFixed(3)}）
+                                </span>
+                                <span>
+                                  可靠性 {score.reliability.toFixed(2)}（贡献{" "}
+                                  {(contrib?.reliability ?? 0).toFixed(3)}）
+                                </span>
+                                <span>
+                                  缓存 {score.cache_hit.toFixed(2)}（贡献{" "}
+                                  {(contrib?.cache_hit ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.cache_hit === false ? " · 未激活" : ""}）
+                                </span>
+                                <span>
+                                  吞吐 {score.throughput.toFixed(2)}（贡献{" "}
+                                  {(contrib?.throughput ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.throughput === false ? " · 未激活" : ""}）
+                                </span>
+                                <span>
+                                  {score.latency_mode === "total" ? "总耗时" : "首字"}{" "}
+                                  {score.first_token.toFixed(2)}（贡献{" "}
+                                  {(contrib?.first_token ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.latency === false ? " · 未激活" : ""}）
+                                </span>
+                                {(score.reliability_gate ?? 1) < 0.999 && (
+                                  <span>
+                                    可靠度软门控：×{(score.reliability_gate ?? 1).toFixed(2)}
+                                  </span>
+                                )}
+                                {(score.stale_penalty ?? 1) < 0.999 && (
+                                  <span>
+                                    倍率过期降权：×{(score.stale_penalty ?? 1).toFixed(2)}
+                                  </span>
+                                )}
+                                <span>
+                                  权重：Softmax {(score.core_weight ?? 0).toFixed(3)} + 探索{" "}
+                                  {score.exploration.toFixed(3)}
+                                  {damping < 0.999 ? ` × 并发阻尼 ${damping.toFixed(2)}` : ""}
+                                </span>
+                                <span>
+                                  样本：总有效 {score.effective_samples.toFixed(1)} / 成功性能{" "}
+                                  {(score.effective_perf_samples ?? score.effective_samples).toFixed(1)}{" "}
+                                  （门槛 {score.warm_threshold}）
                                 </span>
                               </span>
                             </InfoTip>
@@ -643,31 +754,59 @@ const ModelBlock = memo(function ModelBlock({
                             {target.pause_reason}
                           </div>
                         )}
+                        {(target.last_upstream_status != null || target.last_error_code) && (
+                          <div
+                            className="text-faint mono"
+                            style={{ fontSize: 11, marginTop: 2 }}
+                            title="熔断器记录的最近故障原因"
+                          >
+                            {target.last_upstream_status != null
+                              ? `HTTP ${target.last_upstream_status}`
+                              : target.last_error_code}
+                            {(target.cooldown_level ?? 0) > 0
+                              ? ` · Lv.${target.cooldown_level}`
+                              : (target.consecutive_failures ?? 0) > 0
+                                ? ` · 连败 ${target.consecutive_failures}`
+                                : ""}
+                          </div>
+                        )}
                       </td>
                       <td
                         className="mono cell-dim"
                         style={{ fontSize: 12 }}
                         title={statsHint(target.stats)}
                       >
-                        {target.first_token_ms == null && target.output_tps == null ? (
+                        {latencyMs == null && target.output_tps == null && target.cache_hit_rate == null ? (
                           "—"
                         ) : (
                           <>
-                            <div>
-                              {target.first_token_ms == null
-                                ? "—"
-                                : `${Math.round(target.first_token_ms)} ms`}
-                            </div>
+                            {latencyMs != null && (
+                              <div>
+                                {latencyIsTotal ? "总 " : ""}
+                                {latencyMs >= 1000
+                                  ? `${(latencyMs / 1000).toFixed(1)}s`
+                                  : `${Math.round(latencyMs)} ms`}
+                                {latencyDev != null && latencyDev >= 20 && (
+                                  <span className="text-faint" style={{ fontSize: 10 }}>
+                                    {" "}
+                                    ±
+                                    {latencyDev >= 1000
+                                      ? `${(latencyDev / 1000).toFixed(1)}s`
+                                      : `${Math.round(latencyDev)}`}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             <div className="text-faint" style={{ fontSize: 11 }}>
-                              {target.output_tps == null
-                                ? "—"
-                                : `${target.output_tps.toFixed(1)} tok/s`}
+                              {target.output_tps != null
+                                ? `${target.output_tps.toFixed(1)} tok/s`
+                                : "—"}
+                              {target.cache_hit_rate != null && (
+                                <span> · 缓 {Math.round(target.cache_hit_rate * 100)}%</span>
+                              )}
                             </div>
                           </>
                         )}
-                        {/* 有效样本不足门槛的数字要明说是冷的，别让人当成稳定值。
-                            显示有效样本量而不是累计条数：后者会被时间衰减打折，
-                            一个几百条陈旧样本的账号看起来会比实际可信得多。 */}
                         {target.stats && !target.stats.warm && (
                           <div className="text-faint" style={{ fontSize: 11 }}>
                             有效样本 {target.stats.effective_samples.toFixed(1)}/
@@ -677,27 +816,82 @@ const ModelBlock = memo(function ModelBlock({
                       </td>
                       <td className="mono cell-dim" style={{ fontSize: 12 }}>
                         <div
-                          title="当前并发 = 已经发出上游、还没结束的请求数；右边是并发上限"
+                          title={
+                            "当前目标并发 / 并发上限" +
+                            ((target.account_inflight ?? 0) > target.inflight
+                              ? `（所属账号跨模型总在途 ${target.account_inflight}）`
+                              : "")
+                          }
                         >
                           <span className={target.inflight > 0 ? "is-busy" : undefined}>
                             {target.inflight}
                           </span>
                           /{formatConcurrencyLimit(target.effective_limits)}
+                          {(target.account_inflight ?? 0) > target.inflight && (
+                            <span className="text-faint" style={{ fontSize: 10 }}>
+                              {" "}
+                              (号{target.account_inflight})
+                            </span>
+                          )}
                         </div>
                         <div className="text-faint" style={{ fontSize: 11 }}>
                           {formatLimits(target.effective_limits)}
                         </div>
                       </td>
-                      <td className="tabular">
+                      <td
+                        className="tabular"
+                        title={
+                          hasDampingShift
+                            ? `实时分配 ${Math.round(share * 100)}%（阻尼前理论 ${Math.round(baseShare * 100)}%，并发阻尼 ×${damping.toFixed(2)}）`
+                            : undefined
+                        }
+                      >
                         <div className="share-cell">
                           <span>{Math.round(share * 100)}%</span>
                           <span className="share-bar" aria-hidden="true">
                             <i style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
                           </span>
                         </div>
+                        {hasDampingShift && (
+                          <div className="text-faint" style={{ fontSize: 10, marginTop: 2 }}>
+                            原 {Math.round(baseShare * 100)}% · 削峰
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <Menu
+                          label={`目标操作：${account?.name ?? target.id}`}
+                          items={[
+                            {
+                              label: "查看该目标请求",
+                              onSelect: () => navigate("requests", { target_id: target.id }),
+                            },
+                            ...(hasFault
+                              ? [
+                                  {
+                                    label: "清除冷却 / 熔断",
+                                    onSelect: () => onClearFaults(target),
+                                  },
+                                ]
+                              : []),
+                            ...((score?.samples ?? 0) > 0
+                              ? [
+                                  {
+                                    label: "重置评分样本",
+                                    onSelect: () => onResetPerf(target),
+                                  },
+                                ]
+                              : []),
+                            {
+                              label: "清空此目标粘性",
+                              onSelect: () => onClearSticky(target),
+                            },
+                          ]}
+                        />
                       </td>
                     </tr>
-                  ))}
+                  );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -721,14 +915,25 @@ function TargetStatusBadge({
   target: DispatchTarget;
   account?: Account;
 }) {
-  if (!target.enabled || account?.enabled === false) {
+  // 上游已下架必须在 !target.enabled 之前判断，避免被误标成主动"停用"。
+  if (target.status === "missing_model") {
+    return (
+      <Badge tone="warn" dot>
+        {TARGET_STATUS_LABELS.missing_model}
+      </Badge>
+    );
+  }
+  if (!target.enabled || account?.enabled === false || target.status === "disabled") {
     return (
       <Badge tone="neutral" dot>
         停用
       </Badge>
     );
   }
-  if (account && account.multiplier_status === "multiplier_unknown") {
+  if (
+    target.status === "multiplier_unknown" ||
+    (account && account.multiplier_status === "multiplier_unknown")
+  ) {
     return (
       <Badge tone="danger" dot>
         倍率未知
@@ -740,6 +945,18 @@ function TargetStatusBadge({
       return (
         <Badge tone={account?.multiplier_status === "multiplier_stale" ? "warn" : "success"} dot>
           {account?.multiplier_status === "multiplier_stale" ? "可用 · 倍率过期" : "可用"}
+        </Badge>
+      );
+    case "multiplier_stale":
+      return (
+        <Badge tone="warn" dot>
+          可用 · 倍率过期
+        </Badge>
+      );
+    case "multiplier_exceeded":
+      return (
+        <Badge tone="warn" dot>
+          {TARGET_STATUS_LABELS.multiplier_exceeded}
         </Badge>
       );
     case "cooldown":
@@ -754,11 +971,18 @@ function TargetStatusBadge({
           {TARGET_STATUS_LABELS.half_open}
         </Badge>
       );
+    case "no_key":
     case "quota_exhausted":
     case "key_invalid":
       return (
         <Badge tone="danger" dot>
           {TARGET_STATUS_LABELS[target.status]}
+        </Badge>
+      );
+    default:
+      return (
+        <Badge tone="neutral" dot>
+          {TARGET_STATUS_LABELS[target.status] ?? target.status}
         </Badge>
       );
   }

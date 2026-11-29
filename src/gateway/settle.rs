@@ -262,6 +262,8 @@ async fn pump_upstream(pump: UpstreamPump) {
     let mut error_probe = crate::protocol::sse::FrameReader::new();
     // 下游走掉之后继续读的起点（None = 下游还在）。
     let mut gone_at: Option<tokio::time::Instant> = None;
+    let mut last_real_activity = tokio::time::Instant::now();
+    let keep_alive_bytes = crate::gateway::stream::keep_alive_frame();
     'pump: loop {
         if gone_at.is_none() && client_gone.load(std::sync::atomic::Ordering::Relaxed) {
             gone_at = Some(tokio::time::Instant::now());
@@ -303,19 +305,20 @@ async fn pump_upstream(pump: UpstreamPump) {
                 continue 'pump;
             }
             next = async {
-                // 等待上限按阶段取小的那个：
-                //  * 正常阶段——空闲超时（上游卡住就换）；
-                //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）。
-                //
-                // 不能再按"上游安静 1 秒就收手"：推理模型的用量只在最后一帧，断开时
-                // 往往还有几十秒没写完（现场 req_01M7ZBHJXEJ8XJFEHZZC54DQ5E：1 秒后
-                // 放弃，上游照常记 78,966 输入，我们只剩「未知 / 未知」）。预算按墙钟
-                // 从断开时刻算，hyper 空转吐的空块也续不了命。
+                // 等待上限按阶段计算：
+                //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）；
+                //  * 正常阶段——从"上次收到真实上游字节"起算的空闲超时（合成 `: keep-alive`
+                //    心跳帧不刷新该时钟，彻底消除心跳抵消空闲超时造成的僵尸流）；
+                //  * 图片流（idle_timeout == None）——客户端在线时不按 drain_budget 强切，
+                //    防止 client_gone_drain=0 时首块即超时。
                 let limit = match gone_at {
-                    Some(start) => drain_budget.saturating_sub(start.elapsed()),
-                    None => idle_timeout.unwrap_or(drain_budget),
+                    Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
+                    None => idle_timeout.map(|idle| idle.saturating_sub(last_real_activity.elapsed())),
                 };
-                tokio::time::timeout(limit, upstream.next()).await
+                match limit {
+                    Some(wait) => tokio::time::timeout(wait, upstream.next()).await,
+                    None => Ok(upstream.next().await),
+                }
             } => match next {
                 Ok(next) => next,
                 Err(_) => {
@@ -357,6 +360,11 @@ async fn pump_upstream(pump: UpstreamPump) {
                 // 续命，记录永远落不了库。
                 if chunk.is_empty() {
                     continue 'pump;
+                }
+                // 只有真实上游字节才刷新空闲计时器；网关合成的 `: keep-alive\n\n`
+                // 仅保活 CDN/下游连接，绝不给假死上游续命。
+                if chunk != keep_alive_bytes {
+                    last_real_activity = tokio::time::Instant::now();
                 }
                 bytes_read += chunk.len();
                 guard.accounting.push(&chunk);
@@ -457,7 +465,7 @@ async fn pump_upstream(pump: UpstreamPump) {
     if upstream_broken {
         let _ = sender
             .send(UpstreamChunk::Data(crate::protocol::stream_error(
-                Protocol::OpenAiChat,
+                protocol,
                 crate::gateway::error::ErrorCode::UpstreamExhausted,
                 "上游流式响应中断",
                 Some(&request_id),
@@ -666,19 +674,25 @@ fn settle_one(
     // 先把"用户等到内容"的时刻取出来：后面 settlement 会被部分移动，借不到字段。
     let observed = observed_first_content(&settlement);
     let usage = accounting.usage_tokens();
-    let outcome = match ending {
-        Ending::Completed => health::Outcome::Success,
-        Ending::Failed("upstream_timeout") => health::Outcome::Neutral,
-        Ending::Failed(_) => health::Outcome::Fault,
-        Ending::Aborted => health::Outcome::Neutral,
+    let (outcome, diag_code) = match ending {
+        Ending::Completed => (health::Outcome::Success, None),
+        Ending::Failed("upstream_timeout") => (health::Outcome::Timeout, Some("upstream_timeout")),
+        Ending::Failed(code) => (health::Outcome::Fault, Some(code)),
+        Ending::Aborted => (health::Outcome::Neutral, None),
     };
     if let Some(admission) = settlement.admission {
-        admission.settle(outcome, usage);
+        admission.settle_with_diag(outcome, usage, diag_code, None);
     }
 
-    // 写完才断开的已在 `SettlementGuard::settle` 归为 Completed（§9.3 修订），
-    // 走到这里的 Aborted 都是真的中途断流：没有可用证据，也不动可靠性。
+    // 写完才断开的已在 `SettlementGuard::settle` 归为 Completed（§9.3 修订）；
+    // 下游先走但 drain 拿到了完整收尾与输出用量的，不动可靠性（不是上游的错），
+    // 仍以 `TimingOnly` 计入性能与缓存样本；真正中途断流的走 `Excluded`。
     let kind = match ending {
+        Ending::Aborted
+            if accounting.answer_completed() && accounting.output_tokens().is_some() =>
+        {
+            score::SampleKind::TimingOnly
+        }
         Ending::Aborted => score::SampleKind::Excluded,
         Ending::Completed | Ending::Failed(_) => score::SampleKind::Rated,
     };
@@ -697,12 +711,14 @@ fn settle_one(
             // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
             // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
             cache_hit: crate::gateway::stream::cache_hit_rate(accounting.usage_breakdown()),
+            sticky_kept: settlement.record.sticky_kept == Some(true),
         },
         crate::storage::now_unix(),
     );
 
     let mut record = settlement.record;
-    record.duration_ms = settlement.request_started.elapsed().as_millis() as i64;
+    let total_elapsed = settlement.request_started.elapsed();
+    record.duration_ms = total_elapsed.as_millis() as i64;
     // 流式的用量与首字延迟只有在这里才拿得到（§6.6、§6.8）。
     // 记录里写**首字节**：一次排了 20 秒队、首个事件随即到达的请求，
     // 首字延迟是 1 毫秒，只有这一项能如实反映那次等待（§24.1）。
@@ -712,6 +728,12 @@ fn settle_one(
     record.first_token_ms = observed.map(|value| value.as_millis() as i64);
     record.input_tokens = accounting.input_tokens().map(|value| value as i64);
     record.output_tokens = accounting.output_tokens().map(|value| value as i64);
+    // 流式输出速度与非流式保持同一口径（output_tokens / 端到端总耗时），
+    // 此前流式落库恒为 NULL，补齐后记录页与 SQL 审计可统一比对。
+    record.output_tps = accounting.output_tokens().and_then(|tokens| {
+        let secs = total_elapsed.as_secs_f64();
+        (tokens > 0 && secs > 0.0).then(|| tokens as f64 / secs)
+    });
     // Token 细分同样只有流结束才拿得到（§11.6）。
     let breakdown = accounting.usage_breakdown();
     record.cache_read_tokens = breakdown.cache_read.map(|value| value as i64);

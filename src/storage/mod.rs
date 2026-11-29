@@ -27,56 +27,71 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `upstream_secrets.api_key`、上游类型、目标的隐藏原名与优先级覆盖、目录行的
 /// 隐藏原名、逻辑模型来源、旧别名表与分钟级性能聚合表；目录行补"管理员停用过"
 /// `excluded`。
-pub const SCHEMA_VERSION: i64 = 26;
+///
+/// v27：`target_perf_snapshot` 新增 `perf_weight`、`last_success_at`、
+/// `first_token_dev_ms` 与 `total_dev_ms`。
+///
+/// v28：清理冗余索引 `idx_attempts_request` 与无效 4 列索引
+/// `idx_records_target_dimension`，新增 `idx_records_target_started`、
+/// 覆盖索引 `idx_records_started_summary` 与 `idx_records_account_model_started`。
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
 
-/// 打开（必要时创建）数据目录中的 SQLite 数据库并初始化结构。
-pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
+/// 打开（必要时创建）数据目录中的 SQLite 数据库并返回独立的写池与只读池。
+///
+/// 读写分离避免管理台大窗口聚合查询（概览/成本/请求筛选）挤占请求落盘、
+/// 配置写入与 `/health/ready` 的连接槽位。
+pub async fn open_pools(data_dir: &Path) -> Result<(SqlitePool, SqlitePool)> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("创建数据目录失败：{}", data_dir.display()))?;
-    // 目录里除了数据库还有 WAL/SHM 与主密钥，整目录只给属主访问（§23.2）。
     restrict_dir_to_owner(data_dir);
     let db_path = data_dir.join("akhub.sqlite");
+    let dsn = format!("sqlite://{}", db_path.display());
 
-    let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
+    let writer_options = SqliteConnectOptions::from_str(&dsn)?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(5))
+        .busy_timeout(std::time::Duration::from_secs(8))
         .foreign_keys(true)
-        // WAL 在检查点之后不会自动缩小；不设上限时一次大批量写入留下的
-        // 几百 MB WAL 会一直占着磁盘（§22）。
         .pragma("journal_size_limit", (64 * 1024 * 1024).to_string())
-        // 生产库常在几百 MB 量级，默认 2 MiB 页缓存会导致频繁页置换；
-        // 32 MiB 缓存 + 内存临时表 + 128 MiB mmap 可显著加速概览与明细查询。
-        .pragma("cache_size", "-32000")
+        // 生产库常在数百 MB 量级：64 MiB 页缓存 + 256 MiB mmap 减少大范围查询置换。
+        .pragma("cache_size", "-64000")
         .pragma("temp_store", "MEMORY")
-        .pragma("mmap_size", (128 * 1024 * 1024).to_string())
-        // 新建的库直接用增量回收，清理任务定期 `incremental_vacuum` 归还空闲页。
-        // 对已有的 NONE 库这条 PRAGMA 不生效（需要全量 VACUUM），见
-        // `Store::incremental_vacuum`。
+        .pragma("mmap_size", (256 * 1024 * 1024).to_string())
         .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Incremental);
 
-    // 连接池是 C 库句柄，创建本身不碰数据库文件（真正的打开发生在第一次查询：
-    // 那时 [`prepare_schema`] 会读结构版本并建表）。
-    //
-    // 配置写操作走 `BEGIN IMMEDIATE` 的短事务，写仍然会被 SQLite 串行化，冲突
-    // 由 `busy_timeout` 兜底。但"一个连接就够"同时意味着**单点**：一条连接被
-    // 卡住以后，请求记录、Responses 状态、粘性落盘与 /health/ready 会一起挂住
-    // ——2026-10-08 线上就是这样卡了 31 小时。所以这里留出几条备用连接。
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        // 拿不到连接就快速失败：默认 30 秒会让每个调用点长时间挂住，
-        // 日志里也看不出是谁占着连接。
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect_lazy_with(options);
+    let writer = SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(8))
+        .connect_lazy_with(writer_options);
 
-    prepare_schema(&pool).await?;
-    // 库里有加密后的上游凭据与请求元数据，文件本身只给属主读写（§23.2）。
+    prepare_schema(&writer).await?;
     restrict_to_owner(&db_path);
-    Ok(pool)
+
+    let reader_options = SqliteConnectOptions::from_str(&dsn)?
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .foreign_keys(true)
+        .pragma("query_only", "ON")
+        .pragma("cache_size", "-64000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", (256 * 1024 * 1024).to_string());
+
+    let reader = SqlitePoolOptions::new()
+        .max_connections(6)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_lazy_with(reader_options);
+
+    Ok((writer, reader))
+}
+
+/// 打开（必要时创建）数据目录中的 SQLite 数据库并初始化结构（兼容旧单池调用方）。
+pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
+    let (writer, _reader) = open_pools(data_dir).await?;
+    Ok(writer)
 }
 
 /// 把数据库文件权限收紧到 0600（非 Unix 平台静默跳过）。
@@ -136,7 +151,17 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             "数据库结构版本 {version} 太旧，本版本只能从 v{OLDEST_UPGRADABLE} 升级：\
              请先升级到 v1.1.41 再升级"
         ),
-        Some(version) if version < SCHEMA_VERSION => migrate_v25_to_v26(pool).await?,
+        Some(version) if version < SCHEMA_VERSION => {
+            if version < 26 {
+                migrate_v25_to_v26(pool).await?;
+            }
+            if version < 27 {
+                migrate_v26_to_v27(pool).await?;
+            }
+            if version < 28 {
+                migrate_v27_to_v28(pool).await?;
+            }
+        }
         Some(_) => {}
     }
     apply_schema(pool).await
@@ -164,11 +189,15 @@ async fn stored_schema_version(pool: &SqlitePool) -> Result<Option<i64>> {
 }
 
 async fn write_schema_version(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    write_schema_version_of(conn, SCHEMA_VERSION).await
+}
+
+async fn write_schema_version_of(conn: &mut sqlx::SqliteConnection, version: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
-    .bind(SCHEMA_VERSION.to_string())
+    .bind(version.to_string())
     .bind(now_unix())
     .execute(conn)
     .await
@@ -346,7 +375,7 @@ async fn migrate_v25_to_v26(pool: &SqlitePool) -> Result<()> {
                 dangling.len()
             );
         }
-        write_schema_version(&mut tx).await?;
+        write_schema_version_of(&mut tx, 26).await?;
         tx.commit().await.context("提交 v26 迁移失败")?;
         Ok(())
     }
@@ -359,6 +388,96 @@ async fn migrate_v25_to_v26(pool: &SqlitePool) -> Result<()> {
     outcome?;
     restored?;
     tracing::info!("数据库结构已从 v25 升级到 v26");
+    Ok(())
+}
+
+/// v26 → v27：`target_perf_snapshot` 新增 `perf_weight` 与 `last_success_at`。
+///
+/// 幂等检查列是否已存在：避免重入或半迁移状态报错。
+async fn migrate_v26_to_v27(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await.context("开始 v27 迁移事务失败")?;
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('target_perf_snapshot')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("v27 迁移检查 target_perf_snapshot 列失败")?;
+    if !existing.iter().any(|name| name == "perf_weight") {
+        sqlx::query(
+            "ALTER TABLE target_perf_snapshot ADD COLUMN perf_weight REAL NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v27 迁移新增 target_perf_snapshot.perf_weight 失败")?;
+    }
+    if !existing.iter().any(|name| name == "last_success_at") {
+        sqlx::query(
+            "ALTER TABLE target_perf_snapshot ADD COLUMN last_success_at INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v27 迁移新增 target_perf_snapshot.last_success_at 失败")?;
+    }
+    if !existing.iter().any(|name| name == "first_token_dev_ms") {
+        sqlx::query(
+            "ALTER TABLE target_perf_snapshot ADD COLUMN first_token_dev_ms REAL NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v27 迁移新增 target_perf_snapshot.first_token_dev_ms 失败")?;
+    }
+    if !existing.iter().any(|name| name == "total_dev_ms") {
+        sqlx::query(
+            "ALTER TABLE target_perf_snapshot ADD COLUMN total_dev_ms REAL NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v27 迁移新增 target_perf_snapshot.total_dev_ms 失败")?;
+    }
+    write_schema_version_of(&mut tx, 27).await?;
+    tx.commit().await.context("提交 v27 迁移失败")?;
+    tracing::info!("数据库结构已从 v26 升级到 v27");
+    Ok(())
+}
+
+/// v27 → v28：移除冗余/无效索引并建立覆盖索引与目标时间索引。
+async fn migrate_v27_to_v28(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v28 迁移事务失败")?;
+    for (stmt, what) in [
+        (
+            "DROP INDEX IF EXISTS idx_attempts_request",
+            "删除冗余尝试索引",
+        ),
+        (
+            "DROP INDEX IF EXISTS idx_records_target_dimension",
+            "删除失效四列目标索引",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_records_started_summary
+                ON request_records(started_at DESC, http_status, error_code, duration_ms)",
+            "创建概览覆盖索引",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_records_target_started
+                ON request_records(target_id, started_at DESC)",
+            "创建目标时间倒序索引",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_records_account_model_started
+                ON request_records(account_id, logical_model, started_at DESC)",
+            "创建账号模型时间索引",
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("v28 迁移{what}失败"))?;
+    }
+    write_schema_version_of(&mut tx, 28).await?;
+    tx.commit().await.context("提交 v28 迁移失败")?;
+    tracing::info!("数据库结构已从 v27 升级到 v28");
     Ok(())
 }
 

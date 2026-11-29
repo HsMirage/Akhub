@@ -302,6 +302,10 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
     .await;
 
     state.sessions.purge_expired();
+    state
+        .runtime
+        .evidence
+        .prune_expired(std::time::Instant::now());
 
     let config = state.config.current();
     let (_, targets) = config.live_ids();
@@ -315,6 +319,12 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
     if let Err(error) = store.prune_perf_snapshots(now - SNAPSHOT_HORIZON).await {
         tracing::warn!(%error, "清理性能快照失败");
     }
+    // 审计日志保留 90 天，防止 admin_audit_log 无限增长。
+    let audit_cutoff = now - 90 * 86_400;
+    prune_all("过期审计日志", || {
+        store.prune_audit_log(audit_cutoff, PRUNE_BATCH)
+    })
+    .await;
     prune_all("过期 Responses 状态", || {
         store.prune_response_states(now, PRUNE_BATCH)
     })
@@ -335,24 +345,34 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "增量回收空闲页失败"),
     }
+    if let Err(error) = store.wal_checkpoint_passive().await {
+        tracing::warn!(%error, "定期 WAL checkpoint 失败");
+    }
+    if let Err(error) = store.optimize().await {
+        tracing::warn!(%error, "定期 PRAGMA optimize 失败");
+    }
 }
 
-/// 反复执行一批删除，直到某一批不满。批与批之间让出调度，给热路径的写入
-/// 插队的机会。
+/// 每轮清理每类表最多执行的批次数（40 × 5,000 = 20 万行），避免调短保留期时
+/// 连续几百个删表事务长时间饿死热路径写入。
+const MAX_PRUNE_BATCHES_PER_CYCLE: usize = 40;
+
+/// 反复执行一批删除，直到某一批不满或达到单轮上限。批与批之间短暂休眠 50ms，
+/// 给请求落盘与配置写入留出充足的写锁窗口。
 async fn prune_all<F, Fut>(what: &str, mut batch: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<u64>>,
 {
     let mut total = 0u64;
-    loop {
+    for _ in 0..MAX_PRUNE_BATCHES_PER_CYCLE {
         match batch().await {
             Ok(removed) => {
                 total += removed;
                 if removed < PRUNE_BATCH as u64 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(error) => {
                 tracing::warn!(%error, "清理{what}失败");
@@ -397,6 +417,7 @@ mod tests {
                 total: Duration::from_millis(1200),
                 output_tokens: Some(100),
                 cache_hit: None,
+                sticky_kept: false,
             },
             crate::storage::now_unix(),
         );

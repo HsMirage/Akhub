@@ -334,30 +334,18 @@ where
         };
     }
 
-    // 加权随机排出一组尝试顺序。权重用目标级性能统计：Key 之间的差异主要
-    // 来自凭据配额与限流，而那已经由健康状态精确表达，再叠一层 EWMA 只会
-    // 让择时变慢、让样本被稀释（§4.2.1）。
-    let order = shuffle_keys(&available, random);
-    KeyChoice::Ready(Some(order[0]))
+    let picked = pick_key(&available, random);
+    KeyChoice::Ready(Some(picked))
 }
 
-/// 对一组候选 Key 做均匀随机排序，返回第一个作为本次选择。
-///
-/// 用 Fisher–Yates：每个排列等概率，且**只依赖注入的随机源**，测试因此可以
-/// 精确断言"同一条前缀永远回到同一把 Key"、"两把 Key 的分配比例随分数变化"。
-fn shuffle_keys<'a>(
+/// 从一组候选 Key 中按注入的随机源 O(1) 等概率抽出一把，零额外分配。
+fn pick_key<'a>(
     candidates: &[&'a Arc<Credential>],
     random: &mut impl FnMut() -> f64,
-) -> Vec<&'a Arc<Credential>> {
-    let mut pool = candidates.to_vec();
-    let mut out = Vec::with_capacity(pool.len());
-    while !pool.is_empty() {
-        let draw = random().clamp(0.0, 0.999_999);
-        let index = (draw * pool.len() as f64) as usize;
-        let index = index.min(pool.len() - 1);
-        out.push(pool.remove(index));
-    }
-    out
+) -> &'a Arc<Credential> {
+    let draw = random().clamp(0.0, 0.999_999);
+    let index = ((draw * candidates.len() as f64) as usize).min(candidates.len() - 1);
+    candidates[index]
 }
 
 #[cfg(test)]

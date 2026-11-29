@@ -263,14 +263,42 @@ impl EffortFacts {
     }
 }
 
+/// 单表最大缓存条目数，防止动态上游模型名无限扩张内存。
+const MAX_TRACKED: usize = 16_384;
+
 impl Evidence {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// 清理已过期的端点与 effort 证据条目，供后台定期清理调用。
+    pub fn prune_expired(&self, now: Instant) {
+        if let Ok(mut map) = self.supported.write() {
+            map.retain(|_, expires| *expires > now);
+        }
+        if let Ok(mut map) = self.effort_fit.write() {
+            map.retain(|_, fit| fit.accepted_expires > now || fit.rejected_expires > now);
+        }
+    }
+
     /// 只记录真正成功的调用，不能将收到 HTTP 响应头当成成功。
     pub fn note_supported(&self, account_id: &str, endpoint: Endpoint, now: Instant) {
+        // 读锁快路径：条目已存在且剩余有效期超过一半时跳过全局写锁。
+        if let Ok(map) = self.supported.read()
+            && let Some(&expires) = map.get(&(account_id.to_string(), endpoint))
+            && expires.saturating_duration_since(now) > TTL / 2
+        {
+            return;
+        }
         if let Ok(mut map) = self.supported.write() {
+            if map.len() >= MAX_TRACKED {
+                map.retain(|_, expires| *expires > now);
+                if map.len() >= MAX_TRACKED
+                    && let Some(victim) = map.keys().next().cloned()
+                {
+                    map.remove(&victim);
+                }
+            }
             map.insert((account_id.to_string(), endpoint), now + TTL);
         }
     }
@@ -316,22 +344,29 @@ impl Evidence {
         now: Instant,
     ) {
         let key = (account_id.to_string(), upstream_model.to_string());
+        if let Ok(map) = self.effort_fit.read()
+            && let Some(fit) = map.get(&key)
+            && fit.facts.is_accepted(effort)
+            && fit.accepted_expires.saturating_duration_since(now) > TTL / 2
+        {
+            return;
+        }
         if let Ok(mut map) = self.effort_fit.write() {
+            if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+                map.retain(|_, fit| fit.accepted_expires > now || fit.rejected_expires > now);
+                if map.len() >= MAX_TRACKED
+                    && let Some(victim) = map.keys().next().cloned()
+                {
+                    map.remove(&victim);
+                }
+            }
             let fit = map.entry(key).or_insert_with(|| EffortFit::new(now));
-            // 逐档记下，不只留最高：升档要挑**够用的最低档**，只留最高会把
-            // 一个"要 low"的请求抬到 max，白白多花钱。
             fit.facts.accept(effort);
-            // 只续"可用事实"的期：这条成功不构成任何关于被拒档位的新证据，
-            // 顺手续期会让一条拒绝在忙账号上永远不过期。
             fit.accepted_expires = now + TTL;
         }
     }
 
     /// 记下"这个（账号，上游模型）拒绝了这一档"。
-    ///
-    /// 只记事实，不推导任何"上限"：上限是把"这一档不行"误读成"更高的档也不行"
-    /// 才需要的东西，而那个推理没有依据——现场就是一个站收 low 却拒 medium，
-    /// 单调假设不成立。发射时按 [`EffortFit::plan`] 用事实现算（§14.6）。
     pub fn note_effort_rejected(
         &self,
         account_id: &str,
@@ -341,9 +376,16 @@ impl Evidence {
     ) {
         let key = (account_id.to_string(), upstream_model.to_string());
         if let Ok(mut map) = self.effort_fit.write() {
+            if map.len() >= MAX_TRACKED && !map.contains_key(&key) {
+                map.retain(|_, fit| fit.accepted_expires > now || fit.rejected_expires > now);
+                if map.len() >= MAX_TRACKED
+                    && let Some(victim) = map.keys().next().cloned()
+                {
+                    map.remove(&victim);
+                }
+            }
             let fit = map.entry(key).or_insert_with(|| EffortFit::new(now));
             fit.facts.reject(rejected);
-            // 同理只续"被拒事实"的期。
             fit.rejected_expires = now + TTL;
         }
     }

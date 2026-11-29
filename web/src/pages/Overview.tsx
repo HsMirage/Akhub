@@ -9,7 +9,9 @@ import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../lib/api";
 import type { Data } from "../lib/store";
+import { useNow } from "../lib/store";
 import type { RequestRecord } from "../lib/types";
+import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
 import type { Route } from "../routes";
 import { Badge, Button, CopyButton, EmptyState, InfoTip } from "../components/ui";
 import { TrendChart } from "../components/TrendChart";
@@ -17,6 +19,7 @@ import {
   IconAlert,
   IconArrowRight,
   IconCheck,
+  IconChevronDown,
   IconCube,
   IconGauge,
   IconInbox,
@@ -33,26 +36,28 @@ import {
   formatTime,
   statusTone,
 } from "../lib/format";
-import { TARGET_STATUS_LABELS } from "../lib/types";
 import type { TargetStatus } from "../lib/types";
 import { errorCodeInfo } from "../lib/error-codes";
 
 export function Overview({
   data,
   navigate,
+  refreshTick = 0,
 }: {
   data: Data;
   navigate: (route: Route, params?: Record<string, string>) => void;
+  refreshTick?: number;
 }) {
   const { overview, groups, accounts, models, targets } = data;
+  const now = useNow(15_000);
+  const [guideOpen, setGuideOpen] = useState(false);
   /** 未分配账号不参与调度（§4.2.3）：概览必须把它和"已接入"区分开。 */
   const unassignedAccounts = useMemo(
     () => accounts.filter((account) => account.group_id === null).length,
     [accounts],
   );
 
-  // "最近请求"自己拉一小片：请求记录不参与全局刷新（它是全量刷新里最贵的一项，
-  // 其他页面又完全用不到），所以这里按需取最近 6 条。
+  // "最近请求"自己拉一小片：与顶部全局刷新 / 自动刷新联动。
   const [requests, setRequests] = useState<RequestRecord[]>([]);
   useEffect(() => {
     let alive = true;
@@ -67,7 +72,7 @@ export function Overview({
     return () => {
       alive = false;
     };
-  }, [overview]);
+  }, [overview, refreshTick]);
 
   const steps = [
     {
@@ -124,50 +129,103 @@ export function Overview({
         </div>
       )}
 
+      {/* 核心指标一屏聚焦：流量健康、延迟、实时并发与资源拓扑，让趋势图与最近错误首屏可见。 */}
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">配置规模</h2>
-          <span className="section-desc">这条链路缺任何一环，请求都会以 503 失败</span>
+          <h2 className="section-title">运行态势</h2>
+          <span className="section-desc">{windowLabel}窗口 · 实时并发与调度规模</span>
+          <div className="section-actions overview-scale-pills">
+            <button
+              type="button"
+              className="scale-pill"
+              onClick={() => navigate("groups")}
+              title="查看分组配置"
+            >
+              <IconKey size={12} /> <b>{overview.groups}</b> 分组
+            </button>
+            <button
+              type="button"
+              className="scale-pill"
+              onClick={() => navigate("accounts")}
+              title={
+                unassignedAccounts > 0
+                  ? `${unassignedAccounts} 个未分配账号不参与调度`
+                  : "查看上游账号"
+              }
+            >
+              <IconServer size={12} /> <b>{accounts.length}</b> 账号
+              {unassignedAccounts > 0 && <span className="text-faint">({unassignedAccounts}未分配)</span>}
+            </button>
+            <button
+              type="button"
+              className="scale-pill"
+              onClick={() => navigate("targets")}
+              title={`${overview.listable_models} 个已上架 / ${overview.logical_models} 个逻辑模型`}
+            >
+              <IconCube size={12} /> <b>{overview.listable_models}</b> 可用模型
+            </button>
+            {ready && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<IconChevronDown size={12} />}
+                onClick={() => setGuideOpen((open) => !open)}
+              >
+                {guideOpen ? "收起接入指南" : "接入指南"}
+              </Button>
+            )}
+          </div>
         </header>
         <div className="section-body">
           <div className="metrics">
             <Stat
-              icon={<IconKey size={13} />}
-              label="分组"
-              value={overview.groups}
-              hint="调度的硬边界"
-              onClick={() => navigate("groups")}
+              icon={<IconInbox size={13} />}
+              label={`${windowLabel}请求`}
+              value={formatMetricNumber(overview.requests)}
+              hint={
+                overview.success_rate === null
+                  ? "点击查看请求明细"
+                  : `成功率 ${formatSuccessRate(overview.success_rate)}`
+              }
+              tone={
+                overview.success_rate === null
+                  ? undefined
+                  : overview.success_rate < 0.9
+                    ? "danger"
+                    : overview.success_rate < 0.95
+                      ? "warn"
+                      : overview.success_rate >= 0.99
+                        ? "success"
+                        : undefined
+              }
+              onClick={() => navigate("requests")}
             />
             <Stat
-              icon={<IconServer size={13} />}
-              label="上游账号"
-              value={accounts.length}
-              hint={
-                unassignedAccounts > 0
-                  ? `${unassignedAccounts} 个未分配（不参与调度）`
-                  : `${overview.groups} 个分组内`
-              }
-              onClick={() => navigate("accounts")}
-            />
-            <Stat
-              icon={<IconCube size={13} />}
-              label="下游可用模型名"
-              value={overview.listable_models}
-              hint={
-                overview.unlisted_models > 0
-                  ? `${overview.unlisted_models} 个下游模型没有可用目标，未上架`
-                  : `${overview.logical_models} 个下游模型全部已上架`
-              }
-              onClick={() => navigate("targets")}
+              icon={<IconGauge size={13} />}
+              label="延迟 P50 / P95"
+              value={`${formatMetricDuration(overview.p50_latency_ms)} / ${formatMetricDuration(overview.p95_latency_ms)}`}
+              hint={`平均 ${formatMetricDuration(overview.avg_latency_ms)}`}
             />
             <Stat
               icon={<IconRoute size={13} />}
+              label="实时在途 / 排队"
+              value={`${formatMetricNumber(overview.in_flight)} / ${formatMetricNumber(overview.queued)}`}
+              hint={
+                overview.queue_timeouts > 0
+                  ? `${windowLabel}队列超时 ${overview.queue_timeouts} 次`
+                  : `${overview.sticky_bindings} 条粘性会话绑定`
+              }
+              live={overview.in_flight > 0 || overview.queued > 0}
+              tone={overview.queued > 0 || overview.queue_timeouts > 0 ? "warn" : undefined}
+            />
+            <Stat
+              icon={<IconCheck size={13} />}
               label="调度目标"
               value={overview.dispatch_targets}
               hint={
                 unhealthy.length === 0
                   ? overview.dispatch_targets > 0
-                    ? `全部正常 · ${overview.sticky_bindings} 个粘性绑定`
+                    ? "全部正常活跃"
                     : "还没有目标"
                   : unhealthy
                       .map(([status, count]) => `${count} 个${TARGET_STATUS_LABELS[status]}`)
@@ -180,85 +238,7 @@ export function Overview({
         </div>
       </section>
 
-      <section className="section">
-        <header className="section-head">
-          <h2 className="section-title">流量健康</h2>
-          <span className="section-desc">{windowLabel}窗口 · 按开始时间统计</span>
-        </header>
-        <div className="section-body">
-          <div className="metrics">
-            <Stat
-              icon={<IconInbox size={13} />}
-              label="窗口内请求数"
-              value={formatMetricNumber(overview.requests)}
-              hint="点击查看请求明细"
-              onClick={() => navigate("requests")}
-            />
-            <Stat
-              icon={<IconCheck size={13} />}
-              label="成功率"
-              value={formatSuccessRate(overview.success_rate)}
-              hint={`${windowLabel}窗口`}
-              tone={
-                overview.success_rate === null
-                  ? undefined
-                  : overview.success_rate < 0.9
-                    ? "danger"
-                    : overview.success_rate < 0.95
-                      ? "warn"
-                      : overview.success_rate >= 0.99
-                        ? "success"
-                        : undefined
-              }
-            />
-            <Stat
-              icon={<IconGauge size={13} />}
-              label="平均延迟"
-              value={formatMetricDuration(overview.avg_latency_ms)}
-              hint={`P50 ${formatMetricDuration(overview.p50_latency_ms)}`}
-            />
-            <Stat
-              icon={<IconGauge size={13} />}
-              label="P95 延迟"
-              value={formatMetricDuration(overview.p95_latency_ms)}
-              hint={`${windowLabel}窗口尾部延迟`}
-            />
-          </div>
-        </div>
-      </section>
-
-      <section className="section">
-        <header className="section-head">
-          <h2 className="section-title">队列与并发</h2>
-          <span className="section-desc">实时值，随调度变化即时更新</span>
-        </header>
-        <div className="section-body">
-          <div className="metrics">
-            <Stat
-              icon={<IconRoute size={13} />}
-              label="当前在途"
-              value={formatMetricNumber(overview.in_flight)}
-              hint="流式请求在连接结束后扣除"
-              live={overview.in_flight > 0}
-            />
-            <Stat
-              icon={<IconInbox size={13} />}
-              label="当前排队"
-              value={formatMetricNumber(overview.queued)}
-              hint="正在等待调度的请求"
-              live={overview.queued > 0}
-              tone={overview.queued > 0 ? "warn" : undefined}
-            />
-            <Stat
-              icon={<IconAlert size={13} />}
-              label="队列超时数"
-              value={formatMetricNumber(overview.queue_timeouts)}
-              hint={`${windowLabel}窗口`}
-              tone={overview.queue_timeouts > 0 ? "warn" : undefined}
-            />
-          </div>
-        </div>
-      </section>
+      {ready && guideOpen && <ReadyPanel data={data} navigate={navigate} />}
 
       <section className="section">
         <header className="section-head">
@@ -323,8 +303,6 @@ export function Overview({
           </div>
         </section>
       )}
-
-      {ready && <ReadyPanel data={data} navigate={navigate} />}
 
       <div className="overview-list-grid">
         <section className="section">
@@ -505,9 +483,10 @@ export function Overview({
                       navigate("requests", { request_id: record.request_id })
                     }
                   >
-                    <td className="cell-dim">{formatRelative(record.started_at)}</td>
+                    <td className="cell-dim">{formatRelative(record.started_at, now)}</td>
                     <td className="mono">{record.logical_model ?? "—"}</td>
                     <td className="cell-dim">
+                      {PROTOCOL_LABELS[record.protocol] ?? record.protocol} ·{" "}
                       {record.streaming ? "流式" : "普通"}
                     </td>
                     <td className="cell-dim">{formatDuration(record.duration_ms)}</td>

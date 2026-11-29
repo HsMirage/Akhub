@@ -852,6 +852,7 @@ fn prime_target(akhub: &common::Akhub, target_id: &str, first_token_ms: u64, tok
                 total: Duration::from_millis(1000),
                 output_tokens: Some(tokens),
                 cache_hit: None,
+                sticky_kept: false,
             },
             at,
         );

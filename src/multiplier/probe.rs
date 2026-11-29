@@ -692,15 +692,14 @@ async fn fetch_new_api_groups(
 
     if !groups.success {
         // 回了一张 success:false 的 JSON：这个站点确实有 New API 的接口，只是
-        // 这次没通过鉴权或用户 ID 不对。识别动作必须把它当“说不准”，不能换候选。
+        // 这次没通过鉴权、用户 ID 不对或瞬态异常。绝不标记为 NotThisApi，
+        // 避免误触发永久错误退避直接跳到 5–30 分钟并提前耗尽宽限期。
         let reason = if groups.message.is_empty() {
             "未提供原因（通常是访问令牌过期或用户 ID 不匹配）".to_string()
         } else {
             groups.message.clone()
         };
-        return Err(
-            anyhow::Error::new(NotThisApi).context(format!("New API 分组接口返回失败：{reason}"))
-        );
+        bail!("New API 分组接口返回失败：{reason}");
     }
     groups
         .data

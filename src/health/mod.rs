@@ -6,8 +6,8 @@
 //! 时间统一使用 [`tokio::time::Instant`]，测试因此可以用 `tokio::time::pause`
 //! 精确推进冷却与限流窗口，而不必真的睡上几分钟。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -20,16 +20,26 @@ use crate::domain::Limits;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// 熔断判定的观察窗口：§12.3 的"60 秒内连续或高比例"。
 const FAULT_WINDOW: Duration = Duration::from_secs(60);
-/// 连续失败到这个数就直接冷却，不必等比例条件成立。
+/// 连续瞬时故障到这个数就直接冷却，不必等比例条件成立。
 const CONSECUTIVE_TRIP: u32 = 5;
+/// 连续结构性目标故障（如模型 404/405、模型级 403、渠道无此模型 400）到这个数立即熔断。
+const STRUCTURAL_TRIP: u32 = 2;
+/// 连续超时故障到这个数触发冷却，避免挂起上游持续拖死用户首跳。
+const TIMEOUT_TRIP: u32 = 3;
 /// 比例条件生效所需的最小样本，避免 1/1 失败就熔断。
 const RATIO_MIN_SAMPLES: f64 = 10.0;
 /// 窗口内失败比例达到这个值即冷却。
 const RATIO_TRIP: f64 = 0.5;
-/// 冷却基础时长，按级别指数增长。
+/// 瞬时故障冷却基础时长，按级别指数增长。
 const COOLDOWN_BASE: Duration = Duration::from_secs(5);
-/// 冷却上限。再长就该由管理员处理，而不是让目标无限期消失。
+/// 瞬时故障冷却上限。再长就该由管理员处理，而不是让目标无限期消失。
 const COOLDOWN_CAP: Duration = Duration::from_secs(300);
+/// 结构性故障冷却基础时长与上限：60s → 180s → 540s → 1620s → 3600s（1 小时）。
+/// 仍保留单飞半开自愈，避免永久坏目标每 5 分钟持续消耗用户首跳。
+const STRUCTURAL_COOLDOWN_BASE: Duration = Duration::from_secs(60);
+const STRUCTURAL_COOLDOWN_CAP: Duration = Duration::from_secs(3600);
+/// 额度耗尽冷却上限：30 分钟（仍保留单飞半开自愈）。
+const QUOTA_COOLDOWN_CAP: Duration = Duration::from_secs(1800);
 /// 「上游说凭据不对」要连续确认几次才真正硬停这把 Key（§12.3）。
 ///
 /// 上游对 403 的用法很杂：分组被停用、权限不足、WAF 拦截与凭据无效都回 403，
@@ -234,8 +244,25 @@ pub enum Outcome {
     },
     /// 连接错误、5xx 或损坏响应。孤立出现只触发本次切换。
     Fault,
+    /// 结构性目标故障：模型不存在（404/405）、模型级权限拒绝（403）或渠道无此模型（400）。
+    /// 只作用于当前目标（账号 + 模型），2 次连续失败即触发长退避（60s..3600s），
+    /// 彻底阻断"永久缺模型目标反复吃流量并重试"的风暴。
+    StructuralFault,
+    /// 上游响应超时（首字/头超时或流空闲超时）。连续 3 次触发短退避，
+    /// 避免假死上游不断耗尽调用方预算。
+    Timeout,
     /// 下游请求本身的问题，与目标健康无关，不进任何统计。
     Neutral,
+}
+
+/// 熔断器的最近故障诊断摘要，供管理台直接展示根因而无需去请求页翻查。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CircuitDiagnostics {
+    pub last_error_code: Option<String>,
+    pub last_upstream_status: Option<u16>,
+    pub last_error_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub cooldown_level: u32,
 }
 
 /// 目标对外展示的运行状态（§12.2 中的动态部分）。
@@ -318,16 +345,27 @@ impl Registry {
         live_targets: &[String],
         live_key_ids: Option<&[String]>,
     ) {
+        let live_accounts: HashSet<&str> = live_accounts.iter().map(String::as_str).collect();
+        let live_targets: HashSet<&str> = live_targets.iter().map(String::as_str).collect();
         if let Ok(mut accounts) = self.accounts.write() {
-            accounts.retain(|id, _| live_accounts.iter().any(|live| live == id));
+            accounts.retain(|id, _| live_accounts.contains(id.as_str()));
         }
         if let Ok(mut targets) = self.targets.write() {
-            targets.retain(|id, _| live_targets.iter().any(|live| live == id));
+            targets.retain(|id, _| live_targets.contains(id.as_str()));
         }
         if let Some(live) = live_key_ids
             && let Ok(mut keys) = self.keys.write()
         {
-            keys.retain(|id, _| live.iter().any(|candidate| candidate == id));
+            let live_keys: HashSet<&str> = live.iter().map(String::as_str).collect();
+            keys.retain(|id, _| live_keys.contains(id.as_str()));
+        }
+    }
+
+    /// 清除单个目标的熔断/冷却与诊断计数，供管理台一键放行恢复中的目标。
+    pub fn clear_target_faults(&self, target_id: &str) {
+        let target = self.target(target_id);
+        if let Ok(mut circuit) = target.circuit.lock() {
+            circuit.reset();
         }
     }
 
@@ -439,6 +477,11 @@ impl AccountState {
         self.budget.available()
     }
 
+    /// 账号级当前在途请求数（跨模型聚合），供实时并发负载感知与后台展示使用。
+    pub fn inflight(&self) -> u32 {
+        self.budget.inflight.load(Ordering::Relaxed)
+    }
+
     /// 管理员给这个账号配的并发上限（`None` 表示不限）。
     pub fn configured(&self) -> Option<u32> {
         self.budget.configured()
@@ -493,6 +536,9 @@ pub struct KeyState {
     /// 硬停的开始时刻。存时刻而不只存一个 bool：自证窗口要按它计算，窗口到期
     /// 后放行一次真实请求，让它证明自己到底还行不行。
     invalid_since: Mutex<Option<Instant>>,
+    /// 自证窗口到期后的单飞锁：同时只放行 1 个真实请求试探，防止所有并发请求
+    /// 在 600 秒到期瞬间一拥而上打爆已失效的 Key（惊群保护）。
+    invalid_probe_taken: AtomicBool,
     quota: Mutex<Circuit>,
     budget: Budget,
 }
@@ -502,6 +548,7 @@ impl KeyState {
         Self {
             invalid_confirmations: AtomicU32::new(0),
             invalid_since: Mutex::new(None),
+            invalid_probe_taken: AtomicBool::new(false),
             quota: Mutex::new(Circuit::default()),
             budget: Budget::new(),
         }
@@ -509,10 +556,10 @@ impl KeyState {
 
     /// 这把 Key 是否已被上游判定为失效（§12.3）。
     ///
-    /// 自证窗口到期后**不再算失效**：放行一次真实请求去证明它。证明不了会在
-    /// 确认计数上重新硬停，证明得了就自动恢复。
+    /// 自证窗口到期后**不再算失效**（除非已有另一个请求正在做单飞自证）：
+    /// 放行一次真实请求去证明它。证明不了会在确认计数上重新硬停，证明得了就自动恢复。
     pub fn key_invalid(&self) -> bool {
-        self.invalid_at().is_some()
+        self.invalid_at().is_some() || self.invalid_probe_taken.load(Ordering::Acquire)
     }
 
     /// 硬停开始时刻；`None` 表示当前没有硬停（或窗口已到，等待一次试运行）。
@@ -527,6 +574,11 @@ impl KeyState {
     /// 再试一次。
     pub fn auth_proves_invalid(&self) -> bool {
         crate::sync::lock(&self.invalid_since).is_some()
+    }
+
+    /// Key 级额度/故障熔断的最近诊断信息。
+    pub fn diagnostics(&self) -> CircuitDiagnostics {
+        crate::sync::lock(&self.quota).diagnostics()
     }
 
     /// 管理员给这把 Key 配的并发上限（`None` 表示不限）。
@@ -553,12 +605,21 @@ impl KeyState {
         if confirmations >= KEY_INVALID_CONFIRMATIONS {
             *crate::sync::lock(&self.invalid_since) = Some(now);
         }
+        self.invalid_probe_taken.store(false, Ordering::Release);
     }
 
     /// 一次真实成功：清掉硬停与确认计数。这是 Key 从"坏"回到"好"的自动路径。
     fn note_success(&self) {
         self.invalid_confirmations.store(0, Ordering::Release);
         *crate::sync::lock(&self.invalid_since) = None;
+        self.invalid_probe_taken.store(false, Ordering::Release);
+    }
+
+    /// 释放本请求占用的失效自证单飞名额。
+    fn release_invalid_probe(&self, taken: bool) {
+        if taken {
+            self.invalid_probe_taken.store(false, Ordering::Release);
+        }
     }
 
     /// 解除硬停并把额度熔断与半开占用一起复位。
@@ -616,14 +677,36 @@ impl KeyState {
         self.budget.check(budget, now)
     }
 
-    /// 真正准入时占用 Key 级半开试运行名额。
-    fn try_enter(&self, now: Instant) -> Result<bool, Unavailable> {
-        if self.key_invalid() {
-            return Err(Unavailable::KeyInvalid);
+    /// 真正准入时占用 Key 级半开试运行名额（同时返回 `(quota_half_open, invalid_probe_taken)`）。
+    fn try_enter(&self, now: Instant) -> Result<(bool, bool), Unavailable> {
+        let mut invalid_probe = false;
+        let has_expired_invalid = {
+            let since = *crate::sync::lock(&self.invalid_since);
+            match since {
+                Some(ts) if now.saturating_duration_since(ts) < KEY_INVALID_PROBE_AFTER => {
+                    return Err(Unavailable::KeyInvalid);
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if has_expired_invalid {
+            if self
+                .invalid_probe_taken
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(Unavailable::KeyInvalid);
+            }
+            invalid_probe = true;
         }
-        crate::sync::lock(&self.quota)
-            .try_enter(now)
-            .map_err(|_| Unavailable::QuotaExhausted)
+        match crate::sync::lock(&self.quota).try_enter(now) {
+            Ok(quota_half_open) => Ok((quota_half_open, invalid_probe)),
+            Err(()) => {
+                self.release_invalid_probe(invalid_probe);
+                Err(Unavailable::QuotaExhausted)
+            }
+        }
     }
 }
 
@@ -704,6 +787,11 @@ impl TargetState {
     /// 冷却剩余秒数，供后台展示与 `Retry-After`。
     pub fn cooldown_remaining(&self, now: Instant) -> Option<Duration> {
         crate::sync::lock(&self.circuit).cooldown_remaining(now)
+    }
+
+    /// 目标熔断器的最近故障诊断摘要，供管理台展示冷却原因与退避级别。
+    pub fn diagnostics(&self) -> CircuitDiagnostics {
+        crate::sync::lock(&self.circuit).diagnostics()
     }
 
     /// 粘性请求眼里这个目标是不是只是"忙"（429 冷却或半开被占），要等多久。
@@ -812,6 +900,10 @@ impl Budget {
     }
 
     fn resize(&self, wanted: u32) {
+        // 绝大多数热路径调用容量未发生变化：无锁快路径直接跳过互斥锁。
+        if self.capacity.load(Ordering::Acquire) == wanted {
+            return;
+        }
         let _guard = crate::sync::lock(&self.capacity_lock);
         let current = self.capacity.load(Ordering::Acquire);
         if wanted == current {
@@ -833,24 +925,6 @@ impl Budget {
         }
         if let Some(tokens) = reservation.tokens {
             crate::sync::lock(&self.tpm).refund_at(tokens, reservation.at, now);
-        }
-    }
-
-    /// 把取消时**已经拿走**的并发名额补回额定容量。
-    ///
-    /// [`Self::cancel`] 只退限流计数，退不了信号量：信号量名额是靠 permit 析构
-    /// 归还的。于是"预扣 → 取消"这条路径会把额定容量越削越小，最终所有同级请求
-    /// 都拿不到名额。取消意味着这次预扣整个作废，容量必须回到配置值（§17.1）。
-    fn restore_rate(&self, limits: Limits) {
-        if limits.max_concurrency.is_none() {
-            return;
-        }
-        let wanted = limits.max_concurrency.unwrap_or(UNLIMITED).max(1);
-        let _guard = crate::sync::lock(&self.capacity_lock);
-        let current = self.capacity.load(Ordering::Acquire);
-        if current < wanted {
-            self.permits.add_permits((wanted - current) as usize);
-            self.capacity.store(wanted, Ordering::Release);
         }
     }
 
@@ -904,6 +978,8 @@ pub struct Admission {
     account_half_open: bool,
     /// 本次是否占用了该 Key 额度熔断的半开试运行名额。
     key_half_open: bool,
+    /// 本次是否占用了该 Key 失效自证窗口的单飞试探名额。
+    key_invalid_probe: bool,
     /// 本次是否占用了目标半开试运行名额。
     half_open: bool,
     /// 准入那一刻三级熔断各自的代（见 `Circuit::generation`）。
@@ -911,14 +987,11 @@ pub struct Admission {
     key_generation: u64,
     target_generation: u64,
     reservations: RateReservations,
-    /// 本次准入用的三级额度。取消时据此把并发容量补回配置值。
-    limits: AdmissionLimits,
     /// 这个账号是不是**多 Key**（池里启用中的 Key 多于一把）。
     ///
-    /// 只影响 429 的落点：多 Key 账号里每把 Key 是独立额度，限流必须同时记在
-    /// 用的那把 Key 上，否则"某把 Key 被限流"会连累其他 Key，而这把 Key 还会
-    /// 在下一轮抽签里继续被选中（§4.2.1、§12.3）。单 Key 账号里 Key 与账号是
-    /// 同一个调度单位，多记一笔只是把同一个事实数两遍。
+    /// 决定 429 的落点：多 Key 账号里每把 Key 是独立额度，限流只记在用的那把 Key 上，
+    /// 避免"单把 Key 触发 429"连累同账号其他健康 Key 一起停摆（§4.2.1）。
+    /// 单 Key 账号里 Key 与目标重合，直接记在目标上。
     ///
     /// 默认关闭：探针、后台测试这类不带池语义的调用不该凭空产生 Key 状态。
     shared_key: bool,
@@ -952,10 +1025,11 @@ impl Admission {
     }
 
     fn release_key_half_open(&self) {
-        if self.key_half_open
-            && let Some(key) = &self.key
-        {
-            crate::sync::lock(&key.quota).release_half_open();
+        if let Some(key) = &self.key {
+            if self.key_half_open {
+                crate::sync::lock(&key.quota).release_half_open();
+            }
+            key.release_invalid_probe(self.key_invalid_probe);
         }
     }
 
@@ -968,28 +1042,28 @@ impl Admission {
             key.budget.cancel(self.reservations.key, now);
         }
         self.target.budget.cancel(self.reservations.target, now);
-        // 并发名额随 permit 析构归还，但额定容量还要补回去，否则反复的
-        // "预扣 → 取消"会把这一级的容量越削越小（§17.1）。
-        self.account.budget.restore_rate(self.limits.account);
-        if let Some(key) = &self.key {
-            key.budget.restore_rate(self.limits.key);
-        }
-        self.target.budget.restore_rate(self.limits.target);
+        // 并发名额随 `_permit` 析构自动归还，不再人为 add_permits 破坏管理员缩容。
         self.release_account_half_open();
         self.release_key_half_open();
         crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
     }
 
     /// 上报结果并释放半开名额。
-    ///
-    /// `actual_tokens` 已知时按真实用量归还预留差额；未知（没有 tokenizer 且
-    /// 上游没回 usage）时保留保守估算，宁可少发也不要超限（§17.2）。
-    ///
-    /// 凭据级结果（失效、额度耗尽）只作用于**这一把 Key**：账号里其他 Key 继续
-    /// 服务，这正是 Key 池相对"一 Key 一账号"的额外价值（§4.2.1）。
-    pub fn settle(mut self, outcome: Outcome, actual_tokens: Option<u64>) {
+    pub fn settle(self, outcome: Outcome, actual_tokens: Option<u64>) {
+        self.settle_with_diag(outcome, actual_tokens, None, None);
+    }
+
+    /// 上报结果并附带最近故障的错误码与上游 HTTP 状态码，供管理台直接诊断冷却根因。
+    pub fn settle_with_diag(
+        mut self,
+        outcome: Outcome,
+        actual_tokens: Option<u64>,
+        error_code: Option<&str>,
+        upstream_status: Option<u16>,
+    ) {
         self.settled = true;
         let now = Instant::now();
+        let now_unix = crate::storage::now_unix();
 
         self.account
             .budget
@@ -1005,16 +1079,9 @@ impl Admission {
             Outcome::Neutral => {
                 self.release_account_half_open();
                 self.release_key_half_open();
-                // 只还**自己占的**那个半开名额。无条件 release 会把别人的试运行
-                // 名额一起清掉：本次准入发生在熔断 Closed 时（half_open=false），
-                // 期间目标因别的请求熔断、冷却到期、另一个请求 B 抢到了唯一的半开
-                // 名额——本次结束就把它抹了。于是「熔断后只放行一个真实试运行」被
-                // 打破，且 B 失败时看不到 half_open_taken，退避等级不增长。
                 crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
             }
             Outcome::Success => {
-                // 成功一次就清掉凭据的硬停与额度熔断：这是 Key 从"坏"回到
-                // "好"的唯一路径。
                 if let Some(key) = &self.key {
                     key.note_success();
                     let mut quota = crate::sync::lock(&key.quota);
@@ -1039,33 +1106,32 @@ impl Admission {
                 }
             }
             Outcome::KeyInvalid => {
-                // 三层半开名额都要还回去，否则这个目标会一直卡在"有人正在
-                // 试运行"而永远无法恢复。凭据层要显式 undo：它的半开名额是
-                // 这次尝试占的，跟着这次失败一起作废。
                 if let Some(key) = &self.key {
                     key.confirm_invalid(now);
-                    crate::sync::lock(&key.quota).undo_half_open(self.key_half_open);
+                    let mut quota = crate::sync::lock(&key.quota);
+                    quota.note_diag(error_code, upstream_status, now_unix);
+                    quota.undo_half_open(self.key_half_open);
                 }
                 self.release_account_half_open();
-                // 同上：只还自己占的。
                 crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
             }
             Outcome::QuotaExhausted { retry_after } => {
-                // `trip` 自己会把半开状态清成"冷却中"，不需要再 release。
-                // 只认当前代：熔断之前放进来的在途请求不再推高退避等级。
                 match &self.key {
                     Some(key) => {
+                        key.release_invalid_probe(self.key_invalid_probe);
                         let mut quota = crate::sync::lock(&key.quota);
+                        quota.note_diag(error_code, upstream_status, now_unix);
                         if quota.generation == self.key_generation {
-                            quota.trip(now, retry_after);
+                            quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
                         } else {
                             quota.undo_half_open(self.key_half_open);
                         }
                     }
                     None => {
                         let mut quota = crate::sync::lock(&self.account.quota);
+                        quota.note_diag(error_code, upstream_status, now_unix);
                         if quota.generation == self.account_generation {
-                            quota.trip(now, retry_after);
+                            quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
                         } else {
                             quota.undo_half_open(self.account_half_open);
                         }
@@ -1075,39 +1141,34 @@ impl Admission {
             }
             Outcome::RateLimited { retry_after } => {
                 self.release_account_half_open();
-                self.release_key_half_open();
-                // 429 记在**目标**上（账号 + 模型）：这是既有口径，也是上游
-                // 限流最常见的粒度——同一个模型的配额被别的调用方占满时，
-                // 换一把 Key 或换一个账号都救不了这个模型（§12.3）。
-                let mut circuit = crate::sync::lock(&self.target.circuit);
-                if circuit.generation != self.target_generation {
-                    circuit.undo_half_open(self.half_open);
-                } else {
-                    match retry_after {
-                        // 上游明确说了多久，就照做，不叠加自己的指数退避。
-                        Some(wait) => circuit.trip_rate_limited(now, wait),
-                        // 没给恢复时间的孤立 429 只触发本次切换，够多够密才熔断。
-                        None => circuit.on_fault(now),
-                    }
-                }
-                drop(circuit);
-                // 额外记一笔在**这把 Key** 上：上游的限流也可能是按凭据计的，
-                // 而 Key 池里的每把 Key 是独立额度——只记目标会让"某一把 Key
-                // 被限流"连累同账号其他 Key 一起停摆，也会让这把 Key 在下一轮
-                // 抽签里继续被选中、继续撞 429。
-                //
-                // 只在**多 Key 账号**上记：单 Key 账号里 Key 与账号是同一个
-                // 调度单位，多记一笔等于把同一个事实数两遍，还会让 Key 的
-                // 冷却与目标的冷却互相错位。
+                // 多 Key 账号的 429 仅隔离触发限流的那把 Key，不再污染目标级熔断，
+                // 让同账号其余健康 Key 继续承接该模型流量。
                 if let Some(key) = &self.key
                     && self.shared_key
                 {
-                    // 与目标同样的判据：给了恢复时间就照做，孤立 429 走故障计数。
+                    key.release_invalid_probe(self.key_invalid_probe);
                     let mut quota = crate::sync::lock(&key.quota);
+                    quota.note_diag(error_code, upstream_status, now_unix);
                     if quota.generation == self.key_generation {
                         match retry_after {
-                            Some(wait) => quota.trip(now, Some(wait)),
+                            Some(wait) => quota.trip_rate_limited(now, wait),
                             None => quota.on_fault(now),
+                        }
+                    } else {
+                        quota.undo_half_open(self.key_half_open);
+                    }
+                    drop(quota);
+                    crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+                } else {
+                    self.release_key_half_open();
+                    let mut circuit = crate::sync::lock(&self.target.circuit);
+                    circuit.note_diag(error_code, upstream_status, now_unix);
+                    if circuit.generation != self.target_generation {
+                        circuit.undo_half_open(self.half_open);
+                    } else {
+                        match retry_after {
+                            Some(wait) => circuit.trip_rate_limited(now, wait),
+                            None => circuit.on_fault(now),
                         }
                     }
                 }
@@ -1116,8 +1177,31 @@ impl Admission {
                 self.release_account_half_open();
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
+                circuit.note_diag(error_code, upstream_status, now_unix);
                 if circuit.generation == self.target_generation {
                     circuit.on_fault(now);
+                } else {
+                    circuit.undo_half_open(self.half_open);
+                }
+            }
+            Outcome::StructuralFault => {
+                self.release_account_half_open();
+                self.release_key_half_open();
+                let mut circuit = crate::sync::lock(&self.target.circuit);
+                circuit.note_diag(error_code, upstream_status, now_unix);
+                if circuit.generation == self.target_generation {
+                    circuit.on_structural_fault(now);
+                } else {
+                    circuit.undo_half_open(self.half_open);
+                }
+            }
+            Outcome::Timeout => {
+                self.release_account_half_open();
+                self.release_key_half_open();
+                let mut circuit = crate::sync::lock(&self.target.circuit);
+                circuit.note_diag(error_code, upstream_status, now_unix);
+                if circuit.generation == self.target_generation {
+                    circuit.on_timeout(now);
                 } else {
                     circuit.undo_half_open(self.half_open);
                 }
@@ -1223,7 +1307,7 @@ impl Registry {
         // 调用方会把它当成"忙"去排队等一个永远不会好的目标。三级依次占用
         // 半开名额，任何一级失败都要把前面占到的还回去。
         let account_half_open = account.try_enter(now)?;
-        let key_half_open = match &key {
+        let (key_half_open, key_invalid_probe) = match &key {
             Some(key) => match key.try_enter(now) {
                 Ok(taken) => taken,
                 Err(reason) => {
@@ -1231,13 +1315,14 @@ impl Registry {
                     return Err(reason);
                 }
             },
-            None => false,
+            None => (false, false),
         };
         let half_open = crate::sync::lock(&target.circuit)
             .try_enter(now)
             .map_err(|()| {
                 if let Some(key) = &key {
                     crate::sync::lock(&key.quota).undo_half_open(key_half_open);
+                    key.release_invalid_probe(key_invalid_probe);
                 }
                 crate::sync::lock(&account.quota).undo_half_open(account_half_open);
                 Unavailable::Cooling
@@ -1259,6 +1344,7 @@ impl Registry {
                         crate::sync::lock(&target.circuit).undo_half_open(half_open);
                         if let Some(key) = &key {
                             crate::sync::lock(&key.quota).undo_half_open(key_half_open);
+                            key.release_invalid_probe(key_invalid_probe);
                         }
                         crate::sync::lock(&account.quota).undo_half_open(account_half_open);
                         return Err(Unavailable::ConcurrencyFull);
@@ -1296,6 +1382,7 @@ impl Registry {
             crate::sync::lock(&target.circuit).undo_half_open(half_open);
             if let Some(key) = &key {
                 crate::sync::lock(&key.quota).undo_half_open(key_half_open);
+                key.release_invalid_probe(key_invalid_probe);
             }
             crate::sync::lock(&account.quota).undo_half_open(account_half_open);
             return Err(reason);
@@ -1318,12 +1405,12 @@ impl Registry {
             _permit: permit,
             account_half_open,
             key_half_open,
+            key_invalid_probe,
             half_open,
             account_generation,
             key_generation,
             target_generation,
             reservations,
-            limits,
             shared_key: false,
             settled: false,
         })
@@ -1484,21 +1571,20 @@ struct Circuit {
     cooldown_until: Option<Instant>,
     /// 指数冷却的级别。成功一次即清零。
     level: u32,
+    /// 当前是否处于结构性故障冷却（退避阶梯 60s..3600s）。
+    structural: bool,
     half_open_taken: bool,
     /// 当前这段冷却是不是上游 429 + `Retry-After` 造成的。
-    ///
-    /// 这种冷却是"忙"，不是"坏"：上游明说了几秒后就好。粘性请求据此原地等待
-    /// 而不是清掉绑定（§10.2"忙不属于失效"、§10.3）。
     rate_limited: bool,
-    /// 每进入一次冷却（或被重置）加一。
-    ///
-    /// 准入时记下当时的代，结算时代不同就说明这个请求是熔断**之前**放进来的：
-    /// 它的结果不再说明现状。否则一次故障里在途请求的失败会反复抬高退避等级
-    /// （一次事故直接冷却 300 秒），而任意一个在途成功又会把冷却整个清掉（§12.3）。
     generation: u64,
     consecutive: u32,
+    consecutive_structural: u32,
+    consecutive_timeouts: u32,
     failures: SlidingWindow,
     totals: SlidingWindow,
+    last_error_code: Option<String>,
+    last_upstream_status: Option<u16>,
+    last_error_at: Option<i64>,
 }
 
 impl Default for Circuit {
@@ -1506,17 +1592,48 @@ impl Default for Circuit {
         Self {
             cooldown_until: None,
             level: 0,
+            structural: false,
             half_open_taken: false,
             rate_limited: false,
             generation: 0,
             consecutive: 0,
+            consecutive_structural: 0,
+            consecutive_timeouts: 0,
             failures: SlidingWindow::new(FAULT_WINDOW),
             totals: SlidingWindow::new(FAULT_WINDOW),
+            last_error_code: None,
+            last_upstream_status: None,
+            last_error_at: None,
         }
     }
 }
 
 impl Circuit {
+    fn note_diag(&mut self, error_code: Option<&str>, upstream_status: Option<u16>, now_unix: i64) {
+        if error_code.is_some() || upstream_status.is_some() {
+            if let Some(code) = error_code {
+                self.last_error_code = Some(code.to_string());
+            }
+            if let Some(status) = upstream_status {
+                self.last_upstream_status = Some(status);
+            }
+            self.last_error_at = Some(now_unix);
+        }
+    }
+
+    fn diagnostics(&self) -> CircuitDiagnostics {
+        CircuitDiagnostics {
+            last_error_code: self.last_error_code.clone(),
+            last_upstream_status: self.last_upstream_status,
+            last_error_at: self.last_error_at,
+            consecutive_failures: self
+                .consecutive
+                .max(self.consecutive_structural)
+                .max(self.consecutive_timeouts),
+            cooldown_level: self.level,
+        }
+    }
+
     fn phase(&self, now: Instant) -> Phase {
         match self.cooldown_until {
             None => Phase::Closed,
@@ -1563,20 +1680,32 @@ impl Circuit {
     fn on_success(&mut self, now: Instant) {
         self.totals.try_consume(1, f64::INFINITY, now);
         self.consecutive = 0;
+        self.consecutive_structural = 0;
+        self.consecutive_timeouts = 0;
         self.cooldown_until = None;
         self.half_open_taken = false;
         self.level = 0;
+        self.structural = false;
+        self.last_error_code = None;
+        self.last_upstream_status = None;
+        self.last_error_at = None;
     }
 
     /// 额度耗尽或账号封禁：直接进入冷却，可带上游给出的恢复时间。
     fn trip(&mut self, now: Instant, retry_after: Option<Duration>) {
-        let wait = retry_after.unwrap_or_else(|| self.next_backoff());
+        self.trip_with_cap(now, retry_after, COOLDOWN_CAP);
+    }
+
+    fn trip_with_cap(&mut self, now: Instant, retry_after: Option<Duration>, cap: Duration) {
+        let wait =
+            retry_after.unwrap_or_else(|| self.backoff_for_cap(self.level.saturating_add(1), cap));
         if retry_after.is_none() {
             self.level = self.level.saturating_add(1);
         }
         self.cooldown_until = Some(now + wait);
         self.half_open_taken = false;
         self.rate_limited = false;
+        self.structural = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1587,11 +1716,6 @@ impl Circuit {
     }
 
     /// 对粘性请求而言这个目标是不是只是"忙"：返回还要等多久。
-    ///
-    /// * 429 + `Retry-After` 的冷却：等剩余时间；
-    /// * 半开名额已被别的请求占走：试运行的结果马上就到，返回零表示"短轮询"。
-    ///
-    /// 其余冷却（故障熔断）是"坏"，返回 `None`。
     fn sticky_busy_wait(&self, now: Instant) -> Option<Duration> {
         match self.phase(now) {
             Phase::Cooling if self.rate_limited => self.cooldown_remaining(now),
@@ -1600,7 +1724,7 @@ impl Circuit {
         }
     }
 
-    /// 记一次故障。半开试运行失败会直接延长冷却；否则按 §12.3 的阈值判定。
+    /// 记一次瞬时故障。半开试运行失败会直接延长冷却；否则按 §12.3 的阈值判定。
     fn on_fault(&mut self, now: Instant) {
         self.totals.try_consume(1, f64::INFINITY, now);
         self.failures.try_consume(1, f64::INFINITY, now);
@@ -1609,7 +1733,12 @@ impl Circuit {
         if self.half_open_taken {
             self.half_open_taken = false;
             self.level = self.level.saturating_add(1);
-            self.cooldown_until = Some(now + self.backoff_for(self.level));
+            let wait = if self.structural {
+                self.structural_backoff_for(self.level)
+            } else {
+                self.backoff_for(self.level)
+            };
+            self.cooldown_until = Some(now + wait);
             self.rate_limited = false;
             self.generation = self.generation.wrapping_add(1);
             return;
@@ -1624,18 +1753,87 @@ impl Circuit {
             self.cooldown_until = Some(now + self.backoff_for(self.level));
             self.consecutive = 0;
             self.rate_limited = false;
+            self.structural = false;
             self.generation = self.generation.wrapping_add(1);
         }
     }
 
-    fn next_backoff(&self) -> Duration {
-        self.backoff_for(self.level.saturating_add(1))
+    /// 记一次结构性目标故障（模型 404/405、模型级 403、渠道无此模型 400）。
+    /// 2 次连续失败即触发长退避（60s -> 180s -> 540s -> 1620s -> 3600s），
+    /// 避免永久坏目标以 5 分钟一次的频率反复打扰真实用户首跳。
+    fn on_structural_fault(&mut self, now: Instant) {
+        self.totals.try_consume(1, f64::INFINITY, now);
+        self.failures.try_consume(1, f64::INFINITY, now);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive_structural = self.consecutive_structural.saturating_add(1);
+
+        if self.half_open_taken {
+            self.half_open_taken = false;
+            self.structural = true;
+            self.level = self.level.saturating_add(1);
+            self.cooldown_until = Some(now + self.structural_backoff_for(self.level));
+            self.rate_limited = false;
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
+
+        if self.consecutive_structural >= STRUCTURAL_TRIP {
+            self.structural = true;
+            self.level = self.level.saturating_add(1);
+            self.cooldown_until = Some(now + self.structural_backoff_for(self.level));
+            self.consecutive = 0;
+            self.consecutive_structural = 0;
+            self.rate_limited = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// 记一次超时故障（首字/头超时或流空闲超时）。连续 3 次触发短退避。
+    fn on_timeout(&mut self, now: Instant) {
+        self.totals.try_consume(1, f64::INFINITY, now);
+        self.failures.try_consume(1, f64::INFINITY, now);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+
+        if self.half_open_taken {
+            self.half_open_taken = false;
+            self.level = self.level.saturating_add(1);
+            self.cooldown_until = Some(now + self.backoff_for(self.level));
+            self.rate_limited = false;
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
+
+        let failures = self.failures.estimate(now);
+        let totals = self.totals.estimate(now).max(failures);
+        let tripped = self.consecutive_timeouts >= TIMEOUT_TRIP
+            || (totals >= RATIO_MIN_SAMPLES && failures / totals >= RATIO_TRIP);
+        if tripped {
+            self.level = self.level.saturating_add(1);
+            let wait = self.backoff_for(self.level).max(Duration::from_secs(15));
+            self.cooldown_until = Some(now + wait);
+            self.consecutive = 0;
+            self.consecutive_timeouts = 0;
+            self.rate_limited = false;
+            self.structural = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     fn backoff_for(&self, level: u32) -> Duration {
-        COOLDOWN_BASE
-            .saturating_mul(1u32 << level.min(6))
-            .min(COOLDOWN_CAP)
+        self.backoff_for_cap(level, COOLDOWN_CAP)
+    }
+
+    fn backoff_for_cap(&self, level: u32, cap: Duration) -> Duration {
+        COOLDOWN_BASE.saturating_mul(1u32 << level.min(9)).min(cap)
+    }
+
+    fn structural_backoff_for(&self, level: u32) -> Duration {
+        // 级别 1..=5 -> 60s, 180s, 540s, 1620s, 3600s
+        let mult = 3u32.saturating_pow(level.saturating_sub(1).min(4));
+        STRUCTURAL_COOLDOWN_BASE
+            .saturating_mul(mult)
+            .min(STRUCTURAL_COOLDOWN_CAP)
     }
 
     fn reset(&mut self) {
@@ -2589,5 +2787,138 @@ mod tests {
         registry.retain(&[], &[]);
         assert_eq!(registry.targets.read().unwrap().len(), 0);
         assert_eq!(registry.accounts.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn structural_fault_trips_in_two_strikes_and_escalates_up_to_one_hour() {
+        let registry = Registry::new();
+        // 首次 404/403 仅记诊断不直接熔断
+        registry
+            .try_admit(caller("acc", "tgt"), Limits::default(), 0)
+            .unwrap()
+            .settle_with_diag(
+                Outcome::StructuralFault,
+                None,
+                Some("upstream_error"),
+                Some(404),
+            );
+        assert!(
+            registry
+                .check(caller("acc", "tgt"), Limits::default())
+                .is_ok()
+        );
+
+        // 连续第 2 次直接进入 60s 结构性冷却，并保留最近故障诊断
+        registry
+            .try_admit(caller("acc", "tgt"), Limits::default(), 0)
+            .unwrap()
+            .settle_with_diag(
+                Outcome::StructuralFault,
+                None,
+                Some("upstream_error"),
+                Some(404),
+            );
+        assert_eq!(
+            registry.check(caller("acc", "tgt"), Limits::default()),
+            Err(Unavailable::Cooling)
+        );
+        let state = registry.target("tgt");
+        let rem = state.cooldown_remaining(Instant::now()).unwrap();
+        assert!(rem >= Duration::from_secs(59) && rem <= Duration::from_secs(60));
+        let diag = state.diagnostics();
+        assert_eq!(diag.last_upstream_status, Some(404));
+        assert_eq!(diag.last_error_code.as_deref(), Some("upstream_error"));
+        assert_eq!(diag.cooldown_level, 1);
+
+        // 冷却到期后半开探活仍报 StructuralFault，退避翻倍至 180s -> 540s -> 1620s -> 3600s 封顶
+        for expected in [180u64, 540, 1620, 3600, 3600] {
+            tokio::time::advance(Duration::from_secs(3700)).await;
+            registry
+                .try_admit(caller("acc", "tgt"), Limits::default(), 0)
+                .unwrap()
+                .settle_with_diag(
+                    Outcome::StructuralFault,
+                    None,
+                    Some("upstream_error"),
+                    Some(403),
+                );
+            assert_eq!(
+                registry.check(caller("acc", "tgt"), Limits::default()),
+                Err(Unavailable::Cooling)
+            );
+            let rem = state.cooldown_remaining(Instant::now()).unwrap();
+            assert!(
+                rem >= Duration::from_secs(expected - 1) && rem <= Duration::from_secs(expected),
+                "expected ~{expected}s cooldown, got {rem:?}"
+            );
+        }
+
+        // 手动清除目标故障后立即恢复可用
+        registry.clear_target_faults("tgt");
+        assert!(
+            registry
+                .check(caller("acc", "tgt"), Limits::default())
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_key_rate_limit_isolates_only_the_throttled_key() {
+        let registry = Registry::new();
+        let key_a = caller_with_key("acc", "key-a", "tgt");
+        let key_b = caller_with_key("acc", "key-b", "tgt");
+
+        registry
+            .try_admit(key_a, Limits::default(), 0)
+            .unwrap()
+            .with_shared_key(true)
+            .settle_with_diag(
+                Outcome::RateLimited {
+                    retry_after: Some(Duration::from_secs(45)),
+                },
+                None,
+                Some("rate_limited"),
+                Some(429),
+            );
+
+        // 触发 429 的 key-a 进入额度冷却，但目标熔断器保持关闭，同账号 key-b 可继续服务
+        assert_eq!(
+            registry.check(key_a, Limits::default()),
+            Err(Unavailable::QuotaExhausted)
+        );
+        assert!(
+            registry.check(key_b, Limits::default()).is_ok(),
+            "多 Key 账号的 429 不得污染目标级熔断从而拖垮其他健康 Key"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn key_invalid_probe_allows_only_a_single_flight_after_window() {
+        let registry = Registry::new();
+        let key_a = caller_with_key("acc", "key-a", "tgt");
+
+        for _ in 0..KEY_INVALID_CONFIRMATIONS {
+            registry
+                .try_admit(key_a, Limits::default(), 0)
+                .unwrap()
+                .settle(Outcome::KeyInvalid, None);
+        }
+        assert_eq!(
+            registry.check(key_a, Limits::default()),
+            Err(Unavailable::KeyInvalid)
+        );
+
+        // 到达自证窗口后，仅允许单飞探测，避免高并发惊群同时打向上游
+        tokio::time::advance(KEY_INVALID_PROBE_AFTER).await;
+        let first_probe = registry
+            .try_admit(key_a, Limits::default(), 0)
+            .expect("第一个到期请求应当拿到单飞探活名额");
+        assert_eq!(
+            registry.try_admit(key_a, Limits::default(), 0).err(),
+            Some(Unavailable::KeyInvalid),
+            "探活在途期间其余并发请求不得同时穿透"
+        );
+        first_probe.settle(Outcome::Success, None);
+        assert!(registry.check(key_a, Limits::default()).is_ok());
     }
 }

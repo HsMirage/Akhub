@@ -311,6 +311,11 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/admin/api/accounts/{id}/copy", post(r::copy_account))
         .route("/admin/api/accounts/{id}/test", post(r::test_account))
+        // 一键清除账号级与旗下全部 Key/目标的熔断故障。
+        .route(
+            "/admin/api/accounts/{id}/clear-faults",
+            post(r::clear_account_faults),
+        )
         // 手动放行一把被误判的 Key（§12.3）：面板上"Key 失效"必须配有出口。
         .route(
             "/admin/api/accounts/{id}/keys/{key_id}/clear-faults",
@@ -358,7 +363,22 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/admin/api/logical-models", get(r::list_logical_models))
         .route("/admin/api/targets", get(r::list_targets))
+        .route(
+            "/admin/api/targets/{id}/clear-faults",
+            post(r::clear_target_faults),
+        )
+        .route(
+            "/admin/api/targets/{id}/reset-perf",
+            post(r::reset_target_perf),
+        )
+        .route("/admin/api/sticky/clear", post(r::clear_sticky))
         .route("/admin/api/requests", get(r::list_requests))
+        // 数据库健康快照与维护动作（WAL checkpoint / 增量回收 / optimize）。
+        .route("/admin/api/system/storage", get(r::get_storage_stats))
+        .route(
+            "/admin/api/system/storage/maintenance",
+            post(r::run_storage_maintenance),
+        )
         // 版本检查与自更新（顶部版本号点开的面板）。
         .route(
             "/admin/api/system/update",

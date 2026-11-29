@@ -187,11 +187,17 @@
 .nav {
   display: flex;
   flex-direction: column;
+  gap: var(--space-3);
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
 }
 
 .nav-label {
-  padding: var(--space-2) var(--space-3) var(--space-1);
+  padding: var(--space-1) var(--space-3);
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -275,6 +281,14 @@
 .nav-item[aria-current="page"] .nav-count {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.nav-count.nav-count-warn,
+.nav-item[aria-current="page"] .nav-count.nav-count-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-weight: 600;
 }
 
 .sidebar-footer {
@@ -862,18 +876,6 @@
   white-space: nowrap;
 }
 
-/* 列表工具条（旧类名） */
-.list-toolbar {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-  padding: var(--space-3) 0;
-  border: none;
-  border-bottom: 1px solid var(--border);
-  background: transparent;
-}
-
 .table-toolbar {
   display: flex;
   align-items: center;
@@ -1000,54 +1002,6 @@
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--border);
-}
-
-.list-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-width: 0;
-  padding: var(--space-3) var(--space-2);
-  border: none;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  transition: background var(--transition);
-}
-
-.list-row.is-clickable,
-button.list-row {
-  cursor: pointer;
-}
-
-.list-row:hover {
-  background: var(--surface-hover);
-}
-
-.list-row-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.list-row-meta {
-  color: var(--text-faint);
-  font-size: 11.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.list-row-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-shrink: 0;
 }
 
 /* ---------------------------------------------------------------- 按钮 */
@@ -3475,12 +3429,80 @@ table.data tbody tr.is-highlighted {
   background: var(--danger);
 }
 
+.score-bar.is-dim {
+  opacity: 0.35;
+}
+
+.score-bar.is-dim > i {
+  background: var(--text-faint);
+}
+
 .score-cold {
   padding: 0 5px;
   border-radius: var(--radius-full);
   background: var(--surface-active);
   font-size: 10px;
   color: var(--text-faint);
+}
+
+.score-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.score-tag-warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+}
+
+.score-tag-danger {
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+}
+
+/* 概览页顶部规模胶囊 + 设置页分组选项卡 */
+.overview-scale-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.scale-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+}
+
+.scale-pill:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.settings-tab-bar {
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  gap: var(--space-3);
 }
 
 /* 调度页预计分配迷你进度条 */
@@ -4529,66 +4551,6 @@ table.data tbody tr.is-highlighted {
   gap: var(--space-3);
 }
 
-/* 模型选择器（旧组件） */
-.model-picker {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  background: var(--surface);
-  border: none;
-  border-radius: var(--radius);
-}
-
-.model-picker-head {
-  justify-content: space-between;
-  align-items: flex-start;
-}
-
-.model-picker-list {
-  min-width: 0;
-}
-
-.model-picker-options {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-
-.model-picker-option {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(110px, 0.7fr);
-  align-items: center;
-  gap: var(--space-3);
-  width: 100%;
-  padding: 7px 10px;
-  border: none;
-  border-left: 2px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.model-picker-option:hover,
-.model-picker-option:focus-visible,
-.model-picker-option.is-selected {
-  background: var(--surface-hover);
-  border-left-color: var(--accent);
-}
-
-.model-picker-accounts {
-  overflow: hidden;
-  color: var(--text-faint);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .model-bulk-actions {
   display: flex;
   align-items: center;
@@ -4924,9 +4886,6 @@ table.data tbody tr.is-highlighted {
     margin-left: 0;
     padding-bottom: 0;
   }
-  .list-toolbar {
-    padding: var(--space-3) 0;
-  }
   .glossary-item {
     grid-template-columns: 1fr;
     gap: 2px;
@@ -5036,21 +4995,15 @@ table.data tbody tr.is-highlighted {
     grid-column: 2;
     grid-row: 2;
   }
-  .model-picker-head,
   .alias-editor-head,
   .model-bulk-actions,
   .alias-editor-foot {
     align-items: stretch;
     flex-direction: column;
   }
-  .model-picker-head .btn,
   .alias-editor-head .btn,
   .alias-editor-foot .btn {
     width: 100%;
-  }
-  .model-picker-option {
-    grid-template-columns: 1fr;
-    gap: 2px;
   }
   .stat-grid,
   .metrics {
@@ -5246,7 +5199,7 @@ table.data th.tabular {
 
 /* ---------------------------------------------------------- 工具条 */
 
-/* 不换行：搜索框可收缩，计数与动作始终同排 */
+/* 宽屏单行排布，中屏自动优雅折行，避免多筛选项溢出 */
 .toolbar {
   flex-wrap: nowrap;
   gap: var(--space-2);
@@ -5259,22 +5212,24 @@ table.data th.tabular {
 }
 
 .toolbar .select,
-.list-toolbar .select,
 .table-toolbar .select {
   width: auto;
-  min-width: 132px;
+  min-width: 120px;
 }
 
-@media (max-width: 860px) {
-  
-  
+@media (max-width: 1120px) {
+  .toolbar {
+    flex-wrap: wrap;
+  }
+  .toolbar .toolbar-spacer {
+    display: none;
+  }
 }
 
 /* ---------------------------------------------------------- 交互反馈 */
 
 /* 可点元素的按下态：比 hover 再深一档，点击有物理反馈 */
 table.data tbody tr.is-clickable:active,
-.list-row:active,
 .nav-item:active,
 .menu-item:active:not(:disabled) {
   background: var(--surface-active);

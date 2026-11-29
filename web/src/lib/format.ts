@@ -41,9 +41,9 @@ export function formatTime(unixSeconds: number): string {
   });
 }
 
-/** 相对时间。列表里比绝对时间更容易扫读。 */
-export function formatRelative(unixSeconds: number): string {
-  const delta = Date.now() / 1000 - unixSeconds;
+/** 相对时间。列表里比绝对时间更容易扫读；可传 `nowMs` 配合 `useNow()` 周期刷新。 */
+export function formatRelative(unixSeconds: number, nowMs: number = Date.now()): string {
+  const delta = nowMs / 1000 - unixSeconds;
   if (delta < 60) return "刚刚";
   if (delta < 3600) return `${Math.floor(delta / 60)} 分钟前`;
   if (delta < 86400) return `${Math.floor(delta / 3600)} 小时前`;

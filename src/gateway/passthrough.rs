@@ -143,13 +143,12 @@ fn auth_proves_key_invalid(status: StatusCode, body: &[u8]) -> bool {
         // 空体的 403 什么都没证明。放行换目标，不做失效判定。
         return false;
     }
-    const HINTS: [&str; 12] = [
+    const STRONG_HINTS: [&str; 11] = [
         "invalid api key",
         "invalid_api_key",
         "invalid key",
         "invalid token",
         "api key is invalid",
-        "unauthorized",
         "authentication_error",
         "key 无效",
         "无效的 key",
@@ -157,7 +156,17 @@ fn auth_proves_key_invalid(status: StatusCode, body: &[u8]) -> bool {
         "凭据无效",
         "认证失败",
     ];
-    HINTS.iter().any(|hint| text.contains(hint))
+    if STRONG_HINTS.iter().any(|hint| text.contains(hint)) {
+        return true;
+    }
+    // 仅含宽泛词 `unauthorized` 时，若正文点名了模型/分组/套餐权限，则按目标级权限拒绝处理，
+    // 避免误杀整把健康 Key 的其它模型。
+    if text.contains("unauthorized") {
+        const SCOPED_WORDS: [&str; 7] =
+            ["model", "group", "channel", "tier", "plan", "模型", "分组"];
+        return !SCOPED_WORDS.iter().any(|word| text.contains(word));
+    }
+    false
 }
 
 /// 上游用 401/403 拒绝一次凭据级的尝试时，这次失败该记成什么（§12.3）。
@@ -175,10 +184,10 @@ fn credential_outcome(
         Some(wait) => health::Outcome::QuotaExhausted {
             retry_after: Some(wait),
         },
-        // 没给恢复时间：只有正文**明确说凭据不对**才算失效，其余 403
-        //（分组被停用、权限不足、WAF 拦截）按故障切换。
+        // 没给恢复时间：正文明确点名凭据失效则记 KeyInvalid；其余 403（模型/分组权限
+        // 拒绝、渠道封禁）记结构性目标故障，2 次连续触发长退避，阻断反复撞墙。
         None if auth_proves_key_invalid(status, body) => health::Outcome::KeyInvalid,
-        None => health::Outcome::Fault,
+        None => health::Outcome::StructuralFault,
     }
 }
 
@@ -1033,7 +1042,10 @@ async fn forward_inner(
             if sticky::recently_migrated(now_unix, binding.migrated_at) {
                 margin *= sticky::SETTLE_MARGIN_FACTOR;
             }
-            (rewritten || !cooling) && routing::pin_is_outpaced(&plan, &binding.target_id, margin)
+            let emergency = routing::pin_needs_emergency_escape(&plan, &binding.target_id);
+            emergency
+                || ((rewritten || !cooling)
+                    && routing::pin_is_outpaced(&plan, &binding.target_id, margin))
         });
     if escaped {
         // 没走绑定，就不是粘性命中；但仍然把新鲜度写下来，这样请求记录里
@@ -1160,6 +1172,7 @@ async fn forward_inner(
     {
         walk.telemetry.sticky_hit = true;
         walk.telemetry.sticky_wait.get_or_insert(Duration::ZERO);
+        walk.bound_target_id = Some(candidate.target.target.id.clone());
         let budget = sticky::wait_budget(forward.request_bytes, 0).min(
             walk.queue_deadline
                 .saturating_duration_since(Instant::now()),
@@ -1183,7 +1196,7 @@ async fn forward_inner(
 
     // 第二步：逐层游走。层内先耗尽，再降层；层内全忙则在本层排队（§13.6）。
     for layer in &plan.layers {
-        if walk.attempted.len() >= routing::MAX_TARGET_ATTEMPTS {
+        if walk.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
             break;
         }
         match walk.walk_layer(&layer.candidates, &sticky_key).await {
@@ -1277,13 +1290,10 @@ impl Walk<'_> {
         let budget = self
             .queue_deadline
             .saturating_duration_since(Instant::now());
-        match self
-            .wait_and_run(&busy, budget, sticky_key, false, None, None)
+        // `wait_and_run` 返回 `Flow::Continue` 表示降级候选均已尝试且失败，
+        // 必须原样返回以继续尝试下一优先级层，绝不能误转为 QueueTimeout 阻断降层！
+        self.wait_and_run(&busy, budget, sticky_key, false, None, None)
             .await
-        {
-            Flow::Continue => Flow::Exhausted,
-            other => other,
-        }
     }
 
     /// 尝试一组同类候选，返回暂时忙的目标供本阶段排队。
@@ -1298,7 +1308,7 @@ impl Walk<'_> {
     ) -> Result<Vec<&'a routing::Candidate>, Flow> {
         let mut busy: Vec<&'a routing::Candidate> = Vec::new();
         for candidate in candidates {
-            if self.attempted.len() >= routing::MAX_TARGET_ATTEMPTS {
+            if self.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
                 break;
             }
             // 这一轮还没有选定 Key，用"绑定/无绑定"这一维判断是否试过；
@@ -1932,14 +1942,15 @@ impl Walk<'_> {
                         &score::Sample {
                             kind: score::SampleKind::Rated,
                             success: true,
-                            // 用客户端体感的首字节时间，而不是"响应头之后到首个
-                            // 语义事件"那一段：上游先憋响应头时后者接近 0（§9.3）。
-                            // 非流式没有首字，退回 None，由总耗时代言。
-                            first_token: success.first_byte.or(success.first_token),
+                            // 非流式没有真正的首字延迟：拿端到端总耗时冒充首字会与
+                            // 输出速度双重计分，并把长回答错误惩罚成“首字慢”。传 None
+                            // 后评分侧会对全组无首字的维度动态重归一化权重。
+                            first_token: None,
                             total: started.elapsed(),
                             output_tokens: success.output_tokens,
                             // 缓存命中率只有非流式才知道——流式在结算时补。
                             cache_hit: success.usage_detail.and_then(stream::cache_hit_rate),
+                            sticky_kept: self.telemetry.sticky_kept == Some(true),
                         },
                         self.now_unix,
                     );
@@ -2245,6 +2256,8 @@ impl Walk<'_> {
                     self.last_retry_after = retry_after;
                     self.last_credential_outcome = Some(outcome);
                     self.last = Some((code, message));
+                    self.telemetry.upstream_status = upstream_status;
+                    self.note_attempt(candidate, started, "failed", Some(code), false);
                     tracing::warn!(
                         request_id = self.forward.request_id,
                         target = candidate.target.target.id,
@@ -2256,7 +2269,12 @@ impl Walk<'_> {
                     );
                     return Attempted::CredentialFailed(admission);
                 }
-                admission.settle(outcome, None);
+                admission.settle_with_diag(
+                    outcome,
+                    None,
+                    Some(code.as_str()),
+                    upstream_status.map(|s| s.as_u16()),
+                );
                 self.last_retry_after = retry_after;
                 // 连接都没建立、上游没给状态码的 exhausted 属于廉价失败，
                 // 不计入尝试预算（§13.1）。
@@ -2280,6 +2298,7 @@ impl Walk<'_> {
                             output_tokens: None,
                             // 失败请求没有用例可算命中率。
                             cache_hit: None,
+                            sticky_kept: false,
                         },
                         self.now_unix,
                     );
@@ -2722,10 +2741,11 @@ impl Walk<'_> {
                 None => return false,
             }
         }
+        let mut shutdown = self.forward.state.runtime.subscribe_shutdown();
         let waited = Instant::now();
-        tokio::time::sleep(wait + RETRY_AFTER_MARGIN).await;
+        let outcome = queue::sleep_unless_shutdown(wait + RETRY_AFTER_MARGIN, &mut shutdown).await;
         self.telemetry.queued += waited.elapsed();
-        true
+        !matches!(outcome, queue::CapacityWaitOutcome::ShuttingDown)
     }
 
     /// 粘性绑定的目标只是"忙"时原地等一段（§10.3）。等待记到 sticky_wait。
@@ -2768,10 +2788,11 @@ impl Walk<'_> {
 
     /// 原地等过上游要求的恢复时间；多等一点点，保证冷却确实已经结束。
     async fn wait_out_retry_after(&mut self, wait: Duration) {
+        let mut shutdown = self.forward.state.runtime.subscribe_shutdown();
         let waited = Instant::now();
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         let sleep_for = wait.saturating_add(RETRY_AFTER_MARGIN).min(remaining);
-        tokio::time::sleep(sleep_for).await;
+        let _ = queue::sleep_unless_shutdown(sleep_for, &mut shutdown).await;
         self.telemetry.queued += waited.elapsed();
     }
 
@@ -2790,6 +2811,15 @@ impl Walk<'_> {
     /// `credential` 为 `None` 表示"这一轮还没选 Key"，此时只按目标判断——同一个
     /// 目标与**任何** Key 的组合都不再重复尝试。换 Key 重试走的是另一条路径：
     /// 它带着具体的凭据摘要进来，因此 (`target`, 新 Key) 仍然是"没试过"。
+    /// 已尝试过的去重目标数：同一账号内换 Key 重试不再消耗跨目标故障转移预算。
+    fn distinct_attempted_targets(&self) -> usize {
+        let mut unique = std::collections::HashSet::with_capacity(self.attempted.len());
+        for (target, _) in &self.attempted {
+            unique.insert(target.as_str());
+        }
+        unique.len()
+    }
+
     fn already_tried(&self, candidate: &routing::Candidate, credential: Option<&str>) -> bool {
         self.attempted.iter().any(|(target, key)| {
             target == &candidate.target.target.id
@@ -3220,18 +3250,18 @@ fn classify_outcome(
         Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => health::Outcome::KeyInvalid,
         Some(StatusCode::PAYMENT_REQUIRED) => health::Outcome::QuotaExhausted { retry_after },
         Some(StatusCode::TOO_MANY_REQUESTS) => health::Outcome::RateLimited { retry_after },
-        // 模型、资源或接口不存在不代表账号/Key 故障，不能让其他模型一起冷却。
-        Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => health::Outcome::Neutral,
-        // 上游 408 / 504 是它自己承认的超时，按故障计；没有状态码的超时则是
-        // 我们等不下去了——"单纯变慢"只降评分，不熔断（§12.1）。
+        // 目标级 404/405（全部端点尝试后仍不存在）：只作用于当前目标（账号 + 模型），
+        // 绝不连累同账号其他模型，但必须计入目标结构性熔断与可靠度评分，
+        // 否则永久缺模型的低价目标会持续中签并引发 25%–78% 首跳重试风暴。
+        Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => {
+            health::Outcome::StructuralFault
+        }
+        // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
         None => match code {
-            ErrorCode::UpstreamTimeout => health::Outcome::Neutral,
-            // 目标本身不可用（熔断、限流）不该再算一次故障：状态机刚刚才因为
-            // 它拒绝过这次请求，重复计数只会让冷却无谓地翻倍。
+            // 我们等不下去的超时连续 3 次触发短熔断，避免假死上游持续拖死请求。
+            ErrorCode::UpstreamTimeout => health::Outcome::Timeout,
             ErrorCode::RateLimited | ErrorCode::MultiplierExceeded => health::Outcome::Neutral,
-            // 响应链落到了没有状态的目标上：是调度落点的问题，不是目标坏了，
-            // 扣它的可靠性只会冤枉一个健康账号（§15.2）。
             ErrorCode::ResponseStateExpired => health::Outcome::Neutral,
             _ => health::Outcome::Fault,
         },
@@ -3655,64 +3685,60 @@ async fn commit_stream(
         let gateway;
         let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
         loop {
-            // 宽限期只在已经拿到上游 ID 之后生效：骨架记录与续链都要靠它。上游
-            // 的 `response.created` 总是第一帧，实际上不会卡在这一步。
-            let next = if upstream_id.is_some() {
-                match tokio::time::timeout_at(grace, response.chunk()).await {
-                    Ok(next) => next,
-                    Err(_elapsed) => {
-                        let gateway = responses::gateway_id();
-                        record_response_state(
-                            forward,
-                            target,
-                            prepared,
-                            &gateway,
-                            &serde_json::json!({"id": upstream_id}),
-                            None,
-                            upstream_protocol,
-                            credential,
-                            responses::Durability::MemoryOnly,
-                        );
-                        let clock = stream::first_content_clock();
-                        let body = stream::keep_alive_until_ready(
-                            responses_ready(
-                                response,
-                                sniffer,
-                                gateway.clone(),
-                                forward.request_id.to_string(),
-                            ),
-                            forward.state.settings.get().keep_alive_interval,
-                            clock.clone(),
-                            headers_wait + started.elapsed(),
-                        );
-                        let body = crate::gateway::error::private_stream(
-                            body,
-                            downstream,
-                            forward.request_id.as_str(),
-                            redactor.clone(),
-                        );
-                        return Ok(Success {
-                            status,
-                            streamed: true,
-                            response: build_response(forward, status, &headers, prepared, body),
-                            first_token: None,
-                            first_byte: Some(headers_wait + started.elapsed()),
-                            first_content: Some(clock),
-                            output_tokens: None,
-                            usage_tokens: None,
-                            usage_parts: (None, None),
-                            usage_detail: None,
-                            stream_state: Some(StreamStateSeed {
-                                gateway_id: gateway,
-                                upstream_id,
-                                endpoint: prepared.endpoint.as_str().to_string(),
-                            }),
-                            degraded: None,
-                        });
-                    }
+            // 无论是否已收到上游 `response.created`，首字宽限期一律生效，
+            // 避免上游返回 200 头后在首帧前静默挂死 600 秒。
+            let next = match tokio::time::timeout_at(grace, response.chunk()).await {
+                Ok(next) => next,
+                Err(_elapsed) => {
+                    let gateway = responses::gateway_id();
+                    record_response_state(
+                        forward,
+                        target,
+                        prepared,
+                        &gateway,
+                        &serde_json::json!({"id": upstream_id}),
+                        None,
+                        upstream_protocol,
+                        credential,
+                        responses::Durability::MemoryOnly,
+                    );
+                    let clock = stream::first_content_clock();
+                    let body = stream::keep_alive_until_ready(
+                        responses_ready(
+                            response,
+                            sniffer,
+                            gateway.clone(),
+                            forward.request_id.to_string(),
+                        ),
+                        forward.state.settings.get().keep_alive_interval,
+                        clock.clone(),
+                        headers_wait + started.elapsed(),
+                    );
+                    let body = crate::gateway::error::private_stream(
+                        body,
+                        downstream,
+                        forward.request_id.as_str(),
+                        redactor.clone(),
+                    );
+                    return Ok(Success {
+                        status,
+                        streamed: true,
+                        response: build_response(forward, status, &headers, prepared, body),
+                        first_token: None,
+                        first_byte: Some(headers_wait + started.elapsed()),
+                        first_content: Some(clock),
+                        output_tokens: None,
+                        usage_tokens: None,
+                        usage_parts: (None, None),
+                        usage_detail: None,
+                        stream_state: Some(StreamStateSeed {
+                            gateway_id: gateway,
+                            upstream_id,
+                            endpoint: prepared.endpoint.as_str().to_string(),
+                        }),
+                        degraded: None,
+                    });
                 }
-            } else {
-                response.chunk().await
             };
             match next {
                 Ok(Some(chunk)) => {
@@ -4836,10 +4862,15 @@ fn is_account_disabled(status: StatusCode, message: &str) -> bool {
 }
 
 fn is_channel_missing_model(status: StatusCode, message: &str) -> bool {
-    status == StatusCode::BAD_REQUEST
-        && message
-            .to_ascii_lowercase()
-            .contains("unknown provider for model")
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unknown provider for model")
+        || lower.contains("no available channel")
+        || lower.contains("model_not_found")
+        || (lower.contains("model") && lower.contains("does not exist"))
+        || message.contains("无可用渠道")
 }
 
 /// 上游把"历史里有别的渠道的状态"说成了笼统的"检查你的消息历史"。
@@ -4964,6 +4995,7 @@ fn is_switchable_status(status: StatusCode) -> bool {
         StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::REQUEST_TIMEOUT
             | StatusCode::TOO_MANY_REQUESTS
             | StatusCode::PAYMENT_REQUIRED
@@ -5932,10 +5964,10 @@ mod tests {
             credential_outcome(StatusCode::FORBIDDEN, None, names_it),
             health::Outcome::KeyInvalid
         ));
-        // 403 + 分组被停用：只是目标级权限问题。
+        // 403 + 分组被停用：结构性目标权限问题，2 次连续触发长退避。
         assert!(matches!(
             credential_outcome(StatusCode::FORBIDDEN, None, group_gone),
-            health::Outcome::Fault
+            health::Outcome::StructuralFault
         ));
 
         // 带 Retry-After：上游说的是"过一会儿再来"，绝不做硬停（§12.3 既有口径）。
@@ -6030,10 +6062,11 @@ mod tests {
             classify_outcome(ErrorCode::RateLimited, None, None),
             health::Outcome::Neutral
         ));
-        // 慢到我们等不下去只是"慢"，不是"坏"（§12.1）；上游自己报 504 才是坏。
+        // 无状态码的超时记为 Outcome::Timeout（连续 3 次短熔断，避免假死上游拖死请求）；
+        // 上游自己报 504 记为普通故障。
         assert!(matches!(
             classify_outcome(ErrorCode::UpstreamTimeout, None, None),
-            health::Outcome::Neutral
+            health::Outcome::Timeout
         ));
         assert!(matches!(
             classify_outcome(
