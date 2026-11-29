@@ -610,10 +610,22 @@ function GroupDrawer({
                   ))}
                 </div>
                 <div className={`weights-sum ${weightSum === 100 ? "" : "is-invalid"}`}>
-                  <span className="weight-bar" aria-hidden="true">
-                    <i style={{ width: `${Math.min(100, Math.max(0, weightSum))}%` }} />
+                  <span className="weight-spectrum" aria-hidden="true">
+                    {WEIGHT_FIELDS.map(({ key }, idx) => {
+                      const val = Math.max(0, Number(weights[key]) || 0);
+                      const pct = weightSum > 0 ? (val / Math.max(100, weightSum)) * 100 : 0;
+                      return (
+                        <i
+                          key={key}
+                          style={{
+                            width: `${pct}%`,
+                            background: `var(--viz-${idx + 1})`,
+                          }}
+                        />
+                      );
+                    })}
                   </span>
-                  合计 {weightSum} / 100
+                  <span className="tabular">合计 {weightSum} / 100</span>
                 </div>
               </div>
             )}

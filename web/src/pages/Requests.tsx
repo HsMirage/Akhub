@@ -28,10 +28,11 @@ import {
   EmptyState,
   Field,
   InfoTip,
+  Segmented,
   useToast,
 } from "../components/ui";
 import { ERROR_CODES, errorCodeInfo } from "../lib/error-codes";
-import { IconDownload, IconInbox, IconX } from "../components/Icons";
+import { IconChevronDown, IconDownload, IconInbox, IconX } from "../components/Icons";
 
 type TimeRange = "1h" | "24h" | "7d" | "all";
 type SortKey = "started_at" | "duration_ms" | "http_status";
@@ -66,6 +67,13 @@ const RANGE_SECONDS: Record<Exclude<TimeRange, "all">, number> = {
   "24h": 24 * 60 * 60,
   "7d": 7 * 24 * 60 * 60,
 };
+
+const QUICK_RANGES: { value: TimeRange; label: string }[] = [
+  { value: "1h", label: "1h" },
+  { value: "24h", label: "24h" },
+  { value: "7d", label: "7天" },
+  { value: "all", label: "全部" },
+];
 
 const REQUEST_COLUMN_COUNT = 11;
 
@@ -325,12 +333,28 @@ export function Requests({
     setAppliedFilters(toRequestFilters(next));
   };
 
+  const accountNames = useMemo(
+    () => new Map(data.accounts.map((account) => [account.id, account.name])),
+    [data.accounts],
+  );
+  const groupNames = useMemo(
+    () => new Map(data.groups.map((group) => [group.id, group.name])),
+    [data.groups],
+  );
+
   const accountName = (id: string | null) =>
-    id ? (data.accounts.find((account) => account.id === id)?.name ?? id) : "—";
+    id ? (accountNames.get(id) ?? id) : "—";
 
   /** 分组名。记录只带 group_id，认人要靠 data.groups；分组已删就退回 id。 */
   const groupName = (id: string | null) =>
-    id ? (data.groups.find((group) => group.id === id)?.name ?? id) : "—";
+    id ? (groupNames.get(id) ?? id) : "—";
+
+  const quickSelectRange = (range: TimeRange) => {
+    const next = { ...filters, timeRange: range };
+    setFilters(next);
+    setPage(1);
+    setAppliedFilters(toRequestFilters(next));
+  };
 
   /**
    * 尝试明细里的「目标」：显示上游账号名，不是内部 ULID。
@@ -476,6 +500,16 @@ export function Requests({
       <header className="section-head">
         <h2 className="section-title">请求记录</h2>
         <span className="section-desc">只记元数据，不保存正文与图片 · {retentionText}</span>
+        <div className="section-actions">
+          <Segmented
+            size="sm"
+            value={filters.timeRange}
+            options={QUICK_RANGES}
+            onChange={quickSelectRange}
+            label="快捷时间范围"
+            disabled={loading}
+          />
+        </div>
       </header>
       <form
         className="table-filters request-filters"
@@ -734,14 +768,14 @@ export function Requests({
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="request-expand-button"
+                            className={`request-expand-button${expanded ? " is-open" : ""}`}
                             aria-label={expanded ? "收起尝试明细" : "展开尝试明细"}
                             onClick={(event) => {
                               event.stopPropagation();
                               toggleExpanded(record.request_id);
                             }}
                           >
-                            {expanded ? "-" : "+"}
+                            <IconChevronDown size={13} className="request-expand-chevron" />
                           </Button>
                           <span>
                             {formatTime(record.started_at)}

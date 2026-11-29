@@ -27,6 +27,8 @@ pub enum UpstreamError {
     InvalidCredential,
     #[error("上游返回状态码 {0}")]
     BadStatus(u16),
+    #[error("上游网络连接失败：{0}")]
+    Transport(String),
     #[error("上游模型列表格式异常：{0}")]
     BadResponse(String),
     #[error("上游响应超过大小上限")]
@@ -85,6 +87,8 @@ fn build_client(resolver: GuardedResolver) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
+        .tcp_keepalive(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("akhub/", env!("CARGO_PKG_VERSION")))
         .connector_layer(LiteralGuardLayer {
@@ -373,7 +377,16 @@ pub async fn fetch_model_list(
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|_| UpstreamError::BadStatus(0))?;
+        .map_err(|error| {
+            let reason = if error.is_timeout() {
+                "请求超时".to_string()
+            } else if error.is_connect() {
+                "连接上游失败".to_string()
+            } else {
+                crate::security::redact::text(&error.to_string())
+            };
+            UpstreamError::Transport(reason)
+        })?;
     let bytes = read_json_response(response, MODELS_MAX_BYTES).await?;
     parse_model_list(&bytes)
 }

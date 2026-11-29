@@ -24,6 +24,8 @@ const REFRESH_TICK: Duration = Duration::from_secs(10);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 /// 模型自动同步的检查周期。真正的同步时刻由每个账号自己的间隔决定（§16.2）。
 const MODEL_SYNC_TICK: Duration = Duration::from_secs(30);
+/// 一轮模型自动同步同时请求上游的并发上限，避免单个慢上游阻塞整批同步。
+const MAX_CONCURRENT_MODEL_SYNCS: usize = 4;
 /// 性能快照的保鲜期：超过就宁可丢弃（§20.1）。
 const SNAPSHOT_HORIZON: i64 = 24 * 3600;
 /// 单次清理的删除批量，避免长事务阻塞写入。
@@ -166,7 +168,8 @@ async fn multiplier_refresh(state: Weak<AppState>, handle: RefreshHandle) {
         if let Ok(mut scheduler) = scheduler.lock() {
             let done = Instant::now();
             for (account_id, ok) in &stats.outcomes {
-                scheduler.record(account_id, *ok, done);
+                let permanent = !ok && stats.permanent_failures.contains(account_id);
+                scheduler.record_with_kind(account_id, *ok, permanent, done);
             }
         }
     }
@@ -196,26 +199,60 @@ async fn model_sync(state: Weak<AppState>) {
         };
 
         let now = Instant::now();
+        let now_unix = crate::storage::now_unix();
+        let sync_interval = state.settings.get().model_sync;
+        let sync_secs = sync_interval.as_secs() as i64;
+        let mut due_accounts = Vec::new();
         for account in accounts.iter().filter(|a| a.auto_sync && a.enabled) {
-            if next_run
-                .get(&account.id)
-                .copied()
-                .is_some_and(|due| due > now)
-            {
-                continue;
-            }
-            match crate::discovery::sync_managed(&state, account).await {
-                Ok(count) => {
-                    tracing::debug!(account = %account.id, managed = count, "完成一轮模型同步")
+            let due = *next_run.entry(account.id.clone()).or_insert_with(|| {
+                // 重启后若上次同步仍在间隔内，顺延剩余时间（加抖动），避免
+                // 上百个账号在启动瞬间同时打上游模型列表。
+                if let Some(synced_at) = account.model_synced_at
+                    && synced_at <= now_unix
+                {
+                    let elapsed = now_unix - synced_at;
+                    if elapsed < sync_secs {
+                        let remaining = Duration::from_secs((sync_secs - elapsed) as u64);
+                        return now + jitter(remaining);
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(account = %account.id, %error, "模型自动同步失败")
-                }
+                now
+            });
+            if due <= now {
+                due_accounts.push(account.clone());
             }
-            next_run.insert(
-                account.id.clone(),
-                Instant::now() + jitter(state.settings.get().model_sync),
-            );
+        }
+
+        for chunk in due_accounts.chunks(MAX_CONCURRENT_MODEL_SYNCS) {
+            let results = futures::future::join_all(
+                chunk
+                    .iter()
+                    .map(|account| crate::discovery::sync_managed(&state, account)),
+            )
+            .await;
+            let done = Instant::now();
+            let interval = state.settings.get().model_sync;
+            for (account, result) in chunk.iter().zip(results) {
+                match result {
+                    Ok(count) => {
+                        tracing::debug!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            managed = count,
+                            "完成一轮模型同步"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            error = %format!("{error:#}"),
+                            "模型自动同步失败"
+                        );
+                    }
+                }
+                next_run.insert(account.id.clone(), done + jitter(interval));
+            }
         }
         // 已删除或已关闭托管的账号不再保留调度项。
         next_run.retain(|id, _| {

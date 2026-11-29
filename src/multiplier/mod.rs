@@ -207,6 +207,11 @@ impl View {
         now < self.systemic_until
     }
 
+    /// 按账号 ID 做 O(1) 读取条目，避免管理台列表退化为线性扫描。
+    pub fn get(&self, account_id: &str) -> Option<&Entry> {
+        self.entries.get(account_id)
+    }
+
     /// 遍历全部条目，供后台展示。
     pub fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
         self.entries.iter()
@@ -323,12 +328,12 @@ impl Registry {
         }
         self.current.store(Arc::new(entries));
 
-        // 已删除或改回手动的账号不再计入系统性故障的分母。
+        // 已删除、已停用或改回手动的账号不再计入系统性故障的分母。
         if let Ok(mut outcomes) = self.outcomes.lock() {
             outcomes.retain(|id, _| {
                 accounts
                     .iter()
-                    .any(|a| &a.id == id && a.multiplier_mode.is_automatic())
+                    .any(|a| &a.id == id && a.enabled && a.multiplier_mode.is_automatic())
             });
             self.judge_systemic(&outcomes, now);
         }

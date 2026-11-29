@@ -342,6 +342,15 @@ impl Registry {
         stats.get(&dimension).copied().unwrap_or_default()
     }
 
+    /// 一次加锁取出单个目标在全部已有维度上的统计快照，供管理台批量展示复用。
+    pub fn stats_map(&self, target_id: &str) -> HashMap<Dimension, Stats> {
+        let entry = crate::sync::read(&self.inner).get(target_id).cloned();
+        let Some(entry) = entry else {
+            return HashMap::new();
+        };
+        crate::sync::lock(&entry).clone()
+    }
+
     fn entry(&self, target_id: &str) -> TargetStats {
         if let Ok(guard) = self.inner.read()
             && let Some(found) = guard.get(target_id)

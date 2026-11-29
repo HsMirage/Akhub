@@ -204,6 +204,26 @@ impl SessionStore {
         crate::sync::lock(&self.failures).remove(client);
     }
 
+    /// 撤回刚才预扣的**一次**尝试（例如 Argon2 并发闸门已满、请求尚未进入密码校验）。
+    ///
+    /// 不能调用 `clear_failures`：那会把同一个客户端此前已经攒下的失败次数全部清零，
+    /// 攻击者只需制造并发把闸门打满就能反复重置自己的锁定计数。
+    pub fn rollback_attempt(&self, client: &str) {
+        let mut failures = crate::sync::lock(&self.failures);
+        let Some(entry) = failures.get_mut(client) else {
+            return;
+        };
+        if entry.locked_until.is_some() && entry.count == 0 {
+            // 刚才那次预扣刚好把计数推满触发了锁定：退回到 MAX_FAILURES - 1 并解除锁定。
+            entry.locked_until = None;
+            entry.count = MAX_FAILURES.saturating_sub(1);
+        } else if entry.count > 1 {
+            entry.count -= 1;
+        } else {
+            failures.remove(client);
+        }
+    }
+
     /// 清掉过期会话与已解锁的失败计数。由后台清理任务周期调用：
     /// 只靠"再次使用时顺带清除"的话，没人再用的过期会话会一直留在内存里。
     pub fn purge_expired(&self) {
@@ -338,6 +358,26 @@ mod tests {
         assert!(
             store.try_begin_attempt("203.0.113.9"),
             "成功登录后计数应当归零"
+        );
+    }
+
+    #[test]
+    fn rollback_attempt_undoes_only_one_attempt_without_wiping_history() {
+        let store = SessionStore::new();
+        // 先真实失败 4 次（差 1 次锁定）。
+        for _ in 0..(MAX_FAILURES - 1) {
+            assert!(store.try_begin_attempt("203.0.113.9"));
+        }
+        // 第 5 次预扣触发了锁定，但随即因并发闸门已满被撤回：
+        // 只应撤回这一次，而不能把前 4 次一并清空。
+        assert!(store.try_begin_attempt("203.0.113.9"));
+        store.rollback_attempt("203.0.113.9");
+
+        // 下一次请求应再次触发锁定，证明前 4 次失败计数完好保留。
+        assert!(store.try_begin_attempt("203.0.113.9"));
+        assert!(
+            !store.try_begin_attempt("203.0.113.9"),
+            "撤回单次预扣后，再次失败必须立刻触发锁定"
         );
     }
 

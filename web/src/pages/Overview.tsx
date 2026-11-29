@@ -5,7 +5,7 @@
  * 都无法对外服务，而错误只会在真实调用时以 503 的形式暴露。所以配置未完成时，
  * 这一页的主体是一份引导清单：直接告诉你缺哪一步、点哪里补。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../lib/api";
 import type { Data } from "../lib/store";
@@ -46,7 +46,10 @@ export function Overview({
 }) {
   const { overview, groups, accounts, models, targets } = data;
   /** 未分配账号不参与调度（§4.2.3）：概览必须把它和"已接入"区分开。 */
-  const unassignedAccounts = accounts.filter((account) => account.group_id === null).length;
+  const unassignedAccounts = useMemo(
+    () => accounts.filter((account) => account.group_id === null).length,
+    [accounts],
+  );
 
   // "最近请求"自己拉一小片：请求记录不参与全局刷新（它是全量刷新里最贵的一项，
   // 其他页面又完全用不到），所以这里按需取最近 6 条。
@@ -59,12 +62,12 @@ export function Overview({
         if (alive) setRequests(result.data);
       })
       .catch(() => {
-        if (alive) setRequests([]);
+        // 保留已有列表，避免临时抖动把最近请求清空。
       });
     return () => {
       alive = false;
     };
-  }, [overview.requests, overview.trend]);
+  }, [overview]);
 
   const steps = [
     {
@@ -197,9 +200,15 @@ export function Overview({
               value={formatSuccessRate(overview.success_rate)}
               hint={`${windowLabel}窗口`}
               tone={
-                overview.success_rate !== null && overview.success_rate < 0.95
-                  ? "warn"
-                  : undefined
+                overview.success_rate === null
+                  ? undefined
+                  : overview.success_rate < 0.9
+                    ? "danger"
+                    : overview.success_rate < 0.95
+                      ? "warn"
+                      : overview.success_rate >= 0.99
+                        ? "success"
+                        : undefined
               }
             />
             <Stat
@@ -230,12 +239,15 @@ export function Overview({
               label="当前在途"
               value={formatMetricNumber(overview.in_flight)}
               hint="流式请求在连接结束后扣除"
+              live={overview.in_flight > 0}
             />
             <Stat
               icon={<IconInbox size={13} />}
               label="当前排队"
               value={formatMetricNumber(overview.queued)}
               hint="正在等待调度的请求"
+              live={overview.queued > 0}
+              tone={overview.queued > 0 ? "warn" : undefined}
             />
             <Stat
               icon={<IconAlert size={13} />}
@@ -485,7 +497,14 @@ export function Overview({
               </thead>
               <tbody>
                 {requests.slice(0, 6).map((record) => (
-                  <tr key={record.request_id}>
+                  <tr
+                    key={record.request_id}
+                    className="is-clickable"
+                    title="点击查看该请求的调度明细"
+                    onClick={() =>
+                      navigate("requests", { request_id: record.request_id })
+                    }
+                  >
                     <td className="cell-dim">{formatRelative(record.started_at)}</td>
                     <td className="mono">{record.logical_model ?? "—"}</td>
                     <td className="cell-dim">
@@ -670,6 +689,7 @@ function Stat({
   hint,
   onClick,
   tone,
+  live,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -677,20 +697,30 @@ function Stat({
   hint?: string;
   /** 传入后整张卡片可点击，用于下钻到对应页面。 */
   onClick?: () => void;
-  tone?: "warn";
+  tone?: "success" | "warn" | "danger";
+  live?: boolean;
 }) {
   const className = [
     "stat",
     onClick ? "is-clickable" : "",
-    tone === "warn" ? "stat-warn" : "",
+    tone ? `stat-${tone}` : "",
+    live ? "is-live" : "",
   ]
     .filter(Boolean)
     .join(" ");
   const content = (
     <>
       <div className="stat-label">
-        {icon}
-        {label}
+        <span className="stat-icon" aria-hidden="true">
+          {icon}
+        </span>
+        <span>{label}</span>
+        {live && <span className="live-dot" aria-hidden="true" />}
+        {onClick && (
+          <span className="stat-arrow" aria-hidden="true">
+            <IconArrowRight size={12} />
+          </span>
+        )}
       </div>
       <div className="stat-value tabular">{value}</div>
       {hint && <div className="stat-hint">{hint}</div>}

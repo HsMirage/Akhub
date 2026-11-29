@@ -8,7 +8,7 @@
  * 这里不再配置目标：目标由账号的「模型管理」自动生成。人工优先级只存在于
  * 账号上，数字相同即同层；层内按综合评分加权，跨层仍然严格阶梯。
  */
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import type {
   Account,
   DispatchTarget,
@@ -29,7 +29,14 @@ import {
   ScoreMeter,
   useToast,
 } from "../components/ui";
-import { IconChevronDown, IconRoute, IconSearch, IconSettings } from "../components/Icons";
+import {
+  IconChevronDown,
+  IconChevronsDownUp,
+  IconChevronsUpDown,
+  IconRoute,
+  IconSearch,
+  IconSettings,
+} from "../components/Icons";
 
 interface ResolvedTarget {
   target: DispatchTarget;
@@ -69,13 +76,17 @@ export function Targets({
   const [expandedModels, setExpandedModels] = useState<Set<string>>(
     () => new Set(),
   );
-  const toggleModel = (modelId: string) =>
-    setExpandedModels((current) => {
-      const next = new Set(current);
-      if (next.has(modelId)) next.delete(modelId);
-      else next.add(modelId);
-      return next;
-    });
+  const toggleModel = useCallback(
+    (modelId: string) =>
+      setExpandedModels((current) => {
+        const next = new Set(current);
+        if (next.has(modelId)) next.delete(modelId);
+        else next.add(modelId);
+        return next;
+      }),
+    [],
+  );
+  const deferredQuery = useDeferredValue(query);
   const params = useRouteParams();
   const highlightId = params.get("target");
   const [highlight, setHighlight] = useState<string | null>(highlightId);
@@ -178,7 +189,7 @@ export function Targets({
   }, [data]);
 
   const visible = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const needle = deferredQuery.trim().toLowerCase();
     return entries.filter((entry) => {
       if (groupFilter !== "all" && entry.model.group_id !== groupFilter) return false;
       if (
@@ -196,12 +207,38 @@ export function Targets({
       if (!onlyIssues) return true;
       return entry.targets.some(({ target, account }) => targetHasIssue(target, account));
     });
-  }, [entries, groupFilter, onlyIssues, query]);
+  }, [entries, groupFilter, onlyIssues, deferredQuery]);
 
-  const targetTotal = entries.reduce((sum, entry) => sum + entry.targets.length, 0);
-  const visibleGroups = data.groups.filter((group) =>
-    visible.some((entry) => entry.model.group_id === group.id),
+  const targetTotal = useMemo(
+    () => entries.reduce((sum, entry) => sum + entry.targets.length, 0),
+    [entries],
   );
+  const entriesByGroup = useMemo(() => {
+    const map = new Map<string, ModelEntry[]>();
+    for (const entry of visible) {
+      const list = map.get(entry.model.group_id);
+      if (list) list.push(entry);
+      else map.set(entry.model.group_id, [entry]);
+    }
+    return map;
+  }, [visible]);
+  const visibleGroups = useMemo(
+    () => data.groups.filter((group) => entriesByGroup.has(group.id)),
+    [data.groups, entriesByGroup],
+  );
+  const allVisibleExpanded =
+    visible.length > 0 && visible.every((entry) => expandedModels.has(entry.model.id));
+  const toggleAllVisible = useCallback(() => {
+    setExpandedModels((current) => {
+      const next = new Set(current);
+      if (allVisibleExpanded) {
+        for (const entry of visible) next.delete(entry.model.id);
+      } else {
+        for (const entry of visible) next.add(entry.model.id);
+      }
+      return next;
+    });
+  }, [allVisibleExpanded, visible]);
 
   return (
     <>
@@ -299,6 +336,22 @@ export function Targets({
                 只看异常
               </label>
               <span className="toolbar-spacer" />
+              {visible.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={
+                    allVisibleExpanded ? (
+                      <IconChevronsDownUp size={13} />
+                    ) : (
+                      <IconChevronsUpDown size={13} />
+                    )
+                  }
+                  onClick={toggleAllVisible}
+                >
+                  {allVisibleExpanded ? "全部收起" : "全部展开"}
+                </Button>
+              )}
               {/* 调度视图是只读的全局视图：这里必须能看出"手上拿的是不是全量"。
                   列表在数据层已翻页取全，所以正常显示"已全部加载"；
                   万一服务端没给全，立刻退化成"已加载 N/共 M"。 */}
@@ -313,35 +366,31 @@ export function Targets({
             {visible.length === 0 ? (
               <div className="table-empty">没有符合条件的模型</div>
             ) : (
-              visibleGroups.map((group) => (
-                <section key={group.id} className="routing-group-block">
-                  <header className="routing-group-head">
-                    <span className="routing-group-mark" aria-hidden="true" />
-                    <span className="routing-group-label">分组</span>
-                    <span className="routing-group-name">{group.name}</span>
-                    <span className="text-faint">
-                      {
-                        visible.filter((entry) => entry.model.group_id === group.id).length
-                      }{" "}
-                      个模型
-                    </span>
-                  </header>
-                  <div className="routing-model-list">
-                    {visible
-                      .filter((entry) => entry.model.group_id === group.id)
-                      .map((entry) => (
+              visibleGroups.map((group) => {
+                const groupEntries = entriesByGroup.get(group.id) ?? [];
+                return (
+                  <section key={group.id} className="routing-group-block">
+                    <header className="routing-group-head">
+                      <span className="routing-group-mark" aria-hidden="true" />
+                      <span className="routing-group-label">分组</span>
+                      <span className="routing-group-name">{group.name}</span>
+                      <span className="text-faint">{groupEntries.length} 个模型</span>
+                    </header>
+                    <div className="routing-model-list">
+                      {groupEntries.map((entry) => (
                         <ModelBlock
                           key={entry.model.id}
                           entry={entry}
                           highlight={highlight}
                           navigate={navigate}
                           expanded={expandedModels.has(entry.model.id)}
-                          onToggle={() => toggleModel(entry.model.id)}
+                          onToggle={toggleModel}
                         />
                       ))}
-                  </div>
-                </section>
-              ))
+                    </div>
+                  </section>
+                );
+              })
             )}
           </>
         )}
@@ -386,7 +435,7 @@ function statsHint(stats: TargetStatsSample | null): string | undefined {
     : `${base}，有效 ${stats.effective_samples.toFixed(1)} 条（门槛 ${stats.warm_threshold}）：只作参考，评分仍按中性分`;
 }
 
-function ModelBlock({
+const ModelBlock = memo(function ModelBlock({
   entry,
   highlight,
   navigate,
@@ -398,9 +447,10 @@ function ModelBlock({
   navigate: (route: Route, params?: Record<string, string>) => void;
   /** 默认折叠；展开状态由父级统一持有，刷新数据不丢。 */
   expanded: boolean;
-  onToggle: () => void;
+  onToggle: (modelId: string) => void;
 }) {
   const { model, aliases, targets } = entry;
+  const handleToggle = () => onToggle(model.id);
   const issueCount = targets.filter(({ target, account }) => targetHasIssue(target, account)).length;
   const layers = [...new Set(targets.map((item) => item.layer))]
     .sort((a, b) => a - b)
@@ -432,11 +482,11 @@ function ModelBlock({
         tabIndex={0}
         aria-expanded={expanded}
         title={expanded ? "收起这张卡片的账号明细" : "展开这张卡片看每个账号的评分与可用性"}
-        onClick={onToggle}
+        onClick={handleToggle}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            onToggle();
+            handleToggle();
           }
         }}
       >
@@ -509,13 +559,13 @@ function ModelBlock({
             <div className="table-wrap">
               <table className="data routing-table" style={{ tableLayout: "fixed" }}>
                 <colgroup>
-                  <col style={{ width: "26%" }} />
-                  <col style={{ width: "9%" }} />
-                  <col style={{ width: "19%" }} />
-                  <col style={{ width: "14%" }} />
-                  <col style={{ width: "13%" }} />
-                  <col style={{ width: "13%" }} />
+                  <col style={{ width: "24%" }} />
                   <col style={{ width: "8%" }} />
+                  <col style={{ width: "18%" }} />
+                  <col style={{ width: "13%" }} />
+                  <col style={{ width: "12%" }} />
+                  <col style={{ width: "16%" }} />
+                  <col style={{ width: "9%" }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -638,7 +688,14 @@ function ModelBlock({
                           {formatLimits(target.effective_limits)}
                         </div>
                       </td>
-                      <td className="tabular">{Math.round(share * 100)}%</td>
+                      <td className="tabular">
+                        <div className="share-cell">
+                          <span>{Math.round(share * 100)}%</span>
+                          <span className="share-bar" aria-hidden="true">
+                            <i style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
+                          </span>
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -650,7 +707,7 @@ function ModelBlock({
       )}
     </section>
   );
-}
+});
 
 /** 并发上限的展示形式：未设置时是"不限"，用 ∞ 表示（§17.1）。 */
 function formatConcurrencyLimit(limits: Limits): string {

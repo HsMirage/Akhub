@@ -379,12 +379,78 @@ pub fn router() -> Router<SharedState> {
         )
         // 静态资源必须排在 API 之后：matchit 优先匹配静态段，所以
         // `/admin/api/...` 不会被这里的通配捕获。
-        .route("/admin", get(|| ui::serve("/")))
-        .route("/admin/", get(|| ui::serve("/")))
+        .route(
+            "/admin",
+            get(|headers: HeaderMap| async move { ui::serve_with_headers("/", &headers).await }),
+        )
+        .route(
+            "/admin/",
+            get(|headers: HeaderMap| async move { ui::serve_with_headers("/", &headers).await }),
+        )
         .route(
             "/admin/{*path}",
-            get(|Path(path): Path<String>| async move { ui::serve(&path).await }),
+            get(|Path(path): Path<String>, headers: HeaderMap| async move {
+                ui::serve_with_headers(&path, &headers).await
+            }),
         )
+        // 仅对管理台路由启用 gzip 压缩，彻底隔离 `/v1/*` 网关的 SSE 流式透传路径。
+        .layer(axum::middleware::from_fn(gzip_admin_json))
+}
+
+/// 为管理台 JSON 响应按需 gzip 压缩（≥ 1 KiB 且客户端声明支持 gzip）。
+async fn gzip_admin_json(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use std::io::Write;
+
+    let wants_gzip =
+        request.uri().path().starts_with("/admin/api/") && ui::accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if !wants_gzip
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+        || response.status() == StatusCode::NO_CONTENT
+        || response.status() == StatusCode::NOT_MODIFIED
+    {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if bytes.len() < 1024 {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 4),
+        flate2::Compression::fast(),
+    );
+    if encoder.write_all(&bytes).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() < bytes.len()
+    {
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_ENCODING,
+            axum::http::HeaderValue::from_static("gzip"),
+        );
+        parts.headers.insert(
+            header::VARY,
+            axum::http::HeaderValue::from_static("accept-encoding"),
+        );
+        return Response::from_parts(parts, axum::body::Body::from(compressed));
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
 /// 把当前配置版本写到响应头（§7.4）。
@@ -502,7 +568,7 @@ async fn login(
     // 满员时直接拒绝，不让请求堆积——攻击者不配排队，管理员重试即可。
     // 放在数据库查询之后：只有 Argon2 吃内存，别让慢查询白占名额。
     let Some(_permit) = state.sessions.try_begin_verification() else {
-        state.sessions.clear_failures(&client);
+        state.sessions.rollback_attempt(&client);
         return Err(AdminError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "登录请求过于频繁，请稍后再试",

@@ -288,6 +288,16 @@ impl Store {
             .collect()
     }
 
+    /// 一次性返回所有已配置独立 New API 令牌的账号 ID 集合，消除 `list_accounts` 的 N+1 查询。
+    pub async fn accounts_with_new_api_token(&self) -> Result<std::collections::HashSet<String>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT account_id FROM upstream_secrets WHERE new_api_token IS NOT NULL",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// 记录账号上次完成模型同步的时间。与调度无关，不走配置事务。
     pub async fn touch_model_sync(&self, account_id: &str, at: i64) -> Result<()> {
         sqlx::query("UPDATE upstream_accounts SET model_synced_at = ? WHERE id = ?")

@@ -1,11 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import { useData, useNow, useRoute, useTheme } from "./lib/store";
 import { ROUTES, ROUTE_META, type Route } from "./routes";
 import { Button, ConfirmDialog, Skeleton, ToastProvider, useToast } from "./components/ui";
-import { CommandPalette } from "./components/CommandPalette";
-import { GlossaryDialog } from "./components/GlossaryDialog";
-import { VersionDialog } from "./components/VersionDialog";
 import {
   IconBook,
   IconGauge,
@@ -22,16 +19,44 @@ import {
   IconSettings,
   IconSun,
 } from "./components/Icons";
-import type { UpdateStatus } from "./lib/types";
+import type { Overview as OverviewData, UpdateStatus } from "./lib/types";
 import { formatUpdatedAgo } from "./lib/format";
 import { Gate } from "./pages/Gate";
 import { Overview } from "./pages/Overview";
-import { Groups } from "./pages/Groups";
-import { Accounts } from "./pages/Accounts";
-import { Targets } from "./pages/Targets";
-import { Requests } from "./pages/Requests";
-import { Cost } from "./pages/Cost";
-import { Settings as SettingsPage } from "./pages/SettingsPage";
+
+// 除首屏 Overview / Gate 外，其余页面与重型弹层按需代码分割，
+// 并在侧边栏悬停/聚焦时预加载，兼顾首屏下载体积与切页零卡顿。
+const PAGE_LOADERS: Partial<Record<Route, () => Promise<unknown>>> = {
+  groups: () => import("./pages/Groups"),
+  accounts: () => import("./pages/Accounts"),
+  targets: () => import("./pages/Targets"),
+  requests: () => import("./pages/Requests"),
+  cost: () => import("./pages/Cost"),
+  settings: () => import("./pages/SettingsPage"),
+};
+
+const Groups = lazy(() => import("./pages/Groups").then((m) => ({ default: m.Groups })));
+const Accounts = lazy(() => import("./pages/Accounts").then((m) => ({ default: m.Accounts })));
+const Targets = lazy(() => import("./pages/Targets").then((m) => ({ default: m.Targets })));
+const Requests = lazy(() => import("./pages/Requests").then((m) => ({ default: m.Requests })));
+const Cost = lazy(() => import("./pages/Cost").then((m) => ({ default: m.Cost })));
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.Settings })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const GlossaryDialog = lazy(() =>
+  import("./components/GlossaryDialog").then((m) => ({ default: m.GlossaryDialog })),
+);
+const VersionDialog = lazy(() =>
+  import("./components/VersionDialog").then((m) => ({ default: m.VersionDialog })),
+);
+
+function prefetchRoute(route: Route) {
+  const loader = PAGE_LOADERS[route];
+  if (loader) void loader();
+}
 
 type Session = "checking" | "gate" | "authenticated";
 
@@ -48,22 +73,35 @@ function Root() {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [masterKeyFromEnv, setMasterKeyFromEnv] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [initialOverview, setInitialOverview] = useState<OverviewData | null>(null);
   // 主题必须在这一层生效：登录页也要跟随系统偏好与用户选择，
   // 否则浅色用户每次登录都会先被闪一屏深色。
   const theme = useTheme();
 
-  /** 用 /overview 探测会话：它是最轻的受保护接口。 */
+  /** 并行探测初始化状态与会话：省去一次串行 RTT，并把拿到的 overview 直接交给控制台复用。 */
   const probe = useCallback(async () => {
     try {
-      const status = await api.setupStatus();
+      const [statusResult, overviewResult] = await Promise.allSettled([
+        api.setupStatus(),
+        api.overview(),
+      ]);
+      if (statusResult.status === "rejected") {
+        setSession("gate");
+        return;
+      }
+      const status = statusResult.value;
       setNeedsSetup(status.needs_setup);
       setMasterKeyFromEnv(status.master_key_from_env);
       if (status.needs_setup) {
         setSession("gate");
         return;
       }
-      await api.overview();
-      setSession("authenticated");
+      if (overviewResult.status === "fulfilled") {
+        setInitialOverview(overviewResult.value);
+        setSession("authenticated");
+      } else {
+        setSession("gate");
+      }
     } catch {
       // 无论是会话过期还是服务暂时不可用，都退回登录页由用户重试。
       setSession("gate");
@@ -75,6 +113,7 @@ function Root() {
   }, [probe]);
 
   const signedOut = useCallback((reason?: string) => {
+    setInitialOverview(null);
     setNotice(reason ?? null);
     setSession("gate");
   }, []);
@@ -83,9 +122,7 @@ function Root() {
     return (
       <div className="gate">
         <div className="gate-card gate-loading">
-          <div className="brand-mark" style={{ width: 38, height: 38, fontSize: 18 }}>
-            A
-          </div>
+          <div className="brand-mark brand-mark-lg">A</div>
           <div className="stack" style={{ alignItems: "center", gap: 8 }}>
             <h1 style={{ fontSize: 17 }}>正在连接 Akhub</h1>
             <p className="card-desc" style={{ margin: 0 }}>
@@ -108,7 +145,30 @@ function Root() {
     );
   }
 
-  return <Console theme={theme} onSignedOut={signedOut} />;
+  return (
+    <Console
+      theme={theme}
+      initialOverview={initialOverview}
+      onSignedOut={signedOut}
+    />
+  );
+}
+
+/** 独立计时器组件：每 30 秒只重渲染这一小块文本，不再拖累整棵控制台页面树。 */
+function FreshnessBadge({
+  lastUpdated,
+  autoRefreshSecs,
+}: {
+  lastUpdated: number | null;
+  autoRefreshSecs: number;
+}) {
+  const now = useNow(30_000);
+  return (
+    <span className="freshness tabular hide-md" title="数据的最近成功更新时间">
+      {autoRefreshSecs > 0 && <span className="live-dot" aria-hidden="true" />}
+      {formatUpdatedAgo(lastUpdated, now)}
+    </span>
+  );
 }
 
 const NAV: { route: Route; icon: React.ReactNode }[] = [
@@ -133,9 +193,11 @@ const NAV_HINTS: Partial<Record<Route, string>> = {
 
 function Console({
   theme,
+  initialOverview,
   onSignedOut,
 }: {
   theme: ReturnType<typeof useTheme>;
+  initialOverview: OverviewData | null;
   onSignedOut: (reason?: string) => void;
 }) {
   const toast = useToast();
@@ -150,8 +212,8 @@ function Console({
   const { data, loading, error, truncated, lastUpdated, refresh, patch, refreshSoon } = useData(
     true,
     handleUnauthorized,
+    initialOverview,
   );
-  const now = useNow(30_000);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -164,6 +226,8 @@ function Console({
   const [versionOpen, setVersionOpen] = useState(false);
   /** 版本检查结果：侧边栏拿它决定版本号上要不要亮"有新版本"的小圆点。 */
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const lastUpdatedRef = useRef<number | null>(lastUpdated);
+  lastUpdatedRef.current = lastUpdated;
 
   const meta = ROUTE_META[route];
 
@@ -207,13 +271,27 @@ function Console({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // 自动刷新：静默执行，失败由顶部错误条承接，不弹 toast 打扰。
+  // 自动刷新：静默执行；后台标签页自动暂停，回到前台若已过期立刻补刷一次。
   useEffect(() => {
     if (autoRefreshSecs <= 0) return;
+    const intervalMs = autoRefreshSecs * 1000;
     const timer = window.setInterval(() => {
-      void refresh();
-    }, autoRefreshSecs * 1000);
-    return () => window.clearInterval(timer);
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    }, intervalMs);
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      const last = lastUpdatedRef.current ?? 0;
+      if (Date.now() - last >= intervalMs) {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [autoRefreshSecs, refresh]);
 
   const doRefresh = useCallback(async () => {
@@ -290,6 +368,8 @@ function Console({
               className="nav-item"
               aria-current={route === item ? "page" : undefined}
               title={NAV_HINTS[item]}
+              onMouseEnter={() => prefetchRoute(item)}
+              onFocus={() => prefetchRoute(item)}
               onClick={() => navigate(item)}
             >
               {icon}
@@ -353,13 +433,15 @@ function Console({
             <p className="topbar-sub">{meta.subtitle}</p>
           </div>
           <div className="topbar-actions">
-            <span className="freshness tabular hide-md" title="数据的最近成功更新时间">
-              {formatUpdatedAgo(lastUpdated, now)}
-            </span>
+            <FreshnessBadge
+              lastUpdated={lastUpdated}
+              autoRefreshSecs={autoRefreshSecs}
+            />
             <Button
               size="sm"
-              variant="ghost"
-              icon={<IconSearch size={14} />}
+              variant="secondary"
+              className="search-trigger"
+              icon={<IconSearch size={13} />}
               onClick={() => setPaletteOpen(true)}
               title="搜索与跳转（Ctrl / ⌘ + K）"
               aria-label="搜索与跳转"
@@ -382,12 +464,12 @@ function Console({
             </label>
             <Button
               size="sm"
-              variant="ghost"
+              variant="secondary"
               icon={
                 refreshing ? (
                   <span className="spinner spinner-sm" aria-hidden="true" />
                 ) : (
-                  <IconRefresh size={14} />
+                  <IconRefresh size={13} />
                 )
               }
               onClick={() => void doRefresh()}
@@ -423,13 +505,6 @@ function Console({
                 </Button>
               </div>
             )}
-            {/* 列表被服务端截断时必须明说（§7.4）：否则管理员会以为配置里
-                就只有这些，而漏掉的恰恰可能是出问题的那一条。
-
-                配置列表在客户端会按服务端单次上限自动翻页取全（api.requestAllPages），
-                所以正常情况下这里不会出现；一旦出现就说明**服务端确实没返回完整数据**。
-                这时提"请先筛选"是错的——筛选只作用于本地已加载的集合，看不到没取到的那部分，
-                该说的是重试与查日志。 */}
             {truncated.length > 0 && (
               <div className="callout callout-warn">
                 <span style={{ flex: 1 }}>
@@ -448,13 +523,13 @@ function Console({
               </div>
             )}
             {data && (
-              <>
+              <Suspense fallback={<Skeleton rows={4} />}>
                 {route === "overview" && (
                   <Overview data={data} navigate={navigate} />
                 )}
                 {route === "groups" && (
-              <Groups data={data} refresh={refresh} refreshSoon={refreshSoon} />
-            )}
+                  <Groups data={data} refresh={refresh} refreshSoon={refreshSoon} />
+                )}
                 {route === "accounts" && (
                   <Accounts data={data} refresh={refresh} patch={patch} refreshSoon={refreshSoon} />
                 )}
@@ -468,38 +543,44 @@ function Console({
                 {route === "settings" && (
                   <SettingsPage data={data} patch={patch} refreshSoon={refreshSoon} />
                 )}
-              </>
+              </Suspense>
             )}
           </div>
         </div>
       </main>
 
-      {data && (
-        <CommandPalette
-          open={paletteOpen}
-          onClose={() => setPaletteOpen(false)}
-          data={data}
-          navigate={navigate}
-        />
+      {data && paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            data={data}
+            navigate={navigate}
+          />
+        </Suspense>
       )}
-      <GlossaryDialog open={glossaryOpen} onClose={() => setGlossaryOpen(false)} />
-      <VersionDialog
-        open={versionOpen}
-        onClose={() => setVersionOpen(false)}
-        status={updateStatus}
-        onStatus={setUpdateStatus}
-        onUpdated={() => void refresh()}
-      />
+      {glossaryOpen && (
+        <Suspense fallback={null}>
+          <GlossaryDialog open={glossaryOpen} onClose={() => setGlossaryOpen(false)} />
+        </Suspense>
+      )}
+      {versionOpen && (
+        <Suspense fallback={null}>
+          <VersionDialog
+            open={versionOpen}
+            onClose={() => setVersionOpen(false)}
+            status={updateStatus}
+            onStatus={setUpdateStatus}
+            onUpdated={() => void refresh()}
+          />
+        </Suspense>
+      )}
       <ConfirmDialog
         open={conflictOpen}
         title="这份配置已经变了"
         confirmLabel="取回最新配置"
         message="配置在你这轮编辑期间被改过。点「取回最新配置」只刷新后台数据，不重载页面，已填内容与弹窗都保留；确认后再点一次保存即可。"
         onClose={() => setConflictOpen(false)}
-        // 刻意**不用** `window.location.reload()`：整页重载会把管理员正在填的
-        // 表单连同弹窗一起丢掉，"又得重新输入一遍"就是这么来的。这里只重新
-        // 拉一次后台数据——它同时刷新了客户端手上的配置版本号，下一次保存就能
-        // 带上正确的版本；而表单、弹窗、已输入的内容全都原地不动。
         onConfirm={() => {
           void refresh();
           setConflictOpen(false);

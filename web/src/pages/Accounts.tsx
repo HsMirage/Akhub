@@ -1,5 +1,5 @@
 /** 上游账号：凭据、连接、倍率来源与限制。 */
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { api, type AccountInput } from "../lib/api";
 import type {
   Account,
@@ -37,7 +37,6 @@ import {
   Switch,
   useToast,
 } from "../components/ui";
-import { ModelSelectionDialog } from "../components/ModelSelectionDialog";
 import {
   KeyPoolEditor,
   draftsFromKeys,
@@ -45,8 +44,15 @@ import {
   validateDrafts,
   type KeyDraft,
 } from "../components/KeyPoolEditor";
-import { CalibrationDialog } from "../components/CalibrationDialog";
 import { IconPlus, IconRefresh, IconSearch, IconServer } from "../components/Icons";
+
+const loadModelSelectionDialog = () =>
+  import("../components/ModelSelectionDialog").then((m) => ({ default: m.ModelSelectionDialog }));
+const loadCalibrationDialog = () =>
+  import("../components/CalibrationDialog").then((m) => ({ default: m.CalibrationDialog }));
+
+const ModelSelectionDialog = lazy(loadModelSelectionDialog);
+const CalibrationDialog = lazy(loadCalibrationDialog);
 
 type AccountStatusFilter = "all" | "enabled" | "disabled";
 
@@ -119,6 +125,14 @@ export function Accounts({
     );
   }, [data.accounts]);
   const [calibrating, setCalibrating] = useState<Account | null>(null);
+  const [modelDialogMounted, setModelDialogMounted] = useState(false);
+  const [calibrationMounted, setCalibrationMounted] = useState(false);
+  useEffect(() => {
+    if (selecting) setModelDialogMounted(true);
+  }, [selecting]);
+  useEffect(() => {
+    if (calibrating) setCalibrationMounted(true);
+  }, [calibrating]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshingMultiplierId, setRefreshingMultiplierId] = useState<string | null>(null);
   /** 批量刷新倍率进行中（§11.3）。 */
@@ -127,15 +141,37 @@ export function Accounts({
   const [groupFilter, setGroupFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>("all");
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   /** 批量刷新倍率的结果面板；null 表示未展示。 */
   const [refreshReport, setRefreshReport] = useState<BatchMultiplierRefreshResult | null>(
     null,
   );
 
+  const groupNames = useMemo(
+    () => new Map(data.groups.map((group) => [group.id, group.name])),
+    [data.groups],
+  );
+  const unassignedCount = useMemo(
+    () => data.accounts.filter((account) => account.group_id === null).length,
+    [data.accounts],
+  );
+  const latestSyncedAt = useMemo(
+    () =>
+      data.accounts.reduce<number | null>(
+        (current, account) =>
+          account.model_synced_at !== null &&
+          (current === null || account.model_synced_at > current)
+            ? account.model_synced_at
+            : current,
+        null,
+      ),
+    [data.accounts],
+  );
+
   const filteredAccounts = useMemo(
     () =>
       data.accounts.filter((account) => {
-        const needle = search.trim().toLowerCase();
+        const needle = deferredSearch.trim().toLowerCase();
         if (needle) {
           const haystack = `${account.name} ${account.base_url}`.toLowerCase();
           if (!haystack.includes(needle)) return false;
@@ -149,14 +185,12 @@ export function Accounts({
         if (statusFilter === "disabled" && account.enabled) return false;
         return true;
       }),
-    [data.accounts, groupFilter, statusFilter, search],
+    [data.accounts, groupFilter, statusFilter, deferredSearch],
   );
 
   /** `null` 是未分配，不是"查不到的 id"——两种"没有分组"必须分开说（§4.2.3）。 */
   const groupName = (id: string | null) =>
-    id === null
-      ? "未分配"
-      : (data.groups.find((group) => group.id === id)?.name ?? id);
+    id === null ? "未分配" : (groupNames.get(id) ?? id);
 
   const remove = async (account: Account) => {
     try {
@@ -261,17 +295,7 @@ export function Accounts({
           <h2 className="section-title">上游账号</h2>
           <span className="section-desc">
             一套凭据一个账号 · 同步于{" "}
-            {(() => {
-              const latest = data.accounts.reduce<number | null>(
-                (current, account) =>
-                  account.model_synced_at !== null &&
-                  (current === null || account.model_synced_at > current)
-                    ? account.model_synced_at
-                    : current,
-                null,
-              );
-              return latest === null ? "从未" : formatRelative(latest);
-            })()}
+            {latestSyncedAt === null ? "从未" : formatRelative(latestSyncedAt)}
           </span>
           <div className="section-actions">
             {/* 批量刷新：一次探测所有自动倍率账号（§11.3）。 */}
@@ -327,7 +351,7 @@ export function Accounts({
               >
                 <option value="all">全部分组</option>
                 <option value={UNASSIGNED}>
-                  未分配（{data.accounts.filter((account) => account.group_id === null).length}）
+                  未分配（{unassignedCount}）
                 </option>
                 {data.groups.map((group) => (
                   <option key={group.id} value={group.id}>
@@ -422,7 +446,7 @@ export function Accounts({
                         <td>
                           <div
                             className="mono cell-dim cell-truncate"
-                            style={{ maxWidth: 180, fontSize: 12 }}
+                            style={{ maxWidth: 145, fontSize: 12 }}
                             title={account.base_url}
                           >
                             {account.base_url}
@@ -438,7 +462,13 @@ export function Accounts({
                           />
                         </td>
                         <td className="cell-dim" style={{ fontSize: 12 }}>
-                          {formatLimits(account.limits)}
+                          <div
+                            className="cell-truncate"
+                            style={{ maxWidth: 140 }}
+                            title={formatLimits(account.limits)}
+                          >
+                            {formatLimits(account.limits)}
+                          </div>
                         </td>
                         <td>
                           <AccountHealthBadge
@@ -462,6 +492,7 @@ export function Accounts({
                             <Button
                               size="sm"
                               variant="primary"
+                              onMouseEnter={() => void loadModelSelectionDialog()}
                               onClick={() => setSelecting(account)}
                             >
                               模型管理
@@ -531,20 +562,28 @@ export function Accounts({
         onRefreshed={refresh}
       />
 
-      <ModelSelectionDialog
-        account={selecting}
-        data={data}
-        open={selecting !== null}
-        onClose={() => setSelecting(null)}
-        onChanged={refresh}
-      />
+      {modelDialogMounted && (
+        <Suspense fallback={null}>
+          <ModelSelectionDialog
+            account={selecting}
+            data={data}
+            open={selecting !== null}
+            onClose={() => setSelecting(null)}
+            onChanged={refresh}
+          />
+        </Suspense>
+      )}
 
-      <CalibrationDialog
-        account={calibrating}
-        models={data.models.map((m) => m.name)}
-        open={calibrating !== null}
-        onClose={() => setCalibrating(null)}
-      />
+      {calibrationMounted && (
+        <Suspense fallback={null}>
+          <CalibrationDialog
+            account={calibrating}
+            models={data.models.map((m) => m.name)}
+            open={calibrating !== null}
+            onClose={() => setCalibrating(null)}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDialog
         open={confirm !== null}

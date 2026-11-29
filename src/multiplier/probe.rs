@@ -235,6 +235,27 @@ fn verdict<T>(result: Result<T>) -> Verdict<T> {
     Verdict::Inconclusive(error)
 }
 
+/// 判断一次倍率探测失败是否属于"非瞬时"的鉴权或配置错误（如 401/403/404/缺分组）。
+///
+/// 这类错误靠 30 秒高频重试几乎不可能自愈，反而会持续打上游并刷屏日志；
+/// 识别出来后可跳过短退避直接从长退避起步，同时仍保持定期重试以自动恢复。
+pub(crate) fn is_permanent_error(error: &anyhow::Error) -> bool {
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+        .map(|status| status.0);
+    if matches!(status, Some(401 | 403 | 404 | 405))
+        || error.chain().any(|cause| cause.is::<NotThisApi>())
+    {
+        return true;
+    }
+    let text = format!("{error:#}");
+    text.contains("不存在分组")
+        || text.contains("缺少 API Key")
+        || text.contains("缺少 New API")
+        || text.contains("环回、内网或云元数据网段")
+}
+
 /// 识别站点类型：先 Sub2API（只要一把 Key），不认再试 New API（要额外凭据）。
 ///
 /// 顺序不能反：绝大多数账号都配了 Key 却没配 New API 的访问令牌与用户 ID，

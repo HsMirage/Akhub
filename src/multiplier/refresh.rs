@@ -4,7 +4,7 @@
 //! 摊开"，稳定偏移完全够用，还额外换来两个好处：同一个账号的刷新时刻是可
 //! 预测的，测试也不必和随机性搏斗。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,15 +55,19 @@ impl Scheduler {
         self.interval = interval;
     }
 
-    /// 挑出这一轮该刷新的自动来源账号。
+    /// 挑出这一轮该刷新的已启用自动来源账号。
     ///
-    /// 手动来源直接跳过：它的状态永远是"已知"，探它没有任何意义（§11.2）。
-    /// 第一次见到的账号（进程刚启动或刚建号）立即到期：重启前的快照未经
-    /// 确认，再等一个完整间隔就是拿旧值赌几分钟。并发仍受
+    /// 手动来源与已停用账号直接跳过：手动来源状态永远是"已知"，已停用账号
+    /// 不参与调度，探它只会制造无效上游请求、落盘噪音并污染系统性故障分母。
+    /// 第一次见到的账号（进程刚启动或刚建号/刚重新启用）立即到期：重启前的
+    /// 快照未经确认，再等一个完整间隔就是拿旧值赌几分钟。并发仍受
     /// [`MAX_CONCURRENT_PROBES`] 约束，成功后的下一次按间隔加抖动摊开。
     pub fn due<'a>(&mut self, accounts: &'a [Account], now: Instant) -> Vec<&'a Account> {
         let mut due = Vec::new();
-        for account in accounts.iter().filter(|a| a.multiplier_mode.is_automatic()) {
+        for account in accounts
+            .iter()
+            .filter(|a| a.enabled && a.multiplier_mode.is_automatic())
+        {
             let at = *self.due.entry(account.id.clone()).or_insert(now);
             if at <= now {
                 due.push(account);
@@ -75,11 +79,19 @@ impl Scheduler {
 
     /// 记录一次刷新结果并安排下一次。
     pub fn record(&mut self, account_id: &str, ok: bool, now: Instant) {
+        self.record_with_kind(account_id, ok, false, now);
+    }
+
+    /// 记录一次刷新结果并安排下一次；鉴权/配置类错误跳过短退避，直接从 5 分钟起退避。
+    pub fn record_with_kind(&mut self, account_id: &str, ok: bool, permanent: bool, now: Instant) {
         let wait = if ok {
             self.failures.remove(account_id);
             self.interval
         } else {
             let level = self.failures.entry(account_id.to_string()).or_insert(0);
+            if permanent && *level < 3 {
+                *level = 3;
+            }
             let step = BACKOFF[(*level as usize).min(BACKOFF.len() - 1)];
             *level = level.saturating_add(1);
             step
@@ -93,12 +105,13 @@ impl Scheduler {
         self.due.insert(account_id.to_string(), now);
     }
 
-    /// 丢弃已经不存在的账号，避免表随增删账号无限增长。
+    /// 丢弃已经不存在或已停用的账号，避免表随增删账号无限增长，同时保证
+    /// 停用后再启用的账号不会困在旧退避里、立即得到一次刷新。
     pub fn retain(&mut self, accounts: &[Account]) {
         self.due
-            .retain(|id, _| accounts.iter().any(|a| &a.id == id));
+            .retain(|id, _| accounts.iter().any(|a| a.enabled && &a.id == id));
         self.failures
-            .retain(|id, _| accounts.iter().any(|a| &a.id == id));
+            .retain(|id, _| accounts.iter().any(|a| a.enabled && &a.id == id));
     }
 }
 
@@ -122,6 +135,8 @@ pub struct RoundStats {
     pub failed: usize,
     /// 每个账号这一轮是否刷新成功。
     pub outcomes: Vec<(String, bool)>,
+    /// 本轮遇到鉴权/配置类持久失败的账号 ID（调用方可跳过短退避）。
+    pub permanent_failures: HashSet<String>,
 }
 
 /// 刷新任务需要的全部依赖。
@@ -140,22 +155,43 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
     let mut stats = RoundStats::default();
     // 有界并发：一轮里最多同时压 MAX_CONCURRENT_PROBES 个上游（§22）。
     for chunk in accounts.chunks(MAX_CONCURRENT_PROBES) {
+        let prev_errors: Vec<Option<String>> = chunk
+            .iter()
+            .map(|account| {
+                context
+                    .registry
+                    .get(&account.id)
+                    .and_then(|entry| entry.last_error)
+            })
+            .collect();
         let results = futures::future::join_all(
             chunk
                 .iter()
                 .map(|account| refresh_one(context, account, now_unix)),
         )
         .await;
-        for (account, result) in chunk.iter().zip(results) {
+        for ((account, prev_error), result) in chunk.iter().zip(prev_errors).zip(results) {
             stats.attempted += 1;
             stats.outcomes.push((account.id.clone(), result.is_ok()));
             if let Err(error) = result {
                 stats.failed += 1;
-                tracing::warn!(
-                    account = account.name,
-                    %error,
-                    "倍率刷新失败，保留最后已知值并进入宽限期"
-                );
+                if probe::is_permanent_error(&error) {
+                    stats.permanent_failures.insert(account.id.clone());
+                }
+                let sanitized = sanitize(&error);
+                if prev_error.as_deref() == Some(sanitized.as_str()) {
+                    tracing::debug!(
+                        account = account.name,
+                        error = %sanitized,
+                        "倍率刷新仍失败（与上次相同），继续退避"
+                    );
+                } else {
+                    tracing::warn!(
+                        account = account.name,
+                        error = %sanitized,
+                        "倍率刷新失败，保留最后已知值并进入宽限期"
+                    );
+                }
             }
         }
     }
@@ -402,6 +438,48 @@ mod tests {
             .map(|a| a.id.clone())
             .collect();
         assert_eq!(due, vec!["auto".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_accounts_are_skipped_and_re_enabled_accounts_probe_immediately() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let mut disabled = account("disabled", MultiplierMode::Sub2Api);
+        disabled.enabled = false;
+        let enabled = account("enabled", MultiplierMode::Sub2Api);
+        let accounts = vec![disabled.clone(), enabled.clone()];
+
+        let due: Vec<_> = scheduler
+            .due(&accounts, Instant::now())
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        assert_eq!(due, vec!["enabled".to_string()]);
+
+        // 账号曾经失败进入长退避，停用后由 retain 清除；重新启用后立即探测。
+        scheduler.record_with_kind("enabled", false, true, Instant::now());
+        assert!(scheduler.due(&accounts, Instant::now()).is_empty());
+
+        let mut now_disabled = enabled.clone();
+        now_disabled.enabled = false;
+        scheduler.retain(&[disabled.clone(), now_disabled]);
+        assert_eq!(
+            scheduler.due(&[disabled, enabled], Instant::now()).len(),
+            1,
+            "重新启用后不应困在旧退避里"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_failures_skip_short_backoff_steps() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let accounts = vec![account("auto", MultiplierMode::Sub2Api)];
+        scheduler.record_with_kind("auto", false, true, Instant::now());
+
+        // 持久错误跳过 30/60/120 秒短退避，直接从 300 秒起步。
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(scheduler.due(&accounts, Instant::now()).is_empty());
+        tokio::time::advance(Duration::from_secs(80)).await;
+        assert_eq!(scheduler.due(&accounts, Instant::now()).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

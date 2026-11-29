@@ -230,3 +230,28 @@ export const IconPlug = (p: IconProps) => (
     <path d="M12 17v4" />
   </Icon>
 );
+
+export const IconBarChart = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 20v-7M12 20V4M19 20v-11" />
+  </Icon>
+);
+
+export const IconLineChart = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 17l5-6 4 3 6-8 3 3" />
+    <path d="M3 20h18" />
+  </Icon>
+);
+
+export const IconChevronsDownUp = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="m7 4 5 5 5-5M7 20l5-5 5 5" />
+  </Icon>
+);
+
+export const IconChevronsUpDown = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="m7 9 5-5 5 5M7 15l5 5 5-5" />
+  </Icon>
+);

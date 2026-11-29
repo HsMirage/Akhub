@@ -563,16 +563,38 @@ const ToastContext = createContext<(tone: Toast["tone"], message: string) => voi
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const next = useRef(0);
+  const timers = useRef<Map<number, number>>(new Map());
 
-  const push = useCallback((tone: Toast["tone"], message: string) => {
-    const id = next.current++;
-    setToasts((current) => [...current, { id, tone, message }]);
-    // 错误留得久一些：用户往往需要读完整句错误信息。
-    setTimeout(
-      () => setToasts((current) => current.filter((t) => t.id !== id)),
-      tone === "error" ? 6000 : 3200,
-    );
+  const dismiss = useCallback((id: number) => {
+    const timer = timers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timers.current.delete(id);
+    }
+    setToasts((current) => current.filter((t) => t.id !== id));
   }, []);
+
+  const push = useCallback(
+    (tone: Toast["tone"], message: string) => {
+      const id = next.current++;
+      setToasts((current) => [...current.slice(-3), { id, tone, message }]);
+      // 错误留得久一些：用户往往需要读完整句错误信息。
+      const timer = window.setTimeout(() => {
+        timers.current.delete(id);
+        setToasts((current) => current.filter((t) => t.id !== id));
+      }, tone === "error" ? 6000 : 3200);
+      timers.current.set(id, timer);
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      for (const timer of timers.current.values()) window.clearTimeout(timer);
+      timers.current.clear();
+    },
+    [],
+  );
 
   return (
     <ToastContext.Provider value={push}>
@@ -584,10 +606,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             className={`toast toast-${toast.tone}`}
             role={toast.tone === "error" ? "alert" : "status"}
           >
-            <span style={{ marginTop: 2, flexShrink: 0 }}>
-              {toast.tone === "success" ? <IconCheck size={14} /> : <IconX size={14} />}
+            <span className="toast-icon" aria-hidden="true">
+              {toast.tone === "success" ? <IconCheck size={13} /> : <IconX size={13} />}
             </span>
-            <span>{toast.message}</span>
+            <span className="toast-msg">{toast.message}</span>
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="关闭提示"
+              onClick={() => dismiss(toast.id)}
+            >
+              <IconX size={12} />
+            </button>
           </div>
         ))}
       </div>
@@ -622,14 +652,23 @@ export function CopyButton({
   onCopied?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
   const toast = useToast();
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
 
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
       onCopied?.();
-      setTimeout(() => setCopied(false), 1600);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
     } catch {
       // 非 HTTPS 环境下剪贴板 API 不可用，明确告知而不是静默失败。
       toast.error("浏览器拒绝了剪贴板访问，请手动选中复制");
@@ -639,9 +678,10 @@ export function CopyButton({
   return (
     <Button
       size="sm"
+      className={copied ? "btn-copied" : undefined}
       icon={copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
       onClick={copy}
-      title={iconOnly ? (label ?? "复制") : undefined}
+      title={iconOnly ? (copied ? "已复制" : (label ?? "复制")) : undefined}
       aria-label={iconOnly ? (label ?? "复制") : undefined}
     >
       {iconOnly ? null : copied ? "已复制" : (label ?? "复制")}
@@ -821,21 +861,28 @@ export function Segmented<T extends string>({
   onChange,
   label,
   disabled,
+  size,
 }: {
   value: T;
-  options: { value: T; label: string }[];
+  options: { value: T; label: ReactNode; title?: string }[];
   onChange: (value: T) => void;
   label: string;
   disabled?: boolean;
+  size?: "sm";
 }) {
   return (
-    <div className="segmented" role="tablist" aria-label={label}>
+    <div
+      className={size === "sm" ? "segmented segmented-sm" : "segmented"}
+      role="tablist"
+      aria-label={label}
+    >
       {options.map((option) => (
         <button
           key={option.value}
           type="button"
           role="tab"
           aria-selected={option.value === value}
+          title={option.title}
           className={`segmented-item${option.value === value ? " is-active" : ""}`}
           disabled={disabled}
           onClick={() => onChange(option.value)}
@@ -945,10 +992,12 @@ export function ScoreMeter({ score }: { score: Score }) {
   const cold = score.warm
     ? ""
     : `；有效样本 ${score.effective_samples.toFixed(1)}/${score.warm_threshold}，性能各维暂用中性分`;
+  const totalTone =
+    score.total >= 0.78 ? "is-high" : score.total >= 0.48 ? "is-mid" : "is-low";
   return (
     <span className="score">
       <span
-        className="score-total mono"
+        className={`score-total mono ${totalTone}`}
         title={`综合评分 ${score.total.toFixed(2)}${cold}`}
       >
         {score.total.toFixed(2)}
@@ -956,18 +1005,18 @@ export function ScoreMeter({ score }: { score: Score }) {
       <span className="score-bars">
         {dimensions.map(({ key, label }) => {
           const value = Number(score[key]);
-          // 提示里同时给归一化得分与该维对总分的实际贡献：只看得分容易误判
-          // ——"这一维很低"和"这一维把总分拉下去了"是两件事（§6.5）。
           const share = Number(score.contribution[key as keyof typeof score.contribution]);
           const pct = score.total > 0 ? Math.round((share / score.total) * 100) : 0;
           const suffix = score.total > 0 ? `（占总分 ${pct}%）` : "";
+          const barTone =
+            value >= 0.75 ? "is-high" : value >= 0.45 ? "is-mid" : "is-low";
           return (
             <span
               key={key}
-              className="score-bar"
+              className={`score-bar ${barTone}`}
               title={`${label}：得分 ${value.toFixed(2)}，贡献 ${share.toFixed(3)}${suffix}`}
             >
-              <i style={{ width: `${Math.round(value * 100)}%` }} />
+              <i style={{ width: `${Math.max(4, Math.round(value * 100))}%` }} />
             </span>
           );
         })}

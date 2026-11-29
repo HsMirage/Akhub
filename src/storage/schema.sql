@@ -272,6 +272,16 @@ CREATE TABLE IF NOT EXISTS request_records (
 
 CREATE INDEX IF NOT EXISTS idx_records_started ON request_records(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_records_group ON request_records(group_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_records_account_started ON request_records(account_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_records_model_started ON request_records(logical_model, started_at DESC);
+-- 部分索引：只索引失败与带错误码的行，成功请求零写放大；使概览「最近错误」与
+-- 请求页按失败/错误码筛选从全表回表变为 O(log N) 毫秒级命中。
+CREATE INDEX IF NOT EXISTS idx_records_errors_started
+    ON request_records(started_at DESC)
+    WHERE http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_records_error_code_started
+    ON request_records(error_code, started_at DESC)
+    WHERE error_code IS NOT NULL;
 -- 「这个目标在这个维度上最后一次请求是什么时候」（§9.4 修订的采样时刻回填、
 -- 以及任何按维度取最近样本的诊断）。没有它，v17 迁移要在请求记录表上做一次
 -- 全表扫描 × 快照行数。

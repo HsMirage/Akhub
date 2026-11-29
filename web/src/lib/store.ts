@@ -84,7 +84,11 @@ export type DataPatch = (mutator: (data: Data) => Data) => void;
  *    刷新里最贵的一个（服务端要连表取每次尝试明细）。模型管理之类的写操作
  *    根本不需要它；请求记录页自己会在筛选或翻页时按需拉取。
  */
-export function useData(active: boolean, onUnauthorized: () => void): DataStore {
+export function useData(
+  active: boolean,
+  onUnauthorized: () => void,
+  initialOverview?: Overview | null,
+): DataStore {
   const [data, setData] = useState<Data | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -95,11 +99,15 @@ export function useData(active: boolean, onUnauthorized: () => void): DataStore 
   const inFlight = useRef<Promise<boolean> | null>(null);
   const unauthorizedRef = useRef(onUnauthorized);
   unauthorizedRef.current = onUnauthorized;
+  /** 首屏探活已经拿过一次 /overview，首次全量刷新直接复用它，省去一次重复查询。 */
+  const seedOverview = useRef<Overview | null>(initialOverview ?? null);
 
   const runRefresh = useCallback(async (): Promise<boolean> => {
     try {
+      const reused = seedOverview.current;
+      seedOverview.current = null;
       const [overview, settings, groups, accounts, models, targets] = await Promise.all([
-        api.overview(),
+        reused ? Promise.resolve(reused) : api.overview(),
         api.settings(),
         api.groups(),
         api.accounts(),

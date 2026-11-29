@@ -4391,12 +4391,6 @@ async fn classify_upstream_error(
             api_key,
         )
         .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
-        let mut response = GatewayError::new(ErrorCode::UnsupportedParameter, &message)
-            .with_public_message(public.clone())
-            .with_protocol(forward.endpoint.protocol())
-            .with_request_id(forward.request_id.as_str())
-            .into_response();
-        *response.status_mut() = status;
         return Err(AttemptFailure::EffortRejected {
             rejected: effort,
             status,
@@ -4431,6 +4425,33 @@ async fn classify_upstream_error(
             status,
             message,
             public: Some(public),
+        });
+    }
+    // 渠道自己的上游账号被停用（现场 2026-11-26，可达鸭-claude team rt：
+    // `This organization has been disabled`）：与请求无关，换渠道；按故障计，
+    // 让这个目标冷却，否则粘性会话会一次次落回同一条死渠道。必须先于可归因
+    // 判定——这句话里 "organization" 之外的词不在词表，但 "disabled" 不是
+    // 参数名，不能让 400 直接透给客户端。
+    if is_account_disabled(status, &message) {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %message,
+            "上游账号/组织被停用，换渠道重试"
+        );
+        return Err(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：{}",
+                target.account.name,
+                status.as_u16(),
+                message
+            ),
+            upstream_status: Some(status),
+            retry_after: None,
+            upstream_body: Some(bytes.to_vec()),
         });
     }
     // 渠道自己没有这个模型（现场 2026-11-21，可达鸭-cursor：`unknown provider for
@@ -4778,6 +4799,42 @@ fn is_content_filtered(status: StatusCode, message: &str) -> bool {
     !ATTRIBUTABLE.iter().any(|needle| lower.contains(needle))
 }
 /// 上游这句 400 是不是"这个渠道没有配这个模型"：换别的渠道就能过。
+/// 上游把"这个组织/账号被停用"当成 400 回（§13.3 修订）。
+///
+/// 现场（2026-11-26 06:58:41Z，可达鸭-claude team rt，claude-opus-5-5）：
+///
+/// ```text
+/// This organization has been disabled. An organization admin can appeal at
+/// https://console.anthropic.com/appeal (Reference: TS-01a…)
+/// ```
+///
+/// 这是**这个渠道自己的上游账号**被 Anthropic 停用了，和客户端的请求无关：
+/// 同一时刻同一分组里的另一个渠道正常接单。旧判据把它归进"可归因的参数错误"
+/// 直接透 400，于是一条坏渠道能把整条请求打死——粘性会话更是每次都落回去，
+/// 客户端看到的是一模一样的 400（现场连续 6 次）。
+///
+/// 处置与"渠道没有这个模型"一致：换渠道重试，并**按目标故障计**（这个账号
+/// 确实坏了，冷却它才是对的）。400 发生在开始生成之前，换渠道几乎免费。
+fn is_account_disabled(status: StatusCode, message: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    let subject = lower.contains("organization")
+        || lower.contains("workspace")
+        || lower.contains("account")
+        || lower.contains("project");
+    let state = lower.contains("has been disabled")
+        || lower.contains("been disabled")
+        || lower.contains("has been suspended")
+        || lower.contains("been suspended")
+        || lower.contains("has been deactivated")
+        || lower.contains("been deactivated")
+        || lower.contains("is disabled")
+        || lower.contains("is suspended");
+    subject && state
+}
+
 fn is_channel_missing_model(status: StatusCode, message: &str) -> bool {
     status == StatusCode::BAD_REQUEST
         && message
@@ -5521,6 +5578,43 @@ mod tests {
         assert!(!is_foreign_history_replay(
             StatusCode::BAD_REQUEST,
             "prompt is too long"
+        ));
+    }
+
+    #[test]
+    fn a_disabled_upstream_account_is_switched_away_from() {
+        // 现场（2026-11-26 06:58:41Z，可达鸭-claude team rt）：Anthropic 把这个
+        // 渠道的上游组织停用了。同一时刻同分组另一个渠道正常接单，所以这不是
+        // 客户端的问题——换渠道就能过，直接透 400 才会把客户卡死。
+        for message in [
+            "This organization has been disabled. An organization admin can appeal at \
+             https://console.anthropic.com/appeal (Reference: TS-01a9c2)",
+            "This workspace has been suspended.",
+            "your account has been deactivated",
+        ] {
+            // 英文判据只认英文；中文那条由上游自己回，不属于这个判据能保证的范围，
+            // 这里只断言英文形态，避免测试替生产兜一个不存在的承诺。
+            assert!(
+                is_account_disabled(StatusCode::BAD_REQUEST, message),
+                "应当判为换渠道可过：{message}"
+            );
+        }
+        // 反过来：真的参数错误不能被这个判据放行（换渠道只会白传一遍请求体）。
+        for message in [
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "messages.3.content.0: Invalid signature in thinking block",
+            "invalid_request_error: max_tokens must be greater than 0",
+            "This request is disabled for this model", // 结构像"停用"，但主体不是账号
+        ] {
+            assert!(
+                !is_account_disabled(StatusCode::BAD_REQUEST, message),
+                "不该判为账号停用：{message}"
+            );
+        }
+        // 别的状态码各有处置：403 由凭据判定接管，不进这条。
+        assert!(!is_account_disabled(
+            StatusCode::FORBIDDEN,
+            "This organization has been disabled"
         ));
     }
 

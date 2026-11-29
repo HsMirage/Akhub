@@ -1,8 +1,9 @@
 /*
  * Akhub 设计系统 · 令牌
  *
- * 取向：安静的运维台。深色优先，发丝线代替边框，紫色只留给"当前/可点/主操作"。
- * 所有颜色只在这里出现；components.css 只消费变量。
+ * 取向：精密、克制、富有光影质感的运维控制台。
+ * 深色优先，发丝线与微妙内高光构建层次；电光紫只留给“当前 / 可点 / 主操作”。
+ * 所有颜色均在此处收敛定义，components.css 只消费变量。
  */
 
 :root {
@@ -15,98 +16,171 @@
   --space-6: 32px;
   --space-7: 48px;
 
-  --radius-sm: 6px;
+  --radius-xs: 5px;
+  --radius-sm: 7px;
   --radius: 10px;
+  --radius-md: 12px;
   --radius-lg: 16px;
   --radius-full: 999px;
 
-  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui,
-    -apple-system, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
 
-  --transition: 120ms cubic-bezier(0.4, 0, 0.2, 1);
-  --transition-slow: 180ms cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --transition: 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-slow: 220ms cubic-bezier(0.32, 0.72, 0, 1);
 
-  --sidebar-width: 228px;
-  --content-max: 1280px;
+  --sidebar-width: 232px;
+  --content-max: 1320px;
+
+  /* 数据可视化和谐色板（成本占比 / 多序列分布） */
+  --viz-1: #7c6cff;
+  --viz-2: #34d399;
+  --viz-3: #60a5fa;
+  --viz-4: #f5b841;
+  --viz-5: #f472b6;
+  --viz-6: #2dd4bf;
 }
 
-/* 深色：默认主题 */
+/* 深色：默认主题 · Obsidian 精密暗面 */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0b0b0d;
-  --bg-elevated: #101014;
-  --surface: #121216;
-  --surface-hover: #17171d;
-  --surface-active: #1f1f27;
+  --bg: #09090c;
+  --bg-elevated: #0e0e13;
+  --surface: #131319;
+  --surface-2: #17171f;
+  --surface-hover: #1b1b24;
+  --surface-active: #23232f;
 
-  /* 发丝线：同一屏最多一层可见边界 */
-  --border: rgba(255, 255, 255, 0.06);
-  --border-strong: rgba(255, 255, 255, 0.11);
-  --border-focus: rgba(124, 108, 255, 0.55);
+  /* 环境顶光与毛玻璃 */
+  --bg-ambient: radial-gradient(
+    900px 360px at 52% -140px,
+    rgba(124, 108, 255, 0.085),
+    transparent 70%
+  );
+  --glass-bg: rgba(14, 14, 19, 0.82);
+  --glass-pop: rgba(18, 18, 25, 0.92);
 
-  --text: #ececf1;
-  --text-dim: #a1a1ad;
-  --text-faint: #7c7c88;
+  /* 发丝线与顶部微高光 */
+  --border: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.125);
+  --border-focus: rgba(124, 108, 255, 0.58);
+  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+
+  --text: #f0f0f5;
+  --text-dim: #a3a3b2;
+  --text-faint: #777787;
 
   --accent: #7c6cff;
-  --accent-hover: #8f81ff;
-  --accent-soft: rgba(124, 108, 255, 0.13);
+  --accent-hover: #8f80ff;
+  --accent-deep: #6453e8;
+  --accent-soft: rgba(124, 108, 255, 0.14);
+  --accent-border: rgba(124, 108, 255, 0.3);
   --accent-contrast: #ffffff;
+  --accent-shadow: 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 4px 14px -2px rgba(124, 108, 255, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --accent-shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.5),
+    0 6px 20px -2px rgba(124, 108, 255, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
 
-  --success: #43d9a3;
-  --success-soft: rgba(67, 217, 163, 0.12);
-  --warn: #f2c14e;
-  --warn-soft: rgba(242, 193, 78, 0.12);
-  --danger: #ff6b6b;
-  --danger-soft: rgba(255, 107, 107, 0.12);
-  --info: #5aa2ff;
-  --info-soft: rgba(90, 162, 255, 0.12);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.12);
+  --success-border: rgba(52, 211, 153, 0.25);
+  --warn: #f5b841;
+  --warn-soft: rgba(245, 184, 65, 0.12);
+  --warn-border: rgba(245, 184, 65, 0.26);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger-border: rgba(248, 113, 113, 0.26);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.12);
+  --info-border: rgba(96, 165, 250, 0.26);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.45);
-  --shadow-lg: 0 28px 80px rgba(0, 0, 0, 0.6);
-  --glow: 0 0 0 1px rgba(124, 108, 255, 0.14);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-lg: 0 28px 80px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --glow: 0 0 0 1px rgba(124, 108, 255, 0.18);
+  --chart-grid: rgba(255, 255, 255, 0.055);
+  --chart-hover-band: rgba(124, 108, 255, 0.075);
 }
 
-/* 浅色：只覆盖变量 */
+/* 浅色：通透瓷白，高对比但不刺眼 */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f6f6f8;
-  --bg-elevated: #fbfbfc;
+  --bg: #f5f6fa;
+  --bg-elevated: #fcfcfd;
   --surface: #ffffff;
-  --surface-hover: #f2f2f5;
-  --surface-active: #e9e9ef;
+  --surface-2: #f8f9fc;
+  --surface-hover: #f0f1f6;
+  --surface-active: #e6e8f0;
 
-  --border: rgba(0, 0, 0, 0.07);
-  --border-strong: rgba(0, 0, 0, 0.12);
-  --border-focus: rgba(93, 76, 240, 0.5);
+  --bg-ambient: radial-gradient(
+    900px 340px at 52% -140px,
+    rgba(93, 76, 240, 0.06),
+    transparent 70%
+  );
+  --glass-bg: rgba(245, 246, 250, 0.84);
+  --glass-pop: rgba(255, 255, 255, 0.94);
 
-  --text: #16161b;
-  --text-dim: #5a5a67;
-  --text-faint: #71717e;
+  --border: rgba(15, 23, 42, 0.075);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --border-focus: rgba(93, 76, 240, 0.52);
+  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.95);
 
-  --accent: #5d4cf0;
-  --accent-hover: #4d3ce0;
-  --accent-soft: rgba(93, 76, 240, 0.09);
+  --text: #11131a;
+  --text-dim: #4c5162;
+  --text-faint: #6c7284;
+
+  --accent: #5b48f0;
+  --accent-hover: #4b38e2;
+  --accent-deep: #4330d4;
+  --accent-soft: rgba(91, 72, 240, 0.095);
+  --accent-border: rgba(91, 72, 240, 0.24);
   --accent-contrast: #ffffff;
+  --accent-shadow: 0 1px 2px rgba(34, 24, 110, 0.16),
+    0 4px 12px -2px rgba(91, 72, 240, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  --accent-shadow-hover: 0 2px 4px rgba(34, 24, 110, 0.2),
+    0 6px 16px -2px rgba(91, 72, 240, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32);
 
-  --success: #0a7a4b;
-  --success-soft: rgba(15, 157, 99, 0.1);
-  --warn: #8a5a12;
-  --warn-soft: rgba(183, 121, 31, 0.1);
-  --danger: #c22f2f;
-  --danger-soft: rgba(217, 59, 59, 0.09);
-  --info: #0b5ecc;
-  --info-soft: rgba(31, 111, 235, 0.09);
+  --success: #0a7d4f;
+  --success-soft: rgba(10, 125, 79, 0.09);
+  --success-border: rgba(10, 125, 79, 0.22);
+  --warn: #9a6008;
+  --warn-soft: rgba(180, 116, 16, 0.1);
+  --warn-border: rgba(180, 116, 16, 0.24);
+  --danger: #c62828;
+  --danger-soft: rgba(198, 40, 40, 0.085);
+  --danger-border: rgba(198, 40, 40, 0.22);
+  --info: #155ec8;
+  --info-soft: rgba(21, 94, 200, 0.085);
+  --info-border: rgba(21, 94, 200, 0.22);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
-  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.14);
-  --glow: 0 0 0 1px rgba(93, 76, 240, 0.1);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.1), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 24px 64px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  --glow: 0 0 0 1px rgba(91, 72, 240, 0.12);
+  --chart-grid: rgba(15, 23, 42, 0.06);
+  --chart-hover-band: rgba(91, 72, 240, 0.06);
+
+  --viz-1: #5b48f0;
+  --viz-2: #0d9464;
+  --viz-3: #2563eb;
+  --viz-4: #d97706;
+  --viz-5: #db2777;
+  --viz-6: #0d9488;
 }
 
 * {
@@ -127,10 +201,11 @@ body {
   font-size: 13.5px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
-/* 数字一律等宽，避免表格里的数值跳动 */
+/* 数字一律等宽，避免表格与指标中的数值跳动 */
 table,
 .tabular {
   font-variant-numeric: tabular-nums;
@@ -140,8 +215,8 @@ h1,
 h2,
 h3 {
   margin: 0;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 620;
+  letter-spacing: -0.015em;
 }
 
 a {
@@ -163,20 +238,21 @@ code,
 
 ::selection {
   background: var(--accent-soft);
+  color: var(--text);
 }
 
-/* 滚动条：细、无按钮、悬停才显眼 */
+/* 滚动条：极细、无按钮、悬停才显眼 */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border: 3px solid transparent;
+  border: 2.5px solid transparent;
   background-clip: content-box;
   border-radius: var(--radius-full);
 }

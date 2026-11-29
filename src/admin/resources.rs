@@ -103,8 +103,8 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
     // 保留期为 0 时明细不落库，运行指标改从内存汇总读（§24.2）。两种模式
     // 对外形状完全一致，前端不需要知道数据是从哪来的。
     let retention_off = state.settings.get().retention_days == 0;
-    let live = state.runtime.live.snapshot(now);
-    // 下面三条聚合查询是这个接口的全部成本，而且管理端**每次写操作之后**都会
+    let live = retention_off.then(|| state.runtime.live.snapshot(now));
+    // 下面聚合查询是这个接口的全部成本，而且管理端**每次写操作之后**都会
     // 重拉一遍概览。先看短命缓存：命中时一条 SQL 都不发（见 OverviewCache）。
     // 保留期为 0 时读的是内存汇总，本来就不贵，也就不进缓存。
     let cached = if retention_off {
@@ -115,12 +115,13 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
     let (stats, trend, recent_errors) = match cached {
         Some(hit) => hit,
         None => {
-            let stats = state
-                .store
-                .request_stats(now - window_secs, 2000)
-                .await
-                .map_err(AdminError::internal)?;
-            let trend = if retention_off {
+            if let Some(live) = live.as_ref() {
+                let stats = crate::storage::store::RequestStats {
+                    total: live.requests,
+                    success: live.success,
+                    queue_timeouts: live.queue_timeouts,
+                    durations: Vec::new(),
+                };
                 // 内存里只有小时桶，直接补零成 24 根柱子。
                 let mut by_bucket: std::collections::BTreeMap<i64, (i64, i64)> =
                     std::collections::BTreeMap::new();
@@ -139,16 +140,8 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                     });
                     cursor += trend_bucket_secs;
                 }
-                points
-            } else {
-                state
-                    .store
-                    .request_trend(now - window_secs, trend_bucket_secs, now)
-                    .await
-                    .map_err(AdminError::internal)?
-            };
-            let recent_errors = if retention_off {
-                live.recent_errors
+                let recent_errors = live
+                    .recent_errors
                     .iter()
                     .rev()
                     .take(5)
@@ -160,20 +153,27 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                         http_status: error.http_status,
                         error_code: error.error_code.clone(),
                     })
-                    .collect()
+                    .collect();
+                (stats, points, recent_errors)
             } else {
-                state
-                    .store
-                    .recent_errors(now - window_secs, 5)
-                    .await
-                    .map_err(AdminError::internal)?
-            };
-            if !retention_off {
+                // 合并 request_stats 与 request_trend 为单次 24h 窗口聚合扫描，
+                // 并与 recent_errors（命中部分错误索引）并行查询。
+                let (stats_and_trend, recent_errors) = tokio::try_join!(
+                    state.store.request_stats_and_trend(
+                        now - window_secs,
+                        trend_bucket_secs,
+                        now,
+                        2000
+                    ),
+                    state.store.recent_errors(now - window_secs, 5),
+                )
+                .map_err(AdminError::internal)?;
+                let (stats, trend) = stats_and_trend;
                 state
                     .overview
                     .put((stats.clone(), trend.clone(), recent_errors.clone()));
+                (stats, trend, recent_errors)
             }
-            (stats, trend, recent_errors)
         }
     };
     let recent_changes = state
@@ -193,7 +193,9 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         })
         .sum();
     // 保留期为 0 时用内存汇总覆盖统计量；字段名与读库路径完全一致。
-    let (total_requests, total_success, queue_timeouts, avg_latency, p50, p95) = if retention_off {
+    let (total_requests, total_success, queue_timeouts, avg_latency, p50, p95) = if let Some(live) =
+        live.as_ref()
+    {
         (
             live.requests,
             live.success,
@@ -209,7 +211,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
             stats.total,
             stats.success,
             stats.queue_timeouts,
-            (stats.total > 0).then(|| stats.durations.iter().sum::<i64>() / stats.total),
+            (!durations.is_empty()).then(|| durations.iter().sum::<i64>() / durations.len() as i64),
             percentile(&durations, 0.50),
             percentile(&durations, 0.95),
         )
@@ -1047,37 +1049,87 @@ fn resolve_keys(
     Ok(out)
 }
 
+/// `list_accounts` 批量构造 DTO 的共享上下文：一次查库、一次建索引，
+/// 将原本的 2N+1 SQL 与 O(Accounts × Targets) 嵌套扫描降至 3 条 SQL 与 O(A + T)。
+struct AccountListContext<'a> {
+    config: &'a crate::config::RuntimeConfig,
+    multipliers: crate::multiplier::View,
+    credentials: std::sync::Arc<crate::credential::CredentialPool>,
+    now: i64,
+    site_urls: std::collections::HashSet<String>,
+    targets_by_account: HashMap<&'a str, Vec<(&'a str, &'a crate::config::TargetView)>>,
+}
+
+impl<'a> AccountListContext<'a> {
+    fn build(
+        state: &SharedState,
+        config: &'a crate::config::RuntimeConfig,
+        site_urls: std::collections::HashSet<String>,
+    ) -> Self {
+        let mut targets_by_account: HashMap<
+            &'a str,
+            Vec<(&'a str, &'a crate::config::TargetView)>,
+        > = HashMap::new();
+        for group in &config.groups {
+            for model in group.models.values() {
+                for target in &model.targets {
+                    targets_by_account
+                        .entry(target.account.id.as_str())
+                        .or_default()
+                        .push((model.model.name.as_str(), target));
+                }
+            }
+        }
+        Self {
+            config,
+            multipliers: state.runtime.multipliers.view(),
+            credentials: std::sync::Arc::clone(&state.runtime.credentials.current()),
+            now: crate::storage::now_unix(),
+            site_urls,
+            targets_by_account,
+        }
+    }
+}
+
 async fn account_dto(state: &SharedState, account: &Account, has_token: bool) -> AccountDto {
     let config = state.config.current();
+    let uses_site = account.multiplier_mode == MultiplierMode::NewApi
+        && !has_token
+        && state
+            .store
+            .new_api_site(&account.base_url)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let mut site_urls = std::collections::HashSet::new();
+    if uses_site {
+        site_urls.insert(account.base_url.trim_end_matches('/').to_string());
+    }
+    let ctx = AccountListContext::build(state, &config, site_urls);
+    account_dto_in_context(state, &ctx, account, has_token)
+}
+
+fn account_dto_in_context(
+    state: &SharedState,
+    ctx: &AccountListContext<'_>,
+    account: &Account,
+    has_token: bool,
+) -> AccountDto {
     // 未分配账号没有分组，也就没有分组倍率上限。这里退回 1 只影响展示：它
     // 不参与任何调度决策，真被分配的那一刻分组上限会立刻接管（§4.2.3）。
     let limit = account
         .group_id
         .as_deref()
-        .and_then(|id| config.group_by_id(id))
+        .and_then(|id| ctx.config.group_by_id(id))
         .map(|group| group.group.multiplier_limit)
         .unwrap_or(Multiplier::ONE);
-    let effective =
-        state
-            .runtime
-            .multipliers
-            .view()
-            .effective(account, limit, crate::storage::now_unix());
-    let entry = state
-        .runtime
-        .multipliers
-        .view()
-        .entries()
-        .find(|(id, _)| *id == &account.id)
-        .map(|(_, entry)| entry.clone());
-    let last_error = entry.as_ref().and_then(|entry| entry.last_error.clone());
+    let effective = ctx.multipliers.effective(account, limit, ctx.now);
+    let entry = ctx.multipliers.get(&account.id);
+    let last_error = entry.and_then(|entry| entry.last_error.clone());
 
-    // 倍率取自哪个分组、这个分组是怎么定下来的。旧版只在一处写死"没填分组就用
-    // 最高档估算"，而真正的判定早就细化成四级了——提示语必须跟着实际取值走，
-    // 否则界面会一边显示正确的 0.85 一边说"这是最高档估算"。
-    let multiplier_group = entry.as_ref().and_then(|entry| entry.group.clone());
+    let multiplier_group = entry.and_then(|entry| entry.group.clone());
     let multiplier_group_source = entry
-        .as_ref()
         .and_then(|entry| entry.group_source)
         .map(crate::multiplier::probe::GroupSource::as_str);
     let multiplier_note = match (account.multiplier_mode, multiplier_group_source) {
@@ -1090,36 +1142,53 @@ async fn account_dto(state: &SharedState, account: &Account, has_token: bool) ->
         }
         _ => None,
     };
-    // 账号自己没存令牌、但站点级凭据已配置：界面上要显示"使用站点凭据"。
+    let normalized_url = account.base_url.trim_end_matches('/');
     let uses_site_credentials = account.multiplier_mode == MultiplierMode::NewApi
         && !has_token
-        && state
-            .store
-            .new_api_site(&account.base_url)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+        && ctx.site_urls.contains(normalized_url);
 
-    // Key 池的元数据与逐把健康状态一次算好：两者按 id 一一对应，界面直接并排
-    // 展示，不需要自己拼接（§4.2.1）。
-    let keys = state
-        .runtime
-        .credentials
-        .current()
-        .keys_of(&account.id)
-        .iter()
-        .map(|key| AccountKeyDto {
+    // Key 池的元数据与逐把健康状态一次算好，直接复用给 `account_health`，不再重算第二遍。
+    let raw_keys = ctx.credentials.keys_of(&account.id);
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    let mut key_healths = Vec::with_capacity(raw_keys.len());
+    let mut best_key: Option<(u8, std::sync::Arc<crate::health::KeyState>)> = None;
+
+    for key in raw_keys {
+        let key_state = state.runtime.health.key(&crate::credential::credential_id(
+            &key.account_id,
+            &key.credential_digest,
+        ));
+        let health_dto = account_key_health_from_state(key, &key_state);
+        if key.enabled {
+            let r = rank(health_dto.status);
+            if best_key.as_ref().is_none_or(|(best_r, _)| r < *best_r) {
+                best_key = Some((r, key_state));
+            }
+        }
+        keys.push(AccountKeyDto {
             id: key.id.clone(),
             label: key.label.clone(),
             enabled: key.enabled,
             limits: key.limits,
             digest_prefix: key.credential_digest.chars().take(8).collect(),
-            // 掩码由明文现算：库里那一列只是给日志看的副本，不参与展示。
             masked: crate::security::redact::mask(&key.secret),
-            health: account_key_health_of(state, key),
-        })
-        .collect();
+            health: health_dto.clone(),
+        });
+        key_healths.push(health_dto);
+    }
+
+    let account_targets = ctx
+        .targets_by_account
+        .get(account.id.as_str())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let health = account_health_from_parts(
+        state,
+        account,
+        account_targets,
+        key_healths,
+        best_key.map(|(_, s)| s),
+    );
 
     AccountDto {
         id: account.id.clone(),
@@ -1149,7 +1218,7 @@ async fn account_dto(state: &SharedState, account: &Account, has_token: bool) ->
         auto_sync: account.auto_sync,
         hide_original: account.hide_original,
         model_synced_at: account.model_synced_at,
-        health: account_health(state, account),
+        health,
         keys,
     }
 }
@@ -1158,17 +1227,19 @@ async fn account_dto(state: &SharedState, account: &Account, has_token: bool) ->
 ///
 /// 严重程度排序：Key 失效 > 额度耗尽 > 停用 > 冷却 > 半开 > 正常。
 /// 取最严重的那个当账号状态——列表徽标要回答的是"这个号现在能不能用"。
-fn account_health(state: &SharedState, account: &Account) -> AccountHealthDto {
-    let config = state.config.current();
+fn account_health_from_parts(
+    state: &SharedState,
+    account: &Account,
+    account_targets: &[(&str, &crate::config::TargetView)],
+    keys: Vec<AccountKeyHealthDto>,
+    best_key: Option<std::sync::Arc<crate::health::KeyState>>,
+) -> AccountHealthDto {
     let mut targets = std::collections::BTreeMap::new();
-    let mut total = 0usize;
+    let total = account_targets.len();
     let mut worst: Option<&'static str> = None;
     let mut reason: Option<String> = None;
     let health = state.runtime.health.account(&account.id);
 
-    // 逐把 Key 的状态：账号徽标要能回答"这个号整体还能不能接"，所以先取
-    // 最严重的那把（§4.2.1）。
-    let keys = account_key_health(state, account);
     let key_enabled = keys.iter().filter(|key| key.enabled).count();
     let key_total = keys.len();
     let worst_key = keys
@@ -1177,52 +1248,20 @@ fn account_health(state: &SharedState, account: &Account) -> AccountHealthDto {
         .max_by_key(|key| rank(key.status))
         .map(|key| key.status);
 
-    for group in &config.groups {
-        for model in group.models.values() {
-            for target in &model.targets {
-                if target.account.id != account.id {
-                    continue;
-                }
-                total += 1;
-                let target_state = state.runtime.health.target(&target.target.id);
-                // 目标状态取"账号内最好的一把 Key"：账号里还有一把健康 Key 时，
-                // 目标不该被某一把坏 Key 拖成不可用，否则列表会系统性报警。
-                let best_key = keys
-                    .iter()
-                    .filter(|key| key.enabled)
-                    .min_by_key(|key| rank(key.status))
-                    .and_then(|key| {
-                        state
-                            .runtime
-                            .credentials
-                            .current()
-                            .by_id(&account.id, &key.id)
-                            .map(|credential| {
-                                state.runtime.health.key(&crate::credential::credential_id(
-                                    &credential.account_id,
-                                    &credential.credential_digest,
-                                ))
-                            })
-                    });
-                let status = target_state.status(&health, best_key.as_deref()).as_str();
-                *targets.entry(status).or_insert(0usize) += 1;
-                // 只记第一个最严重的原因，避免列出十几条同样的话。
-                if rank(status) > worst.map(rank).unwrap_or(0) {
-                    worst = Some(status);
-                    reason = Some(format!(
-                        "{} / {}",
-                        model.model.name, target.target.upstream_model
-                    ));
-                }
-            }
+    for (model_name, target) in account_targets {
+        let target_state = state.runtime.health.target(&target.target.id);
+        let status = target_state.status(&health, best_key.as_deref()).as_str();
+        *targets.entry(status).or_insert(0usize) += 1;
+        // 只记第一个最严重的原因，避免列出十几条同样的话。
+        if rank(status) > worst.map(rank).unwrap_or(0) {
+            worst = Some(status);
+            reason = Some(format!("{model_name} / {}", target.target.upstream_model));
         }
     }
 
     let status = if !account.enabled {
         "disabled"
     } else if key_enabled == 0 {
-        // 没有任何启用的 Key 是比"某把 Key 失效"更根本的问题：管理员还没填
-        // 凭据，而不是上游拒绝了凭据。两者的处置动作完全不同。
         "no_key"
     } else if worst_key == Some("key_invalid") {
         "key_invalid"
@@ -1246,13 +1285,10 @@ fn account_health(state: &SharedState, account: &Account) -> AccountHealthDto {
                 .filter(|key| key.enabled && key.status == "quota_exhausted")
                 .count()
         )),
-        // 未分配与"分配了但一个模型都没勾"是两件事：前者的处置动作是"选一个
-        // 分组"，后者是"去模型管理里勾选"（§4.2.3）。
         "active" if account.group_id.is_none() => {
             Some("该账号还没有分配到分组，因此不参与任何调度".to_string())
         }
         "active" if total == 0 => Some("该账号还没有任何调度目标".to_string()),
-        // 只有目标级问题时把具体是哪个目标说出来。
         _ if total > 0 && status != "active" => reason,
         _ => None,
     };
@@ -1268,28 +1304,11 @@ fn account_health(state: &SharedState, account: &Account) -> AccountHealthDto {
     }
 }
 
-/// 逐把 Key 的健康摘要（§4.2.1）。**不返回任何凭据材料**，只有摘要前缀。
-fn account_key_health(state: &SharedState, account: &Account) -> Vec<AccountKeyHealthDto> {
-    state
-        .runtime
-        .credentials
-        .current()
-        .keys_of(&account.id)
-        .iter()
-        .map(|key| account_key_health_of(state, key))
-        .collect()
-}
-
-/// 单把 Key 的健康摘要。
-fn account_key_health_of(
-    state: &SharedState,
+/// 单把 Key 的健康摘要（复用已取出的 `KeyState`，避免重复查健康注册表）。
+fn account_key_health_from_state(
     key: &crate::credential::Credential,
+    health: &crate::health::KeyState,
 ) -> AccountKeyHealthDto {
-    let health = state.runtime.health.key(&crate::credential::credential_id(
-        &key.account_id,
-        &key.credential_digest,
-    ));
-    // Key 状态的时钟是 tokio 的：后台与路由读的是同一个冷却剩余时间。
     let now = tokio::time::Instant::now();
     AccountKeyHealthDto {
         id: key.id.clone(),
@@ -1377,17 +1396,17 @@ fn best_key_state(
 ) -> Option<std::sync::Arc<crate::health::KeyState>> {
     let pool = state.runtime.credentials.current();
     let keys = pool.keys_of(account_id);
-    let best = keys.iter().filter(|key| key.enabled).min_by_key(|key| {
-        let health = state.runtime.health.key(&crate::credential::credential_id(
-            &key.account_id,
-            &key.credential_digest,
-        ));
-        rank(health.status().as_str())
-    })?;
-    Some(state.runtime.health.key(&crate::credential::credential_id(
-        &best.account_id,
-        &best.credential_digest,
-    )))
+    keys.iter()
+        .filter(|key| key.enabled)
+        .map(|key| {
+            let health = state.runtime.health.key(&crate::credential::credential_id(
+                &key.account_id,
+                &key.credential_digest,
+            ));
+            (rank(health.status().as_str()), health)
+        })
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, health)| health)
 }
 
 /// 状态严重程度，用于从目标状态里挑出最严重的那个。
@@ -1407,21 +1426,25 @@ pub async fn list_accounts(
     _: Admin,
     Query(page): Query<Pagination>,
 ) -> AdminResult<Json<Value>> {
-    let accounts = state
-        .store
-        .list_accounts()
-        .await
-        .map_err(AdminError::internal)?;
-    let mut dtos = Vec::with_capacity(accounts.len());
-    for account in &accounts {
-        let has_token = state
-            .store
-            .account_sealed_new_api_token(&account.id)
-            .await
-            .map_err(AdminError::internal)?
-            .is_some();
-        dtos.push(account_dto(&state, account, has_token).await);
-    }
+    let (accounts, token_accounts, sites) = tokio::try_join!(
+        state.store.list_accounts(),
+        state.store.accounts_with_new_api_token(),
+        state.store.list_new_api_sites(),
+    )
+    .map_err(AdminError::internal)?;
+    let site_urls: std::collections::HashSet<String> = sites
+        .into_iter()
+        .map(|(url, _)| url.trim_end_matches('/').to_string())
+        .collect();
+    let config = state.config.current();
+    let ctx = AccountListContext::build(&state, &config, site_urls);
+    let dtos: Vec<AccountDto> = accounts
+        .iter()
+        .map(|account| {
+            let has_token = token_accounts.contains(&account.id);
+            account_dto_in_context(&state, &ctx, account, has_token)
+        })
+        .collect();
     Ok(paged(dtos, &page))
 }
 
@@ -1902,20 +1925,32 @@ pub async fn refresh_all_multipliers(
 
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
-    for account in &accounts {
-        match crate::multiplier::refresh::refresh_account_now(&state, account).await {
-            Ok(reading) => refreshed.push(json!({
-                "account_id": account.id,
-                "name": account.name,
-                "effective_multiplier": reading.multiplier,
-                "observed_at": reading.observed_at,
-            })),
-            Err(error) => failed.push(json!({
-                "account_id": account.id,
-                "name": account.name,
-                // 探测错误可能带上游原文，转发前必须脱敏（§20.2）。
-                "error": crate::security::redact::text(&error.to_string()),
-            })),
+    // 有界并发探测（每批 6 个）：把原本纯串行的 N × RTT 缩短到约 (N/6) × RTT，
+    // 同时避免一次性并发打爆出站连接池或触发上游限流。
+    for batch in accounts.chunks(6) {
+        let outcomes = futures::future::join_all(batch.iter().map(|account| {
+            let state = state.clone();
+            async move {
+                let result = crate::multiplier::refresh::refresh_account_now(&state, account).await;
+                (account, result)
+            }
+        }))
+        .await;
+        for (account, outcome) in outcomes {
+            match outcome {
+                Ok(reading) => refreshed.push(json!({
+                    "account_id": account.id,
+                    "name": account.name,
+                    "effective_multiplier": reading.multiplier,
+                    "observed_at": reading.observed_at,
+                })),
+                Err(error) => failed.push(json!({
+                    "account_id": account.id,
+                    "name": account.name,
+                    // 探测错误可能带上游原文，转发前必须脱敏（§20.2）。
+                    "error": crate::security::redact::text(&error.to_string()),
+                })),
+            }
         }
     }
     audit(&state, &admin, "refresh_all_multipliers", "all").await;
@@ -2526,7 +2561,9 @@ fn target_dto(
                 protocol: dimension.protocol,
                 streaming: dimension.streaming,
             }),
-        pause_reason: pause_reason(state, target, view),
+        pause_reason: row
+            .map(|row| row.pause_reason.clone())
+            .unwrap_or_else(|| pause_reason(state, target, view)),
         share: row.map_or(0.0, |row| round4(row.share)),
         cache_hit_rate: (stats.cache_samples > 0).then_some(stats.cache_hit),
     }
@@ -2656,27 +2693,25 @@ const DISPLAY_DIMENSIONS: [Dimension; 6] = [
 ///
 /// 注意它只管评分：首字 / 速度这两列是原始测量值，走 `target_display_stats`
 /// 逐目标挑维度，否则模型里只有跑到这一维的账号才看得见数字。
-fn model_dimension(state: &SharedState, model: &LogicalModelView) -> Dimension {
-    // 按**有效**样本量挑，不按累计条数：流量从一个入口迁到另一个入口之后，
-    // 累计条数会一直指着早已停用的旧维度，评分也就跟着用陈旧那一维的数据
-    // （§9.4 修订）。
-    let now = crate::storage::now_unix();
-    let samples_of = |dimension: Dimension| -> f64 {
-        model
-            .targets
-            .iter()
-            .map(|target| {
-                state
-                    .runtime
-                    .perf
-                    .stats(&target.target.id, dimension)
-                    .effective_samples(now)
-            })
-            .sum()
-    };
+fn model_dimension_from_maps(target_stats: &[HashMap<Dimension, Stats>], now: i64) -> Dimension {
+    // 复用单次加锁取出的各目标维度快照，先算出 6 个维度的有效样本总和再取最大，
+    // 彻底消除对 perf 注册表的重复加锁。
     DISPLAY_DIMENSIONS
         .into_iter()
-        .max_by(|a, b| samples_of(*a).total_cmp(&samples_of(*b)))
+        .map(|dimension| {
+            let sum: f64 = target_stats
+                .iter()
+                .map(|map| {
+                    map.get(&dimension)
+                        .copied()
+                        .unwrap_or_default()
+                        .effective_samples(now)
+                })
+                .sum();
+            (dimension, sum)
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(dim, _)| dim)
         .unwrap_or(DIMENSION_FALLBACK)
 }
 
@@ -2686,35 +2721,21 @@ const DIMENSION_FALLBACK: Dimension = Dimension {
     streaming: false,
 };
 
-/// 一行的首字 / 速度 / 总延迟三列背后该看哪份样本。
-///
-/// 优先级：模型统一维度（这个目标在它上面已经够热 → 与综合评分同口径）→
-/// 该目标自己样本最多的维度 → 空（一个样本都没有，界面显示 —）。
-///
-/// 必须有中间那层回退：整个模型共用一个维度只在"所有人都走同一种请求"时成立。
-/// 某个账号换了入口协议、或者一直在跑非流式，它的样本就全落在别的维度上，
-/// 于是首字 / 速度永远留白，看起来像这个账号没有数据——其实它只是没跑那一种
-/// 请求（§6.5）。
-///
-/// 而"够热"这道门槛不能省：模型维度是全模型最忙的那一维，不是这个账号最忙的
-/// 那一维。只要求"有样本"的话，这个账号偶尔被另一种请求打到一次，展示就会从
-/// 几百条样本切到那一条上（非流式还没有首字，于是又变回留白）。
-fn target_display_stats(
-    state: &SharedState,
-    target_id: &str,
+fn target_display_stats_from_map(
+    stats_map: &HashMap<Dimension, Stats>,
     model_dimension: Dimension,
+    now: i64,
 ) -> (Option<Dimension>, Stats) {
-    let perf = &state.runtime.perf;
-    let preferred = perf.stats(target_id, model_dimension);
-    let now = crate::storage::now_unix();
+    let preferred = stats_map.get(&model_dimension).copied().unwrap_or_default();
     if preferred.is_warm(now) {
         return (Some(model_dimension), preferred);
     }
     // 平手时保住模型维度：从它起步，只在样本严格更多时才换。
     let mut best = (model_dimension, preferred);
     for dimension in DISPLAY_DIMENSIONS {
-        let stats = perf.stats(target_id, dimension);
-        if stats.samples > best.1.samples {
+        if let Some(&stats) = stats_map.get(&dimension)
+            && stats.samples > best.1.samples
+        {
             best = (dimension, stats);
         }
     }
@@ -2726,90 +2747,58 @@ fn target_display_stats(
 }
 
 /// 一个逻辑模型下全部目标的评分，顺序与 `model.targets` 一致（§9.4）。
-///
-/// 用与调度完全相同的算法算出来：后台看到的分数必须和调度器用的是同一个数字，
-/// 否则诊断毫无意义。按模型算一次，行级 DTO 只取下标——否则每个目标都要重算
-/// 整个模型的候选集，500 个目标就是 500 倍的计算量。
-///
-/// 不参与调度的行照样给分（管理员想知道"重新启用它大概是什么水平"），但它们的
-/// 样本不进参照系：**参照系只由能参与调度的目标定义**，与调度器一致。
 fn model_scores(
-    state: &SharedState,
+    multipliers: &crate::multiplier::View,
     group: &GroupView,
     model: &LogicalModelView,
     dimension: Dimension,
+    target_stats: &[HashMap<Dimension, Stats>],
+    cheapest: Option<Multiplier>,
+    now: i64,
 ) -> Vec<ScoreDto> {
-    let multipliers = state.runtime.multipliers.view();
-    let now = crate::storage::now_unix();
     let weights = group.group.weights;
     let share = |value: f64, weight: u32| {
         round4(value * f64::from(weight) / f64::from(SchedulingWeights::TOTAL))
     };
 
-    let mut values: Vec<(String, Multiplier, bool, bool)> = Vec::with_capacity(model.targets.len());
-    for target in &model.targets {
+    let mut values: Vec<(String, Multiplier, bool, bool, Stats)> =
+        Vec::with_capacity(model.targets.len());
+    for (target, stats_map) in model.targets.iter().zip(target_stats.iter()) {
         let effective = multipliers.effective(&target.account, group.group.multiplier_limit, now);
-        // 这个目标此刻能不能真的参与调度（`check_eligibility` 里与配置、倍率有关
-        // 的那几道门）。运行时状态（熔断、并发）**刻意不进这个判据**：参照系不该
-        // 随冷却在"有这个目标 / 没有"之间抖动。
         let schedulable = target.account.enabled
             && target.target.enabled
             && effective.status.is_usable()
             && effective.value <= group.group.multiplier_limit;
+        let stats = stats_map.get(&dimension).copied().unwrap_or_default();
         values.push((
             target.target.id.clone(),
             effective.value,
             effective.status == crate::multiplier::Status::Stale,
             schedulable,
+            stats,
         ));
     }
-    // 参照系只能由**还能参与调度**的账号定义：这里必须与 `routing::plan` 的
-    // `cheapest_in_group` 用同一把尺子（同样过滤停用账号与停用目标）。少了这道
-    // 过滤，分组里一个停用的低价账号会把整个参照系拉到它那一档——现场 gpt-boom
-    // 的 `sub2api-gpt账号`（停用、倍率 0.01）就是这样把全部在用目标的倍率分压到
-    // 0.2 以下，后台评分因此比调度器实际用的低一截（§9.4）。
-    let cheapest = group
-        .models
-        .values()
-        .flat_map(|model| model.targets.iter())
-        .filter(|target| target.account.enabled && target.target.enabled)
-        .map(|target| {
-            multipliers
-                .effective(&target.account, group.group.multiplier_limit, now)
-                .value
-        })
-        .min();
-    let candidate = |value: &(String, Multiplier, bool, bool)| crate::routing::score::Candidate {
-        target_id: value.0.clone(),
-        multiplier: value.1,
-        multiplier_stale: value.2,
-        stats: state.runtime.perf.stats(&value.0, dimension),
-    };
+
+    let candidate =
+        |value: &(String, Multiplier, bool, bool, Stats)| crate::routing::score::Candidate {
+            target_id: value.0.clone(),
+            multiplier: value.1,
+            multiplier_stale: value.2,
+            stats: value.4,
+        };
     let candidates: Vec<_> = values.iter().map(candidate).collect();
-    // 参照系只由**能参与调度**的目标定义，与调度器一致（它交给 `score_all` 的
-    // 就是 `eligible` 那一批）。这一条和上面的 `cheapest` 同样要紧：倍率分被停用
-    // 账号的低价拉低只是"分偏低"，而性能各维是按"帧内最优"归一化的——一个已经
-    // 下线、历史样本很快的账号会把在用目标的首字与吞吐压到 0.05 量级（§9.4）。
     let frame: Vec<_> = values
         .iter()
         .filter(|value| value.3)
         .map(candidate)
         .collect();
-    let scores = crate::routing::score::score_all_with_frame(
-        &candidates,
-        &frame,
-        weights,
-        cheapest,
-        crate::storage::now_unix(),
-    );
+    let scores =
+        crate::routing::score::score_all_with_frame(&candidates, &frame, weights, cheapest, now);
 
-    model
-        .targets
+    values
         .iter()
         .enumerate()
-        .map(|(index, target)| {
-            // score_all 对每个候选都返回一个分数，下标必然有效；真的缺了也
-            // 退回全中性分，而不是让整个列表构建失败。
+        .map(|(index, value)| {
             let score = scores
                 .get(index)
                 .copied()
@@ -2820,11 +2809,9 @@ fn model_scores(
                     throughput: crate::routing::score::NEUTRAL,
                     cache_hit: crate::routing::score::NEUTRAL,
                     total: crate::routing::score::NEUTRAL,
-                    // 口粮不是"中性分"：它是 0.03~0.24 的底权，没有就是 0。
-                    // 前端 `exploration ?? 0` 与这里必须是同一个口径。
                     exploration: 0.0,
                 });
-            let stats = state.runtime.perf.stats(&target.target.id, dimension);
+            let stats = value.4;
             ScoreDto {
                 total: round4(score.total),
                 multiplier: round4(score.multiplier),
@@ -2855,9 +2842,6 @@ fn round4(value: f64) -> f64 {
 }
 
 /// 列表里一行的**预计算结果**（§9.4）。
-///
-/// 评分按逻辑模型算一次（全模型统一维度，跨行可比）；首字 / 速度三列的样本
-/// 逐目标挑维度——那三列是原始测量值，不参与归一化，用不着统一口径。
 struct TargetRow<'a> {
     view: Option<&'a Arc<crate::config::TargetView>>,
     /// 首字 / 速度 / 总延迟三列看的样本。
@@ -2867,38 +2851,80 @@ struct TargetRow<'a> {
     score: Option<ScoreDto>,
     /// 这个目标此刻在所在优先级层内预计拿到的流量比例（0-1）。
     share: f64,
+    /// 预计算好的暂停原因，避免在 `target_dto` 里重复计算第二遍。
+    pause_reason: Option<String>,
 }
 
 /// 一次性把全部目标行的预计算结果建好，键是目标 ID。
-///
-/// 同时也给出"目标 ID → 分组与逻辑模型"的索引：逐条写接口靠它回吐刚写入的
-/// 那一行，不必再扫整棵配置树。
 fn target_rows<'a>(
     state: &SharedState,
     config: &'a crate::config::RuntimeConfig,
 ) -> HashMap<&'a str, TargetRow<'a>> {
     let mut rows = HashMap::new();
+    let multipliers = state.runtime.multipliers.view();
+    let now = crate::storage::now_unix();
+
     for group in &config.groups {
+        // 分组级最便宜倍率提到 group 顶层算一次，避免每个模型重复遍历整组全部目标。
+        let cheapest = group
+            .models
+            .values()
+            .flat_map(|model| model.targets.iter())
+            .filter(|target| target.account.enabled && target.target.enabled)
+            .map(|target| {
+                multipliers
+                    .effective(&target.account, group.group.multiplier_limit, now)
+                    .value
+            })
+            .min();
+
         for model in group.models.values() {
-            let dimension = model_dimension(state, model);
-            let scores = model_scores(state, group, model, dimension);
-            // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才分流量。
-            let weights: Vec<f64> = model
+            // 每个目标只加一次锁取出全部维度快照，供 dimension / score / display 三处复用。
+            let target_stats: Vec<HashMap<Dimension, Stats>> = model
                 .targets
                 .iter()
+                .map(|target| state.runtime.perf.stats_map(&target.target.id))
+                .collect();
+            let dimension = model_dimension_from_maps(&target_stats, now);
+            let scores = model_scores(
+                &multipliers,
+                group,
+                model,
+                dimension,
+                &target_stats,
+                cheapest,
+                now,
+            );
+            // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才分流量。
+            let pause_reasons: Vec<Option<String>> = model
+                .targets
+                .iter()
+                .map(|target| pause_reason(state, &target.target, Some(target)))
+                .collect();
+            let weights: Vec<f64> = pause_reasons
+                .iter()
                 .zip(&scores)
-                .map(|(target, score)| {
-                    let schedulable = pause_reason(state, &target.target, Some(target)).is_none();
-                    if schedulable { score.draw_weight } else { 0.0 }
+                .map(|(reason, score)| {
+                    if reason.is_none() {
+                        score.draw_weight
+                    } else {
+                        0.0
+                    }
                 })
                 .collect();
             let mut layer_totals: HashMap<i32, f64> = HashMap::new();
             for (target, weight) in model.targets.iter().zip(&weights) {
                 *layer_totals.entry(target.priority).or_default() += weight;
             }
-            for (index, target) in model.targets.iter().enumerate() {
+            for (index, ((target, stats_map), reason)) in model
+                .targets
+                .iter()
+                .zip(target_stats.iter())
+                .zip(pause_reasons)
+                .enumerate()
+            {
                 let (stats_dimension, stats) =
-                    target_display_stats(state, &target.target.id, dimension);
+                    target_display_stats_from_map(stats_map, dimension, now);
                 rows.insert(
                     target.target.id.as_str(),
                     TargetRow {
@@ -2914,6 +2940,7 @@ fn target_rows<'a>(
                                 0.0
                             }
                         },
+                        pause_reason: reason,
                     },
                 );
             }
@@ -3634,8 +3661,9 @@ pub async fn cost(
     // 响应里用 `retention_off` 明确标注，不让前端把当日当本月。
     let retention_off = state.settings.get().retention_days == 0;
     let (usage, samples) = if retention_off {
-        let live_usage = state.runtime.live.usage(now);
-        let live_samples = state.runtime.live.samples(now);
+        let live_cost = state.runtime.live.cost_snapshot(now);
+        let live_usage = live_cost.usage;
+        let live_samples = live_cost.samples;
         let mut usage: Vec<crate::storage::store::CostUsageRow> = live_usage
             .iter()
             .flat_map(|((group_id, logical_model), entry)| {
@@ -3669,8 +3697,6 @@ pub async fn cost(
                         logical_model: logical_model.clone(),
                         effective_multiplier: Multiplier::from_raw(*raw),
                         requests: *requests,
-                        // 内存汇总不保留反事实基准（它按实际用过的倍率归档）。
-                        // 留 `None` 让成本页退回"实际最低档"口径，而不是伪造一个 0。
                         cheapest_available: None,
                         dearest_available: None,
                     }
@@ -3686,18 +3712,11 @@ pub async fn cost(
         });
         (usage, samples)
     } else {
-        (
-            state
-                .store
-                .cost_usage(since)
-                .await
-                .map_err(AdminError::internal)?,
-            state
-                .store
-                .cost_multiplier_samples(since)
-                .await
-                .map_err(AdminError::internal)?,
-        )
+        state
+            .store
+            .cost_summary(since)
+            .await
+            .map_err(AdminError::internal)?
     };
     let config = state.config.current();
 
@@ -4051,9 +4070,14 @@ pub async fn import_backup(
     admin: Admin,
     Json(payload): Json<BackupImportPayload>,
 ) -> AdminResult<Json<Value>> {
-    let data =
-        crate::security::backup::decrypt_backup(payload.content.as_bytes(), &payload.password)
-            .map_err(|error| AdminError::bad_request(format!("{error:#}")))?;
+    let content = payload.content.into_bytes();
+    let password = payload.password;
+    let data = tokio::task::spawn_blocking(move || {
+        crate::security::backup::decrypt_backup(&content, &password)
+    })
+    .await
+    .map_err(AdminError::internal)?
+    .map_err(|error| AdminError::bad_request(format!("{error:#}")))?;
 
     // 引用校验（§23.5）：恢复前先验证备份内部一致性，不修改现有配置。
     let account_ids: HashSet<String> = data

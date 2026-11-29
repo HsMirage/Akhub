@@ -49,6 +49,11 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
         // WAL 在检查点之后不会自动缩小；不设上限时一次大批量写入留下的
         // 几百 MB WAL 会一直占着磁盘（§22）。
         .pragma("journal_size_limit", (64 * 1024 * 1024).to_string())
+        // 生产库常在几百 MB 量级，默认 2 MiB 页缓存会导致频繁页置换；
+        // 32 MiB 缓存 + 内存临时表 + 128 MiB mmap 可显著加速概览与明细查询。
+        .pragma("cache_size", "-32000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", (128 * 1024 * 1024).to_string())
         // 新建的库直接用增量回收，清理任务定期 `incremental_vacuum` 归还空闲页。
         // 对已有的 NONE 库这条 PRAGMA 不生效（需要全量 VACUUM），见
         // `Store::incremental_vacuum`。

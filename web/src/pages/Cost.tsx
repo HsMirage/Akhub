@@ -4,7 +4,7 @@
  * 倍率是折扣不是价格——跨模型相加会被模型组合严重扭曲。全局区域只显示
  * 不失真的请求总数与账号占比；每个模型卡片再展开该模型内部的倍率口径。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Data } from "../lib/store";
 import { api } from "../lib/api";
 import type { CostModel, CostView } from "../lib/types";
@@ -21,6 +21,15 @@ import { IconGauge, IconRefresh } from "../components/Icons";
 const PERIODS: { value: "day" | "month"; label: string }[] = [
   { value: "day", label: "近 24 小时" },
   { value: "month", label: "本月" },
+];
+
+const VIZ_COLORS = [
+  "var(--viz-1)",
+  "var(--viz-2)",
+  "var(--viz-3)",
+  "var(--viz-4)",
+  "var(--viz-5)",
+  "var(--viz-6)",
 ];
 
 export function Cost({
@@ -57,7 +66,17 @@ export function Cost({
     void load();
   }, [load]);
 
-  const groupName = (id: string) => data.groups.find((group) => group.id === id)?.name ?? id;
+  const groupNames = useMemo(
+    () => new Map(data.groups.map((group) => [group.id, group.name])),
+    [data.groups],
+  );
+  const accountColors = useMemo(() => {
+    const map = new Map<string, string>();
+    view?.account_shares.forEach((share, index) => {
+      map.set(share.account_id, VIZ_COLORS[index % VIZ_COLORS.length]!);
+    });
+    return map;
+  }, [view]);
 
   return (
     <section className="section">
@@ -120,7 +139,11 @@ export function Cost({
               <span className="spinner spinner-sm" aria-hidden="true" /> 正在更新数据…
             </div>
           )}
-          <CostOverview view={view} navigate={navigate} />
+          <CostOverview
+            view={view}
+            accountColors={accountColors}
+            navigate={navigate}
+          />
           {view.retention_off && (
             <div className="callout callout-warn">
               保留天数当前为 0：成本口径来自内存汇总，<b>只统计当天</b>；
@@ -132,8 +155,12 @@ export function Cost({
               <ModelCostCard
                 key={`${model.group_id}/${model.logical_model}`}
                 model={model}
-                groupName={groupName(model.group_id)}
+                groupName={groupNames.get(model.group_id) ?? model.group_id}
+                accountColors={accountColors}
                 showTokenFallbackNote={view.share_basis === "requests"}
+                onSelectAccount={(accountId) =>
+                  navigate("accounts", { account: accountId })
+                }
               />
             ))}
           </div>
@@ -145,21 +172,25 @@ export function Cost({
 
 function CostOverview({
   view,
+  accountColors,
   navigate,
 }: {
   view: CostView;
+  accountColors: Map<string, string>;
   navigate: (route: "accounts", params?: Record<string, string>) => void;
 }) {
+  const [hoveredAccount, setHoveredAccount] = useState<string | null>(null);
   const shareLabel = view.share_basis === "tokens" ? "Token 占比" : "请求占比";
+
   return (
     <div className="cost-overview">
       <div className="cost-total">
         <div className="cost-total-stats">
-          <div>
+          <div className="cost-kpi">
             <div className="cost-label">成功请求总数</div>
             <div className="cost-total-value mono">{view.total_requests.toLocaleString()}</div>
           </div>
-          <div>
+          <div className="cost-kpi">
             <div className="cost-label">Token 总用量</div>
             <div className="cost-total-value mono">{view.total_tokens.toLocaleString()}</div>
           </div>
@@ -167,20 +198,61 @@ function CostOverview({
       </div>
       <div className="cost-share-summary">
         <div className="cost-label">各账号 · {shareLabel}</div>
+        {view.account_shares.length > 0 && (
+          <div
+            className="cost-stacked-bar"
+            role="img"
+            aria-label={view.account_shares
+              .map((s) => `${s.name} ${(s.share * 100).toFixed(1)}%`)
+              .join("，")}
+          >
+            {view.account_shares.map((share, index) => {
+              const pct = Math.max(0.5, share.share * 100);
+              const color = accountColors.get(share.account_id) ?? VIZ_COLORS[index % VIZ_COLORS.length]!;
+              const isActive = hoveredAccount === share.account_id;
+              const isDimmed = hoveredAccount !== null && !isActive;
+              return (
+                <button
+                  key={share.account_id}
+                  type="button"
+                  className={`cost-stacked-seg${isActive ? " is-active" : ""}${isDimmed ? " is-dimmed" : ""}`}
+                  style={{ width: `${pct}%`, background: color }}
+                  title={`${share.name} · ${(share.share * 100).toFixed(1)}%（${share.requests.toLocaleString()} 次）`}
+                  aria-label={`${share.name} ${(share.share * 100).toFixed(1)}%`}
+                  onMouseEnter={() => setHoveredAccount(share.account_id)}
+                  onMouseLeave={() => setHoveredAccount(null)}
+                  onFocus={() => setHoveredAccount(share.account_id)}
+                  onBlur={() => setHoveredAccount(null)}
+                  onClick={() => navigate("accounts", { account: share.account_id })}
+                />
+              );
+            })}
+          </div>
+        )}
         <div className="cost-share-chips">
-          {view.account_shares.map((share) => (
-            <button
-              key={share.account_id}
-              type="button"
-              className="cost-share-chip"
-              title={`${share.name} ${shareLabel} ${(share.share * 100).toFixed(1)}%，点击去上游账号页定位`}
-              onClick={() => navigate("accounts", { account: share.account_id })}
-            >
-              <span>{share.name}</span>
-              <span className="mono">{(share.share * 100).toFixed(1)}%</span>
-              <span className="cost-chip-count mono">{share.requests.toLocaleString()} 次</span>
-            </button>
-          ))}
+          {view.account_shares.map((share, index) => {
+            const color = accountColors.get(share.account_id) ?? VIZ_COLORS[index % VIZ_COLORS.length]!;
+            const isActive = hoveredAccount === share.account_id;
+            const isDimmed = hoveredAccount !== null && !isActive;
+            return (
+              <button
+                key={share.account_id}
+                type="button"
+                className={`cost-share-chip${isActive ? " is-active" : ""}${isDimmed ? " is-dimmed" : ""}`}
+                title={`${share.name} ${shareLabel} ${(share.share * 100).toFixed(1)}%，点击去上游账号页定位`}
+                onMouseEnter={() => setHoveredAccount(share.account_id)}
+                onMouseLeave={() => setHoveredAccount(null)}
+                onFocus={() => setHoveredAccount(share.account_id)}
+                onBlur={() => setHoveredAccount(null)}
+                onClick={() => navigate("accounts", { account: share.account_id })}
+              >
+                <span className="cost-chip-dot" style={{ background: color }} aria-hidden="true" />
+                <span>{share.name}</span>
+                <span className="mono">{(share.share * 100).toFixed(1)}%</span>
+                <span className="cost-chip-count mono">{share.requests.toLocaleString()} 次</span>
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -190,11 +262,15 @@ function CostOverview({
 function ModelCostCard({
   model,
   groupName,
+  accountColors,
   showTokenFallbackNote,
+  onSelectAccount,
 }: {
   model: CostModel;
   groupName: string;
+  accountColors: Map<string, string>;
   showTokenFallbackNote: boolean;
+  onSelectAccount: (accountId: string) => void;
 }) {
   const saving = model.saving_vs_cheapest;
   const savingValue = saving == null ? "—" : `${(saving * 100).toFixed(1)}%`;
@@ -205,8 +281,6 @@ function ModelCostCard({
         <div className="cost-model-heading">
           <span className="cost-model-name mono">{model.logical_model}</span>
           <span className="cost-model-group">{groupName}</span>
-          <span className="cost-model-requests mono">请求数 {model.requests.toLocaleString()} 次</span>
-          <span className="cost-model-tokens mono">Token 数 {model.tokens.toLocaleString()}</span>
           {model.single_target && (
             <span
               title="只挂在一个账号下：省不了钱，也谈不上分散风险。新增第二个同价或更低的上游后才有意义。"
@@ -214,6 +288,10 @@ function ModelCostCard({
               <Badge tone="neutral">单目标</Badge>
             </span>
           )}
+        </div>
+        <div className="cost-model-meta">
+          <span className="cost-model-requests mono">请求 {model.requests.toLocaleString()} 次</span>
+          <span className="cost-model-tokens mono">Token {model.tokens.toLocaleString()}</span>
         </div>
       </header>
 
@@ -229,8 +307,13 @@ function ModelCostCard({
 
         <div className="cost-account-list">
           <div className="cost-label">账号明细</div>
-          {model.accounts.map((account) => (
-            <CostAccountRow key={account.account_id} account={account} />
+          {model.accounts.map((account, index) => (
+            <CostAccountRow
+              key={account.account_id}
+              account={account}
+              color={accountColors.get(account.account_id) ?? VIZ_COLORS[index % VIZ_COLORS.length]!}
+              onSelect={() => onSelectAccount(account.account_id)}
+            />
           ))}
         </div>
       </div>
@@ -266,14 +349,26 @@ function CostMetric({
 
 function CostAccountRow({
   account,
+  color,
+  onSelect,
 }: {
   account: CostModel["accounts"][number];
+  color: string;
+  onSelect: () => void;
 }) {
   const percentage = Math.max(0, Math.min(100, account.share * 100));
   return (
     <div className="cost-account-row">
       <div className="cost-account-name">
-        <span title={account.name}>{account.name}</span>
+        <button
+          type="button"
+          className="link-button cost-account-link"
+          title={`去上游账号页定位「${account.name}」`}
+          onClick={onSelect}
+        >
+          <span className="cost-chip-dot" style={{ background: color }} aria-hidden="true" />
+          <span className="cell-truncate">{account.name}</span>
+        </button>
         <span className="cost-account-requests mono">{account.requests.toLocaleString()} 次</span>
       </div>
       <div className="cost-account-multiplier">
@@ -285,7 +380,7 @@ function CostAccountRow({
         role="img"
         aria-label={`${account.name} 占比 ${percentage.toFixed(1)}%`}
       >
-        <span style={{ width: `${percentage}%` }} />
+        <span style={{ width: `${percentage}%`, background: color }} />
       </div>
       <span className="cost-account-percent mono">{percentage.toFixed(1)}%</span>
     </div>

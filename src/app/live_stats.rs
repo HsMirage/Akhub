@@ -50,6 +50,13 @@ pub struct LiveMultiplierSample {
     pub by_multiplier: HashMap<i64, i64>,
 }
 
+/// 当日成本快照（一次加锁同时取出用量与倍率样本）。
+#[derive(Debug, Clone)]
+pub struct LiveCostSnapshot {
+    pub usage: HashMap<(String, String), LiveModelUsage>,
+    pub samples: HashMap<(String, String), LiveMultiplierSample>,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     /// 当前统计的自然日（unix 秒的日起点）；跨天自动清零。
@@ -167,23 +174,55 @@ impl LiveStats {
     }
 
     /// 当日快照，供概览页使用。
+    ///
+    /// 锁内只做数据拷贝，排序与分位计算移到锁外，避免阻塞网关热路径的 `record()`。
     pub fn snapshot(&self, now: i64) -> LiveSnapshot {
-        let mut inner = crate::sync::lock(&self.inner);
-        inner.roll_day(now);
-        let mut latencies: Vec<i64> = inner.latencies.iter().copied().collect();
+        let (
+            day_start,
+            requests,
+            success,
+            queue_timeouts,
+            tokens,
+            mut latencies,
+            recent_errors,
+            buckets,
+        ) = {
+            let mut inner = crate::sync::lock(&self.inner);
+            inner.roll_day(now);
+            (
+                inner.day_start,
+                inner.requests,
+                inner.success,
+                inner.queue_timeouts,
+                inner.tokens,
+                inner.latencies.iter().copied().collect::<Vec<i64>>(),
+                inner.recent_errors.iter().cloned().collect::<Vec<_>>(),
+                inner.buckets.iter().copied().collect::<Vec<_>>(),
+            )
+        };
         latencies.sort_unstable();
         LiveSnapshot {
-            day_start: inner.day_start,
-            requests: inner.requests,
-            success: inner.success,
-            queue_timeouts: inner.queue_timeouts,
-            tokens: inner.tokens,
+            day_start,
+            requests,
+            success,
+            queue_timeouts,
+            tokens,
             p50_latency_ms: percentile(&latencies, 0.50),
             p95_latency_ms: percentile(&latencies, 0.95),
             avg_latency_ms: (!latencies.is_empty())
                 .then(|| latencies.iter().sum::<i64>() / latencies.len() as i64),
-            recent_errors: inner.recent_errors.iter().cloned().collect(),
-            buckets: inner.buckets.iter().copied().collect(),
+            recent_errors,
+            buckets,
+        }
+    }
+
+    /// 一次加锁同时取出当日用量与倍率样本，避免两次加锁并消除跨午夜不一致窗口。
+    pub fn cost_snapshot(&self, now: i64) -> LiveCostSnapshot {
+        let mut inner = crate::sync::lock(&self.inner);
+        inner.roll_day(now);
+        LiveCostSnapshot {
+            usage: inner.usage.clone(),
+            samples: inner.samples.clone(),
         }
     }
 

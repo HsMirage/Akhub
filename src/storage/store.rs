@@ -674,6 +674,87 @@ impl Store {
         Ok((records, total))
     }
 
+    /// 一次窗口扫描同时产出概览统计与按小时趋势，避免对 24h 数据做两遍全范围回表。
+    pub async fn request_stats_and_trend(
+        &self,
+        since: i64,
+        bucket_secs: i64,
+        now: i64,
+        samples: i64,
+    ) -> Result<(RequestStats, Vec<TrendPoint>)> {
+        let bucket = bucket_secs.max(1);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT (started_at / ?) * ? AS bucket,
+                    COUNT(*) AS requests,
+                    SUM(CASE WHEN {SUCCESS} THEN 1 ELSE 0 END) AS success,
+                    SUM(CASE WHEN error_code = 'queue_timeout' THEN 1 ELSE 0 END) AS queue_timeouts
+             FROM request_records
+             WHERE started_at >= ?
+             GROUP BY bucket ORDER BY bucket"
+        )))
+        .bind(bucket)
+        .bind(bucket)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut total = 0i64;
+        let mut success = 0i64;
+        let mut queue_timeouts = 0i64;
+        let mut by_bucket: std::collections::BTreeMap<i64, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            let bucket_start: i64 = row.try_get("bucket")?;
+            let reqs = row.try_get::<Option<i64>, _>("requests")?.unwrap_or(0);
+            let ok = row.try_get::<Option<i64>, _>("success")?.unwrap_or(0);
+            let qto = row
+                .try_get::<Option<i64>, _>("queue_timeouts")?
+                .unwrap_or(0);
+            total += reqs;
+            success += ok;
+            queue_timeouts += qto;
+            if bucket_start <= now {
+                by_bucket.insert(bucket_start, (reqs, ok));
+            }
+        }
+
+        let durations: Vec<i64> = if total > 0 {
+            sqlx::query_scalar(
+                "SELECT duration_ms FROM request_records
+                 WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?",
+            )
+            .bind(since)
+            .bind(samples.clamp(1, 5000))
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        let first = (since / bucket) * bucket;
+        let mut points = Vec::new();
+        let mut cursor = first;
+        while cursor <= now {
+            let (reqs, ok) = by_bucket.get(&cursor).copied().unwrap_or((0, 0));
+            points.push(TrendPoint {
+                bucket_start: cursor,
+                requests: reqs,
+                success: ok,
+            });
+            cursor += bucket;
+        }
+
+        Ok((
+            RequestStats {
+                total,
+                success,
+                queue_timeouts,
+                durations,
+            },
+            points,
+        ))
+    }
+
     /// 概览统计（§6.2）：窗口内的请求数、成功数、队列超时数与耗时样本。
     pub async fn request_stats(&self, since: i64, samples: i64) -> Result<RequestStats> {
         let (total, success, queue_timeouts): (i64, i64, i64) =
@@ -903,6 +984,95 @@ impl Store {
     /// 这里的 Token 用量以响应侧上报的输出 Token 之和为准——它已经随健康
     /// 评分进入内存，但按元数据表可得的口径只有请求数。Token 列当前恒为 0，
     /// 前端在缺 Token 时退化为按请求数占比展示，绝不虚构 token 数。
+    /// 一次 SQL 扫描同时聚合成本页的账号用量与倍率样本，将大窗口（本月 30 天）I/O 减半。
+    pub async fn cost_summary(
+        &self,
+        since: i64,
+    ) -> Result<(Vec<CostUsageRow>, Vec<CostSampleRow>)> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT group_id, logical_model, account_id, effective_multiplier,
+                    COUNT(*) AS requests,
+                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
+                    MIN(cheapest_multiplier) AS cheapest,
+                    MAX(dearest_multiplier) AS dearest
+             FROM request_records
+             WHERE started_at >= ? AND {SUCCESS}
+               AND group_id IS NOT NULL AND logical_model IS NOT NULL
+             GROUP BY group_id, logical_model, account_id, effective_multiplier"
+        )))
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+
+        #[derive(Default)]
+        struct SampleAcc {
+            requests: i64,
+            cheapest: Option<i64>,
+            dearest: Option<i64>,
+        }
+
+        let mut usage_map: std::collections::BTreeMap<(String, String, String), (i64, i64)> =
+            std::collections::BTreeMap::new();
+        let mut sample_map: std::collections::BTreeMap<(String, String, i64), SampleAcc> =
+            std::collections::BTreeMap::new();
+
+        for row in &rows {
+            let group_id: String = row.try_get("group_id")?;
+            let logical_model: String = row.try_get("logical_model")?;
+            let account_id: Option<String> = row.try_get("account_id")?;
+            let effective_multiplier: Option<i64> = row.try_get("effective_multiplier")?;
+            let requests: i64 = row.try_get("requests")?;
+            let tokens: i64 = row.try_get::<Option<i64>, _>("tokens")?.unwrap_or(0);
+            let cheapest: Option<i64> = row.try_get("cheapest")?;
+            let dearest: Option<i64> = row.try_get("dearest")?;
+
+            if let Some(account_id) = account_id {
+                let entry = usage_map
+                    .entry((group_id.clone(), logical_model.clone(), account_id))
+                    .or_default();
+                entry.0 += requests;
+                entry.1 += tokens;
+            }
+            if let Some(raw_multiplier) = effective_multiplier {
+                let entry = sample_map
+                    .entry((group_id, logical_model, raw_multiplier))
+                    .or_default();
+                entry.requests += requests;
+                if let Some(c) = cheapest {
+                    entry.cheapest = Some(entry.cheapest.map_or(c, |prev| prev.min(c)));
+                }
+                if let Some(d) = dearest {
+                    entry.dearest = Some(entry.dearest.map_or(d, |prev| prev.max(d)));
+                }
+            }
+        }
+
+        let usage = usage_map
+            .into_iter()
+            .map(
+                |((group_id, logical_model, account_id), (requests, tokens))| CostUsageRow {
+                    group_id,
+                    logical_model,
+                    account_id,
+                    requests,
+                    tokens,
+                },
+            )
+            .collect();
+        let samples = sample_map
+            .into_iter()
+            .map(|((group_id, logical_model, raw), acc)| CostSampleRow {
+                group_id,
+                logical_model,
+                effective_multiplier: Multiplier::from_raw(raw),
+                requests: acc.requests,
+                cheapest_available: acc.cheapest.map(Multiplier::from_raw),
+                dearest_available: acc.dearest.map(Multiplier::from_raw),
+            })
+            .collect();
+        Ok((usage, samples))
+    }
+
     pub async fn cost_usage(&self, since: i64) -> Result<Vec<CostUsageRow>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT group_id, logical_model, account_id, COUNT(*) AS requests,
