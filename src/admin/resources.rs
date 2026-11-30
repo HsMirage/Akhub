@@ -156,23 +156,24 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                     .collect();
                 (stats, points, recent_errors)
             } else {
-                // 合并 request_stats 与 request_trend 为单次 24h 窗口聚合扫描，
-                // 并与 recent_errors（命中部分错误索引）并行查询。
-                let (stats_and_trend, recent_errors) = tokio::try_join!(
-                    state.store.request_stats_and_trend(
-                        now - window_secs,
-                        trend_bucket_secs,
-                        now,
-                        2000
-                    ),
-                    state.store.recent_errors(now - window_secs, 5),
-                )
-                .map_err(AdminError::internal)?;
-                let (stats, trend) = stats_and_trend;
+                // 单飞合并并发缓存失效，并走专用只读连接池 + 覆盖索引。
                 state
                     .overview
-                    .put((stats.clone(), trend.clone(), recent_errors.clone()));
-                (stats, trend, recent_errors)
+                    .get_or_load(|| async {
+                        let (stats_and_trend, recent_errors) = tokio::try_join!(
+                            state.store.request_stats_and_trend(
+                                now - window_secs,
+                                trend_bucket_secs,
+                                now,
+                                2000
+                            ),
+                            state.store.recent_errors(now - window_secs, 5),
+                        )?;
+                        let (stats, trend) = stats_and_trend;
+                        Ok((stats, trend, recent_errors))
+                    })
+                    .await
+                    .map_err(AdminError::internal)?
             }
         }
     };
@@ -286,6 +287,7 @@ const SETTINGS_LIMITS: &str = r#"{
     "stream_idle_timeout_secs": {"min": 5, "max": 3600},
     "first_content_grace_secs": {"min": 1, "max": 300},
     "keep_alive_interval_secs": {"min": 1, "max": 60},
+    "client_gone_drain_secs": {"min": 0, "max": 600},
     "max_request_bytes": {"min": 1024, "max": 268435456},
     "retention_days": {"min": 0, "max": 3650},
     "response_state_days": {"min": 0, "max": 3650},
@@ -300,6 +302,7 @@ fn settings_json(settings: &crate::app::Settings) -> Value {
         "stream_idle_timeout_secs": settings.stream_idle_timeout.as_secs(),
         "first_content_grace_secs": settings.first_content_grace.as_secs(),
         "keep_alive_interval_secs": settings.keep_alive_interval.as_secs(),
+        "client_gone_drain_secs": settings.client_gone_drain.as_secs(),
         "max_request_bytes": settings.max_request_bytes,
         "retention_days": settings.retention_days,
         "response_state_days": settings.response_state_days,
@@ -2416,6 +2419,8 @@ pub struct TargetDto {
     /// 冷却剩余秒数。
     pub cooldown_secs: Option<u64>,
     pub inflight: u32,
+    /// 所属账号跨模型聚合的当前在途请求数，用于解释实时并发削峰阻尼。
+    pub account_inflight: u32,
     /// 综合评分与五个分维得分。权重调错时靠这一列自我诊断（§6.9）。
     pub score: Option<ScoreDto>,
     /// 首字延迟的当前 EWMA（毫秒）；一项样本都没采到时为 None（§6.5）。
@@ -2425,16 +2430,21 @@ pub struct TargetDto {
     /// 非流式总延迟的当前 EWMA（毫秒），作为首字的补充（§6.5）。
     pub total_ms: Option<f64>,
     /// 上面三列背后的样本口径；一个样本都没有时为 None。
-    ///
-    /// 界面靠它把"有效样本不足门槛"的数字标出来：只有冷目标留白，等于让刚开始
-    /// 拿流量的账号永远显示不出数据（§6.5）。
     pub stats: Option<TargetStatsDto>,
     /// 暂停原因：有则给出可读原因，正常参与调度时为 None（§6.5）。
     pub pause_reason: Option<String>,
-    /// 层内预计分配比例（0-1），与调度器同一公式（§9.4）。
+    /// 层内实时预计分配比例（0-1），已计入在途并发削峰阻尼。
     pub share: f64,
+    /// 扣除在途并发阻尼之前的理论基准分配比例（0-1），用于与实时 `share` 对比。
+    pub base_share: f64,
     /// 原始缓存命中率 EWMA（0-1）；从没采到过时为 None。0 是真实取值，不是没数据。
     pub cache_hit_rate: Option<f64>,
+    /// 最近故障诊断（熔断器直接提供，无需跳转请求页翻查）。
+    pub last_error_code: Option<String>,
+    pub last_upstream_status: Option<u16>,
+    pub last_error_at: Option<i64>,
+    pub consecutive_failures: u32,
+    pub cooldown_level: u32,
 }
 
 /// 分维得分。流式与非流式分开统计，这里给出该模型下样本更多的那一份。
@@ -2449,24 +2459,49 @@ pub struct ScoreDto {
     pub cache_hit: f64,
     /// 该目标在这个评分维度上的**有效**样本量（时间衰减后）。
     pub effective_samples: f64,
+    /// 仅统计成功请求的**有效性能样本量**（与总有效样本量分离）。
+    pub effective_perf_samples: f64,
     /// 判定"可信"的有效样本量门槛，由后端下发（§9.4）。
     pub warm_threshold: f64,
-    /// 这个目标此刻的探索口粮，已含"多久没被采样"的放大（§9.5）。
-    ///
-    /// 它解释了"为什么一个分数不高的目标还在拿流量"：不是因为分高，而是因为
-    /// 它的分数已经旧到不足为凭，需要重新采样。
+    /// 这个目标此刻的探索口粮（基础探活保底 + UCB 冷启动额外权重）。
     pub exploration: f64,
-    /// 层内抽签权重，与调度器同一公式（`score::base_weight`）。
-    #[serde(skip)]
+    /// Softmax 核心权重 `exp(β·(score - s_max))`。
+    pub core_weight: f64,
+    /// 层内抽签权重（`core_weight + exploration`），与调度器同一公式。
     pub draw_weight: f64,
+    /// 实时在途并发阻尼系数（0-1；1.0 表示未触发并发削峰）。
+    pub inflight_damping: f64,
+    /// 乘法可靠度软门控系数（可靠度 ≥ 0.75 或样本 < 3 时为 1.0）。
+    pub reliability_gate: f64,
+    /// 过期倍率降权系数（未过期为 1.0，过期为 0.8）。
+    pub stale_penalty: f64,
+    /// 是否已因高失败率进入劣质探活档（有效样本 ≥ 3 且成功率 < 50%）。
+    pub degraded: bool,
     pub samples: u64,
     /// 有效样本不足门槛时性能各维用的是保守中性分（§9.4）。
     pub warm: bool,
-    /// 各维度的加权贡献（得分 × 权重 ÷ 100），五个加起来就是总分（§6.5）。
-    ///
-    /// 只有归一化得分时，管理员得回分组页查权重才能判断"是哪一维把分数拉下去的"；
-    /// 给出贡献值就能直接排序比较。
+    /// 成功性能样本是否已达热身门槛。
+    pub perf_warm: bool,
+    /// 延迟长尾抖动（MAD EWMA，毫秒）与计分实际采用的有效延迟（mean + 0.5·dev）。
+    pub first_token_dev_ms: Option<f64>,
+    pub total_dev_ms: Option<f64>,
+    pub effective_first_token_ms: Option<f64>,
+    pub effective_total_ms: Option<f64>,
+    /// 当前生效的延迟评分口径：`first_token` / `total` / `none`。
+    pub latency_mode: &'static str,
+    /// 当前真正参与总分动态归一化的性能维度。
+    pub active_dimensions: ActiveDimensionsDto,
+    /// 静态权重贡献（得分 × 配置权重 ÷ 100，保持向后兼容）。
     pub contribution: ScoreContributionDto,
+    /// Scoring v2 动态归一化后的真实加权贡献（各活跃维度之和即门控前总分）。
+    pub effective_contribution: ScoreContributionDto,
+}
+
+#[derive(Serialize, Clone, Copy)]
+pub struct ActiveDimensionsDto {
+    pub latency: bool,
+    pub throughput: bool,
+    pub cache_hit: bool,
 }
 
 /// 分维加权贡献（§6.5）。
@@ -2518,6 +2553,8 @@ fn target_dto(
         .unwrap_or((0, target.limits));
     // 状态统一走 effective_target_status（§12.2），这里不再单独算一遍健康状态。
     let health = state.runtime.health.target(&target.id);
+    let account_inflight = state.runtime.health.account(&target.account_id).inflight();
+    let diag = health.diagnostics();
 
     TargetDto {
         id: target.id.clone(),
@@ -2544,6 +2581,7 @@ fn target_dto(
             .cooldown_remaining(tokio::time::Instant::now())
             .map(|d| d.as_secs()),
         inflight: health.inflight(),
+        account_inflight,
         score: row.and_then(|row| row.score.clone()),
         first_token_ms: ewma_metric(&stats, |value| value.first_token_ms),
         output_tps: ewma_metric(&stats, |value| value.output_tps),
@@ -2552,9 +2590,6 @@ fn target_dto(
             .and_then(|row| row.stats_dimension)
             .map(|dimension| TargetStatsDto {
                 samples: stats.samples,
-                // 展示的是"有效样本量"：累计条数会被时间衰减打折，界面必须
-                // 显示真正参与判断的那个数字，否则几百条陈旧样本的账号看起来
-                // 比实际可信得多（§9.4 修订）。
                 effective_samples: stats.effective_samples(now),
                 warm_threshold: crate::routing::score::MIN_SAMPLES as f64,
                 warm: stats.is_warm(now),
@@ -2565,7 +2600,13 @@ fn target_dto(
             .map(|row| row.pause_reason.clone())
             .unwrap_or_else(|| pause_reason(state, target, view)),
         share: row.map_or(0.0, |row| round4(row.share)),
+        base_share: row.map_or(0.0, |row| round4(row.base_share)),
         cache_hit_rate: (stats.cache_samples > 0).then_some(stats.cache_hit),
+        last_error_code: diag.last_error_code,
+        last_upstream_status: diag.last_upstream_status,
+        last_error_at: diag.last_error_at,
+        consecutive_failures: diag.consecutive_failures,
+        cooldown_level: diag.cooldown_level,
     }
 }
 
@@ -2753,7 +2794,7 @@ fn model_scores(
     model: &LogicalModelView,
     dimension: Dimension,
     target_stats: &[HashMap<Dimension, Stats>],
-    cheapest: Option<Multiplier>,
+    pause_reasons: &[Option<String>],
     now: i64,
 ) -> Vec<ScoreDto> {
     let weights = group.group.weights;
@@ -2761,30 +2802,38 @@ fn model_scores(
         round4(value * f64::from(weight) / f64::from(SchedulingWeights::TOTAL))
     };
 
-    let mut values: Vec<(String, Multiplier, bool, bool, Stats)> =
+    let mut values: Vec<(String, Multiplier, bool, bool, i32, Stats)> =
         Vec::with_capacity(model.targets.len());
-    for (target, stats_map) in model.targets.iter().zip(target_stats.iter()) {
+    for ((target, stats_map), reason) in model
+        .targets
+        .iter()
+        .zip(target_stats.iter())
+        .zip(pause_reasons.iter())
+    {
         let effective = multipliers.effective(&target.account, group.group.multiplier_limit, now);
-        let schedulable = target.account.enabled
+        let schedulable = reason.is_none()
+            && target.account.enabled
             && target.target.enabled
             && effective.status.is_usable()
             && effective.value <= group.group.multiplier_limit;
-        let stats = stats_map.get(&dimension).copied().unwrap_or_default();
+        // 与调度器同口径：本维度冷启动时借用同目标其它维度的折扣先验。
+        let stats = crate::routing::score::blend_dimension_stats(stats_map, dimension, now);
         values.push((
             target.target.id.clone(),
             effective.value,
             effective.status == crate::multiplier::Status::Stale,
             schedulable,
+            target.priority,
             stats,
         ));
     }
 
     let candidate =
-        |value: &(String, Multiplier, bool, bool, Stats)| crate::routing::score::Candidate {
+        |value: &(String, Multiplier, bool, bool, i32, Stats)| crate::routing::score::Candidate {
             target_id: value.0.clone(),
             multiplier: value.1,
             multiplier_stale: value.2,
-            stats: value.4,
+            stats: value.5,
         };
     let candidates: Vec<_> = values.iter().map(candidate).collect();
     let frame: Vec<_> = values
@@ -2792,8 +2841,41 @@ fn model_scores(
         .filter(|value| value.3)
         .map(candidate)
         .collect();
-    let scores =
-        crate::routing::score::score_all_with_frame(&candidates, &frame, weights, cheapest, now);
+    let default_summary = crate::routing::score::frame_summary(&frame, None, now);
+    let mut scores =
+        crate::routing::score::score_all_with_frame(&candidates, &frame, weights, None, now);
+    let mut summaries = vec![default_summary; candidates.len()];
+
+    // 按优先级层与调度器 `routing::plan` 严格对齐：多候选层（≥ 2 可调度）独立建参照系，
+    // 单候选层沿用模型级参照系；并逐层重算 Softmax 探索权重。
+    let mut by_layer: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (index, value) in values.iter().enumerate() {
+        if value.3 {
+            by_layer.entry(value.4).or_default().push(index);
+        }
+    }
+    for indices in by_layer.values() {
+        let layer_candidates: Vec<_> = indices.iter().map(|&i| candidates[i].clone()).collect();
+        let layer_frame: &[_] = if layer_candidates.len() >= 2 {
+            &layer_candidates
+        } else {
+            &frame
+        };
+        let layer_summary = crate::routing::score::frame_summary(layer_frame, None, now);
+        let mut layer_scores = crate::routing::score::score_all_with_frame(
+            &layer_candidates,
+            layer_frame,
+            weights,
+            None,
+            now,
+        );
+        let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].5).collect();
+        crate::routing::score::recompute_layer_exploration(&mut layer_scores, &layer_stats, now);
+        for (&index, updated) in indices.iter().zip(layer_scores) {
+            scores[index] = updated;
+            summaries[index] = layer_summary;
+        }
+    }
 
     values
         .iter()
@@ -2810,8 +2892,43 @@ fn model_scores(
                     cache_hit: crate::routing::score::NEUTRAL,
                     total: crate::routing::score::NEUTRAL,
                     exploration: 0.0,
+                    core_weight: 0.0,
                 });
-            let stats = value.4;
+            let summary = summaries[index];
+            let stats = value.5;
+            let latency_active = summary.latency_mode != "none";
+            let active_weight = f64::from(weights.multiplier + weights.reliability)
+                + if latency_active {
+                    f64::from(weights.first_token)
+                } else {
+                    0.0
+                }
+                + if summary.has_throughput_dim {
+                    f64::from(weights.throughput)
+                } else {
+                    0.0
+                }
+                + if summary.has_cache_dim {
+                    f64::from(weights.cache_hit)
+                } else {
+                    0.0
+                };
+            let eff_share = |v: f64, w: u32, active: bool| {
+                if active && active_weight > 0.0 {
+                    round4(v * f64::from(w) / active_weight)
+                } else {
+                    0.0
+                }
+            };
+            let gate = crate::routing::score::reliability_gate(score.reliability, &stats, now);
+            let stale_pen = if value.2 {
+                crate::routing::score::STALE_PENALTY_FACTOR
+            } else {
+                1.0
+            };
+            let degraded = crate::routing::score::is_degraded(&stats, now);
+            let eff_ft = stats.effective_first_token_ms();
+            let eff_tot = stats.effective_total_ms();
             ScoreDto {
                 total: round4(score.total),
                 multiplier: round4(score.multiplier),
@@ -2820,17 +2937,47 @@ fn model_scores(
                 throughput: round4(score.throughput),
                 cache_hit: round4(score.cache_hit),
                 exploration: round4(score.exploration),
-                draw_weight: crate::routing::score::base_weight(&score),
+                core_weight: round4(score.core_weight),
+                draw_weight: round4(crate::routing::score::base_weight(&score)),
+                inflight_damping: 1.0,
+                reliability_gate: round4(gate),
+                stale_penalty: round4(stale_pen),
+                degraded,
                 samples: stats.samples,
                 effective_samples: round4(stats.effective_samples(now)),
+                effective_perf_samples: round4(stats.effective_perf_samples(now)),
                 warm_threshold: crate::routing::score::MIN_SAMPLES as f64,
                 warm: stats.is_warm(now),
+                perf_warm: stats.is_perf_warm(now),
+                first_token_dev_ms: (stats.first_token_ms > 0.0 && stats.first_token_dev_ms > 0.0)
+                    .then(|| round4(stats.first_token_dev_ms)),
+                total_dev_ms: (stats.total_ms > 0.0 && stats.total_dev_ms > 0.0)
+                    .then(|| round4(stats.total_dev_ms)),
+                effective_first_token_ms: (eff_ft > 0.0).then(|| round4(eff_ft)),
+                effective_total_ms: (eff_tot > 0.0).then(|| round4(eff_tot)),
+                latency_mode: summary.latency_mode,
+                active_dimensions: ActiveDimensionsDto {
+                    latency: latency_active,
+                    throughput: summary.has_throughput_dim,
+                    cache_hit: summary.has_cache_dim,
+                },
                 contribution: ScoreContributionDto {
                     multiplier: share(score.multiplier, weights.multiplier),
                     reliability: share(score.reliability, weights.reliability),
                     first_token: share(score.first_token, weights.first_token),
                     throughput: share(score.throughput, weights.throughput),
                     cache_hit: share(score.cache_hit, weights.cache_hit),
+                },
+                effective_contribution: ScoreContributionDto {
+                    multiplier: eff_share(score.multiplier, weights.multiplier, true),
+                    reliability: eff_share(score.reliability, weights.reliability, true),
+                    first_token: eff_share(score.first_token, weights.first_token, latency_active),
+                    throughput: eff_share(
+                        score.throughput,
+                        weights.throughput,
+                        summary.has_throughput_dim,
+                    ),
+                    cache_hit: eff_share(score.cache_hit, weights.cache_hit, summary.has_cache_dim),
                 },
             }
         })
@@ -2849,8 +2996,10 @@ struct TargetRow<'a> {
     /// 这些样本对应的维度；一个样本都没有时为 None。
     stats_dimension: Option<Dimension>,
     score: Option<ScoreDto>,
-    /// 这个目标此刻在所在优先级层内预计拿到的流量比例（0-1）。
+    /// 这个目标此刻在所在优先级层内预计拿到的实时流量比例（0-1，含并发阻尼）。
     share: f64,
+    /// 不含实时并发阻尼的理论基准流量比例（0-1）。
+    base_share: f64,
     /// 预计算好的暂停原因，避免在 `target_dto` 里重复计算第二遍。
     pause_reason: Option<String>,
 }
@@ -2865,19 +3014,6 @@ fn target_rows<'a>(
     let now = crate::storage::now_unix();
 
     for group in &config.groups {
-        // 分组级最便宜倍率提到 group 顶层算一次，避免每个模型重复遍历整组全部目标。
-        let cheapest = group
-            .models
-            .values()
-            .flat_map(|model| model.targets.iter())
-            .filter(|target| target.account.enabled && target.target.enabled)
-            .map(|target| {
-                multipliers
-                    .effective(&target.account, group.group.multiplier_limit, now)
-                    .value
-            })
-            .min();
-
         for model in group.models.values() {
             // 每个目标只加一次锁取出全部维度快照，供 dimension / score / display 三处复用。
             let target_stats: Vec<HashMap<Dimension, Stats>> = model
@@ -2886,35 +3022,82 @@ fn target_rows<'a>(
                 .map(|target| state.runtime.perf.stats_map(&target.target.id))
                 .collect();
             let dimension = model_dimension_from_maps(&target_stats, now);
-            let scores = model_scores(
-                &multipliers,
-                group,
-                model,
-                dimension,
-                &target_stats,
-                cheapest,
-                now,
-            );
-            // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才分流量。
+            // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才参与参照系与分流量。
             let pause_reasons: Vec<Option<String>> = model
                 .targets
                 .iter()
                 .map(|target| pause_reason(state, &target.target, Some(target)))
                 .collect();
-            let weights: Vec<f64> = pause_reasons
+            let mut scores = model_scores(
+                &multipliers,
+                group,
+                model,
+                dimension,
+                &target_stats,
+                &pause_reasons,
+                now,
+            );
+            // 实时在途并发削峰同样计入预计分配，使管理台份额与线上抽签保持完全一致。
+            let inflights: Vec<u32> = model
+                .targets
                 .iter()
-                .zip(&scores)
-                .map(|(reason, score)| {
-                    if reason.is_none() {
-                        score.draw_weight
-                    } else {
-                        0.0
-                    }
+                .map(|target| {
+                    state
+                        .runtime
+                        .health
+                        .account(&target.account.id)
+                        .inflight()
+                        .max(state.runtime.health.target(&target.target.id).inflight())
                 })
                 .collect();
+            let mut layer_min_inflight: HashMap<i32, u32> = HashMap::new();
+            for ((target, reason), &inflight) in
+                model.targets.iter().zip(&pause_reasons).zip(&inflights)
+            {
+                if reason.is_none() {
+                    layer_min_inflight
+                        .entry(target.priority)
+                        .and_modify(|m| *m = (*m).min(inflight))
+                        .or_insert(inflight);
+                }
+            }
+            let mut base_weights = Vec::with_capacity(model.targets.len());
+            let mut weights = Vec::with_capacity(model.targets.len());
+            for (((target, reason), score), &inflight) in model
+                .targets
+                .iter()
+                .zip(&pause_reasons)
+                .zip(scores.iter_mut())
+                .zip(&inflights)
+            {
+                if reason.is_none() {
+                    let min_inf = layer_min_inflight
+                        .get(&target.priority)
+                        .copied()
+                        .unwrap_or(0);
+                    let max_conc = target
+                        .target
+                        .limits
+                        .max_concurrency
+                        .or(target.account.limits.max_concurrency);
+                    let damping =
+                        crate::routing::score::inflight_damping(inflight, min_inf, max_conc);
+                    score.inflight_damping = round4(damping);
+                    base_weights.push(score.draw_weight);
+                    weights.push(score.draw_weight * damping);
+                } else {
+                    score.inflight_damping = 1.0;
+                    base_weights.push(0.0);
+                    weights.push(0.0);
+                }
+            }
             let mut layer_totals: HashMap<i32, f64> = HashMap::new();
-            for (target, weight) in model.targets.iter().zip(&weights) {
+            let mut layer_base_totals: HashMap<i32, f64> = HashMap::new();
+            for ((target, &weight), &base_w) in
+                model.targets.iter().zip(&weights).zip(&base_weights)
+            {
                 *layer_totals.entry(target.priority).or_default() += weight;
+                *layer_base_totals.entry(target.priority).or_default() += base_w;
             }
             for (index, ((target, stats_map), reason)) in model
                 .targets
@@ -2925,6 +3108,8 @@ fn target_rows<'a>(
             {
                 let (stats_dimension, stats) =
                     target_display_stats_from_map(stats_map, dimension, now);
+                let live_total = layer_totals[&target.priority];
+                let base_total = layer_base_totals[&target.priority];
                 rows.insert(
                     target.target.id.as_str(),
                     TargetRow {
@@ -2932,13 +3117,15 @@ fn target_rows<'a>(
                         stats,
                         stats_dimension,
                         score: scores.get(index).cloned(),
-                        share: {
-                            let total = layer_totals[&target.priority];
-                            if total > 0.0 {
-                                weights[index] / total
-                            } else {
-                                0.0
-                            }
+                        share: if live_total > 0.0 {
+                            weights[index] / live_total
+                        } else {
+                            0.0
+                        },
+                        base_share: if base_total > 0.0 {
+                            base_weights[index] / base_total
+                        } else {
+                            0.0
                         },
                         pause_reason: reason,
                     },
@@ -3592,6 +3779,203 @@ pub async fn reveal_account_key(
     })))
 }
 
+/// 清除整个账号的凭据、额度与旗下全部调度目标的熔断/冷却状态。
+pub async fn clear_account_faults(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Value>> {
+    let account = find_account(&state, &id).await?;
+    state.runtime.health.clear_account_faults(&account.id);
+    let targets = state
+        .store
+        .list_targets()
+        .await
+        .map_err(AdminError::internal)?;
+    let mut cleared_targets = 0usize;
+    for target in &targets {
+        if target.account_id == account.id {
+            state.runtime.health.clear_target_faults(&target.id);
+            cleared_targets += 1;
+        }
+    }
+    audit(&state, &admin, "clear_account_faults", &id).await;
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": account.id,
+        "cleared_targets": cleared_targets,
+        "notice": format!("已清除该账号下全部 Key 与 {cleared_targets} 个目标的冷却及故障状态"),
+    })))
+}
+
+/// 清除单个目标的熔断与冷却状态（不改配置，不触发 405 PATCH 约束）。
+pub async fn clear_target_faults(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Value>> {
+    let targets = state
+        .store
+        .list_targets()
+        .await
+        .map_err(AdminError::internal)?;
+    let target = targets
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AdminError::not_found("调度目标不存在"))?;
+    state.runtime.health.clear_target_faults(&target.id);
+    audit(&state, &admin, "clear_target_faults", &id).await;
+    Ok(Json(json!({
+        "ok": true,
+        "target_id": target.id,
+        "notice": "已清除该目标的冷却与熔断状态",
+    })))
+}
+
+/// 重置单个目标的 EWMA 性能与可靠性历史样本，供目标恢复后立即重新参与公平抽签。
+pub async fn reset_target_perf(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Value>> {
+    let targets = state
+        .store
+        .list_targets()
+        .await
+        .map_err(AdminError::internal)?;
+    let target = targets
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AdminError::not_found("调度目标不存在"))?;
+    {
+        let _guard = state.runtime.snapshot_lock.lock().await;
+        state.runtime.perf.reset_target(&target.id);
+        state
+            .store
+            .delete_perf_snapshots_for_target(&target.id)
+            .await
+            .map_err(AdminError::internal)?;
+    }
+    audit(&state, &admin, "reset_target_perf", &id).await;
+    Ok(Json(json!({
+        "ok": true,
+        "target_id": target.id,
+        "notice": "已重置该目标的评分性能历史样本",
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClearStickyBody {
+    pub target_id: Option<String>,
+    pub account_id: Option<String>,
+}
+
+/// 清空粘性绑定（支持按目标、按账号或全局清空，同时清理数据库持久化快照防止重启复活）。
+pub async fn clear_sticky(
+    State(state): State<SharedState>,
+    admin: Admin,
+    body: Option<Json<ClearStickyBody>>,
+) -> AdminResult<Json<Value>> {
+    let filter = body.map(|Json(b)| b).unwrap_or_default();
+    let cleared = if let Some(target_id) = filter.target_id.as_deref() {
+        let _guard = state.runtime.snapshot_lock.lock().await;
+        let mem = state.runtime.sticky.clear_for_target(target_id);
+        let db = state
+            .store
+            .delete_sticky_bindings_for_target(target_id)
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
+    } else if let Some(account_id) = filter.account_id.as_deref() {
+        let targets = state
+            .store
+            .list_targets()
+            .await
+            .map_err(AdminError::internal)?;
+        let id_vec: Vec<String> = targets
+            .iter()
+            .filter(|t| t.account_id == account_id)
+            .map(|t| t.id.clone())
+            .collect();
+        let ids: std::collections::HashSet<&str> = id_vec.iter().map(String::as_str).collect();
+        let _guard = state.runtime.snapshot_lock.lock().await;
+        let mem = state.runtime.sticky.clear_for_targets(&ids);
+        let db = state
+            .store
+            .delete_sticky_bindings_for_targets(&id_vec)
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
+    } else {
+        let _guard = state.runtime.snapshot_lock.lock().await;
+        let mem = state.runtime.sticky.clear_all();
+        let db = state
+            .store
+            .delete_sticky_bindings_all()
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
+    };
+    audit(
+        &state,
+        &admin,
+        "clear_sticky",
+        &format!("cleared:{cleared}"),
+    )
+    .await;
+    Ok(Json(json!({
+        "ok": true,
+        "cleared": cleared,
+        "remaining": state.runtime.sticky.len(),
+        "notice": format!("已清除 {cleared} 条粘性会话绑定"),
+    })))
+}
+
+/// 读取 SQLite 数据库体积、WAL、空闲页与核心表行数。
+pub async fn get_storage_stats(
+    State(state): State<SharedState>,
+    _: Admin,
+) -> AdminResult<Json<Value>> {
+    let stats = state
+        .store
+        .storage_stats(&state.data_dir)
+        .await
+        .map_err(AdminError::internal)?;
+    Ok(Json(json!({
+        "storage": stats,
+        "sticky_bindings": state.runtime.sticky.len(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct StorageMaintenanceBody {
+    pub action: crate::storage::store::MaintenanceAction,
+}
+
+/// 手动触发数据库维护（WAL checkpoint / 增量空闲页回收 / PRAGMA optimize）。
+pub async fn run_storage_maintenance(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Json(body): Json<StorageMaintenanceBody>,
+) -> AdminResult<Json<Value>> {
+    let result = state
+        .store
+        .run_maintenance(body.action)
+        .await
+        .map_err(AdminError::internal)?;
+    let stats = state
+        .store
+        .storage_stats(&state.data_dir)
+        .await
+        .map_err(AdminError::internal)?;
+    audit(&state, &admin, "storage_maintenance", result.action).await;
+    Ok(Json(json!({
+        "ok": true,
+        "result": result,
+        "storage": stats,
+    })))
+}
+
 /// 清除某一把 Key 的失效标记与熔断（§12.3）。
 ///
 /// 上游用 403 表达"分组被停用/权限不足"时，一次判定就会把这个 Key 记成失效；
@@ -3660,6 +4044,10 @@ pub async fn cost(
     // 内存只覆盖当日，所以这种情况下即使请求的是"本月"也只能给当日数据，
     // 响应里用 `retention_off` 明确标注，不让前端把当日当本月。
     let retention_off = state.settings.get().retention_days == 0;
+    let period_key = match query.period.as_deref() {
+        Some("month") => "month",
+        _ => "day",
+    };
     let (usage, samples) = if retention_off {
         let live_cost = state.runtime.live.cost_snapshot(now);
         let live_usage = live_cost.usage;
@@ -3713,24 +4101,23 @@ pub async fn cost(
         (usage, samples)
     } else {
         state
-            .store
-            .cost_summary(since)
+            .cost_cache
+            .get_or_load(period_key, || state.store.cost_summary(since))
             .await
             .map_err(AdminError::internal)?
     };
     let config = state.config.current();
 
-    // 账号名与有效倍率全部从当前配置解析；已删除的账号行保留计数但标 unknown。
-    let mut accounts: HashMap<&str, &Account> = HashMap::new();
-    for group in &config.groups {
-        for model in group.models.values() {
-            for target in &model.targets {
-                accounts
-                    .entry(target.account.id.as_str())
-                    .or_insert_with(|| target.account.as_ref());
-            }
-        }
-    }
+    // 账号名与有效倍率从全量账号表解析：零目标或未分配账号不再被误标为"（已删除账号）"。
+    let all_accounts = state
+        .store
+        .list_accounts()
+        .await
+        .map_err(AdminError::internal)?;
+    let accounts: HashMap<&str, &Account> = all_accounts
+        .iter()
+        .map(|account| (account.id.as_str(), account))
+        .collect();
 
     // (group, model) → per-model 视图。请求级倍率样本先折叠成"按请求次数
     // 加权的平均倍率"，这是 §6.8 要求的口径。
@@ -4310,6 +4697,8 @@ pub async fn list_requests(
                         "seq": attempt.seq,
                         "target_id": attempt.target_id,
                         "account_id": attempt.account_id,
+                        "key_id": attempt.key_id,
+                        "key_label": attempt.key_label,
                         "upstream_model": attempt.upstream_model,
                         "endpoint": attempt.endpoint,
                         "started_at": attempt.started_at,
@@ -4325,57 +4714,54 @@ pub async fn list_requests(
                     })
                 })
                 .collect();
-            json!({
-                    "request_id": record.request_id,
-                    "started_at": record.started_at,
-                    "duration_ms": record.duration_ms,
-                    "protocol": record.protocol.as_str(),
-                    "streaming": record.streaming,
-                    "group_id": record.group_id,
-                    "logical_model": record.logical_model,
-                    "target_id": record.target_id,
-                    "account_id": record.account_id,
-                    "upstream_model": record.upstream_model,
-                    "request_bytes": record.request_bytes,
-                    "upstream_status": record.upstream_status,
-                    "http_status": record.http_status,
-                    "error_code": record.error_code,
-                    "endpoint": record.endpoint,
-                    "degraded": record.degraded,
-                    "effective_multiplier": record.effective_multiplier,
-                    "cheapest_multiplier": record.cheapest_multiplier,
-                    "dearest_multiplier": record.dearest_multiplier,
-                    "attempts": record.attempts,
-                    "queued_ms": record.queued_ms,
-                    "sticky_hit": record.sticky_hit,
-                    // 绑定目标有没有真的被用上（§24.1）：hit=true 且 kept=false
-                    // 就是"有绑定、但被抽签抽走了"——sticky_hit 单独看不出这件事。
-                    "sticky_kept": record.sticky_kept,
-                    // 用量与时机（§6.6）；上游没上报时是 null，不估算。
-                    "first_token_ms": record.first_token_ms,
-                    "input_tokens": record.input_tokens,
-                    "output_tokens": record.output_tokens,
-                    "config_version": record.config_version,
-                    // 粘性等待与新鲜度单独给出，和普通排队区分开（§6.6、§24.1）。
-                    "sticky_wait_ms": record.sticky_wait_ms,
-                    "sticky_freshness": record.sticky_freshness,
-            "sticky_origin": record.sticky_origin,
-                    "output_tps": record.output_tps,
-                    // Token 细分：缓存读/写与思考。上游没上报就是 null（§11.6）。
-                    "cache_read_tokens": record.cache_read_tokens,
-                    "cache_write_tokens": record.cache_write_tokens,
-                    "reasoning_tokens": record.reasoning_tokens,
-                    // 倍率来源、额度状态、候选过滤原因与选中的层（§24.1）。
-                    "multiplier_source": record.multiplier_source,
-                    "quota_status": record.quota_status,
-                    "filter_summary": record.filter_summary,
+            let mut obj = json!({
+                "request_id": record.request_id,
+                "started_at": record.started_at,
+                "duration_ms": record.duration_ms,
+                "protocol": record.protocol.as_str(),
+                "streaming": record.streaming,
+                "group_id": record.group_id,
+                "logical_model": record.logical_model,
+                "target_id": record.target_id,
+                "account_id": record.account_id,
+                "upstream_model": record.upstream_model,
+                "request_bytes": record.request_bytes,
+                "upstream_status": record.upstream_status,
+                "http_status": record.http_status,
+                "error_code": record.error_code,
+                "endpoint": record.endpoint,
+                "degraded": record.degraded,
+                "effective_multiplier": record.effective_multiplier,
+                "cheapest_multiplier": record.cheapest_multiplier,
+                "dearest_multiplier": record.dearest_multiplier,
+                "attempts": record.attempts,
+                "queued_ms": record.queued_ms,
+                "sticky_hit": record.sticky_hit,
+                "sticky_kept": record.sticky_kept,
+                "first_token_ms": record.first_token_ms,
+                "input_tokens": record.input_tokens,
+                "output_tokens": record.output_tokens,
+                "config_version": record.config_version,
+                "sticky_wait_ms": record.sticky_wait_ms,
+                "sticky_freshness": record.sticky_freshness,
+                "sticky_origin": record.sticky_origin,
+                "output_tps": record.output_tps,
+                "cache_read_tokens": record.cache_read_tokens,
+                "cache_write_tokens": record.cache_write_tokens,
+                "reasoning_tokens": record.reasoning_tokens,
+                "multiplier_source": record.multiplier_source,
+                "quota_status": record.quota_status,
+                "filter_summary": record.filter_summary,
                 "filter_details": record.filter_details,
-                    "selected_layer": record.selected_layer,
-                    // 档位重发次数：同一个目标内因为思考档位被拒重发了几次（§14.6）。
-                    "effort_retries": record.effort_retries,
-                    // 每次尝试的明细：目标、端点、耗时、失败原因与是否计入预算。
-                    "attempts_detail": attempts_detail,
-                })
+                "selected_layer": record.selected_layer,
+                "effort_retries": record.effort_retries,
+                "attempts_detail": attempts_detail,
+            });
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("key_id".to_string(), json!(record.key_id));
+                map.insert("key_label".to_string(), json!(record.key_label));
+            }
+            obj
         })
         .collect();
     Ok(Json(json!({ "data": items, "total": total })))

@@ -180,19 +180,31 @@ CREATE TABLE IF NOT EXISTS target_perf_snapshot (
     -- 累计采样条数（展示用）。可信度判据是下面的 weight，不是这个数字。
     samples        INTEGER NOT NULL,
     -- 时间衰减后的样本权重（§9.4 修订）。老库迁移时用 samples 兜底。
-    weight         REAL NOT NULL DEFAULT 0,
-    success_rate   REAL NOT NULL,
-    first_token_ms REAL NOT NULL,
-    total_ms       REAL NOT NULL,
-    output_tps     REAL NOT NULL,
+    weight          REAL NOT NULL DEFAULT 0,
+    -- 带时间衰减的**成功**样本权重（只由成功观测刷新，防止持续失败的目标靠失败样本无限续命性能参照系）。
+    perf_weight     REAL NOT NULL DEFAULT 0,
+    success_rate       REAL NOT NULL,
+    first_token_ms     REAL NOT NULL,
+    -- 首字延迟一阶绝对偏差 EWMA（毫秒），用于识别高抖动尾延迟。
+    first_token_dev_ms REAL NOT NULL DEFAULT 0,
+    total_ms           REAL NOT NULL,
+    -- 端到端耗时一阶绝对偏差 EWMA（毫秒），用于非流式尾延迟与稳定性评估。
+    total_dev_ms       REAL NOT NULL DEFAULT 0,
+    output_tps         REAL NOT NULL,
     -- 缓存命中率的 EWMA（0-1）与「采到过几次命中率」。两个都要存：命中率 0
     -- 是正常取值（冷前缀、不做缓存的站点），不能拿它当「没有数据」。
     cache_hit       REAL NOT NULL DEFAULT 0,
     cache_samples   INTEGER NOT NULL DEFAULT 0,
     -- **真正的**最近一次采样时刻。不能拿 updated_at 代替：它每 60 秒被刷成
     -- 当前时间，会让陈旧目标看起来刚被采样过，时间衰减与探索口粮一起失效。
-    last_sample_at INTEGER NOT NULL DEFAULT 0,
-    updated_at     INTEGER NOT NULL,
+    last_sample_at  INTEGER NOT NULL DEFAULT 0,
+    -- 最近一次成功采样时刻，用于衰减 perf_weight。
+    last_success_at INTEGER NOT NULL DEFAULT 0,
+    -- 仅由 Rated 观测累积的可靠性权重（NULL 表示历史旧快照尚未分列，0 表示仅有 TimingOnly 样本）。
+    rated_weight    REAL,
+    -- 最近一次 Rated 采样时刻，用于衰减 rated_weight。
+    last_rated_at   INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL,
     PRIMARY KEY (target_id, protocol, streaming)
 );
 
@@ -282,11 +294,15 @@ CREATE INDEX IF NOT EXISTS idx_records_errors_started
 CREATE INDEX IF NOT EXISTS idx_records_error_code_started
     ON request_records(error_code, started_at DESC)
     WHERE error_code IS NOT NULL;
--- 「这个目标在这个维度上最后一次请求是什么时候」（§9.4 修订的采样时刻回填、
--- 以及任何按维度取最近样本的诊断）。没有它，v17 迁移要在请求记录表上做一次
--- 全表扫描 × 快照行数。
-CREATE INDEX IF NOT EXISTS idx_records_target_dimension
-    ON request_records(target_id, protocol, streaming, started_at DESC);
+-- 覆盖索引：概览 24h 统计、小时趋势与耗时样本全走索引，零回表。
+CREATE INDEX IF NOT EXISTS idx_records_started_summary
+    ON request_records(started_at DESC, http_status, error_code, duration_ms);
+-- 按目标筛选请求明细直接按 started_at 倒序命中，消除临时 B-Tree 排序。
+CREATE INDEX IF NOT EXISTS idx_records_target_started
+    ON request_records(target_id, started_at DESC);
+-- 按账号 + 逻辑模型查询近期用量与校准统计。
+CREATE INDEX IF NOT EXISTS idx_records_account_model_started
+    ON request_records(account_id, logical_model, started_at DESC);
 
 -- 每次上游尝试的明细（§6.6）：换了几个目标、各自用了哪个端点、耗时多久、
 -- 为什么失败、这次失败是否计入尝试预算。与请求记录按 request_id 关联。
@@ -317,8 +333,6 @@ CREATE TABLE IF NOT EXISTS request_attempts (
     counts_against_budget INTEGER NOT NULL,
     PRIMARY KEY (request_id, seq)
 );
-
-CREATE INDEX IF NOT EXISTS idx_attempts_request ON request_attempts(request_id);
 
 -- Responses 状态链（§15.1、§15.2）。网关 ID → 上游 ID 的定位映射是必存的
 -- 最小集；可重放正文（加密）只在 store 未显式关闭且保留期大于 0 时保存。

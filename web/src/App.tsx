@@ -171,14 +171,27 @@ function FreshnessBadge({
   );
 }
 
-const NAV: { route: Route; icon: React.ReactNode }[] = [
-  { route: "overview", icon: <IconGauge /> },
-  { route: "groups", icon: <IconKey /> },
-  { route: "accounts", icon: <IconServer /> },
-  { route: "targets", icon: <IconRoute /> },
-  { route: "requests", icon: <IconList /> },
-  { route: "cost", icon: <IconLayers /> },
-  { route: "settings", icon: <IconSettings /> },
+const NAV_GROUPS: {
+  label: string;
+  items: { route: Route; icon: React.ReactNode }[];
+}[] = [
+  {
+    label: "监控与分析",
+    items: [
+      { route: "overview", icon: <IconGauge /> },
+      { route: "targets", icon: <IconRoute /> },
+      { route: "requests", icon: <IconList /> },
+      { route: "cost", icon: <IconLayers /> },
+    ],
+  },
+  {
+    label: "资源与配置",
+    items: [
+      { route: "groups", icon: <IconKey /> },
+      { route: "accounts", icon: <IconServer /> },
+      { route: "settings", icon: <IconSettings /> },
+    ],
+  },
 ];
 
 const NAV_HINTS: Partial<Record<Route, string>> = {
@@ -220,6 +233,8 @@ function Console({
   const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  /** 统一刷新版本号：顶部手动刷新与自动刷新都会递增它，通知 Requests / Cost 等独立拉取页同步刷新。 */
+  const [refreshTick, setRefreshTick] = useState(0);
   /** 自动刷新间隔（秒）；0 表示关闭。 */
   const [autoRefreshSecs, setAutoRefreshSecs] = useState(0);
   /** 版本与更新面板。 */
@@ -275,16 +290,20 @@ function Console({
   useEffect(() => {
     if (autoRefreshSecs <= 0) return;
     const intervalMs = autoRefreshSecs * 1000;
+    const tick = () => {
+      void refresh();
+      setRefreshTick((n) => n + 1);
+    };
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void refresh();
+        tick();
       }
     }, intervalMs);
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       const last = lastUpdatedRef.current ?? 0;
       if (Date.now() - last >= intervalMs) {
-        void refresh();
+        tick();
       }
     };
     document.addEventListener("visibilitychange", onVisible);
@@ -297,6 +316,7 @@ function Console({
   const doRefresh = useCallback(async () => {
     if (refreshing) return;
     setRefreshing(true);
+    setRefreshTick((n) => n + 1);
     const ok = await refresh();
     setRefreshing(false);
     if (ok) toast.success("数据已更新");
@@ -316,6 +336,26 @@ function Console({
         groups: data.groups.length,
         accounts: data.accounts.length,
         targets: data.targets.length,
+      }
+    : {};
+
+  // 实时异常徽标：在侧边栏直接提示冷却/失效/倍率异常的账号与目标数量。
+  const issues: Partial<Record<Route, number>> = data
+    ? {
+        accounts: data.accounts.filter(
+          (a) =>
+            a.enabled &&
+            (a.health.status !== "active" ||
+              a.multiplier_status === "multiplier_unknown" ||
+              a.multiplier_status === "multiplier_stale"),
+        ).length,
+        targets: data.targets.filter(
+          (t) =>
+            t.enabled &&
+            t.status !== "active" &&
+            t.status !== "disabled" &&
+            t.status !== "missing_model",
+        ).length,
       }
     : {};
 
@@ -361,23 +401,39 @@ function Console({
         </div>
 
         <nav className="nav" aria-label="主导航">
-          <div className="nav-label">控制台</div>
-          {NAV.map(({ route: item, icon }) => (
-            <button
-              key={item}
-              className="nav-item"
-              aria-current={route === item ? "page" : undefined}
-              title={NAV_HINTS[item]}
-              onMouseEnter={() => prefetchRoute(item)}
-              onFocus={() => prefetchRoute(item)}
-              onClick={() => navigate(item)}
-            >
-              {icon}
-              {ROUTE_META[item].title}
-              {counts[item] !== undefined && (
-                <span className="nav-count">{counts[item]}</span>
-              )}
-            </button>
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label} className="nav-group">
+              <div className="nav-label">{group.label}</div>
+              {group.items.map(({ route: item, icon }) => {
+                const issueCount = issues[item] ?? 0;
+                return (
+                  <button
+                    key={item}
+                    className="nav-item"
+                    aria-current={route === item ? "page" : undefined}
+                    title={NAV_HINTS[item]}
+                    onMouseEnter={() => prefetchRoute(item)}
+                    onFocus={() => prefetchRoute(item)}
+                    onClick={() => navigate(item)}
+                  >
+                    {icon}
+                    {ROUTE_META[item].title}
+                    {issueCount > 0 ? (
+                      <span
+                        className="nav-count nav-count-warn"
+                        title={`${issueCount} 项异常或冷却中`}
+                      >
+                        {issueCount}
+                      </span>
+                    ) : (
+                      counts[item] !== undefined && (
+                        <span className="nav-count">{counts[item]}</span>
+                      )
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           ))}
         </nav>
 
@@ -525,23 +581,35 @@ function Console({
             {data && (
               <Suspense fallback={<Skeleton rows={4} />}>
                 {route === "overview" && (
-                  <Overview data={data} navigate={navigate} />
+                  <Overview data={data} navigate={navigate} refreshTick={refreshTick} />
                 )}
                 {route === "groups" && (
-                  <Groups data={data} refresh={refresh} refreshSoon={refreshSoon} />
+                  <Groups data={data} refresh={refresh} patch={patch} refreshSoon={refreshSoon} />
                 )}
                 {route === "accounts" && (
                   <Accounts data={data} refresh={refresh} patch={patch} refreshSoon={refreshSoon} />
                 )}
                 {route === "targets" && (
-                  <Targets data={data} navigate={navigate} />
+                  <Targets data={data} navigate={navigate} refreshSoon={refreshSoon} />
                 )}
                 {route === "requests" && (
-                  <Requests data={data} refresh={refresh} initialParams={params} />
+                  <Requests
+                    data={data}
+                    refresh={refresh}
+                    refreshTick={refreshTick}
+                    initialParams={params}
+                  />
                 )}
-                {route === "cost" && <Cost data={data} navigate={navigate} />}
+                {route === "cost" && (
+                  <Cost data={data} navigate={navigate} refreshTick={refreshTick} />
+                )}
                 {route === "settings" && (
-                  <SettingsPage data={data} patch={patch} refreshSoon={refreshSoon} />
+                  <SettingsPage
+                    data={data}
+                    patch={patch}
+                    refreshSoon={refreshSoon}
+                    onOpenVersion={() => setVersionOpen(true)}
+                  />
                 )}
               </Suspense>
             )}

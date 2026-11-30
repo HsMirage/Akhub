@@ -153,22 +153,28 @@ fn reconcile_permits(slot: &QueueSlot, wanted: usize) {
         return;
     }
     let _guard = crate::sync::lock(&slot.calibrating);
-    let previous = slot.capacity.swap(wanted, Ordering::AcqRel);
+    let previous = slot.rated();
     if wanted == previous {
         return;
     }
     if wanted > previous {
         slot.semaphore.add_permits(wanted - previous);
+        slot.capacity.store(wanted, Ordering::Release);
     } else {
-        slot.semaphore.forget_permits(previous - wanted);
+        // 只按实际回收的空闲名额扣减额定容量，避免在途等待者归还后导致总名额永久漂移上浮。
+        let forgotten = slot.semaphore.forget_permits(previous - wanted);
+        slot.capacity
+            .store(previous.saturating_sub(forgotten), Ordering::Release);
     }
 }
 
 impl GroupQueues {
     /// 丢弃已不存在的分组。
     pub fn retain(&self, live_groups: &[String]) {
+        let live: std::collections::HashSet<&str> =
+            live_groups.iter().map(String::as_str).collect();
         if let Ok(mut guard) = self.inner.write() {
-            guard.retain(|id, _| live_groups.iter().any(|live| live == id));
+            guard.retain(|id, _| live.contains(id.as_str()));
         }
     }
 }

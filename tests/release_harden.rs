@@ -61,6 +61,7 @@ async fn graceful_shutdown_flushes_the_last_snapshot_before_exit() {
             total: Duration::from_millis(500),
             output_tokens: Some(10),
             cache_hit: None,
+            sticky_kept: false,
         },
         akhub::storage::now_unix(),
     );

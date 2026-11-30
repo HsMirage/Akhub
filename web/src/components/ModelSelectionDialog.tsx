@@ -658,6 +658,11 @@ export function ModelSelectionDialog({
       setTesting(false);
     }
   };
+  const runTestRef = useRef(runTest);
+  runTestRef.current = runTest;
+  const handleRowTest = useCallback((model: string) => {
+    void runTestRef.current(model);
+  }, []);
 
   const refreshUpstream = async () => {
     if (!account) return;
@@ -1147,7 +1152,6 @@ export function ModelSelectionDialog({
                           key={row.upstream_model}
                           row={row}
                           renamed={hasDownstreamName(row)}
-                          names={exposedNames(row, hideOriginal)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
                           hideOriginal={hideOriginal}
                           isEditing={isEditing}
@@ -1164,7 +1168,7 @@ export function ModelSelectionDialog({
                           selected={selectedNames.has(row.upstream_model)}
                           onSelect={toggleSelected}
                           onRemove={removeRows}
-                          onTest={(model) => void runTest(model)}
+                          onTest={handleRowTest}
                           testingModel={testing ? testModel : null}
                         />
                       );
@@ -1237,7 +1241,6 @@ export function ModelSelectionDialog({
 const ModelRow = memo(function ModelRow({
   row,
   renamed,
-  names,
   hiddenWithoutName,
   hideOriginal,
   isEditing,
@@ -1259,7 +1262,6 @@ const ModelRow = memo(function ModelRow({
 }: {
   row: AccountModel;
   renamed: boolean;
-  names: string[];
   hiddenWithoutName: boolean;
   hideOriginal: boolean;
   isEditing: boolean;
@@ -1282,6 +1284,7 @@ const ModelRow = memo(function ModelRow({
   /** 正在测试的那个上游模型名；别的行显示为禁用态。 */
   testingModel: string | null;
 }) {
+  const names = exposedNames(row, hideOriginal);
   return (
     <>
       <tr className={row.missing ? "is-missing" : undefined}>

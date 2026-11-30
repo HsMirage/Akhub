@@ -1756,6 +1756,7 @@ fn prime_target(
                 total: Duration::from_secs(1),
                 output_tokens: Some(output_tokens),
                 cache_hit: None,
+                sticky_kept: false,
             },
             at,
         );
@@ -1860,13 +1861,21 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
     let (a, b) = (row(&targets[0]), row(&targets[1]));
 
     // 两个账号都有样本，两行都必须显示出数字——这正是原先只显示一个账号的地方。
+    // 流式吞吐优先扣除首字延迟（1000ms - 900ms = 100ms → 40/0.1 = 400 tps；
+    // 1000ms - 300ms = 700ms → 80/0.7 ≈ 114.2857 tps），反映真实解码速度。
     assert_eq!(a["first_token_ms"], 900.0, "{a}");
-    assert_eq!(a["output_tps"], 40.0, "{a}");
+    assert!(
+        (a["output_tps"].as_f64().unwrap() - 400.0).abs() < 1e-6,
+        "{a}"
+    );
     assert_eq!(
         b["first_token_ms"], 300.0,
         "另一个维度的账号也必须显示首字：{b}"
     );
-    assert_eq!(b["output_tps"], 80.0, "另一个维度的账号也必须显示速度：{b}");
+    assert!(
+        (b["output_tps"].as_f64().unwrap() - (80.0 / 0.7)).abs() < 1e-6,
+        "另一个维度的账号也必须显示真实解码速度：{b}"
+    );
 
     // 数字来自哪一批请求要说清楚，否则没人知道它和评分是不是一个口径。
     assert_eq!(a["stats"]["protocol"], "openai_chat", "{a}");

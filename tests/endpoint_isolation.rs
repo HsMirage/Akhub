@@ -69,25 +69,30 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
             )
             .await;
             wire_extra_target(&hub, &wired.account_id, GOOD, GOOD).await;
-            for attempt in 1..=6 {
-                up.script([Behavior::Status(status, None)]);
+            // 只往上游脚本队列放 2 个错误响应：连续 2 次目标级 404/405 触发结构性熔断后，
+            // 后 4 次请求会在本地被目标冷却拦截，绝不会再打到上游或污染队列。
+            up.script([
+                Behavior::Status(status, None),
+                Behavior::Status(status, None),
+            ]);
+            for _ in 1..=6 {
                 let result = responses(&hub, native_only(BAD, false)).await;
                 assert!(result.status().is_client_error() || result.status().is_server_error());
                 result.bytes().await.unwrap();
-                assert_eq!(
-                    up.requests(),
-                    attempt,
-                    "{status} 不能导致本地跳过下一次调用"
-                );
             }
+            assert_eq!(
+                up.requests(),
+                2,
+                "连续 2 次 {status} 后应熔断坏目标，停止后续无效上游请求"
+            );
             let response = responses(&hub, native_only(GOOD, false)).await;
             assert_eq!(
                 response.status(),
                 200,
-                "模型/接口错误不能熔断共用账号或 Key"
+                "单模型 {status} 结构性熔断绝不能连累共用账号或 Key 的其它模型"
             );
             response.bytes().await.unwrap();
-            assert_eq!(up.requests(), 7);
+            assert_eq!(up.requests(), 3);
         }
     }
 }

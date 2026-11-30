@@ -115,7 +115,10 @@ async fn restore_account_keys(
 
 #[derive(Clone)]
 pub struct Store {
+    /// 写池（同时作为默认/单池兜底）。
     pool: SqlitePool,
+    /// 专用只读池：隔离大窗口聚合/分页读，避免挤占落盘与配置写连接。
+    reader: SqlitePool,
 }
 
 fn new_id(prefix: &str) -> String {
@@ -124,11 +127,25 @@ fn new_id(prefix: &str) -> String {
 
 impl Store {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            reader: pool.clone(),
+            pool,
+        }
+    }
+
+    pub fn with_pools(writer: SqlitePool, reader: SqlitePool) -> Self {
+        Self {
+            pool: writer,
+            reader,
+        }
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub fn reader_pool(&self) -> &SqlitePool {
+        &self.reader
     }
 
     // ---------------------------------------------------------------- 管理员
@@ -215,6 +232,35 @@ impl Store {
 
     /// 写入或更新一条托管后台任务（计划 §29.1）。
     pub async fn upsert_background_task(&self, task: &BackgroundTaskRow) -> Result<()> {
+        let oversized = task
+            .sealed_output
+            .as_ref()
+            .is_some_and(|body| body.len() > MAX_RESPONSE_STATE_BODY);
+        let (status, error_code, sealed_output) = if oversized {
+            tracing::warn!(
+                id = %task.id,
+                bytes = task.sealed_output.as_ref().map_or(0, Vec::len),
+                limit = MAX_RESPONSE_STATE_BODY,
+                "托管后台任务输出超过存储上限，标记任务失败以避免返回空完成态"
+            );
+            let next_status = if task.status == "completed" {
+                "failed"
+            } else {
+                task.status.as_str()
+            };
+            let next_error = task
+                .error_code
+                .as_deref()
+                .unwrap_or("output_too_large")
+                .to_string();
+            (next_status, Some(next_error), None)
+        } else {
+            (
+                task.status.as_str(),
+                task.error_code.clone(),
+                task.sealed_output.as_ref(),
+            )
+        };
         sqlx::query(
             "INSERT INTO background_tasks (id, group_id, logical_model, account_id, target_id,
                 status, upstream_id, created_at, heartbeat_at, finished_at, error_code,
@@ -226,20 +272,23 @@ impl Store {
                 heartbeat_at = excluded.heartbeat_at,
                 finished_at = excluded.finished_at,
                 error_code = excluded.error_code,
-                sealed_output = COALESCE(excluded.sealed_output, background_tasks.sealed_output)",
+                sealed_output = CASE
+                    WHEN excluded.status = 'failed' AND excluded.error_code = 'output_too_large' THEN NULL
+                    ELSE COALESCE(excluded.sealed_output, background_tasks.sealed_output)
+                END",
         )
         .bind(&task.id)
         .bind(&task.group_id)
         .bind(&task.logical_model)
         .bind(&task.account_id)
         .bind(&task.target_id)
-        .bind(&task.status)
+        .bind(status)
         .bind(&task.upstream_id)
         .bind(task.created_at)
         .bind(task.heartbeat_at)
         .bind(task.finished_at)
-        .bind(&task.error_code)
-        .bind(&task.sealed_output)
+        .bind(&error_code)
+        .bind(sealed_output)
         .bind(task.expires_at)
         .execute(&self.pool)
         .await?;
@@ -540,7 +589,7 @@ impl Store {
         if records.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for record in records {
             sqlx::query(
                 "INSERT OR REPLACE INTO request_records (request_id, started_at, duration_ms,
@@ -601,7 +650,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
 
-            // 同一请求重复写入时先清掉旧的尝试明细，避免残留。
+            // 重写同一 request_id 时先清掉该条旧的尝试明细，防止新列表更短时遗留更大 seq 的脏行。
             sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
                 .bind(&record.request_id)
                 .execute(&mut *tx)
@@ -663,14 +712,14 @@ impl Store {
             .push_bind(limit.clamp(1, 500))
             .push(" OFFSET ")
             .push_bind(offset.max(0));
-        let rows = query.build().fetch_all(&self.pool).await?;
+        let rows = query.build().fetch_all(&self.reader).await?;
         let mut records: Vec<RequestRecord> =
             rows.iter().map(row_to_record).collect::<Result<_>>()?;
         self.attach_attempts(&mut records).await?;
 
         let mut counter = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM request_records");
         push_request_filter(&mut counter, filter);
-        let total: i64 = counter.build_query_scalar().fetch_one(&self.pool).await?;
+        let total: i64 = counter.build_query_scalar().fetch_one(&self.reader).await?;
         Ok((records, total))
     }
 
@@ -695,7 +744,7 @@ impl Store {
         .bind(bucket)
         .bind(bucket)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
 
         let mut total = 0i64;
@@ -725,7 +774,7 @@ impl Store {
             )
             .bind(since)
             .bind(samples.clamp(1, 5000))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.reader)
             .await?
         } else {
             Vec::new()
@@ -846,7 +895,7 @@ impl Store {
         )
         .bind(since)
         .bind(limit.clamp(1, 50))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.iter()
             .map(|row| {
@@ -905,12 +954,12 @@ impl Store {
         let sql = format!(
             "SELECT * FROM request_attempts WHERE request_id IN ({placeholders}) ORDER BY request_id, seq"
         );
-        // 占位符按记录数生成，值全部走 bind；SQL 本身不含用户输入。
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        // 占位符按记录数生成，值全部走 bind；禁用 statement 缓存避免动态长度撑爆缓存。
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for record in records.iter() {
             query = query.bind(&record.request_id);
         }
-        let rows = query.fetch_all(&self.pool).await?;
+        let rows = query.fetch_all(&self.reader).await?;
         let mut by_request: std::collections::HashMap<String, Vec<AttemptRecord>> =
             std::collections::HashMap::new();
         for row in &rows {
@@ -957,14 +1006,16 @@ impl Store {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
-        let mut tx = self.pool.begin().await?;
-        // 占位符按 ID 数生成，值全部走 bind；SQL 本身不含用户输入。
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // 占位符按 ID 数生成，值全部走 bind；禁用 statement 缓存。
         let mut delete_attempts = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM request_attempts WHERE request_id IN ({placeholders})"
-        )));
+        )))
+        .persistent(false);
         let mut delete_records = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM request_records WHERE request_id IN ({placeholders})"
-        )));
+        )))
+        .persistent(false);
         for id in &ids {
             delete_attempts = delete_attempts.bind(id);
             delete_records = delete_records.bind(id);
@@ -1001,7 +1052,7 @@ impl Store {
              GROUP BY group_id, logical_model, account_id, effective_multiplier"
         )))
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
 
         #[derive(Default)]
@@ -1762,6 +1813,47 @@ impl Store {
         Ok(affected)
     }
 
+    /// 清除单个目标的持久化粘性绑定，避免重启后恢复已手动清除的绑定。
+    pub async fn delete_sticky_bindings_for_target(&self, target_id: &str) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM sticky_bindings WHERE target_id = ?")
+            .bind(target_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
+    /// 清除一组目标的持久化粘性绑定（如按账号清空）。
+    pub async fn delete_sticky_bindings_for_targets(&self, target_ids: &[String]) -> Result<u64> {
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "DELETE FROM sticky_bindings WHERE target_id IN (",
+        );
+        let mut separated = builder.separated(", ");
+        for id in target_ids {
+            separated.push_bind(id);
+        }
+        separated.push_unseparated(")");
+        let affected = builder
+            .build()
+            .persistent(false)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
+    /// 清空全部持久化粘性绑定。
+    pub async fn delete_sticky_bindings_all(&self) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM sticky_bindings")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
     /// 归还空闲页（§22）。只在库处于 `auto_vacuum = INCREMENTAL` 时生效：
     /// 新建的库在打开时就设成这个模式；更早建的库是 NONE，切换必须做一次全量
     /// VACUUM（锁全库、临时占用双倍空间），这里不替运维做这个决定，直接跳过。
@@ -1781,31 +1873,172 @@ impl Store {
         Ok(true)
     }
 
+    /// 清理超过保留期的管理员审计日志，防止 `admin_audit_log` 无限增长。
+    pub async fn prune_audit_log(&self, older_than: i64, batch: i64) -> Result<u64> {
+        let affected = sqlx::query(
+            "DELETE FROM admin_audit_log
+              WHERE rowid IN (
+                  SELECT rowid FROM admin_audit_log WHERE occurred_at < ? LIMIT ?
+              )",
+        )
+        .bind(older_than)
+        .bind(batch)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
+    /// 非阻塞 WAL checkpoint：把已完成页刷回主库，不影响并发读者。
+    pub async fn wal_checkpoint_passive(&self) -> Result<(i64, i64, i64)> {
+        let row = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+    }
+
+    /// 执行 `PRAGMA optimize`，让 SQLite 定期刷新查询规划器统计。
+    pub async fn optimize(&self) -> Result<()> {
+        sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 采集数据库文件大小、WAL/空闲页与核心表行数，供设置页「存储与维护」面板展示。
+    pub async fn storage_stats(&self, data_dir: &std::path::Path) -> Result<StorageStats> {
+        let file_len = |name: &str| {
+            std::fs::metadata(data_dir.join(name))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        let db_bytes = file_len("akhub.sqlite");
+        let wal_bytes = file_len("akhub.sqlite-wal");
+        let shm_bytes = file_len("akhub.sqlite-shm");
+
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.reader)
+            .await?;
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.reader)
+            .await?;
+        let freelist_pages: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&self.reader)
+            .await?;
+        let auto_vacuum_raw: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&self.reader)
+            .await?;
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.reader)
+            .await?;
+        let request_records_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records")
+            .fetch_one(&self.reader)
+            .await?;
+        let request_attempts_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM request_attempts")
+                .fetch_one(&self.reader)
+                .await?;
+        let response_states_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM response_states")
+            .fetch_one(&self.reader)
+            .await?;
+        let audit_log_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_audit_log")
+            .fetch_one(&self.reader)
+            .await?;
+
+        let auto_vacuum_mode = match auto_vacuum_raw {
+            1 => "full",
+            2 => "incremental",
+            _ => "none",
+        }
+        .to_string();
+
+        Ok(StorageStats {
+            db_bytes,
+            wal_bytes,
+            shm_bytes,
+            page_size,
+            page_count,
+            freelist_pages,
+            freelist_bytes: (freelist_pages.max(0) as u64).saturating_mul(page_size.max(0) as u64),
+            auto_vacuum_mode,
+            journal_mode,
+            request_records_count,
+            request_attempts_count,
+            response_states_count,
+            audit_log_count,
+        })
+    }
+
+    /// 执行管理员触发的数据库维护动作。
+    pub async fn run_maintenance(&self, action: MaintenanceAction) -> Result<MaintenanceResult> {
+        match action {
+            MaintenanceAction::Checkpoint => {
+                let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .fetch_one(&self.pool)
+                    .await?;
+                let busy: i64 = row.try_get(0)?;
+                let log_pages: i64 = row.try_get(1)?;
+                let checkpointed_pages: i64 = row.try_get(2)?;
+                Ok(MaintenanceResult {
+                    action: "checkpoint",
+                    detail: format!(
+                        "WAL 检查点完成（日志 {log_pages} 页，已回写 {checkpointed_pages} 页，busy={busy}）"
+                    ),
+                })
+            }
+            MaintenanceAction::IncrementalVacuum => {
+                let reclaimed = self.incremental_vacuum(8_000).await?;
+                let detail = if reclaimed {
+                    "已执行增量空闲页回收（最多 8,000 页）".to_string()
+                } else {
+                    "当前数据库 auto_vacuum=NONE（历史旧库），增量回收未生效；如需彻底缩容请在低峰期离线执行一次 sqlite3 VACUUM".to_string()
+                };
+                Ok(MaintenanceResult {
+                    action: "incremental_vacuum",
+                    detail,
+                })
+            }
+            MaintenanceAction::Optimize => {
+                self.optimize().await?;
+                Ok(MaintenanceResult {
+                    action: "optimize",
+                    detail: "已刷新 SQLite 统计信息（PRAGMA optimize）".to_string(),
+                })
+            }
+        }
+    }
+
     /// 批量覆盖性能 EWMA 快照。
     pub async fn save_perf_snapshots(&self, rows: &[PerfSnapshotRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO target_perf_snapshot (target_id, protocol, streaming,
-                    samples, weight, success_rate, first_token_ms, total_ms, output_tps,
-                    cache_hit, cache_samples, last_sample_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    samples, weight, perf_weight, success_rate, first_token_ms,
+                    first_token_dev_ms, total_ms, total_dev_ms, output_tps, cache_hit,
+                    cache_samples, last_sample_at, last_success_at, rated_weight,
+                    last_rated_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&row.target_id)
             .bind(row.protocol.as_str())
             .bind(row.streaming)
             .bind(row.samples)
             .bind(row.weight)
+            .bind(row.perf_weight)
             .bind(row.success_rate)
             .bind(row.first_token_ms)
+            .bind(row.first_token_dev_ms)
             .bind(row.total_ms)
+            .bind(row.total_dev_ms)
             .bind(row.output_tps)
             .bind(row.cache_hit)
             .bind(row.cache_samples)
             .bind(row.last_sample_at)
+            .bind(row.last_success_at)
+            .bind(row.rated_weight)
+            .bind(row.last_rated_at)
             .bind(row.updated_at)
             .execute(&mut *tx)
             .await?;
@@ -1834,13 +2067,19 @@ impl Store {
                     streaming: row.try_get("streaming")?,
                     samples: row.try_get("samples")?,
                     weight: row.try_get("weight")?,
+                    perf_weight: row.try_get("perf_weight")?,
                     success_rate: row.try_get("success_rate")?,
                     first_token_ms: row.try_get("first_token_ms")?,
+                    first_token_dev_ms: row.try_get("first_token_dev_ms")?,
                     total_ms: row.try_get("total_ms")?,
+                    total_dev_ms: row.try_get("total_dev_ms")?,
                     output_tps: row.try_get("output_tps")?,
                     cache_hit: row.try_get("cache_hit")?,
                     cache_samples: row.try_get("cache_samples")?,
                     last_sample_at: row.try_get("last_sample_at")?,
+                    last_success_at: row.try_get("last_success_at")?,
+                    rated_weight: row.try_get("rated_weight")?,
+                    last_rated_at: row.try_get("last_rated_at")?,
                     updated_at: row.try_get("updated_at")?,
                 })
             })
@@ -1858,6 +2097,16 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        Ok(affected)
+    }
+
+    /// 删除单个目标的全部持久化性能快照，配合管理台重置性能历史操作，防止重启后复活旧劣化样本。
+    pub async fn delete_perf_snapshots_for_target(&self, target_id: &str) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM target_perf_snapshot WHERE target_id = ?")
+            .bind(target_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(affected)
     }
 
@@ -2097,15 +2346,49 @@ fn push_request_filter(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &
         Some("ok") => clause(
             builder,
             &mut first,
-            "(http_status >= 200 AND http_status < 300)",
+            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL)",
         ),
         Some("error") => clause(
             builder,
             &mut first,
-            "(http_status < 200 OR http_status >= 300)",
+            "(http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL)",
         ),
         _ => {}
     }
+}
+
+/// 数据库健康与空间占用快照，供管理台「存储与维护」展示。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StorageStats {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_pages: i64,
+    pub freelist_bytes: u64,
+    pub auto_vacuum_mode: String,
+    pub journal_mode: String,
+    pub request_records_count: i64,
+    pub request_attempts_count: i64,
+    pub response_states_count: i64,
+    pub audit_log_count: i64,
+}
+
+/// 管理员可手动触发的数据库维护动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceAction {
+    Checkpoint,
+    IncrementalVacuum,
+    Optimize,
+}
+
+/// 维护动作执行结果。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MaintenanceResult {
+    pub action: &'static str,
+    pub detail: String,
 }
 
 /// 趋势图的一个时间桶（§6.2）。
@@ -2234,9 +2517,15 @@ pub struct PerfSnapshotRow {
     pub samples: i64,
     /// 时间衰减后的样本权重（评分可信度判据，§9.4 修订）。
     pub weight: f64,
+    /// 带时间衰减的**成功**样本权重：仅由成功观测推进，避免失败样本续命性能参照系。
+    pub perf_weight: f64,
     pub success_rate: f64,
     pub first_token_ms: f64,
+    /// 首字延迟一阶偏差 EWMA（毫秒），衡量尾延迟与抖动。
+    pub first_token_dev_ms: f64,
     pub total_ms: f64,
+    /// 总耗时一阶偏差 EWMA（毫秒），用于非流式尾延迟评估。
+    pub total_dev_ms: f64,
     pub output_tps: f64,
     /// 缓存命中率的 EWMA（0-1）与「采到过几次命中率」（§9.4）。
     ///
@@ -2250,6 +2539,12 @@ pub struct PerfSnapshotRow {
     /// 几天没请求的目标看起来刚被采样过，时间衰减与探索口粮一起失效。
     /// 0 表示"不知道有多旧"，按陈旧处理。
     pub last_sample_at: i64,
+    /// 最近一次成功采样时刻，用于衰减 `perf_weight`。
+    pub last_success_at: i64,
+    /// 仅由 `Rated` 观测累积的可靠性权重（`None` 表示旧快照兼容回退，`Some(0.0)` 表示仅有 `TimingOnly` 样本）。
+    pub rated_weight: Option<f64>,
+    /// 最近一次 `Rated` 采样时刻，用于衰减 `rated_weight`。
+    pub last_rated_at: i64,
     pub updated_at: i64,
 }
 
@@ -2775,13 +3070,19 @@ mod tests {
             streaming: true,
             samples: 30,
             weight: 28.5,
+            perf_weight: 27.0,
             success_rate: 0.98,
             first_token_ms: 900.0,
+            first_token_dev_ms: 120.0,
             total_ms: 4_000.0,
+            total_dev_ms: 450.0,
             output_tps: 42.0,
             cache_hit: 0.62,
             cache_samples: 12,
             last_sample_at: 9_990,
+            last_success_at: 9_980,
+            rated_weight: Some(25.0),
+            last_rated_at: 9_970,
             updated_at: 10_000,
         };
         let stale = PerfSnapshotRow {
@@ -2798,7 +3099,9 @@ mod tests {
         // 时间衰减权重与**真正的**采样时刻必须往返（§9.4 修订）：拿
         // updated_at 冒充采样时刻会让陈旧目标在重启后假装新鲜。
         assert!((loaded[0].weight - 28.5).abs() < 1e-9);
+        assert!((loaded[0].perf_weight - 27.0).abs() < 1e-9);
         assert_eq!(loaded[0].last_sample_at, 9_990);
+        assert_eq!(loaded[0].last_success_at, 9_980);
         // 命中率与它的样本数也必须往返：只存命中率的话，重启后 0 分不清
         // 「真没命中」和「上游从不报」（§9.4）。
         assert!((loaded[0].cache_hit - 0.62).abs() < 1e-9);
@@ -2871,5 +3174,104 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(store.prune_sticky_bindings(0).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn status_filter_respects_stream_error_code_on_http_200_and_storage_stats_work() {
+        let store = store().await;
+        let base = RequestRecord {
+            request_id: "req-ok".into(),
+            started_at: 10_000,
+            duration_ms: 420,
+            protocol: Protocol::AnthropicMessages,
+            streaming: true,
+            group_id: Some("g1".into()),
+            logical_model: Some("claude-sonnet".into()),
+            target_id: Some("t1".into()),
+            account_id: Some("a1".into()),
+            upstream_model: Some("claude-sonnet".into()),
+            request_bytes: 256,
+            upstream_status: Some(200),
+            http_status: 200,
+            error_code: None,
+            endpoint: Some("messages".into()),
+            degraded: None,
+            effective_multiplier: None,
+            cheapest_multiplier: None,
+            dearest_multiplier: None,
+            attempts: 1,
+            first_token_ms: Some(120),
+            input_tokens: None,
+            output_tokens: None,
+            config_version: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            sticky_wait_ms: None,
+            sticky_freshness: None,
+            sticky_origin: None,
+            output_tps: None,
+            multiplier_source: None,
+            quota_status: None,
+            filter_summary: None,
+            filter_details: None,
+            selected_layer: None,
+            key_id: Some("k1".into()),
+            key_label: Some("primary".into()),
+            effort_retries: 0,
+            attempts_detail: Vec::new(),
+            queued_ms: 0,
+            sticky_hit: false,
+            sticky_kept: None,
+        };
+        let mut midstream_broken = base.clone();
+        midstream_broken.request_id = "req-200-broken".into();
+        midstream_broken.started_at = 10_001;
+        midstream_broken.error_code = Some("upstream_broken".into());
+
+        store
+            .insert_request_records(&[base, midstream_broken])
+            .await
+            .unwrap();
+
+        let (ok_rows, ok_total) = store
+            .list_request_records_filtered(
+                &RequestFilter {
+                    status: Some("ok".into()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_total, 1);
+        assert_eq!(ok_rows[0].request_id, "req-ok");
+
+        let (err_rows, err_total) = store
+            .list_request_records_filtered(
+                &RequestFilter {
+                    status: Some("error".into()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_total, 1);
+        assert_eq!(err_rows[0].request_id, "req-200-broken");
+
+        let stats = store
+            .storage_stats(std::path::Path::new("/nonexistent-in-memory"))
+            .await
+            .unwrap();
+        assert_eq!(stats.request_records_count, 2);
+
+        let maint = store
+            .run_maintenance(MaintenanceAction::Optimize)
+            .await
+            .unwrap();
+        assert_eq!(maint.action, "optimize");
     }
 }

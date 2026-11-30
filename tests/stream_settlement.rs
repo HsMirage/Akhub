@@ -267,7 +267,8 @@ async fn a_streamed_responses_turn_stores_its_output_items() {
             .unwrap();
         if let Some(row) = row
             && let Some(sealed) = row.sealed_body.as_ref()
-            && let Ok(plaintext) = akhub.state.cipher.open(sealed)
+            && let Ok(plaintext) =
+                akhub::gateway::responses::open_response_body(&akhub.state.cipher, sealed)
             && let Ok(body) = serde_json::from_slice::<Value>(&plaintext)
         {
             let has_output = body
@@ -1030,7 +1031,7 @@ async fn a_client_disconnect_still_drains_the_upstream_for_real_usage() {
         |_| {},
     )
     .await;
-    wire_target(
+    let wired = wire_target(
         &akhub,
         TargetSpec::new(
             "账号A",
@@ -1101,6 +1102,28 @@ async fn a_client_disconnect_still_drains_the_upstream_for_real_usage() {
         record.output_tokens.unwrap_or(0) > 0,
         "断开后必须把上游的输出用量读回来：{record:?}"
     );
+    assert!(
+        record.output_tps.is_some_and(|tps| tps > 0.0),
+        "流式结算拿到输出用量后必须把 output_tps 写进请求记录：{record:?}"
+    );
+    // drain 读到了完整收尾与输出用量：应以 TimingOnly 计入性能与样本权重，但不动可靠性。
+    let stats = akhub.state.runtime.perf.stats(
+        &wired.target_id,
+        akhub::routing::score::Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        },
+    );
+    assert_eq!(
+        stats.samples, 1,
+        "drain 拿到完整收尾与用量后必须以 TimingOnly 计入样本：{stats:?}"
+    );
+    assert!(
+        stats.perf_weight > 0.0,
+        "性能成功样本权重必须推进：{stats:?}"
+    );
+    assert!(stats.output_tps > 0.0, "必须记入真实输出速度：{stats:?}");
+    assert_eq!(stats.success_rate, 1.0, "客户端断开不得扣减可靠性");
 }
 
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。

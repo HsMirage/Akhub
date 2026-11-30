@@ -172,18 +172,47 @@ function csvCell(value: unknown): string {
   return `"${String(value ?? "").replace(/"/g, '""')}"`;
 }
 
+function formFromParams(initialParams?: URLSearchParams): RequestFilterForm {
+  const next: RequestFilterForm = { ...EMPTY_FILTERS };
+  if (!initialParams) return next;
+  const requestId = initialParams.get("request_id");
+  if (requestId) next.requestId = requestId;
+  const status = initialParams.get("status");
+  if (status === "ok" || status === "error") next.status = status;
+  const groupId = initialParams.get("group_id");
+  if (groupId) next.groupId = groupId;
+  const accountId = initialParams.get("account");
+  if (accountId) next.accountId = accountId;
+  const model = initialParams.get("logical_model");
+  if (model) next.logicalModel = model;
+  const targetId = initialParams.get("target_id") ?? initialParams.get("upstream_model");
+  if (targetId) next.upstreamModel = targetId;
+  const errorCode = initialParams.get("error_code");
+  if (errorCode) next.errorCode = errorCode;
+  if (requestId) next.timeRange = "all";
+  return next;
+}
+
 export function Requests({
   data,
+  refreshTick = 0,
   initialParams,
 }: {
   data: Data;
   refresh: () => Promise<unknown>;
-  /** 从概览等页面跳转过来时携带的预置筛选条件。 */
+  refreshTick?: number;
+  /** 从概览/调度视图跳转过来时携带的预置筛选条件。 */
   initialParams?: URLSearchParams;
 }) {
   const toast = useToast();
-  const [filters, setFilters] = useState<RequestFilterForm>(() => ({ ...EMPTY_FILTERS }));
-  const [appliedFilters, setAppliedFilters] = useState<RequestFilters>({});
+  const [filters, setFilters] = useState<RequestFilterForm>(() => formFromParams(initialParams));
+  const [appliedFilters, setAppliedFilters] = useState<RequestFilters>(() =>
+    toRequestFilters(formFromParams(initialParams)),
+  );
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => {
+    const f = formFromParams(initialParams);
+    return Boolean(f.upstreamModel || f.errorCode || f.requestId);
+  });
   // 请求记录不再进全局刷新（它对其他页面毫无用处，却是全量刷新里最贵的一项），
   // 所以这里从空开始，由下面的 effect 按当前筛选与页码拉取。
   const [records, setRecords] = useState<RequestRecord[]>([]);
@@ -201,6 +230,7 @@ export function Requests({
   const [pageInput, setPageInput] = useState("1");
   /** 查询条件指纹：只有筛选/翻页变化才清空展开行，后台刷新不打扰阅读。 */
   const lastQueryKey = useRef("");
+  const firstParamsMount = useRef(true);
 
   const logicalModels = useMemo(
     () =>
@@ -217,23 +247,20 @@ export function Requests({
     [data.targets],
   );
 
-  // 从概览/定位链接进入时，把 URL 参数转换成筛选条件（§6.6）。
+  // 同页再次收到新 URL 参数时同步更新（跳过首次挂载，彻底消除双次拉取）。
   useEffect(() => {
+    if (firstParamsMount.current) {
+      firstParamsMount.current = false;
+      return;
+    }
     if (!initialParams) return;
-    const next: RequestFilterForm = { ...EMPTY_FILTERS };
-    const requestId = initialParams.get("request_id");
-    if (requestId) next.requestId = requestId;
-    const status = initialParams.get("status");
-    if (status === "ok" || status === "error") next.status = status;
-    const accountId = initialParams.get("account");
-    if (accountId) next.accountId = accountId;
-    const model = initialParams.get("logical_model");
-    if (model) next.logicalModel = model;
-    const errorCode = initialParams.get("error_code");
-    if (errorCode) next.errorCode = errorCode;
+    const next = formFromParams(initialParams);
     setFilters(next);
+    setPage(1);
     setAppliedFilters(toRequestFilters(next));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (next.upstreamModel || next.errorCode || next.requestId) {
+      setMoreFiltersOpen(true);
+    }
   }, [initialParams]);
 
   useEffect(() => {
@@ -270,7 +297,7 @@ export function Requests({
     return () => {
       active = false;
     };
-  }, [appliedFilters, page, pageSize, toast]);
+  }, [appliedFilters, page, pageSize, refreshTick, toast]);
 
   useEffect(() => {
     setPageInput(String(page));
@@ -282,9 +309,10 @@ export function Requests({
     const params = new URLSearchParams();
     if (appliedFilters.request_id) params.set("request_id", appliedFilters.request_id);
     if (appliedFilters.status) params.set("status", appliedFilters.status);
+    if (appliedFilters.group_id) params.set("group_id", appliedFilters.group_id);
     if (appliedFilters.account_id) params.set("account", appliedFilters.account_id);
     if (appliedFilters.logical_model) params.set("logical_model", appliedFilters.logical_model);
-    if (appliedFilters.target_id) params.set("upstream_model", appliedFilters.target_id);
+    if (appliedFilters.target_id) params.set("target_id", appliedFilters.target_id);
     if (appliedFilters.error_code) params.set("error_code", appliedFilters.error_code);
     const query = params.toString();
     const nextHash = `#/requests${query ? `?${query}` : ""}`;
@@ -315,19 +343,32 @@ export function Requests({
     setFilters((current) => ({ ...current, [key]: value }));
   };
 
+  /** 下拉类筛选项改动立即查询，与其它页面保持一致的响应节奏。 */
+  const applySelectFilter = <K extends keyof RequestFilterForm>(
+    key: K,
+    value: RequestFilterForm[K],
+  ) => {
+    const next = { ...filters, [key]: value };
+    setFilters(next);
+    setPage(1);
+    setAppliedFilters(toRequestFilters(next));
+  };
+
   const query = () => {
     setPage(1);
     setAppliedFilters(toRequestFilters(filters));
   };
 
   const reset = () => {
-    setFilters({ ...EMPTY_FILTERS });
+    const next: RequestFilterForm = { ...EMPTY_FILTERS };
+    setFilters(next);
     setPage(1);
-    setAppliedFilters({});
+    setAppliedFilters(toRequestFilters(next));
   };
 
   const removeFilter = (key: keyof RequestFilterForm) => {
-    const next = { ...filters, [key]: EMPTY_FILTERS[key] };
+    const cleared = key === "timeRange" ? ("all" as TimeRange) : EMPTY_FILTERS[key];
+    const next = { ...filters, [key]: cleared };
     setFilters(next);
     setPage(1);
     setAppliedFilters(toRequestFilters(next));
@@ -498,7 +539,6 @@ export function Requests({
   return (
     <section className="section">
       <header className="section-head">
-        <h2 className="section-title">请求记录</h2>
         <span className="section-desc">只记元数据，不保存正文与图片 · {retentionText}</span>
         <div className="section-actions">
           <Segmented
@@ -509,6 +549,13 @@ export function Requests({
             label="快捷时间范围"
             disabled={loading}
           />
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setMoreFiltersOpen((open) => !open)}
+          >
+            {moreFiltersOpen ? "收起更多筛选" : "更多筛选"}
+          </Button>
         </div>
       </header>
       <form
@@ -519,30 +566,13 @@ export function Requests({
         }}
       >
         <div className="table-filter-fields">
-          <Field label="时间范围">
-            {(id) => (
-              <select
-                id={id}
-                className="select"
-                value={filters.timeRange}
-                onChange={(event) =>
-                  updateFilter("timeRange", event.target.value as TimeRange)
-                }
-              >
-                <option value="1h">近 1 小时</option>
-                <option value="24h">近 24 小时</option>
-                <option value="7d">近 7 天</option>
-                <option value="all">全部</option>
-              </select>
-            )}
-          </Field>
           <Field label="分组">
             {(id) => (
               <select
                 id={id}
                 className="select"
                 value={filters.groupId}
-                onChange={(event) => updateFilter("groupId", event.target.value)}
+                onChange={(event) => applySelectFilter("groupId", event.target.value)}
               >
                 <option value="">全部分组</option>
                 {data.groups.map((group) => (
@@ -559,7 +589,7 @@ export function Requests({
                 id={id}
                 className="select"
                 value={filters.logicalModel}
-                onChange={(event) => updateFilter("logicalModel", event.target.value)}
+                onChange={(event) => applySelectFilter("logicalModel", event.target.value)}
               >
                 <option value="">全部模型</option>
                 {logicalModels.map((model) => (
@@ -576,7 +606,7 @@ export function Requests({
                 id={id}
                 className="select"
                 value={filters.accountId}
-                onChange={(event) => updateFilter("accountId", event.target.value)}
+                onChange={(event) => applySelectFilter("accountId", event.target.value)}
               >
                 <option value="">全部账号</option>
                 {data.accounts.map((account) => (
@@ -587,25 +617,6 @@ export function Requests({
               </select>
             )}
           </Field>
-          <Field label="上游模型名">
-            {(id) => (
-              <>
-                <input
-                  id={id}
-                  className="input mono"
-                  list="request-upstream-models"
-                  value={filters.upstreamModel}
-                  placeholder="输入或选择上游模型名"
-                  onChange={(event) => updateFilter("upstreamModel", event.target.value)}
-                />
-                <datalist id="request-upstream-models">
-                  {upstreamModels.map((model) => (
-                    <option key={model} value={model} />
-                  ))}
-                </datalist>
-              </>
-            )}
-          </Field>
           <Field label="状态">
             {(id) => (
               <select
@@ -613,7 +624,7 @@ export function Requests({
                 className="select"
                 value={filters.status}
                 onChange={(event) =>
-                  updateFilter("status", event.target.value as RequestFilterForm["status"])
+                  applySelectFilter("status", event.target.value as RequestFilterForm["status"])
                 }
               >
                 <option value="">全部</option>
@@ -622,40 +633,69 @@ export function Requests({
               </select>
             )}
           </Field>
-          <Field label="错误码">
-            {(id) => (
-              <select
-                id={id}
-                className="select"
-                value={filters.errorCode}
-                onChange={(event) => updateFilter("errorCode", event.target.value)}
-              >
-                <option value="">全部</option>
-                {ERROR_CODES.map((code) => (
-                  <option key={code} value={code}>
-                    {errorCodeInfo(code)?.label ?? code}（{code}）
-                  </option>
-                ))}
-              </select>
-            )}
-          </Field>
-          <Field label="请求 ID">
-            {(id) => (
-              <input
-                id={id}
-                className="input mono"
-                value={filters.requestId}
-                placeholder="完整请求 ID"
-                onChange={(event) => updateFilter("requestId", event.target.value)}
-              />
-            )}
-          </Field>
+          {moreFiltersOpen && (
+            <>
+              <Field label="目标 ID / 上游模型">
+                {(id) => (
+                  <>
+                    <input
+                      id={id}
+                      className="input mono"
+                      list="request-upstream-models"
+                      value={filters.upstreamModel}
+                      placeholder="输入目标 ID 或上游模型"
+                      onChange={(event) => updateFilter("upstreamModel", event.target.value)}
+                    />
+                    <datalist id="request-upstream-models">
+                      {upstreamModels.map((model) => (
+                        <option key={model} value={model} />
+                      ))}
+                    </datalist>
+                  </>
+                )}
+              </Field>
+              <Field label="错误码">
+                {(id) => (
+                  <select
+                    id={id}
+                    className="select"
+                    value={filters.errorCode}
+                    onChange={(event) => applySelectFilter("errorCode", event.target.value)}
+                  >
+                    <option value="">全部</option>
+                    {ERROR_CODES.map((code) => (
+                      <option key={code} value={code}>
+                        {errorCodeInfo(code)?.label ?? code}（{code}）
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </Field>
+              <Field label="请求 ID">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    value={filters.requestId}
+                    placeholder="完整请求 ID"
+                    onChange={(event) => updateFilter("requestId", event.target.value)}
+                  />
+                )}
+              </Field>
+            </>
+          )}
         </div>
         <div className="table-filter-actions">
-          <Button type="submit" variant="primary" disabled={loading}>
-            查询
-          </Button>
-          <Button type="button" onClick={reset} disabled={!hasFilters && filters.timeRange === "24h"}>
+          {moreFiltersOpen && (
+            <Button type="submit" variant="primary" disabled={loading}>
+              查询
+            </Button>
+          )}
+          <Button
+            type="button"
+            onClick={reset}
+            disabled={!hasFilters && filters.timeRange === "24h"}
+          >
             重置
           </Button>
         </div>
@@ -972,6 +1012,12 @@ export function Requests({
                                 </span>
                               </span>
                               <span>
+                                <b>使用 Key</b>{" "}
+                                <span className="mono">
+                                  {record.key_label || record.key_id || "—"}
+                                </span>
+                              </span>
+                              <span>
                                 <b>配置版本</b>{" "}
                                 <span className="mono">{record.config_version ?? "—"}</span>
                               </span>
@@ -1049,6 +1095,9 @@ export function Requests({
                                               style={{ fontSize: 11, marginTop: 2 }}
                                             >
                                               {attempt.upstream_model}
+                                              {(attempt.key_label || attempt.key_id) && (
+                                                <span> · Key {attempt.key_label || attempt.key_id}</span>
+                                              )}
                                             </div>
                                           )}
                                         </td>

@@ -18,6 +18,9 @@ import type {
   Settings,
   SettingsPatch,
   SetupStatus,
+  StorageMaintenanceAction,
+  StorageMaintenanceResponse,
+  StorageStatsResponse,
   NewApiGroupOption,
   NewApiPreviewInput,
   NewApiPreviewResult,
@@ -464,6 +467,29 @@ export const api = {
     const query = params.toString();
     return request<RequestPage>(`/requests${query ? `?${query}` : ""}`);
   },
+
+  /** 清除整个账号及旗下所有 Key / 目标的冷却与故障状态。 */
+  clearAccountFaults: (id: string) =>
+    post<{ ok: boolean; account_id: string; cleared_targets: number; notice: string }>(
+      `/accounts/${id}/clear-faults`,
+    ),
+  /** 清除单个调度目标的冷却与熔断状态。 */
+  clearTargetFaults: (id: string) =>
+    post<{ ok: boolean; target_id: string; notice: string }>(`/targets/${id}/clear-faults`),
+  /** 重置单个调度目标的 EWMA 性能与可靠度样本。 */
+  resetTargetPerf: (id: string) =>
+    post<{ ok: boolean; target_id: string; notice: string }>(`/targets/${id}/reset-perf`),
+  /** 清除粘性会话绑定（可按目标、按账号或全局清空）。 */
+  clearSticky: (filter?: { target_id?: string; account_id?: string }) =>
+    post<{ ok: boolean; cleared: number; remaining: number; notice: string }>(
+      "/sticky/clear",
+      filter ?? {},
+    ),
+  /** 数据库体积、WAL、空闲页与核心表行数诊断。 */
+  storageStats: () => request<StorageStatsResponse>("/system/storage"),
+  /** 执行数据库维护动作（checkpoint / incremental_vacuum / optimize）。 */
+  runStorageMaintenance: (action: StorageMaintenanceAction) =>
+    post<StorageMaintenanceResponse>("/system/storage/maintenance", { action }),
 
   /** 版本检查：默认走服务端 30 分钟缓存，refresh 表示用户手动重查。 */
   updateStatus: (refresh = false) =>

@@ -1,11 +1,36 @@
-/** 设置页：可编辑系统设置、管理员账号、版本信息与配置备份恢复。 */
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+/** 设置页：按页签分区的运行参数、站点凭据、存储维护、安全与备份。 */
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import type { Data, DataPatch } from "../lib/store";
-import type { NewApiSite, Settings, SettingsNumericField, SettingsPatch } from "../lib/types";
+import type {
+  NewApiSite,
+  Settings,
+  SettingsNumericField,
+  SettingsPatch,
+  StorageMaintenanceAction,
+  StorageStatsResponse,
+} from "../lib/types";
 import { formatBytes, humanizeSeconds } from "../lib/format";
 import { MIN_PASSWORD_LENGTH, USERNAME_STORAGE_KEY } from "../lib/policy";
-import { Button, ConfirmDialog, Field, InfoTip, useToast } from "../components/ui";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Field,
+  InfoTip,
+  Segmented,
+  Skeleton,
+  useToast,
+} from "../components/ui";
+
+type SettingsTab = "runtime" | "sites" | "storage" | "security";
+
+const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
+  { value: "runtime", label: "运行参数" },
+  { value: "sites", label: "New API 站点" },
+  { value: "storage", label: "存储与维护" },
+  { value: "security", label: "安全、备份与关于" },
+];
 
 const SETTING_FIELDS: readonly {
   key: SettingsNumericField;
@@ -27,7 +52,14 @@ const SETTING_FIELDS: readonly {
     label: "流式空闲超时",
     unit: "秒",
     presets: [60, 180, 300],
-    hint: "连续未收到数据才超时；超时结束本轮，不换上游重放。",
+    hint: "仅在收到真实上游字节时重置（心跳帧不续命）；超时结束本轮。",
+  },
+  {
+    key: "client_gone_drain_secs",
+    label: "客户端断开后读完上游时限",
+    unit: "秒",
+    presets: [0, 30, 60, 120],
+    hint: "0 = 立刻放弃；非 0 时继续读完流以补采真实 Token 用量。",
   },
   {
     key: "max_request_bytes",
@@ -47,7 +79,7 @@ const SETTING_FIELDS: readonly {
     label: "Responses 状态保留",
     unit: "天",
     presets: [0, 7, 30],
-    hint: "0 = 只存最小定位映射",
+    hint: "0 = 只存最小定位映射（正文已启用透明 Gzip 压缩）",
   },
   {
     key: "shutdown_grace_secs",
@@ -76,6 +108,7 @@ function settingsToForm(settings: Settings): SettingsForm {
   return {
     request_timeout_secs: String(settings.request_timeout_secs),
     stream_idle_timeout_secs: String(settings.stream_idle_timeout_secs),
+    client_gone_drain_secs: String(settings.client_gone_drain_secs ?? 60),
     max_request_bytes: String(settings.max_request_bytes),
     retention_days: String(settings.retention_days),
     response_state_days: String(settings.response_state_days),
@@ -97,6 +130,7 @@ function humanizeSetting(key: SettingsNumericField, value: number): string {
   if (key === "retention_days" || key === "response_state_days") {
     return value === 0 ? "不保留" : `${value} 天`;
   }
+  if (key === "client_gone_drain_secs" && value === 0) return "立即放弃";
   return humanizeSeconds(value);
 }
 
@@ -111,7 +145,8 @@ function buildSettingsPatch(form: SettingsForm, settings: Settings): SettingsPat
   const values: SettingsPatch = {};
   for (const field of SETTING_FIELDS) {
     const value = parseSettingNumber(form[field.key]);
-    if (value !== null && value !== settings[field.key]) values[field.key] = value;
+    const current = field.key === "client_gone_drain_secs" ? (settings.client_gone_drain_secs ?? 60) : settings[field.key];
+    if (value !== null && value !== current) values[field.key] = value;
   }
   return values;
 }
@@ -120,13 +155,65 @@ export function Settings({
   data,
   patch,
   refreshSoon,
+  onOpenVersion,
 }: {
   data: Data;
   patch: DataPatch;
   refreshSoon: () => void;
+  onOpenVersion?: () => void;
 }) {
   const toast = useToast();
   const settings = data.settings;
+  const [tab, setTab] = useState<SettingsTab>("runtime");
+  const [storageInfo, setStorageInfo] = useState<StorageStatsResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [maintBusy, setMaintBusy] = useState<string | null>(null);
+
+  const loadStorage = useCallback(async () => {
+    setStorageLoading(true);
+    try {
+      const res = await api.storageStats();
+      setStorageInfo(res);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "读取存储统计失败");
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    if (tab === "storage") void loadStorage();
+  }, [tab, loadStorage]);
+
+  const runMaintenance = async (action: StorageMaintenanceAction) => {
+    setMaintBusy(action);
+    try {
+      const res = await api.runStorageMaintenance(action);
+      setStorageInfo((prev) => ({
+        storage: res.storage,
+        sticky_bindings: prev?.sticky_bindings ?? data.overview.sticky_bindings,
+      }));
+      toast.success(res.result.detail);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "执行维护失败");
+    } finally {
+      setMaintBusy(null);
+    }
+  };
+
+  const clearAllSticky = async () => {
+    setMaintBusy("sticky");
+    try {
+      const res = await api.clearSticky();
+      setStorageInfo((prev) => (prev ? { ...prev, sticky_bindings: res.remaining } : prev));
+      toast.success(res.notice);
+      refreshSoon();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "清空粘性失败");
+    } finally {
+      setMaintBusy(null);
+    }
+  };
 
   const [settingsForm, setSettingsForm] = useState<SettingsForm>(() => settingsToForm(settings));
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -381,6 +468,20 @@ export function Settings({
 
   return (
     <div className="stack" style={{ gap: 16 }}>
+      <div className="row settings-tab-bar" style={{ justifyContent: "space-between" }}>
+        <Segmented
+          value={tab}
+          options={SETTINGS_TABS}
+          onChange={setTab}
+          label="设置分区"
+        />
+        {hasSettingsChanges && tab !== "runtime" && (
+          <Button size="sm" variant="secondary" onClick={() => setTab("runtime")}>
+            运行参数有未保存更改
+          </Button>
+        )}
+      </div>
+
       {pendingRestart.length > 0 && (
         <div className="callout callout-warn" role="status">
           <span style={{ flex: 1 }}>
@@ -389,10 +490,11 @@ export function Settings({
         </div>
       )}
 
+      {tab === "runtime" && (
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">系统设置</h2>
-          <span className="section-desc">大多数字段即时生效，标记「需重启」的字段下次重启后生效</span>
+          <h2 className="section-title">运行参数</h2>
+          <span className="section-desc">大多数字段保存后即时热生效，标记「需重启」的字段下次重启后生效</span>
           <div className="section-actions">
             {hasSettingsChanges && <span className="dirty-badge">未保存</span>}
             <Button
@@ -421,7 +523,11 @@ export function Settings({
             {SETTING_FIELDS.map((field) => {
               const limit = settings.limits[field.key];
               const current = parseSettingNumber(settingsForm[field.key]);
-              const changed = current !== null && current !== settings[field.key];
+              const serverValue =
+                field.key === "client_gone_drain_secs"
+                  ? (settings.client_gone_drain_secs ?? 60)
+                  : settings[field.key];
+              const changed = current !== null && current !== serverValue;
               return (
                 <Field
                   key={field.key}
@@ -496,28 +602,244 @@ export function Settings({
           <p className="settings-note">
             请求体上限按 bytes 保存；只有发生变化的字段会提交。
           </p>
-          <div className="row" style={{ justifyContent: "flex-end" }}>
-            <Button
-              size="sm"
-              variant="ghost"
-              type="button"
-              onClick={resetSettings}
-              disabled={!hasSettingsChanges || settingsSaving}
-            >
-              重置更改
-            </Button>
-            <Button
-              size="sm"
-              type="submit"
-              variant="primary"
-              disabled={settingsSaving || settingsInvalid || !hasSettingsChanges}
-            >
-              {settingsSaving ? "保存中…" : "保存系统设置"}
-            </Button>
-          </div>
         </form>
       </section>
+      )}
 
+      {tab === "sites" && (
+      <section className="section">
+        <header className="section-head">
+          <h2 className="section-title">New API 站点凭据</h2>
+          <span className="section-desc">
+            一个 Base URL 配一次，站点下账号自动继承；账号自填的优先
+          </span>
+        </header>
+        <div className="section-body">
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Base URL</th>
+                  <th>用户 ID</th>
+                  <th style={{ width: 150 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {sites.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="text-faint">
+                      还没有站点级凭据；下面的表单保存后即时生效。
+                    </td>
+                  </tr>
+                ) : (
+                  sites.map((site) => (
+                    <tr key={site.base_url}>
+                      <td className="mono cell-strong">{site.base_url}</td>
+                      <td className="mono">{site.user_id}</td>
+                      <td>
+                        <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setSiteBaseUrl(site.base_url);
+                              setSiteUserId(site.user_id);
+                              setSiteToken("");
+                            }}
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={deletingSite === site.base_url}
+                            onClick={() => setConfirmSite(site)}
+                          >
+                            {deletingSite === site.base_url ? "删除中…" : "删除"}
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <form className="form-grid" style={{ marginTop: 12 }} onSubmit={saveSite}>
+            <div className="form-row-2">
+              <Field label="Base URL" hint="例如 https://ai.hsnb.fun">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    value={siteBaseUrl}
+                    onChange={(event) => setSiteBaseUrl(event.target.value)}
+                    placeholder="https://..."
+                  />
+                )}
+              </Field>
+              <Field label="用户 ID" hint="New API 个人设置页显示的用户 ID">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    value={siteUserId}
+                    onChange={(event) => setSiteUserId(event.target.value)}
+                    placeholder="1"
+                  />
+                )}
+              </Field>
+            </div>
+            <Field
+              label="访问令牌"
+              hint="New API 个人设置页生成，不是登录密码；留空表示沿用已保存的令牌。"
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  className="input mono"
+                  type="password"
+                  value={siteToken}
+                  autoComplete="off"
+                  onChange={(event) => setSiteToken(event.target.value)}
+                  placeholder="留空则保持不变"
+                />
+              )}
+            </Field>
+            <div className="row" style={{ justifyContent: "flex-end" }}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={siteSaving || !siteBaseUrl.trim() || !siteUserId.trim()}
+              >
+                {siteSaving && <span className="spinner" aria-hidden="true" />}
+                {siteSaving ? "保存中…" : "保存站点凭据"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      </section>
+      )}
+
+      {tab === "storage" && (
+      <section className="section">
+        <header className="section-head">
+          <h2 className="section-title">SQLite 存储诊断与维护</h2>
+          <span className="section-desc">读写分离连接池 · 透明 Gzip 状态压缩 · 在线安全维护</span>
+          <div className="section-actions">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={storageLoading}
+              onClick={() => void loadStorage()}
+            >
+              {storageLoading ? "读取中…" : "刷新统计"}
+            </Button>
+          </div>
+        </header>
+        <div className="section-body stack" style={{ gap: 16 }}>
+          {storageLoading && !storageInfo ? (
+            <Skeleton rows={3} />
+          ) : storageInfo ? (
+            <>
+              {storageInfo.storage.auto_vacuum_mode === "none" &&
+                storageInfo.storage.freelist_pages > 500 && (
+                  <div className="callout callout-warn">
+                    <span>
+                      当前历史库为 <code>auto_vacuum = NONE</code>，已存在{" "}
+                      <b>{storageInfo.storage.freelist_pages.toLocaleString()}</b> 个未回收空闲页（约{" "}
+                      {formatBytes(storageInfo.storage.freelist_bytes)}）。增量回收对 NONE 模式无效，
+                      如需彻底瘦身请在低峰期离线执行一次 <code>PRAGMA auto_vacuum=INCREMENTAL; VACUUM;</code>。
+                    </span>
+                  </div>
+                )}
+              <div className="metrics">
+                <div className="metric">
+                  <div className="metric-label">主库 / WAL 体积</div>
+                  <div className="metric-value mono">
+                    {formatBytes(storageInfo.storage.db_bytes)}
+                  </div>
+                  <div className="metric-hint">
+                    WAL {formatBytes(storageInfo.storage.wal_bytes)} · {storageInfo.storage.journal_mode.toUpperCase()}
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">空闲页 / 回收模式</div>
+                  <div className="metric-value mono">
+                    {formatBytes(storageInfo.storage.freelist_bytes)}
+                  </div>
+                  <div className="metric-hint">
+                    {storageInfo.storage.freelist_pages.toLocaleString()} 页 ·{" "}
+                    <Badge
+                      tone={storageInfo.storage.auto_vacuum_mode === "incremental" ? "success" : "warn"}
+                    >
+                      {storageInfo.storage.auto_vacuum_mode}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">请求 / 尝试记录</div>
+                  <div className="metric-value mono">
+                    {storageInfo.storage.request_records_count.toLocaleString()}
+                  </div>
+                  <div className="metric-hint">
+                    尝试明细 {storageInfo.storage.request_attempts_count.toLocaleString()} 行
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">状态链 / 粘性绑定</div>
+                  <div className="metric-value mono">
+                    {storageInfo.storage.response_states_count.toLocaleString()}
+                  </div>
+                  <div className="metric-hint">
+                    粘性 {storageInfo.sticky_bindings} 条 · 审计 {storageInfo.storage.audit_log_count.toLocaleString()} 行
+                  </div>
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={maintBusy !== null}
+                  onClick={() => void runMaintenance("checkpoint")}
+                >
+                  {maintBusy === "checkpoint" ? "执行中…" : "执行 WAL Checkpoint (TRUNCATE)"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={maintBusy !== null}
+                  onClick={() => void runMaintenance("incremental_vacuum")}
+                >
+                  {maintBusy === "incremental_vacuum" ? "回收中…" : "增量回收空闲页"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={maintBusy !== null}
+                  onClick={() => void runMaintenance("optimize")}
+                >
+                  {maintBusy === "optimize" ? "优化中…" : "刷新规划器统计 (PRAGMA optimize)"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={maintBusy !== null || storageInfo.sticky_bindings === 0}
+                  onClick={() => void clearAllSticky()}
+                >
+                  {maintBusy === "sticky" ? "清空中…" : `清空全部粘性会话 (${storageInfo.sticky_bindings})`}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <div className="table-empty">未能加载存储统计</div>
+          )}
+        </div>
+      </section>
+      )}
+
+      {tab === "security" && (
+      <>
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">管理员账号</h2>
@@ -623,161 +945,6 @@ export function Settings({
 
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">New API 站点凭据</h2>
-          <span className="section-desc">
-            一个 Base URL 配一次，站点下账号自动继承；账号自填的优先
-          </span>
-        </header>
-        <div className="section-body">
-          <div className="table-wrap">
-            <table className="data">
-              <thead>
-                <tr>
-                  <th>Base URL</th>
-                  <th>用户 ID</th>
-                  <th style={{ width: 90 }} />
-                </tr>
-              </thead>
-              <tbody>
-                {sites.length === 0 ? (
-                  <tr>
-                    <td colSpan={3} className="text-faint">
-                      还没有站点级凭据；下面的表单保存后即时生效。
-                    </td>
-                  </tr>
-                ) : (
-                  sites.map((site) => (
-                    <tr key={site.base_url}>
-                      <td className="mono cell-strong">{site.base_url}</td>
-                      <td className="mono">{site.user_id}</td>
-                      <td>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={deletingSite === site.base_url}
-                          onClick={() => setConfirmSite(site)}
-                        >
-                          {deletingSite === site.base_url ? "删除中…" : "删除"}
-                        </Button>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-          <form className="form-grid" style={{ marginTop: 12 }} onSubmit={saveSite}>
-            <div className="form-row-2">
-              <Field label="Base URL" hint="例如 https://ai.hsnb.fun">
-                {(id) => (
-                  <input
-                    id={id}
-                    className="input mono"
-                    value={siteBaseUrl}
-                    onChange={(event) => setSiteBaseUrl(event.target.value)}
-                    placeholder="https://..."
-                  />
-                )}
-              </Field>
-              <Field label="用户 ID" hint="New API 个人设置页显示的用户 ID">
-                {(id) => (
-                  <input
-                    id={id}
-                    className="input mono"
-                    value={siteUserId}
-                    onChange={(event) => setSiteUserId(event.target.value)}
-                    placeholder="1"
-                  />
-                )}
-              </Field>
-            </div>
-            <Field
-              label="访问令牌"
-              hint="New API 个人设置页生成，不是登录密码；留空表示沿用已保存的令牌。"
-            >
-              {(id) => (
-                <input
-                  id={id}
-                  className="input mono"
-                  type="password"
-                  value={siteToken}
-                  autoComplete="off"
-                  onChange={(event) => setSiteToken(event.target.value)}
-                  placeholder="留空则保持不变"
-                />
-              )}
-            </Field>
-            <div className="row" style={{ justifyContent: "flex-end" }}>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={siteSaving || !siteBaseUrl.trim() || !siteUserId.trim()}
-              >
-                {siteSaving && <span className="spinner" aria-hidden="true" />}
-                {siteSaving ? "保存中…" : "保存站点凭据"}
-              </Button>
-            </div>
-          </form>
-        </div>
-      </section>
-
-      <section className="section">
-        <header className="section-head">
-          <h2 className="section-title">版本信息</h2>
-        </header>
-        <div className="table-wrap">
-          <table className="data">
-            <tbody>
-                <tr>
-                  <td className="text-faint" style={{ width: 200 }}>Akhub 版本</td>
-                  <td className="mono">{settings.version}</td>
-                </tr>
-                <tr>
-                  <td className="text-faint">内置能力目录版本</td>
-                  <td className="mono">{settings.capability_catalog_revision}</td>
-                </tr>
-                <tr>
-                  <td className="text-faint">协议适配层版本</td>
-                  <td className="mono">{settings.adapter_version}</td>
-                </tr>
-                {/* 数据目录（§6.1）：主密钥、SQLite 与临时文件都在这里，
-                    排查"密钥文件在哪""数据库在哪"时要能一眼看到。 */}
-                <tr>
-                  <td className="text-faint">数据目录</td>
-                  <td className="mono cell-truncate" title={data.overview.data_dir}>
-                    {data.overview.data_dir}
-                  </td>
-                </tr>
-                <tr>
-                  <td className="text-faint">主密钥来源</td>
-                  <td>
-                    {data.overview.master_key_from_env ? (
-                      "环境变量 AKHUB_MASTER_KEY"
-                    ) : (
-                      "数据目录密钥文件"
-                    )}
-                  </td>
-                </tr>
-                <tr>
-                  <td className="text-faint">源码仓库</td>
-                  <td>
-                    <a
-                      className="external-link"
-                      href="https://github.com/HsMirage/Akhub"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      github.com/HsMirage/Akhub ↗
-                    </a>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-        </div>
-      </section>
-
-      <section className="section">
-        <header className="section-head">
           <h2 className="section-title">配置备份</h2>
           <span className="section-desc">
             含分组、账号（含 Key）、模型与目标；不含请求记录，口令加密
@@ -840,6 +1007,55 @@ export function Settings({
           </div>
         </div>
       </section>
+
+      <section className="section">
+        <header className="section-head">
+          <h2 className="section-title">运行环境与版本</h2>
+          {onOpenVersion && (
+            <div className="section-actions">
+              <Button size="sm" variant="secondary" onClick={onOpenVersion}>
+                检查更新 / 一键升级
+              </Button>
+            </div>
+          )}
+        </header>
+        <div className="table-wrap">
+          <table className="data">
+            <tbody>
+                <tr>
+                  <td className="text-faint" style={{ width: 200 }}>Akhub 版本</td>
+                  <td className="mono">{settings.version}</td>
+                </tr>
+                <tr>
+                  <td className="text-faint">内置能力目录版本</td>
+                  <td className="mono">{settings.capability_catalog_revision}</td>
+                </tr>
+                <tr>
+                  <td className="text-faint">协议适配层版本</td>
+                  <td className="mono">{settings.adapter_version}</td>
+                </tr>
+                <tr>
+                  <td className="text-faint">数据目录</td>
+                  <td className="mono cell-truncate" title={data.overview.data_dir}>
+                    {data.overview.data_dir}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="text-faint">主密钥来源</td>
+                  <td>
+                    {data.overview.master_key_from_env ? (
+                      "环境变量 AKHUB_MASTER_KEY"
+                    ) : (
+                      "数据目录密钥文件"
+                    )}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+        </div>
+      </section>
+      </>
+      )}
 
       <ConfirmDialog
         open={confirmZero}

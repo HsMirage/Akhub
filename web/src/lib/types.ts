@@ -227,7 +227,7 @@ export interface LogicalModel {
   listed: boolean;
 }
 
-/** 综合评分与五个分维得分（§9.4）。 */
+/** 综合评分与五个分维得分（Scoring Engine v2）。 */
 export interface Score {
   total: number;
   multiplier: number;
@@ -238,25 +238,50 @@ export interface Score {
   samples: number;
   /** 时间衰减后的有效样本量。评分采信的是它，不是累计条数。 */
   effective_samples: number;
+  /** 仅计成功请求的有效性能样本量。 */
+  effective_perf_samples?: number;
   /** 判定可信的有效样本量门槛，由后端下发，界面不得写死。 */
   warm_threshold: number;
   /** 有效样本量不足门槛时性能各维用的是保守中性分。 */
   warm: boolean;
-  /**
-   * 探索口粮（§9.5）：与分数无关的抽签底权，随"距上次采样多久"放大到 8 倍。
-   *
-   * 调度器的层内抽签权重是 `分数^8 + 口粮`（`routing::score::base_weight`）。
-   * 界面算"预计分配"时要把这一项一起算进去，否则冷目标会被系统性低估——
-   * 现场 GPT-pro：视图 0.9% / 调度器实际抽签权重 14.7%。
-   */
+  /** 成功性能样本是否已达热身门槛。 */
+  perf_warm?: boolean;
+  /** 探索口粮（基础探活保底 + UCB 冷启动额外权重）。 */
   exploration: number;
-  /**
-   * 各维度的加权贡献（得分 × 权重 ÷ 100），五项之和即总分（§6.5）。
-   *
-   * 只有归一化得分时，得回分组页查权重才能判断"是哪一维把分数拉下去的"；
-   * 有贡献值就能直接横向比较。
-   */
+  /** Softmax 核心权重 `exp(10·(score - s_max))`。 */
+  core_weight?: number;
+  /** 层内抽签权重（`core_weight + exploration`）。 */
+  draw_weight?: number;
+  /** 实时在途并发削峰阻尼系数（0-1；1.0 表示未削峰）。 */
+  inflight_damping?: number;
+  /** 乘法可靠度软门控系数（可靠度 ≥ 0.75 或样本 < 3 时为 1.0）。 */
+  reliability_gate?: number;
+  /** 过期倍率降权系数（未过期 1.0，过期 0.8）。 */
+  stale_penalty?: number;
+  /** 是否因高失败率进入劣质探活档（有效样本 ≥ 3 且成功率 < 50%）。 */
+  degraded?: boolean;
+  /** 延迟长尾抖动与有效延迟（mean + 0.5·dev，毫秒）。 */
+  first_token_dev_ms?: number | null;
+  total_dev_ms?: number | null;
+  effective_first_token_ms?: number | null;
+  effective_total_ms?: number | null;
+  /** 当前生效延迟评分口径。 */
+  latency_mode?: "first_token" | "total" | "none";
+  active_dimensions?: {
+    latency: boolean;
+    throughput: boolean;
+    cache_hit: boolean;
+  };
+  /** 静态权重贡献（得分 × 配置权重 ÷ 100）。 */
   contribution: {
+    multiplier: number;
+    reliability: number;
+    first_token: number;
+    throughput: number;
+    cache_hit: number;
+  };
+  /** Scoring v2 动态归一化后的实际加权贡献（活跃维度之和即门控前总分）。 */
+  effective_contribution?: {
     multiplier: number;
     reliability: number;
     first_token: number;
@@ -286,8 +311,10 @@ export interface DispatchTarget {
   logical_model_id: string;
   account_id: string;
   upstream_model: string;
-  /** 层内预计分配比例（0-1），后端与调度器同一公式。 */
+  /** 层内实时预计分配比例（0-1），已计入在途并发阻尼。 */
   share: number;
+  /** 不含在途并发阻尼的理论基准分配比例（0-1）。 */
+  base_share?: number;
   /** 原始缓存命中率（0-1）；从没采到过时为 null。 */
   cache_hit_rate: number | null;
   /** 实际生效的优先级：统一来自账号默认人工优先级。 */
@@ -299,6 +326,8 @@ export interface DispatchTarget {
   status: TargetStatus;
   cooldown_secs: number | null;
   inflight: number;
+  /** 所属账号跨模型聚合的当前在途请求数。 */
+  account_inflight?: number;
   score: Score | null;
   /** 首字延迟的当前 EWMA（毫秒）；一项样本都没采到时为 null（§6.5）。 */
   first_token_ms: number | null;
@@ -306,15 +335,15 @@ export interface DispatchTarget {
   output_tps: number | null;
   /** 非流式总延迟的当前 EWMA（毫秒）（§6.5）。 */
   total_ms: number | null;
-  /**
-   * 上面三列背后的样本口径；一个样本都没有时为 null。
-   *
-   * 有效样本不足门槛时三列照样给值，界面必须把样本数标出来——只给热目标显示，
-   * 等于让刚开始拿流量的账号永远没有数据可看（§6.5）。
-   */
   stats: TargetStatsSample | null;
   /** 暂停原因；正常参与调度时为 null（§6.5）。 */
   pause_reason: string | null;
+  /** 熔断器最近故障诊断摘要。 */
+  last_error_code?: string | null;
+  last_upstream_status?: number | null;
+  last_error_at?: number | null;
+  consecutive_failures?: number;
+  cooldown_level?: number;
 }
 
 export interface RequestRecord {
@@ -327,6 +356,8 @@ export interface RequestRecord {
   logical_model: string | null;
   target_id: string | null;
   account_id: string | null;
+  key_id?: string | null;
+  key_label?: string | null;
   upstream_model: string | null;
   request_bytes: number;
   upstream_status: number | null;
@@ -405,6 +436,8 @@ export interface AttemptRecord {
   seq: number;
   target_id: string | null;
   account_id: string | null;
+  key_id?: string | null;
+  key_label?: string | null;
   upstream_model: string | null;
   endpoint: string | null;
   started_at: number;
@@ -492,6 +525,9 @@ export interface Overview {
 export interface Settings {
   request_timeout_secs: number;
   stream_idle_timeout_secs: number;
+  first_content_grace_secs?: number;
+  keep_alive_interval_secs?: number;
+  client_gone_drain_secs?: number;
   max_request_bytes: number;
   retention_days: number;
   /** Responses 可重放状态的保留天数（§15.2）。 */
@@ -515,12 +551,42 @@ export interface Settings {
 export type SettingsNumericField =
   | "request_timeout_secs"
   | "stream_idle_timeout_secs"
+  | "client_gone_drain_secs"
   | "max_request_bytes"
   | "retention_days"
   | "response_state_days"
   | "shutdown_grace_secs"
   | "multiplier_refresh_secs"
   | "model_sync_secs";
+
+export interface StorageStats {
+  db_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  page_size: number;
+  page_count: number;
+  freelist_pages: number;
+  freelist_bytes: number;
+  auto_vacuum_mode: string;
+  journal_mode: string;
+  request_records_count: number;
+  request_attempts_count: number;
+  response_states_count: number;
+  audit_log_count: number;
+}
+
+export type StorageMaintenanceAction = "checkpoint" | "incremental_vacuum" | "optimize";
+
+export interface StorageStatsResponse {
+  storage: StorageStats;
+  sticky_bindings: number;
+}
+
+export interface StorageMaintenanceResponse {
+  ok: boolean;
+  result: { action: string; detail: string };
+  storage: StorageStats;
+}
 
 export type SettingsPatch = Partial<Pick<Settings, SettingsNumericField>>;
 

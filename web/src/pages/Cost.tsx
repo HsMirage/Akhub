@@ -16,12 +16,14 @@ import {
   Segmented,
   Skeleton,
 } from "../components/ui";
-import { IconGauge, IconRefresh } from "../components/Icons";
+import { IconGauge, IconRefresh, IconSearch } from "../components/Icons";
 
 const PERIODS: { value: "day" | "month"; label: string }[] = [
   { value: "day", label: "近 24 小时" },
   { value: "month", label: "本月" },
 ];
+
+type CostSort = "requests" | "tokens" | "saving" | "multiplier";
 
 const VIZ_COLORS = [
   "var(--viz-1)",
@@ -35,17 +37,23 @@ const VIZ_COLORS = [
 export function Cost({
   data,
   navigate,
+  refreshTick = 0,
 }: {
   data: Data;
   navigate: (
     route: "accounts" | "requests",
     params?: Record<string, string>,
   ) => void;
+  refreshTick?: number;
 }) {
   const [period, setPeriod] = useState<"day" | "month">("day");
   const [view, setView] = useState<CostView | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [groupFilter, setGroupFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<CostSort>("requests");
   // 用 ref 读取"是否已有数据"，避免 load 依赖 view 造成循环。
   const hasView = useRef(false);
   hasView.current = view !== null;
@@ -53,9 +61,12 @@ export function Cost({
   const load = useCallback(async () => {
     if (hasView.current) setRefreshing(true);
     else setLoading(true);
+    setLoadError(null);
     try {
       const next = await api.cost(period);
       setView(next);
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : "加载成本数据失败");
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -64,7 +75,7 @@ export function Cost({
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, refreshTick]);
 
   const groupNames = useMemo(
     () => new Map(data.groups.map((group) => [group.id, group.name])),
@@ -78,12 +89,40 @@ export function Cost({
     return map;
   }, [view]);
 
+  const filteredModels = useMemo(() => {
+    if (!view) return [];
+    const needle = search.trim().toLowerCase();
+    const list = view.models.filter((model) => {
+      if (groupFilter !== "all" && model.group_id !== groupFilter) return false;
+      if (!needle) return true;
+      return (
+        model.logical_model.toLowerCase().includes(needle) ||
+        model.accounts.some((a) => a.name.toLowerCase().includes(needle))
+      );
+    });
+    return [...list].sort((a, b) => {
+      switch (sortBy) {
+        case "tokens":
+          return b.tokens - a.tokens || b.requests - a.requests;
+        case "saving":
+          return (b.saving_vs_cheapest ?? -1) - (a.saving_vs_cheapest ?? -1);
+        case "multiplier":
+          return (
+            Number.parseFloat(b.weighted_avg_multiplier ?? "0") -
+            Number.parseFloat(a.weighted_avg_multiplier ?? "0")
+          );
+        case "requests":
+        default:
+          return b.requests - a.requests;
+      }
+    });
+  }, [view, groupFilter, search, sortBy]);
+
   return (
     <section className="section">
       <header className="section-head">
-        <h2 className="section-title">成本视图</h2>
         <span className="section-desc">
-          倍率 × 用量只在同一个下游模型名内部与真实花销成正比，这里不做跨模型加总。
+          倍率 × 用量只在同一个下游模型名内部与真实花销成正比，不做跨模型加总。
         </span>
         <div className="section-actions">
           <Segmented
@@ -110,9 +149,17 @@ export function Cost({
           </Button>
         </div>
       </header>
+      {loadError && (
+        <div className="callout callout-danger" role="alert" style={{ margin: "12px 18px 0" }}>
+          <span style={{ flex: 1 }}>加载成本视图失败：{loadError}</span>
+          <Button size="sm" variant="secondary" onClick={() => void load()}>
+            重试
+          </Button>
+        </div>
+      )}
       {loading ? (
         <Skeleton rows={4} />
-      ) : view === null || view.models.length === 0 ? (
+      ) : view === null && loadError ? null : view === null || view.models.length === 0 ? (
         <EmptyState
           icon={<IconGauge size={19} />}
           title="区间内没有成功请求"
@@ -125,15 +172,6 @@ export function Cost({
         />
       ) : (
         <div className="cost-content">
-          <div className="callout callout-info">
-            <span style={{ flex: 1 }}>
-              倍率是计费折扣，不是价格；口径因模型而异，所以不做跨模型加总。
-            </span>
-            <InfoTip label="成本口径说明">
-              加权均倍率按本模型内的请求占比计算；跨模型相加会被模型组合扭曲，所以全局区域只显示请求数与账号占比。
-              「可再省比例」假设该模型全部请求走最便宜目标。
-            </InfoTip>
-          </div>
           {refreshing && (
             <div className="inline-loading" role="status">
               <span className="spinner spinner-sm" aria-hidden="true" /> 正在更新数据…
@@ -150,20 +188,67 @@ export function Cost({
               选择「本月」也只能看到当天的数据。
             </div>
           )}
-          <div className="cost-model-list">
-            {view.models.map((model) => (
-              <ModelCostCard
-                key={`${model.group_id}/${model.logical_model}`}
-                model={model}
-                groupName={groupNames.get(model.group_id) ?? model.group_id}
-                accountColors={accountColors}
-                showTokenFallbackNote={view.share_basis === "requests"}
-                onSelectAccount={(accountId) =>
-                  navigate("accounts", { account: accountId })
-                }
+          <div className="toolbar">
+            <div className="input-with-icon toolbar-search">
+              <IconSearch size={14} />
+              <input
+                className="input"
+                value={search}
+                placeholder="搜索下游模型或账号名"
+                aria-label="搜索成本模型"
+                onChange={(e) => setSearch(e.target.value)}
               />
-            ))}
+            </div>
+            <select
+              className="select toolbar-select"
+              value={groupFilter}
+              aria-label="按分组筛选"
+              onChange={(e) => setGroupFilter(e.target.value)}
+            >
+              <option value="all">全部分组</option>
+              {data.groups.map((group) => (
+                <option key={group.id} value={group.id}>
+                  {group.name}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select toolbar-select"
+              value={sortBy}
+              aria-label="排序方式"
+              onChange={(e) => setSortBy(e.target.value as CostSort)}
+            >
+              <option value="requests">按请求量排序</option>
+              <option value="tokens">按 Token 量排序</option>
+              <option value="saving">按可再省比例排序</option>
+              <option value="multiplier">按均倍率排序</option>
+            </select>
+            <span className="toolbar-spacer" />
+            <InfoTip label="成本口径说明">
+              倍率是计费折扣而非价格；「可再省比例」假设该模型全部请求改走最便宜合格目标。
+            </InfoTip>
+            <span className="toolbar-count tabular">
+              {filteredModels.length} / {view.models.length} 个模型
+            </span>
           </div>
+          {filteredModels.length === 0 ? (
+            <div className="table-empty">没有符合筛选条件的模型</div>
+          ) : (
+            <div className="cost-model-list">
+              {filteredModels.map((model) => (
+                <ModelCostCard
+                  key={`${model.group_id}/${model.logical_model}`}
+                  model={model}
+                  groupName={groupNames.get(model.group_id) ?? model.group_id}
+                  accountColors={accountColors}
+                  showTokenFallbackNote={model.share_basis === "requests"}
+                  onSelectAccount={(accountId) =>
+                    navigate("accounts", { account: accountId })
+                  }
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>
@@ -319,7 +404,7 @@ function ModelCostCard({
       </div>
 
       <p className="cost-footnote">
-        加权均倍率按本模型内请求占比计算；可再省比例假设全部走最便宜目标。不跨模型加总。
+        账号占比按本模型内{model.share_basis === "tokens" ? " Token 用量" : "请求次数"}计算；可再省比例假设全部走最便宜目标。不跨模型加总。
       </p>
       {showTokenFallbackNote && (
         <p className="cost-footnote cost-token-note">上游未上报 Token，占比按请求数</p>

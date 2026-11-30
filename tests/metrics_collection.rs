@@ -88,12 +88,10 @@ async fn spawn_upstream(script: Script) -> (String, SeenBodies) {
     (format!("http://{addr}"), seen)
 }
 
-/// 非流式请求也必须给首字维留下一个真实样本。
-///
-/// 这一维此前只在流式路径上产生数据：commit_body 明确写死空值，于是
-/// 「某模型的样本落在非流式维度」时首字得分恒为中性分，权重全部浪费。
+/// 非流式请求不再拿端到端总耗时冒充首字延迟：首字留空（0.0），
+/// 由总耗时与输出速度代表延迟/吞吐，评分侧对全组无首字的维度自动重归一化权重。
 #[tokio::test]
-async fn a_non_streaming_response_still_feeds_the_first_token_dimension() {
+async fn a_non_streaming_response_records_total_and_tps_without_faking_first_token() {
     let (upstream, _seen) = spawn_upstream(Script {
         stream_usage: true,
         cache_read: false,
@@ -126,14 +124,18 @@ async fn a_non_streaming_response_still_feeds_the_first_token_dimension() {
     };
     let stats = akhub.state.runtime.perf.stats(&wired.target_id, dimension);
     assert_eq!(stats.samples, 1, "非流式成功请求必须进性能样本");
-    assert!(
-        stats.first_token_ms > 0.0,
-        "非流式也必须给出首字维的测量值，否则该维恒为中性分：{stats:?}"
+    assert_eq!(
+        stats.first_token_ms, 0.0,
+        "非流式不应拿总耗时冒充首字延迟：{stats:?}"
     );
     assert!(
-        stats.first_token_ms < 60_000.0,
-        "首字延迟不应是离谱值：{}",
-        stats.first_token_ms
+        stats.total_ms > 0.0 && stats.total_ms < 60_000.0,
+        "非流式必须记录真实总耗时：{}",
+        stats.total_ms
+    );
+    assert!(
+        stats.output_tps > 0.0,
+        "非流式拿到 usage 后必须记录输出速度：{stats:?}"
     );
 }
 

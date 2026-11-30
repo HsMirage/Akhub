@@ -286,6 +286,9 @@ pub struct Runtime {
     pub perf: score::Registry,
     /// 会话粘性绑定。
     pub sticky: sticky::Bindings,
+    /// 快照刷盘（`flush_snapshots`）与管理台清除操作（`reset_target_perf` / `clear_sticky`）之间的串行锁，
+    /// 防止重置前已导出的旧内存快照在数据库删除之后提交覆盖。
+    pub snapshot_lock: tokio::sync::Mutex<()>,
     /// 倍率状态与宽限期。
     pub multipliers: Arc<multiplier::Registry>,
     /// 分组级排队总容量。
@@ -323,6 +326,7 @@ impl Default for Runtime {
             health: Default::default(),
             perf: Default::default(),
             sticky: Default::default(),
+            snapshot_lock: tokio::sync::Mutex::new(()),
             multipliers: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),
@@ -415,6 +419,8 @@ impl Runtime {
 /// 只在保留期大于 0（走数据库）时使用：保留期为 0 时概览读内存汇总，本来就不贵。
 pub struct OverviewCache {
     slot: std::sync::Mutex<Option<(std::time::Instant, OverviewAggregates)>>,
+    /// 异步单飞锁：缓存失效瞬间多个并发请求合并为一次 SQLite 聚合扫描。
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 /// 概览页缓存的内容：请求统计、小时趋势、最近错误。
@@ -431,6 +437,7 @@ impl Default for OverviewCache {
     fn default() -> Self {
         Self {
             slot: std::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -449,6 +456,79 @@ impl OverviewCache {
     /// 缓存一份刚算出来的结果。
     pub fn put(&self, value: OverviewAggregates) {
         *crate::sync::lock(&self.slot) = Some((std::time::Instant::now(), value));
+    }
+
+    /// 单飞读取或计算概览聚合，防止并发 miss 同时冲垮 SQLite。
+    pub async fn get_or_load<F, Fut>(&self, load: F) -> Result<OverviewAggregates>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<OverviewAggregates>>,
+    {
+        if let Some(hit) = self.get() {
+            return Ok(hit);
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.get() {
+            return Ok(hit);
+        }
+        let fresh = load().await?;
+        self.put(fresh.clone());
+        Ok(fresh)
+    }
+}
+
+/// 成本页缓存内容：（账号用量行，倍率样本行）。
+pub type CostAggregates = (
+    Vec<crate::storage::store::CostUsageRow>,
+    Vec<crate::storage::store::CostSampleRow>,
+);
+
+/// 成本页聚合查询（含 30 天全量窗口）的短命缓存与单飞保护。
+///
+/// 30 天成本聚合在 37 万+ 记录库上需要扫描大量行；30 秒 TTL + 单飞锁可把
+/// 频繁切页/自动刷新对 SQLite 的扫描压力削减 95% 以上。
+pub struct CostCache {
+    slots:
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, CostAggregates)>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+const COST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Default for CostCache {
+    fn default() -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl CostCache {
+    pub async fn get_or_load<F, Fut>(&self, key: &str, load: F) -> Result<CostAggregates>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CostAggregates>>,
+    {
+        if let Some(hit) = self.get(key) {
+            return Ok(hit);
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.get(key) {
+            return Ok(hit);
+        }
+        let fresh = load().await?;
+        crate::sync::lock(&self.slots)
+            .insert(key.to_string(), (std::time::Instant::now(), fresh.clone()));
+        Ok(fresh)
+    }
+
+    fn get(&self, key: &str) -> Option<CostAggregates> {
+        let guard = crate::sync::lock(&self.slots);
+        guard
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < COST_CACHE_TTL)
+            .map(|(_, value)| value.clone())
     }
 }
 
@@ -472,6 +552,8 @@ pub struct AppState {
     pub data_dir: std::path::PathBuf,
     /// 概览页聚合查询的短命缓存（见 OverviewCache）。
     pub overview: OverviewCache,
+    /// 成本页聚合查询的短命缓存（见 CostCache）。
+    pub cost_cache: CostCache,
 }
 
 /// 大请求体的临时目录名（§1291、§1292）。
@@ -485,8 +567,8 @@ impl AppState {
     /// 后台任务不在这里启动：由 [`tasks::spawn`] 单独拉起并只持有弱引用，
     /// 这样测试里用完即弃的 `AppState` 不会被一堆常驻任务钉住。
     pub async fn bootstrap(data_dir: &std::path::Path, settings: Settings) -> Result<SharedState> {
-        let pool = crate::storage::open(data_dir).await?;
-        let store = Store::new(pool);
+        let (writer, reader) = crate::storage::open_pools(data_dir).await?;
+        let store = Store::with_pools(writer, reader);
         // 主密钥必须与数据库核对通过才继续：密钥丢失或配错时拒绝启动，
         // 绝不带着"所有上游 Key 都解不开"的降级状态对外报就绪（§20.2）。
         let keys = crate::security::keyring::unlock(data_dir, &store)
@@ -562,6 +644,7 @@ impl AppState {
             refresh: tasks::RefreshHandle::default(),
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
+            cost_cache: CostCache::default(),
         });
         // 启动时把账号模型目录与调度目标对齐一次：旧版本可能留下"已启用但无目标"
         // 或"已停用但目标仍在"的不一致；新版以目录行的启用/别名/隐藏设置为唯一真相。

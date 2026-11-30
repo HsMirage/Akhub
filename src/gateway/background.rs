@@ -389,10 +389,50 @@ impl TaskRunner {
 
         match outcome {
             Ok((upstream_id, output)) => {
-                let sealed = state.cipher.seal(output.to_string().as_bytes()).ok();
-                let _ = self
-                    .commit(&task_id, status::COMPLETED, upstream_id, sealed, None)
-                    .await;
+                // 序列化、解压上限校验与 Gzip+AEAD 密封移入阻塞工作池，避免阻塞 Tokio 工作线程；
+                // 同时确保写入上限与 `open_response_body` 读取解压上限完全一致：
+                // 只有 `lookup` 能完整解回的正文才允许提交为 `completed`，超限时明确落为 `failed`。
+                let cipher = state.cipher.clone();
+                let max_plain = crate::storage::store::MAX_RESPONSE_STATE_BODY * 2;
+                let max_sealed = crate::storage::store::MAX_RESPONSE_STATE_BODY;
+                let sealed = tokio::task::spawn_blocking(move || {
+                    let raw = output.to_string();
+                    if raw.len() > max_plain {
+                        return Err("output_too_large");
+                    }
+                    let sealed =
+                        crate::gateway::responses::seal_response_body(&cipher, raw.as_bytes())
+                            .map_err(|_| "output_seal_failed")?;
+                    if sealed.len() > max_sealed {
+                        return Err("output_too_large");
+                    }
+                    Ok(sealed)
+                })
+                .await
+                .unwrap_or(Err("output_seal_failed"));
+                match sealed {
+                    Ok(bytes) => {
+                        let _ = self
+                            .commit(&task_id, status::COMPLETED, upstream_id, Some(bytes), None)
+                            .await;
+                    }
+                    Err(code) => {
+                        tracing::warn!(
+                            task = %task_id,
+                            error_code = code,
+                            "托管后台任务输出无法完整保存，标记失败"
+                        );
+                        let _ = self
+                            .commit(
+                                &task_id,
+                                status::FAILED,
+                                upstream_id,
+                                None,
+                                Some(code.to_string()),
+                            )
+                            .await;
+                    }
+                }
             }
             Err(error) => {
                 let code = format!("{error:#}");
@@ -495,7 +535,7 @@ pub async fn lookup(
     let mut object = public_object(&task, id);
     // 完成的任务把保存的输出解回来；解密失败时不编造内容。
     if let Some(sealed) = task.sealed_output.as_ref() {
-        if let Ok(plaintext) = state.cipher.open(sealed)
+        if let Ok(plaintext) = crate::gateway::responses::open_response_body(&state.cipher, sealed)
             && let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&plaintext)
         {
             if let Some(saved_object) = saved.as_object()

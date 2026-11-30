@@ -104,7 +104,7 @@ impl LiveStats {
     pub fn record(&self, record: &RequestRecord) {
         let mut inner = crate::sync::lock(&self.inner);
         inner.roll_day(record.started_at);
-        let success = (200..300).contains(&record.http_status);
+        let success = (200..300).contains(&record.http_status) && record.error_code.is_none();
         inner.requests += 1;
         if success {
             inner.success += 1;

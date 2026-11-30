@@ -981,47 +981,81 @@ export function Skeleton({ rows = 3 }: { rows?: number }) {
  */
 export function ScoreMeter({ score }: { score: Score }) {
   // 顺序与分组页的权重编辑器一致：倍率 → 可靠性 → 缓存命中率 → 输出速度 → 首字。
-  const dimensions: { key: keyof Score; label: string }[] = [
-    { key: "multiplier", label: "倍率" },
-    { key: "reliability", label: "可靠性" },
-    { key: "cache_hit", label: "缓存命中率" },
-    { key: "throughput", label: "输出速度" },
-    { key: "first_token", label: "首字延迟" },
+  const latencyLabel = score.latency_mode === "total" ? "总耗时" : "首字延迟";
+  const dimensions: { key: keyof Score["contribution"]; label: string; active: boolean }[] = [
+    { key: "multiplier", label: "倍率", active: true },
+    { key: "reliability", label: "可靠性", active: true },
+    { key: "cache_hit", label: "缓存命中率", active: score.active_dimensions?.cache_hit ?? true },
+    { key: "throughput", label: "输出速度", active: score.active_dimensions?.throughput ?? true },
+    { key: "first_token", label: latencyLabel, active: score.active_dimensions?.latency ?? true },
   ];
-  // 门槛与有效样本量都来自后端：界面写死数字会在调参之后开始说谎（§9.4）。
-  const cold = score.warm
-    ? ""
-    : `；有效样本 ${score.effective_samples.toFixed(1)}/${score.warm_threshold}，性能各维暂用中性分`;
+  const contrib = score.effective_contribution ?? score.contribution;
+  const rawSum = dimensions.reduce((acc, d) => acc + Number(contrib[d.key] ?? 0), 0);
+  const gate = score.reliability_gate ?? 1;
+  const stalePen = score.stale_penalty ?? 1;
+  const notes: string[] = [];
+  if (!score.warm) {
+    notes.push(`有效样本 ${score.effective_samples.toFixed(1)}/${score.warm_threshold}`);
+  }
+  if (gate < 0.999) {
+    notes.push(`可靠度门控 ×${gate.toFixed(2)}`);
+  }
+  if (stalePen < 0.999) {
+    notes.push(`倍率过期 ×${stalePen.toFixed(2)}`);
+  }
+  if (score.degraded) {
+    notes.push("劣质探活档（0.8%）");
+  }
+  const suffixNote = notes.length > 0 ? `；${notes.join(" · ")}` : "";
   const totalTone =
     score.total >= 0.78 ? "is-high" : score.total >= 0.48 ? "is-mid" : "is-low";
   return (
     <span className="score">
       <span
         className={`score-total mono ${totalTone}`}
-        title={`综合评分 ${score.total.toFixed(2)}${cold}`}
+        title={`综合评分 ${score.total.toFixed(2)}${suffixNote}`}
       >
         {score.total.toFixed(2)}
       </span>
       <span className="score-bars">
-        {dimensions.map(({ key, label }) => {
+        {dimensions.map(({ key, label, active }) => {
           const value = Number(score[key]);
-          const share = Number(score.contribution[key as keyof typeof score.contribution]);
-          const pct = score.total > 0 ? Math.round((share / score.total) * 100) : 0;
-          const suffix = score.total > 0 ? `（占总分 ${pct}%）` : "";
-          const barTone =
-            value >= 0.75 ? "is-high" : value >= 0.45 ? "is-mid" : "is-low";
+          const share = Number(contrib[key] ?? 0);
+          const pct = rawSum > 0 && active ? Math.round((share / rawSum) * 100) : 0;
+          const suffix = !active
+            ? "（当前参照系未激活，已动态重归一）"
+            : rawSum > 0
+              ? `（占门控前 ${pct}%）`
+              : "";
+          const barTone = !active
+            ? "is-dim"
+            : value >= 0.75
+              ? "is-high"
+              : value >= 0.45
+                ? "is-mid"
+                : "is-low";
           return (
             <span
               key={key}
               className={`score-bar ${barTone}`}
-              title={`${label}：得分 ${value.toFixed(2)}，贡献 ${share.toFixed(3)}${suffix}`}
+              title={`${label}：得分 ${value.toFixed(2)}，有效贡献 ${share.toFixed(3)}${suffix}`}
             >
               <i style={{ width: `${Math.max(4, Math.round(value * 100))}%` }} />
             </span>
           );
         })}
       </span>
-      {!score.warm && <span className="score-cold">冷启动</span>}
+      {score.degraded ? (
+        <span className="score-tag score-tag-danger" title="持续高失败率，已降入 0.8% 探活保底">
+          劣质
+        </span>
+      ) : gate < 0.999 ? (
+        <span className="score-tag score-tag-warn" title={`可靠度乘法软门控 ×${gate.toFixed(2)}`}>
+          门控
+        </span>
+      ) : !score.warm ? (
+        <span className="score-cold">冷启动</span>
+      ) : null}
     </span>
   );
 }

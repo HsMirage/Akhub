@@ -466,10 +466,10 @@ pub async fn retrieve(
     let Some(sealed) = record.sealed_body else {
         return expired_error(protocol, &id).into_response();
     };
-    let plaintext = match state.cipher.open(&sealed) {
+    let plaintext = match open_response_body(&state.cipher, &sealed) {
         Ok(plaintext) => plaintext,
         Err(error) => {
-            tracing::error!(%error, "Responses 状态解密失败");
+            tracing::error!(%error, "Responses 状态解密或解压失败");
             return GatewayError::new(ErrorCode::InternalError, "内部错误，详见服务端日志")
                 .with_protocol(protocol)
                 .into_response();
@@ -730,9 +730,7 @@ pub async fn resolve_request(
 
     // 可重放正文：合并历史（保存的请求体 = 全部历史 + 上轮输出）。
     if let Some(sealed) = &record.sealed_body {
-        let saved = state
-            .cipher
-            .open(sealed)
+        let saved = open_response_body(&state.cipher, sealed)
             .ok()
             .and_then(|plaintext| serde_json::from_slice::<Value>(&plaintext).ok());
         if let Some(saved) = saved {
@@ -875,7 +873,7 @@ pub fn record_state(
         let body = stored_body(entry_body, output_items, final_response);
         let plaintext = body.to_string();
         if plaintext.len() <= crate::storage::store::MAX_RESPONSE_STATE_BODY {
-            state.cipher.seal(plaintext.as_bytes()).ok()
+            seal_response_body(&state.cipher, plaintext.as_bytes()).ok()
         } else {
             None
         }
@@ -932,6 +930,47 @@ pub fn record_state(
             tracing::warn!(%error, "补删 Responses 状态失败");
         }
     });
+}
+
+/// 压缩后可重放正文的透明魔数前缀；无此前缀的旧库明文直接按原始 JSON 解析。
+const GZIP_MAGIC: &[u8; 4] = b"AKGZ";
+
+/// 对可重放正文先做快速 Gzip 压缩再 AEAD 密封（仅压缩更小时启用，可降低 70%–85% 落库体积）。
+pub(crate) fn seal_response_body(
+    cipher: &crate::security::Cipher,
+    raw: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoded = Vec::with_capacity((raw.len() / 4).max(64) + GZIP_MAGIC.len());
+    encoded.extend_from_slice(GZIP_MAGIC);
+    let mut gz = flate2::write::GzEncoder::new(encoded, flate2::Compression::fast());
+    if gz.write_all(raw).is_ok()
+        && let Ok(compressed) = gz.finish()
+        && compressed.len() < raw.len()
+    {
+        return cipher.seal(&compressed);
+    }
+    cipher.seal(raw)
+}
+
+/// 解密可重放正文；若带 `AKGZ` 魔数则流式限额解压，否则原样返回（100% 兼容旧库）。
+pub fn open_response_body(
+    cipher: &crate::security::Cipher,
+    sealed: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let plain = cipher.open(sealed)?;
+    if plain.starts_with(GZIP_MAGIC) {
+        let cap = (crate::storage::store::MAX_RESPONSE_STATE_BODY * 2) as u64;
+        let mut decoder = flate2::read::GzDecoder::new(&plain[GZIP_MAGIC.len()..]).take(cap + 1);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        if out.len() as u64 > cap {
+            anyhow::bail!("解压后的 Responses 状态正文超出安全上限");
+        }
+        return Ok(out);
+    }
+    Ok(plain.to_vec())
 }
 
 /// 状态记录写到哪里。
@@ -1186,5 +1225,34 @@ mod tests {
         let b = gateway_id();
         assert!(a.starts_with(GATEWAY_PREFIX));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn seal_and_open_response_body_compresses_and_stays_compatible_with_legacy_plaintext() {
+        let cipher = crate::security::Cipher::for_tests(&[7u8; 32]);
+        let large_json = format!(
+            "{{\"model\":\"gpt-5\",\"output\":[{}]}}",
+            vec![
+                "{\"type\":\"output_text\",\"text\":\"重复的响应正文内容用于验证 gzip 压缩\"}";
+                120
+            ]
+            .join(",")
+        );
+        let raw = large_json.as_bytes();
+
+        let sealed = seal_response_body(&cipher, raw).unwrap();
+        assert!(
+            sealed.len() < raw.len() / 2,
+            "压缩密封后的体积应远小于原文：raw={} sealed={}",
+            raw.len(),
+            sealed.len()
+        );
+        let opened = open_response_body(&cipher, &sealed).unwrap();
+        assert_eq!(opened, raw);
+
+        // 旧库中未带 AKGZ 魔数、直接 cipher.seal 写入的记录必须 100% 兼容可读
+        let legacy_sealed = cipher.seal(raw).unwrap();
+        let legacy_opened = open_response_body(&cipher, &legacy_sealed).unwrap();
+        assert_eq!(legacy_opened, raw);
     }
 }

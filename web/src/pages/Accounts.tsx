@@ -54,7 +54,7 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "enabled" | "disabled";
+type AccountStatusFilter = "all" | "enabled" | "disabled" | "unhealthy";
 
 /** 分组筛选的哨兵值：未分配账号不属于任何分组（§4.2.3），不能用一个真实 id 表示。 */
 const UNASSIGNED = "__unassigned__";
@@ -183,6 +183,17 @@ export function Accounts({
         }
         if (statusFilter === "enabled" && !account.enabled) return false;
         if (statusFilter === "disabled" && account.enabled) return false;
+        if (
+          statusFilter === "unhealthy" &&
+          !(
+            account.enabled &&
+            (account.health.status !== "active" ||
+              account.multiplier_status === "multiplier_unknown" ||
+              account.multiplier_status === "multiplier_stale")
+          )
+        ) {
+          return false;
+        }
         return true;
       }),
     [data.accounts, groupFilter, statusFilter, deferredSearch],
@@ -288,11 +299,61 @@ export function Accounts({
     }
   };
 
+  const clearAccountFaults = async (account: Account) => {
+    setBusyId(account.id);
+    try {
+      const res = await api.clearAccountFaults(account.id);
+      toast.success(res.notice);
+      refreshSoon();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "清除故障失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const quickTestAccount = async (account: Account) => {
+    setBusyId(account.id);
+    try {
+      const res = await api.testAccount(account.id);
+      if (res.ok) {
+        toast.success(`「${account.name}」连通正常：${res.message}`);
+      } else {
+        toast.error(`「${account.name}」测试失败：${res.message}`);
+      }
+      refreshSoon();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "连接测试失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const calibratingModels = useMemo(() => {
+    if (!calibrating) return [];
+    const modelById = new Map(data.models.map((m) => [m.id, m.name]));
+    const names = Array.from(
+      new Set(
+        data.targets
+          .filter((t) => t.account_id === calibrating.id)
+          .map((t) => modelById.get(t.logical_model_id))
+          .filter((name): name is string => Boolean(name)),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+    if (names.length > 0) return names;
+    return Array.from(
+      new Set(
+        data.models
+          .filter((m) => calibrating.group_id === null || m.group_id === calibrating.group_id)
+          .map((m) => m.name),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+  }, [calibrating, data.models, data.targets]);
+
   return (
     <>
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">上游账号</h2>
           <span className="section-desc">
             一套凭据一个账号 · 同步于{" "}
             {latestSyncedAt === null ? "从未" : formatRelative(latestSyncedAt)}
@@ -370,6 +431,7 @@ export function Accounts({
                 <option value="all">全部状态</option>
                 <option value="enabled">已启用</option>
                 <option value="disabled">已停用</option>
+                <option value="unhealthy">仅异常 / 冷却 / 倍率异常</option>
               </select>
               <span className="toolbar-spacer" />
               <span className="toolbar-count tabular">
@@ -411,7 +473,7 @@ export function Accounts({
                 <tbody>
                   {filteredAccounts.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="table-empty-cell">
+                      <td colSpan={10} className="table-empty-cell">
                         没有符合条件的账号
                       </td>
                     </tr>
@@ -516,6 +578,18 @@ export function Accounts({
                                     ]
                                   : []),
                                 {
+                                  label: "测试连接",
+                                  hint: "直接探测当前账号连通性与 Key 状态",
+                                  disabled: busyId === account.id,
+                                  onSelect: () => void quickTestAccount(account),
+                                },
+                                {
+                                  label: "清除冷却 / 故障",
+                                  hint: "重置该账号及旗下所有 Key 与目标的熔断状态",
+                                  disabled: busyId === account.id,
+                                  onSelect: () => void clearAccountFaults(account),
+                                },
+                                {
                                   label: "校准倍率",
                                   hint: "按单模型对账反算校准系数",
                                   onSelect: () => setCalibrating(account),
@@ -578,7 +652,7 @@ export function Accounts({
         <Suspense fallback={null}>
           <CalibrationDialog
             account={calibrating}
-            models={data.models.map((m) => m.name)}
+            models={calibratingModels}
             open={calibrating !== null}
             onClose={() => setCalibrating(null)}
           />
@@ -1056,7 +1130,7 @@ function AccountDrawer({
       if (result.probe_error) {
         toast.error(`来源已写回，但首次取倍率失败：${result.probe_error}`);
       }
-      await onSaved();
+      await onRefreshed();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "识别失败");
     } finally {

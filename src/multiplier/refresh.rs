@@ -274,60 +274,99 @@ pub async fn refresh_account_now(
 }
 
 /// 按账号配置的来源发起探测。
+///
+/// 对瞬态网络/超时/5xx 错误做一次 1.5 秒同轮重试，避免偶发抖动直接把高水位账号打进
+/// `multiplier_unknown`；对多 Key Sub2API 账号，若首把 Key 返回 401/403 则自动回退尝试
+/// 池内其余启用 Key，避免一把失效 Key 拖死整号倍率探测。
 async fn probe_account(context: &Context, account: &Account) -> Result<probe::Reading> {
-    // Key 池的第一把。Sub2API 用它做 Key 级计费查询；New API 用它反查这把 Key
-    // 绑定的分组——所以两种来源都需要它，报错文案不能再只提 Sub2API。
-    let api_key = account_api_key(context, account)
-        .await?
+    let keys = account_api_keys(context, account).await?;
+    let first_key = keys
+        .first()
         .ok_or_else(|| anyhow::anyhow!("账号缺少 API Key，无法探测倍率"))?;
     match account.multiplier_mode {
         MultiplierMode::Manual => anyhow::bail!("手动倍率不需要探测"),
         MultiplierMode::Sub2Api => {
-            probe::sub2api(
-                &context.upstream,
-                &account.base_url,
-                &api_key,
-                account.allow_private_network,
-            )
-            .await
+            let mut last_err = None;
+            for (index, api_key) in keys.iter().enumerate() {
+                match probe_with_transient_retry(|| {
+                    probe::sub2api(
+                        &context.upstream,
+                        &account.base_url,
+                        api_key,
+                        account.allow_private_network,
+                    )
+                })
+                .await
+                {
+                    Ok(reading) => return Ok(reading),
+                    Err(err) => {
+                        let auth_rejected = probe::is_permanent_error(&err);
+                        last_err = Some(err);
+                        if !auth_rejected || index + 1 >= keys.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Sub2API 倍率探测失败")))
         }
         MultiplierMode::NewApi => {
-            // 账号自己的凭据优先；没填就回落到站点级凭据（§6.4：一个站点只配一次）。
             let Some((token, user_id)) = new_api_credentials(context, account).await? else {
                 anyhow::bail!(
                     "缺少 New API 访问令牌与用户 ID（可在账号编辑页填写，或在设置页按站点配置一次）"
                 );
             };
-            probe::new_api(
-                &context.upstream,
-                &account.base_url,
-                &token,
-                &user_id,
-                account.new_api_group.as_deref(),
-                // 这把 Key 自己绑的分组才是 relay 计费真正用的分组，必须带上。
-                Some(api_key.as_str()),
-                account.allow_private_network,
-            )
+            probe_with_transient_retry(|| {
+                probe::new_api(
+                    &context.upstream,
+                    &account.base_url,
+                    &token,
+                    &user_id,
+                    account.new_api_group.as_deref(),
+                    Some(first_key.as_str()),
+                    account.allow_private_network,
+                )
+            })
             .await
         }
     }
 }
 
+async fn probe_with_transient_retry<F, Fut>(mut run: F) -> Result<probe::Reading>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<probe::Reading>>,
+{
+    match run().await {
+        Ok(reading) => Ok(reading),
+        Err(first_err) if !probe::is_permanent_error(&first_err) => {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            run().await.map_err(|_| first_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 读取账号全部启用中的非空 Key，按池顺序返回。
+async fn account_api_keys(context: &Context, account: &Account) -> Result<Vec<String>> {
+    let pool = context.store.list_account_key_rows(&account.id).await?;
+    let mut out = Vec::new();
+    for row in pool.iter().filter(|row| row.enabled) {
+        let plaintext = context.cipher.open(&row.sealed_key)?;
+        let key = String::from_utf8(plaintext.to_vec())?;
+        if !key.trim().is_empty() {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
 /// 读取账号用于探测的那把 Key：Key 池的**第一把**（§4.2.1 的镜像）。
-///
-/// 已知限制：Sub2API 是 Key 级计费，多 Key 账号里每把 Key 的倍率未必相同，
-/// 而探测只看第一把。返回 `None` 表示账号还没有凭据。
 pub(crate) async fn account_api_key(
     context: &Context,
     account: &Account,
 ) -> Result<Option<String>> {
-    let pool = context.store.list_account_key_rows(&account.id).await?;
-    let Some(row) = pool.iter().find(|row| row.enabled) else {
-        return Ok(None);
-    };
-    let plaintext = context.cipher.open(&row.sealed_key)?;
-    let key = String::from_utf8(plaintext.to_vec())?;
-    Ok((!key.trim().is_empty()).then_some(key))
+    Ok(account_api_keys(context, account).await?.into_iter().next())
 }
 
 /// 解析 New API 的（访问令牌, 用户 ID）：账号凭据优先，其次站点级凭据。

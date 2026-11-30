@@ -11,89 +11,76 @@ use std::time::Duration;
 use crate::domain::{Multiplier, Protocol, SchedulingWeights};
 use crate::storage::store::PerfSnapshotRow;
 
-/// EWMA 的平滑系数。0.2 大约相当于"最近 10 次请求主导当前值"。
+/// EWMA 的基础平滑系数（高频流量下约等于"最近 10 次请求主导当前值"）。
 const ALPHA: f64 = 0.2;
+/// 时间感知 EWMA 的加速遗忘半衰期（秒）：闲置 10 分钟后旧均值衰减一半，
+/// 让慢账号或刚从冷却恢复的目标在 2~3 次正常请求内快速摆脱陈旧坏指标。
+const EWMA_HALF_LIFE_SECS: f64 = 600.0;
+/// 自适应平滑系数上限：再久没采样也保留一点历史惯性，避免单次噪声剧烈震荡。
+const MAX_ADAPTIVE_ALPHA: f64 = 0.85;
+/// 单次延迟毛刺相对当前均值的温和截断倍数（极端毛刺仍完整计入偏差 `*_dev_ms`）。
+const LATENCY_SPIKE_CAP: f64 = 4.0;
+/// 有效延迟的尾延迟偏差系数：`effective_latency = mean + 0.5 * dev`（近似 P75-P85 上尾）。
+const TAIL_DEV_FACTOR: f64 = 0.5;
+/// 无粘性首轮请求拿到 0 缓存命中时的学习率折扣（去除“新探索账号接首轮冷请求”的混杂偏差）。
+const COLD_CACHE_ZERO_DISCOUNT: f64 = 0.25;
+/// 乘法可靠度软门控的拐点与指数：
+/// 正常波动区（≥ 0.75）及少量样本的偶发单次抖动零折损，由可靠性权重正常区分；
+/// 当目标积累了 ≥ 3 条有效观测且成功率跌破 0.75 时平滑压制，彻底杜绝“超低倍率抵消高失败率”。
+const RELIABILITY_GATE_KNEE: f64 = 0.75;
+const RELIABILITY_GATE_POWER: f64 = 1.5;
 /// 有效样本量低于此值时性能各维使用保守中性分（§9.4 的冷启动规则）。
-///
-/// 它数的是**时间衰减后的**样本权重，不是累计条数：一个几百条样本但全是
-/// 上周的账号，有效样本量会衰减到阈值以下，于是自动退出"可信"状态、回到
-/// 中性分，并把参照系让给当下有数据的账号（§9.4 修订）。
-///
-/// 取 10 而不是 20：加上时间衰减之后，这个数字**只影响首次接入**——一旦有稳定
-/// 流量，有效样本量会在远高于阈值的地方达到稳态（现场主力约 610，慢账号约 20），
-/// 10 与 20 的差别只剩"新账号多快被采信"。EWMA 的 α=0.2 意味着约 5 次观测就
-/// 主导当前值，10 条已经足够覆盖两个完整的主导窗口。
 pub const MIN_SAMPLES: u64 = 10;
 
 /// 样本权重的半衰期（秒）。
-///
-/// 有效样本量按 `0.5^(闲置时长 / 半衰期)` 衰减。24 小时这个取值由**真实观测速率**
-/// 反推出来，两端都要满足：
-///
-/// - **下界**（慢账号不能被时间衰减踢出参照系）：稳态下 `权重 ≈ 速率 × 半衰期/ln2`，
-///   门槛 10 对应的最低速率是 `10 × ln2 / 半衰期`。现场（gpt-boom / gpt-5.6-sol）
-///   除主力外四个账号的实测速率是 0.71 ~ 2.30 条/小时，半衰期必须 ≥ 10 小时才能让
-///   最慢的那个仍然算"有持续证据"。取 24 小时即门槛 0.29 条/小时，留了约 2.4 倍
-///   余量，同时仍能把"超过一天没有任何观测"判为证据过期。
-/// - **上界**（陈旧证据必须真的过期）：300 条样本的账号闲置约 5 天后跌到门槛以下，
-///   不再以"上周很快"的身份定义参照系、压住当下正常的账号。
-///
-/// 两个约束把取值夹在 10~120 小时之间；24 小时居中，且"最后采样超过一天"本身
-/// 就是值得复核的信号。
 const SAMPLE_HALF_LIFE_SECS: f64 = 24.0 * 3600.0;
 /// 冷启动与缺失数据时的保守中性分。
-///
-/// 取 0.6 而不是 0 或 1：新目标既不该凭空压过已证明很好的老目标，也不该被
-/// 打成必然选不中——它得先拿到流量才能产生样本。
 pub const NEUTRAL: f64 = 0.6;
 /// 倍率已过期（`multiplier_stale`）时施加的降权系数（§11.4）。
 const STALE_PENALTY: f64 = 0.8;
-/// 加权随机的次幂。
+/// 平移不变 Softmax 的温度倒数 `β`（§9.5 升级版）：
 ///
-/// 取 8 可以复现 §9.5 的示例：0.96 对 0.84 得到 74% / 26%，0.95 对 0.94 得到
-/// 约 52% / 48%（分差小时接近均分），0.95 对 0.55 时弱者仍保有约 1% 的保命
-/// 口粮——够让它的 EWMA 保持新鲜，这正是留这份口粮的目的。
-const POWER: i32 = 8;
-/// 评分下限。0 分会让权重变成 0，合格目标就再也拿不到任何流量。
+/// 权重公式改为 `exp(β · (score - s_max))`，彻底消除旧 `score^8` 随绝对水位漂移
+/// 与低分下溢归零的缺陷：
+/// - 分差 0.01 → 52.5% / 47.5%
+/// - 分差 0.05 → 62% / 38%
+/// - 分差 0.10 → 73% / 27%
+/// - 分差 0.12 → 76% / 24%（复现 §9.5 经典样例，且无论全场在 0.95 还是 0.55 完全一致）
+const SOFTMAX_BETA: f64 = 10.0;
+/// 评分下限。
 const MIN_SCORE: f64 = 0.01;
-/// 层内抽签的**探索口粮**：每个候选在 `score^k` 之外额外分到的固定底权（§9.5）。
-///
-/// 只用 `score^k` 时冷目标永远拿不到样本，拿不到样本又永远是保守中性分，
-/// 于是它永远排在热目标之后。这里还有一层**正反馈**：一个目标只要被抽中一次
-/// 就变热、权重再涨一档，"越被选中越被选中"。现场（gpt-boom / gpt-5.6-sol，
-/// 5 个同层候选）的期望分布退化成了单一账号：
-///
-/// | 目标 | 综合评分 | score^8 | 原始占比 |
-/// |---|---|---|---|
-/// | 唯一热目标 | 0.982 | 0.851 | 63.6% |
-/// | 冷目标（中性 0.6） | 0.802 | 0.168 | 12.6% |
-/// | 冷目标（最贵） | 0.669 | 0.040 | 3.0% |
-///
-/// 这份底权把每个候选抬到同一量级的下限。它不是平均分配（上表里 63.6% →
-/// 56.4%）：分数仍是主导项，只是不再是唯一的项。改动后的效果是最差的目标
-/// 也有约 3% 的期望流量，于是它能在可接受的时间内攒够 §9.4 要求的 20 个样本，
-/// 真正进入评分——这正是 §9.5 所说的"保命口粮"在数量级差距下真正生效。
-const EXPLORATION: f64 = 0.03;
-/// 探索口粮的放大上限倍数（相对 `EXPLORATION`）。
-///
-/// 取 8：口粮要能把一个"证据严重不足"的目标拉回到能攒够 `MIN_SAMPLES` 的量级。
-/// 按 300 请求/小时、5 个目标估算，4 倍（0.12）在对手分数 0.95 时只够 4% 上下，
-/// 攒 20 个样本要两个多小时；8 倍（0.24）能到 10% 量级，二十多分钟就重新有数。
-///
-/// 注意它现在只管**上界**：放大的依据是"离 `MIN_SAMPLES` 还差多少"（见
-/// [`exploration_floor`]），不再是"闲置了多久"。
-///
-/// 不抬高基础值 `EXPLORATION` 本身：那是所有目标（含主力）都吃的水位，抬高它
-/// 会把"主力仍然拿走绝大多数流量"这条不变量一起改掉。
-const MAX_STALE_FACTOR: f64 = 8.0;
+/// 健康温目标相对主力 Softmax 权重（1.0）的保底探索口粮比例（2%）。
+const EXPLORATION: f64 = 0.02;
+/// UCB 探索系数（仅对健康/未证实劣质的冷目标生效，随样本增至 `MIN_SAMPLES` 平滑归零）。
+const UCB_COEFFICIENT: f64 = 0.055;
+/// 单个冷目标 UCB 探索增量权重上限（相对主力权重 1.0），防止冷目标反超主力。
+const UCB_MAX_EXTRA_WEIGHT: f64 = 0.25;
+/// 已知劣质目标的探活底权比例（相对主力权重 1.0 的 0.8%）。
+const DEGRADED_EXPLORATION_RATIO: f64 = 0.008;
+/// 判定“已知劣质目标”的最低有效样本量与成功率线。
+const DEGRADED_MIN_SAMPLES: f64 = 3.0;
+const DEGRADED_SUCCESS_THRESHOLD: f64 = 0.5;
+/// 实时在途并发削峰的软并发拐点：未配置并发上限时，相对层内最闲目标每多背 4 个
+/// 在途请求，抽签权重减半，在触发 429 与长尾延迟之前平滑分流突发流量。
+const SOFT_CONCURRENCY_KNEE: f64 = 4.0;
+/// 冷启动可靠性的贝叶斯先验权重（等价于 2 条中性 `0.6` 先验观测）。
+const RELIABILITY_PRIOR_WEIGHT: f64 = 2.0;
 /// 定义性能参照系所需的最少热目标数（§9.4）。
-///
-/// 只有一个热目标时，它就是参照系里"最快的""吞吐最高的"，性能分自动
-/// 拉满——而这与它实际有多慢无关。它因此永远比拼分只有中性 0.6 的冷目标高
-/// 一截，形成第二个正反馈：最先拿到样本的目标从此赢家通吃。
-/// 一个数据点不构成参照系；不足两个热目标时全体退回中性分，让流量先按倍率
-/// 与探索口粮铺开，等样本够了再让性能说话。
 const MIN_FRAME_TARGETS: usize = 2;
+/// 参与定义性能参照系（最快延迟 / 最高吞吐）的最低健康成功率门槛。
+const REFERENCE_MIN_SUCCESS_RATE: f64 = 0.70;
+/// 当参照系同时存在免费（倍率 0）与付费目标时，付费目标相对免费目标的折扣系数。
+const PAID_VS_FREE_FACTOR: f64 = 0.85;
+/// 单次观测输出速度的物理上限（token/s），挡住上游虚报巨额 output_tokens 的离群值。
+const MAX_OBSERVABLE_TPS: f64 = 500.0;
+/// 流式扣除首字延迟计算解码吞吐的最小生成窗口与最小输出 Token 数。
+const MIN_DECODE_WINDOW: Duration = Duration::from_millis(50);
+const MIN_DECODE_TOKENS: u64 = 8;
+/// 健康参照系候选数 ≥ 3 时的抗离群倍数封顶（相对次优值）。
+const OUTLIER_TPS_RATIO: f64 = 3.0;
+const OUTLIER_TTFT_RATIO: f64 = 4.0;
+/// 跨维度借用同目标历史先验时的有效样本折扣系数。
+const CROSS_DIM_DISCOUNT: f64 = 0.5;
 
 /// 一次真实用户请求的性能采样。
 ///
@@ -116,6 +103,8 @@ pub struct Sample {
     /// 上游没上报缓存字段时是 None——「没上报」与「没命中」是两件事，
     /// 把前者记成 0 会冤枉那些根本不回缓存用量的站点。
     pub cache_hit: Option<f64>,
+    /// 本次请求是否真正命中了粘性绑定并留在原目标上（用于去除缓存统计的粘性混杂偏差）。
+    pub sticky_kept: bool,
 }
 
 /// 一次采样对目标质量判断的效力（§9.3、§12.3）。
@@ -151,14 +140,23 @@ pub enum SampleKind {
 pub struct Stats {
     /// 累计采样条数（只增不减）。用于展示"采了多少条"，不再是可信判据。
     pub samples: u64,
-    /// **带时间衰减的样本权重**：最后一次观测那一刻的有效样本量。
+    /// **带时间衰减的总样本权重**（含成功与失败）：最后一次观测那一刻的有效样本量。
     ///
     /// 读取时必须经 `effective_samples` 按闲置时长继续衰减，否则一个几小时
     /// 没被采样的账号会带着旧权重装作新鲜（§9.4 修订）。
     pub weight: f64,
+    /// **带时间衰减的成功性能样本权重**：只由成功观测刷新。
+    ///
+    /// 必须与 `weight` 分离：否则持续失败的账号靠失败请求不断刷新 `weight`，
+    /// 永远保持“温态”并用陈旧/畸形的性能指标霸占全组参照系。
+    pub perf_weight: f64,
     pub success_rate: f64,
     pub first_token_ms: f64,
+    /// 首字延迟一阶绝对偏差 EWMA（毫秒），衡量流式抖动与上尾延迟。
+    pub first_token_dev_ms: f64,
     pub total_ms: f64,
+    /// 端到端耗时一阶绝对偏差 EWMA（毫秒），衡量非流式抖动与上尾延迟。
+    pub total_dev_ms: f64,
     pub output_tps: f64,
     /// 缓存命中率的 EWMA（0-1）。与可靠性一样是天然 0-1 的量，不做归一化。
     pub cache_hit: f64,
@@ -169,8 +167,14 @@ pub struct Stats {
     pub cache_samples: u64,
     /// 最近一次**进统计**的采样时刻（Unix 秒）。0 表示从来没采样过。
     ///
-    /// 它同时是权重的衰减起点（见 `weight`）与探索口粮的陈旧度依据（§9.5）。
+    /// 它同时是总权重的衰减起点（见 `weight`）与探索口粮的证据缺口依据（§9.5）。
     pub last_sample_at: i64,
+    /// 最近一次**成功**采样时刻（Unix 秒）。0 表示从未成功采样过。
+    pub last_success_at: i64,
+    /// 仅由 `Rated`（计入可靠性）观测累积的可衰减权重；`None` 表示尚未单独跟踪（兼容旧快照与手工构造）。
+    pub rated_weight: Option<f64>,
+    /// 最近一次 `Rated` 采样时刻（Unix 秒）。0 表示从未有过 `Rated` 观测。
+    pub last_rated_at: i64,
 }
 
 /// 闲置 `idle_secs` 之后样本权重的残留比例（半衰期见 `SAMPLE_HALF_LIFE_SECS`）。
@@ -186,20 +190,26 @@ impl Default for Stats {
         Self {
             samples: 0,
             weight: 0.0,
+            perf_weight: 0.0,
             // 没有任何样本时先假设一切正常，让新目标有机会拿到第一批流量。
             success_rate: 1.0,
             first_token_ms: 0.0,
+            first_token_dev_ms: 0.0,
             total_ms: 0.0,
+            total_dev_ms: 0.0,
             output_tps: 0.0,
             cache_hit: 0.0,
             cache_samples: 0,
             last_sample_at: 0,
+            last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
         }
     }
 }
 
 impl Stats {
-    /// 到 `now` 为止的**有效样本量**：按闲置时长对 `weight` 继续衰减。
+    /// 到 `now` 为止的**有效样本量**（含成功与失败）：按闲置时长对 `weight` 继续衰减。
     ///
     /// 从没被采样过时是 0——这是"没有证据"，与"证据过期"区分开（后者仍可能
     /// 略大于 0，只是不够可信）。
@@ -215,85 +225,179 @@ impl Stats {
         self.weight * decay_factor((now - self.last_sample_at).max(0) as f64)
     }
 
-    /// 有效样本量是否够信任性能各维（§9.4 修订）。
-    ///
-    /// 判据是**时间衰减后的**证据量，不是累计条数：一个几百条样本但全是上周的
-    /// 账号会失去可信状态，不再定义参照系、也不再压住当下正常的账号。
+    /// 到 `now` 为止仅由 `Rated` 观测贡献的有效可靠性样本量：
+    /// `TimingOnly` 观测绝不抬高此权重，防止仅有性能样本却无可靠性证据的目标拿到满分。
+    pub fn effective_rated_samples(&self, now: i64) -> f64 {
+        match self.rated_weight {
+            Some(rw) => {
+                if rw <= 0.0 || self.last_rated_at <= 0 {
+                    0.0
+                } else {
+                    rw * decay_factor((now - self.last_rated_at).max(0) as f64)
+                }
+            }
+            None => self.effective_samples(now),
+        }
+    }
+
+    /// 到 `now` 为止的**有效成功性能样本量**：只由成功观测推进并按 24h 半衰期衰减。
+    pub fn effective_perf_samples(&self, now: i64) -> f64 {
+        if self.perf_weight <= 0.0 || self.last_success_at <= 0 {
+            return 0.0;
+        }
+        self.perf_weight * decay_factor((now - self.last_success_at).max(0) as f64)
+    }
+
+    /// 总有效样本量是否已跨过冷启动门槛。
     pub fn is_warm(&self, now: i64) -> bool {
         self.effective_samples(now) >= MIN_SAMPLES as f64
     }
 
-    /// 把所有观测按闲置时长一次性衰减掉，然后按观测更新其余 EWMA。
-    ///
-    /// 只在 `observe` 里调用：这样 `Stats` 的其它读取路径全部是纯函数，
-    /// 不需要 `&mut self`，也就不会在"评分时顺手改写状态"这种地方引入竞态。
+    /// 有效**成功**样本量是否足够信任性能各维与定义性能参照系。
+    pub fn is_perf_warm(&self, now: i64) -> bool {
+        self.effective_perf_samples(now) >= MIN_SAMPLES as f64
+    }
+
+    /// 含上尾抖动惩罚的有效首字延迟（`mean + 0.5 * dev`），近似 P75-P85。
+    pub fn effective_first_token_ms(&self) -> f64 {
+        if self.first_token_ms > 0.0 {
+            self.first_token_ms + TAIL_DEV_FACTOR * self.first_token_dev_ms.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// 含上尾抖动惩罚的有效端到端耗时（`mean + 0.5 * dev`），用于纯非流式延迟评估。
+    pub fn effective_total_ms(&self) -> f64 {
+        if self.total_ms > 0.0 {
+            self.total_ms + TAIL_DEV_FACTOR * self.total_dev_ms.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// 把所有观测按闲置时长一次性衰减掉，然后按时间感知自适应平滑更新其余 EWMA。
     fn observe(&mut self, sample: &Sample, now: i64) {
-        // 没有任何可用证据的观测（后台测试按钮、真正中途断流）完全不入账。
         if sample.kind == SampleKind::Excluded {
             return;
         }
-        // 先把已有权重按"距上次采样过了多久"衰减，再补上这一次观测。
-        // 递减式：稳定状态下权重收敛到观测速率的量级（见 SAMPLE_HALF_LIFE_SECS）。
-        //
-        // 走 effective_samples 而不是就地乘衰减因子：这样"不知道有多旧"
-        // （last_sample_at == 0，例如老库快照）会自然归零——它必须重新采样
-        // 才能回到可信状态，而不是靠一次观测就把几百条旧权重全部复活。
+        // 必须先读取旧的 Rated 有效量，再更新总 weight / last_sample_at：
+        // 否则默认 Stats（rated_weight = None）在首条 Rated 观测时会回退读到刚加完 1 的 weight，
+        // 误把首条 Rated 权重算成 2。
+        let prev_rated = self.effective_rated_samples(now);
         self.weight = self.effective_samples(now) + 1.0;
         self.samples = self.samples.saturating_add(1);
         self.last_sample_at = now;
-        // **可靠性只认真正的成功与失败。** 下游提前断开（`TimingOnly`）不是
-        // 上游的错，不能按 `ALPHA` 扣掉两成成功率——那要连着十次成功才爬得
-        // 回来，等于因为调用方掉线而惩罚一个健康账号（§9.3、§12.3）。
-        //
-        // 但样本权重与采样时刻照记：这条请求的**首字与吞吐是真的测出来的**，
-        // 而且它证明上游当下还活着。此前把这一整条观测丢掉，才让"总是被客户端
-        // 提前断开"的模型永远攒不够 `MIN_SAMPLES`（见 `SampleKind`）。
         if sample.kind == SampleKind::Rated {
-            self.success_rate = ewma(self.success_rate, if sample.success { 1.0 } else { 0.0 });
+            let alpha_rated = adaptive_alpha(self.last_rated_at, now);
+            self.rated_weight = Some(prev_rated + 1.0);
+            self.last_rated_at = now;
+            self.success_rate = ewma_with(
+                self.success_rate,
+                if sample.success { 1.0 } else { 0.0 },
+                alpha_rated,
+            );
+        } else if self.rated_weight.is_none() {
+            // TimingOnly 不计入可靠性权重，首次出现时锁定为 0（避免后续回退到总 weight）。
+            self.rated_weight = Some(0.0);
         }
 
-        // 失败请求的延迟没有意义：一个 0.2 秒就 500 的目标不该因此显得"很快"。
-        // `TimingOnly` 走到这里时 `success` 为 true（上游确实产出了回答）。
+        // 失败请求的延迟没有意义，且绝不刷新 perf_weight / last_success_at。
         if !sample.success {
             return;
         }
+        let alpha_perf = adaptive_alpha(self.last_success_at, now);
+        self.perf_weight = self.effective_perf_samples(now) + 1.0;
+        self.last_success_at = now;
         if let Some(first_token) = sample.first_token {
             let value = first_token.as_secs_f64() * 1000.0;
-            self.first_token_ms = ewma_or_seed(self.first_token_ms, value);
+            observe_latency(
+                &mut self.first_token_ms,
+                &mut self.first_token_dev_ms,
+                value,
+                alpha_perf,
+            );
         }
         let total_ms = sample.total.as_secs_f64() * 1000.0;
-        self.total_ms = ewma_or_seed(self.total_ms, total_ms);
+        observe_latency(
+            &mut self.total_ms,
+            &mut self.total_dev_ms,
+            total_ms,
+            alpha_perf,
+        );
         if let Some(tokens) = sample.output_tokens
             && sample.total > Duration::ZERO
         {
-            let tps = tokens as f64 / sample.total.as_secs_f64();
-            self.output_tps = ewma_or_seed(self.output_tps, tps);
+            let decode_duration = match sample.first_token {
+                Some(ft) if tokens >= MIN_DECODE_TOKENS && sample.total > ft => {
+                    let span = sample.total - ft;
+                    if span >= MIN_DECODE_WINDOW {
+                        span
+                    } else {
+                        sample.total
+                    }
+                }
+                _ => sample.total,
+            };
+            let tps = (tokens as f64 / decode_duration.as_secs_f64()).min(MAX_OBSERVABLE_TPS);
+            self.output_tps = ewma_or_seed_with(self.output_tps, tps, alpha_perf);
         }
-        // 缓存命中率的种子与其它三项不同：**0 是它的正常取值**（冷前缀、
-        // 站点不做缓存），不能像延迟那样拿「0」当「还没初始化」。用
-        // `cache_samples` 单独数「采到过几次命中率」，第一次直接作初值。
+        // 缓存命中去粘性混杂：无粘性首轮冷前缀命中率为 0 是正常现象，用低学习率
+        // 避免新探索账号被几条首轮冷请求冤枉成“不缓存”；粘性命中或真实正命中则全权重更新。
         if let Some(rate) = sample.cache_hit {
+            let cache_alpha = if !sample.sticky_kept && rate <= 0.0 {
+                alpha_perf * COLD_CACHE_ZERO_DISCOUNT
+            } else {
+                alpha_perf
+            };
             self.cache_hit = if self.cache_samples == 0 {
                 rate
             } else {
-                ewma(self.cache_hit, rate)
+                ewma_with(self.cache_hit, rate, cache_alpha)
             };
             self.cache_samples = self.cache_samples.saturating_add(1);
         }
     }
 }
 
-fn ewma(current: f64, observation: f64) -> f64 {
-    current * (1.0 - ALPHA) + observation * ALPHA
+/// 时间感知自适应平滑系数：高频时保持 `ALPHA (0.2)` 平稳抗噪，
+/// 闲置或冷却较久后自动放大到最高 `0.85`，让恢复中的目标只需 2~3 条样本快速摆脱旧坏值。
+fn adaptive_alpha(prev_at: i64, now: i64) -> f64 {
+    if prev_at <= 0 || now <= prev_at {
+        return ALPHA;
+    }
+    let dt = (now - prev_at) as f64;
+    let forget = 0.5f64.powf(dt / EWMA_HALF_LIFE_SECS);
+    (1.0 - (1.0 - ALPHA) * forget).clamp(ALPHA, MAX_ADAPTIVE_ALPHA)
 }
 
-/// 第一次观测直接作为初值，避免所有延迟从 0 慢慢爬上来。
-fn ewma_or_seed(current: f64, observation: f64) -> f64 {
+fn ewma_with(current: f64, observation: f64, alpha: f64) -> f64 {
+    current * (1.0 - alpha) + observation * alpha
+}
+
+fn ewma_or_seed_with(current: f64, observation: f64, alpha: f64) -> f64 {
     if current <= 0.0 {
         observation
     } else {
-        ewma(current, observation)
+        ewma_with(current, observation, alpha)
     }
+}
+
+/// 延迟均值与一阶偏差协同更新：极端毛刺对均值做 4 倍温和阻尼，但完整记入偏差 `dev`。
+fn observe_latency(mean: &mut f64, dev: &mut f64, observation: f64, alpha: f64) {
+    if *mean <= 0.0 {
+        *mean = observation;
+        *dev = 0.0;
+        return;
+    }
+    let abs_dev = (observation - *mean).abs();
+    *dev = if *dev <= 0.0 {
+        abs_dev * alpha
+    } else {
+        ewma_with(*dev, abs_dev, alpha)
+    };
+    let damped = observation.min(*mean * LATENCY_SPIKE_CAP);
+    *mean = ewma_with(*mean, damped, alpha);
 }
 
 /// 统计维度的键：逻辑模型由目标唯一确定，所以只需要目标、协议与是否流式。
@@ -351,6 +455,15 @@ impl Registry {
         crate::sync::lock(&entry).clone()
     }
 
+    /// 读取用于评分的有效统计：本维度冷启动时按折扣系数借用同目标其他维度的先验。
+    ///
+    /// 缓解“同一目标被拆成 6 个 protocol × streaming 维度导致小流量入口长期冷启动、
+    /// 或无法感知该目标在其他入口已经 100% 失败”的问题。
+    pub fn effective_stats(&self, target_id: &str, dimension: Dimension, now: i64) -> Stats {
+        let map = self.stats_map(target_id);
+        blend_dimension_stats(&map, dimension, now)
+    }
+
     fn entry(&self, target_id: &str) -> TargetStats {
         if let Ok(guard) = self.inner.read()
             && let Some(found) = guard.get(target_id)
@@ -386,13 +499,19 @@ impl Registry {
                     streaming: dimension.streaming,
                     samples: value.samples as i64,
                     weight: value.weight,
+                    perf_weight: value.perf_weight,
                     success_rate: value.success_rate,
                     first_token_ms: value.first_token_ms,
+                    first_token_dev_ms: value.first_token_dev_ms,
                     total_ms: value.total_ms,
+                    total_dev_ms: value.total_dev_ms,
                     output_tps: value.output_tps,
                     cache_hit: value.cache_hit,
                     cache_samples: value.cache_samples as i64,
                     last_sample_at: value.last_sample_at,
+                    last_success_at: value.last_success_at,
+                    rated_weight: value.rated_weight,
+                    last_rated_at: value.last_rated_at,
                     updated_at: now,
                 });
             }
@@ -406,6 +525,28 @@ impl Registry {
         for row in rows {
             let entry = guard.entry(row.target_id.clone()).or_default();
             let mut stats = crate::sync::lock(entry);
+            let weight = if row.weight > 0.0 {
+                row.weight
+            } else {
+                row.samples.max(0) as f64
+            };
+            // 兼容从 v26 升级上来的旧快照（perf_weight 与 last_success_at 均为 0）：
+            // 对健康且已有性能指标的行按 weight * success_rate 温和兜底；
+            // 对成功率低于 0.5 的历史故障行直接归零，升级后立即清出性能参照系。
+            let (perf_weight, last_success_at) = if row.perf_weight > 0.0 || row.last_success_at > 0
+            {
+                (row.perf_weight, row.last_success_at)
+            } else if row.last_sample_at > 0
+                && row.success_rate >= DEGRADED_SUCCESS_THRESHOLD
+                && (row.first_token_ms > 0.0 || row.output_tps > 0.0)
+            {
+                (
+                    weight * row.success_rate.clamp(0.0, 1.0),
+                    row.last_sample_at,
+                )
+            } else {
+                (0.0, 0)
+            };
             stats.insert(
                 Dimension {
                     protocol: row.protocol,
@@ -413,27 +554,20 @@ impl Registry {
                 },
                 Stats {
                     samples: row.samples.max(0) as u64,
-                    // 权重与采样时刻都按真实值恢复，重启才不会凭空"洗白"一个
-                    // 陈旧账号：`last_sample_at` 是**真正的采样时刻**（不是快照的
-                    // `updated_at`——那个每 60 秒就被刷成当前时间，拿它当采样时刻
-                    // 会让几天没请求的目标看起来刚被采样过，陈旧判定与探索口粮
-                    // 一起失效）。
-                    //
-                    // 老库没有 weight 时用累计条数兜底（等价于旧语义）。注意
-                    // last_sample_at 为 0 的行走 effective_samples 会直接归零：
-                    // 兜底的 weight 只用于展示，不会让旧分数重新变得可信。
-                    weight: if row.weight > 0.0 {
-                        row.weight
-                    } else {
-                        row.samples.max(0) as f64
-                    },
+                    weight,
+                    perf_weight,
                     success_rate: row.success_rate,
                     first_token_ms: row.first_token_ms,
+                    first_token_dev_ms: row.first_token_dev_ms,
                     total_ms: row.total_ms,
+                    total_dev_ms: row.total_dev_ms,
                     output_tps: row.output_tps,
                     cache_hit: row.cache_hit,
                     cache_samples: row.cache_samples.max(0) as u64,
                     last_sample_at: row.last_sample_at,
+                    last_success_at,
+                    rated_weight: row.rated_weight,
+                    last_rated_at: row.last_rated_at,
                 },
             );
         }
@@ -448,12 +582,149 @@ impl Registry {
         self.len() == 0
     }
 
-    /// 丢弃已经不在配置里的目标。
-    pub fn retain(&self, live_targets: &[String]) {
+    /// 清除单个目标的全部维度性能统计，供运维在目标恢复后一键洗掉历史劣化样本。
+    pub fn reset_target(&self, target_id: &str) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.retain(|id, _| live_targets.iter().any(|live| live == id));
+            guard.remove(target_id);
         }
     }
+
+    /// 丢弃已经不在配置里的目标。
+    pub fn retain(&self, live_targets: &[String]) {
+        let live: std::collections::HashSet<&str> =
+            live_targets.iter().map(String::as_str).collect();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.retain(|id, _| live.contains(id.as_str()));
+        }
+    }
+}
+
+/// 将单目标的多维度快照按折扣先验融合到 `dimension` 上（纯函数，调度器与管理台共用）。
+///
+/// 规则：
+/// - 主维度本身已具备充足总样本与成功性能样本时，直接原样返回；
+/// - 否则在同目标其余维度中寻找证据最强的 donor，以 `CROSS_DIM_DISCOUNT (0.5)` 补齐
+///   缺口（上限补到 `MIN_SAMPLES`，绝不喧宾夺主）；
+/// - `first_token_ms` 只在**同为流式**的维度间借用，绝不跨流式/非流式混用。
+pub fn blend_dimension_stats(
+    map: &HashMap<Dimension, Stats>,
+    dimension: Dimension,
+    now: i64,
+) -> Stats {
+    let primary = map.get(&dimension).copied().unwrap_or_default();
+    if primary.effective_rated_samples(now) >= MIN_SAMPLES as f64 && primary.is_perf_warm(now) {
+        return primary;
+    }
+    if map.len() <= 1 && (map.is_empty() || map.contains_key(&dimension)) {
+        return primary;
+    }
+
+    let mut blended = primary;
+
+    // 1. 可靠性与总样本量先验（可靠性与入口协议基本无关，仅融合 Rated 证据）。
+    let eff_p = primary.effective_samples(now);
+    let rated_p = primary.effective_rated_samples(now);
+    let rel_gap = (MIN_SAMPLES as f64 - rated_p).max(0.0);
+    if rel_gap > 0.0
+        && let Some((_, donor, donor_rated)) = map
+            .iter()
+            .filter(|(dim, _)| **dim != dimension)
+            .map(|(dim, st)| (*dim, *st, st.effective_rated_samples(now)))
+            .filter(|(_, _, eff)| *eff > 0.0)
+            .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+    {
+        let eff_d = (donor_rated * CROSS_DIM_DISCOUNT).min(rel_gap);
+        if eff_d > 0.0 {
+            let total_rated = rated_p + eff_d;
+            blended.success_rate = if rated_p > 0.0 {
+                (primary.success_rate * rated_p + donor.success_rate * eff_d) / total_rated
+            } else {
+                donor.success_rate
+            };
+            blended.weight = (eff_p + eff_d).max(total_rated);
+            blended.last_sample_at = now;
+            blended.rated_weight = Some(total_rated);
+            blended.last_rated_at = now;
+        }
+    }
+
+    // 2. 性能指标先验（吞吐与缓存可跨协议借用；首字延迟严格只采信有效流式证据）。
+    let perf_p = primary.effective_perf_samples(now);
+    let perf_gap = (MIN_SAMPLES as f64 - perf_p).max(0.0);
+    if perf_gap > 0.0
+        && let Some((_, donor, donor_perf)) = map
+            .iter()
+            .filter(|(dim, _)| **dim != dimension)
+            .map(|(dim, st)| (*dim, *st, st.effective_perf_samples(now)))
+            .filter(|(_, _, eff)| *eff > 0.0)
+            .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+    {
+        let eff_pd = (donor_perf * CROSS_DIM_DISCOUNT).min(perf_gap);
+        if eff_pd > 0.0 {
+            let total_perf = perf_p + eff_pd;
+            if donor.output_tps > 0.0 {
+                blended.output_tps = if primary.output_tps > 0.0 && perf_p > 0.0 {
+                    (primary.output_tps * perf_p + donor.output_tps * eff_pd) / total_perf
+                } else {
+                    donor.output_tps
+                };
+            }
+            if primary.cache_samples == 0 && donor.cache_samples > 0 {
+                blended.cache_hit = donor.cache_hit;
+                blended.cache_samples = donor.cache_samples;
+            }
+            if donor.total_ms > 0.0 && primary.total_ms <= 0.0 {
+                blended.total_ms = donor.total_ms;
+                blended.total_dev_ms = donor.total_dev_ms;
+            }
+            blended.perf_weight = total_perf;
+            blended.last_success_at = now;
+        }
+    }
+
+    // 3. 流式首字延迟：只依据同为流式的维度证据（如 Responses ↔ Chat/Messages），
+    //    绝不允许非流式的新样本把已经衰减失效的旧首字延迟重新“复活”为热态参照。
+    if dimension.streaming {
+        let primary_ft_weight = if primary.first_token_ms > 0.0 {
+            perf_p
+        } else {
+            0.0
+        };
+        let ft_gap = (MIN_SAMPLES as f64 - primary_ft_weight).max(0.0);
+        let mut total_ft_weight = primary_ft_weight;
+        if ft_gap > 0.0
+            && let Some((_, donor, donor_ft_perf)) = map
+                .iter()
+                .filter(|(dim, st)| **dim != dimension && dim.streaming && st.first_token_ms > 0.0)
+                .map(|(dim, st)| (*dim, *st, st.effective_perf_samples(now)))
+                .filter(|(_, _, eff)| *eff > 0.0)
+                .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+        {
+            let eff_ft_d = (donor_ft_perf * CROSS_DIM_DISCOUNT).min(ft_gap);
+            if eff_ft_d > 0.0 {
+                total_ft_weight = primary_ft_weight + eff_ft_d;
+                if primary_ft_weight > 0.0 {
+                    blended.first_token_ms = (primary.first_token_ms * primary_ft_weight
+                        + donor.first_token_ms * eff_ft_d)
+                        / total_ft_weight;
+                    blended.first_token_dev_ms = (primary.first_token_dev_ms * primary_ft_weight
+                        + donor.first_token_dev_ms * eff_ft_d)
+                        / total_ft_weight;
+                } else {
+                    blended.first_token_ms = donor.first_token_ms;
+                    blended.first_token_dev_ms = donor.first_token_dev_ms;
+                }
+            }
+        }
+        // 非流式维度把 perf_weight 补成热态，但真实流式首字证据仍不足时，必须清空过期首字，
+        // 迫使延迟评分回退而不是拿陈年旧值污染参照系。
+        if blended.is_perf_warm(now) && total_ft_weight < MIN_SAMPLES as f64 {
+            blended.first_token_ms = 0.0;
+            blended.first_token_dev_ms = 0.0;
+        }
+    }
+
+    blended
 }
 
 /// 参与评分的一个候选目标。
@@ -477,118 +748,290 @@ pub struct Score {
     /// 缓存命中率得分：命中率本身就是 0-1，不需要参照系归一化。
     pub cache_hit: f64,
     pub total: f64,
-    /// 这个候选此刻的探索口粮，已经含陈旧度放大（§9.5）。
+    /// 这个候选此刻的探索权重分量（保底口粮 + UCB 冷启动增量，与 `core_weight` 同量纲）。
     pub exploration: f64,
+    /// 平移不变 Softmax 评分核心权重 `exp(β · (total - s_max))`，层内最优者恒为 1.0。
+    /// 手动构造留 0.0 时，`base_weight` 自动按 `exp(β · (total - 1.0))` 兜底。
+    pub core_weight: f64,
+}
+
+/// 响应延迟维度的度量模式：流式用有效首字，纯非流式用有效总耗时（不篡改 `first_token_ms` 展示值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatencyMode {
+    FirstToken,
+    Total,
+    None,
 }
 
 /// 归一化的参照系。
-///
-/// §9.4 要求参照系比"当前层"更宽，好让分数跨层可比。这里取**同一逻辑模型
-/// 的全部候选**：首字延迟和输出速度是模型属性，把 haiku 和 opus 放进同一个
-/// 参照系会让慢模型的所有目标一起趋近 0 分，那个维度就再次失效——正是比值
-/// 归一化想避免的毛病。倍率是账号属性，与模型无关，因此调用方传入的参照系
-/// 可以覆盖整个分组。
 #[derive(Debug, Clone, Copy)]
 struct Reference {
-    cheapest: f64,
-    fastest_first_token: f64,
+    has_free: bool,
+    cheapest_paid: f64,
+    latency_mode: LatencyMode,
+    fastest_latency: f64,
     highest_tps: f64,
+    has_throughput_dim: bool,
+    has_cache_dim: bool,
 }
 
 impl Reference {
     fn of(candidates: &[Candidate], cheapest_in_group: Option<Multiplier>, now: i64) -> Self {
-        let cheapest = cheapest_in_group
-            .map(|m| m.to_f64())
-            .or_else(|| {
-                candidates
+        let (has_free, cheapest_paid) = match cheapest_in_group {
+            Some(override_min) => {
+                let raw = override_min.to_f64();
+                if raw <= 0.0 {
+                    let paid = candidates
+                        .iter()
+                        .map(|c| c.multiplier.to_f64())
+                        .filter(|v| *v > 0.0)
+                        .fold(f64::INFINITY, f64::min);
+                    (true, if paid.is_finite() { paid } else { 0.0 })
+                } else {
+                    (false, raw)
+                }
+            }
+            None => {
+                let reliable_for_price: Vec<&Candidate> = candidates
+                    .iter()
+                    .filter(|c| !is_degraded(&c.stats, now))
+                    .collect();
+                let price_pool: Vec<&Candidate> = if reliable_for_price.is_empty() {
+                    candidates.iter().collect()
+                } else {
+                    reliable_for_price
+                };
+                let has_free = price_pool.iter().any(|c| c.multiplier.to_f64() <= 0.0);
+                let paid = price_pool
                     .iter()
                     .map(|c| c.multiplier.to_f64())
-                    .fold(None, |acc: Option<f64>, v| {
-                        Some(acc.map_or(v, |a| a.min(v)))
-                    })
-            })
-            .unwrap_or(0.0);
+                    .filter(|v| *v > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                (has_free, if paid.is_finite() { paid } else { 0.0 })
+            }
+        };
 
-        // 只有样本够多的目标才有资格定义参照系：拿一个跑过两次的目标当
-        // "全组最快"，会把所有成熟目标都压成低分。
-        //
-        // "够多"是**时间衰减后**的够多：一个上周很快、此后没人打过的目标不算
-        // 参照系成员，否则它会把"全组最快"这个位置长期占住，让所有当下正常的
-        // 账号得分被压到 0.2 量级（§9.4 修订）。
-        let warm = || candidates.iter().filter(|c| c.stats.is_warm(now));
-        // 但**一个**热目标同样不构成参照系：它自动成为"最快"与"吞吐最高"，
-        // 性能分全部拉满，而冷目标一律中性 0.6——差距与它实际快慢无关。
-        // 现场表现就是"最先被抽中的那个账号从此赢家通吃"。不足两个热目标时
-        // 放弃参照系，全体按中性分处理，等样本攒够再让性能说话（§9.4）。
-        if warm().count() < MIN_FRAME_TARGETS {
+        // 严格保留健康门槛：绝不让高失败率的故障目标凭历史成功样本定义性能参照系；
+        // 健康热样本不足两个时，交由下方 MIN_FRAME_TARGETS 中性回退处理。
+        let warm: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.stats.is_perf_warm(now)
+                    && !is_degraded(&c.stats, now)
+                    && c.stats.success_rate >= REFERENCE_MIN_SUCCESS_RATE
+            })
+            .collect();
+
+        let has_cache_dim = candidates
+            .iter()
+            .any(|c| c.stats.is_perf_warm(now) && c.stats.cache_samples > 0);
+
+        if warm.len() < MIN_FRAME_TARGETS {
             return Self {
-                cheapest,
-                fastest_first_token: f64::INFINITY,
+                has_free,
+                cheapest_paid,
+                latency_mode: LatencyMode::None,
+                fastest_latency: f64::INFINITY,
                 highest_tps: 0.0,
+                has_throughput_dim: false,
+                has_cache_dim,
             };
         }
-        let fastest_first_token = warm()
-            .map(|c| c.stats.first_token_ms)
+
+        // 优先用流式有效首字；若全组都没有首字（纯非流式模型），改用有效总耗时+抖动，
+        // 既不在展示层造假 first_token_ms，又能精准识别非流式下的百秒长尾卡顿账号。
+        let mut ttfts: Vec<f64> = warm
+            .iter()
+            .map(|c| c.stats.effective_first_token_ms())
             .filter(|v| *v > 0.0)
-            .fold(f64::INFINITY, f64::min);
-        let highest_tps = warm().map(|c| c.stats.output_tps).fold(0.0, f64::max);
+            .collect();
+        let (latency_mode, fastest_latency) = if !ttfts.is_empty() {
+            ttfts.sort_by(f64::total_cmp);
+            let best = match ttfts.as_slice() {
+                [only] => *only,
+                [first, _second] => *first,
+                [first, second, ..] => first.max(*second / OUTLIER_TTFT_RATIO),
+                [] => f64::INFINITY,
+            };
+            (LatencyMode::FirstToken, best)
+        } else {
+            let mut totals: Vec<f64> = warm
+                .iter()
+                .map(|c| c.stats.effective_total_ms())
+                .filter(|v| *v > 0.0)
+                .collect();
+            totals.sort_by(f64::total_cmp);
+            let best = match totals.as_slice() {
+                [only] => *only,
+                [first, _second] => *first,
+                [first, second, ..] => first.max(*second / OUTLIER_TTFT_RATIO),
+                [] => f64::INFINITY,
+            };
+            if best.is_finite() {
+                (LatencyMode::Total, best)
+            } else {
+                (LatencyMode::None, f64::INFINITY)
+            }
+        };
+
+        let mut tpss: Vec<f64> = warm
+            .iter()
+            .map(|c| c.stats.output_tps)
+            .filter(|v| *v > 0.0)
+            .collect();
+        tpss.sort_by(|a, b| b.total_cmp(a));
+        let highest_tps = match tpss.as_slice() {
+            [] => 0.0,
+            [only] => *only,
+            [first, _second] => *first,
+            [first, second, ..] => first.min(*second * OUTLIER_TPS_RATIO),
+        };
 
         Self {
-            cheapest,
-            fastest_first_token,
+            has_free,
+            cheapest_paid,
+            latency_mode,
+            fastest_latency,
             highest_tps,
+            has_throughput_dim: highest_tps > 0.0,
+            has_cache_dim,
         }
     }
 }
 
-/// 这个目标此刻的探索口粮（§9.5）。
-///
-/// 底权的本意是"每个候选都有一份与分数无关的口粮"，让弱者攒得到样本回到评分里。
-/// 但固定底权有个漏洞：**证据不够的目标拿不到足够样本**。所以口粮要放大——
-/// 关键问题是**按什么放大**。
-///
-/// 原实现按"距上次采样多久"放大（10 分钟翻倍、封顶 8 倍），这条轴是错的：
-/// 它与"证据到底够不够"不是同一个量纲。证据按 24 小时半衰期衰减
-/// （`SAMPLE_HALF_LIFE_SECS`），而口粮 10 分钟就翻倍——两者差了 144 倍，
-/// 于是**任何闲置超过 1 小时的目标都会拿到满档口粮，哪怕它有两万个样本**。
-///
-/// 现场（AwsClaude / claude-opus-5-5，2026-10-25）：四个账号样本量分别
-/// 21941 / 2192 / 568，全部早过了 `MIN_SAMPLES`，可闲置 >2 小时后一律拿到
-/// 满档口粮 0.24，而它们的 `score^8` 只有 0.20~0.28 —— 口粮占了层内权重的
-/// 一半以上，抽签退化成近似均匀随机。实测份额 35/25/22/17 与评分应得的
-/// 31/24/22/22 相比被抹平了 12 个百分点，运营看到的是"配比不生效"。
-///
-/// 现在改成按**证据缺口**放大：`MIN_SAMPLES / 有效样本量`，夹在 [1, 8]。
-/// 这条轴与证据本身同量纲，语义是"离能信任它还差多少"：
-///
-/// * 证据充足 → 缺口 ≤ 1 → 只吃基础口粮，分配由评分主导（配比因此真实有效）；
-/// * 样本很少 → 缺口大 → 口粮成倍放大，新目标照样攒得到样本；
-/// * 证据放久了自然衰减，缺口跟着变大，口粮自动回升——不需要另设一条时间轴。
-///
-/// 这同时修好了原实现的另一个毛病：热目标闲置 2 小时就被当成"需要探索"，
-/// 而真正缺样本的冷目标反而只拿到同样的 8 倍封顶。改为按缺口给药之后，
-/// 冷目标的份额从 8.6% 回升到 10.2%（旧实现把口粮平均撒给了所有人）。
-pub fn exploration_floor(stats: &Stats, now: i64) -> f64 {
-    exploration_floor_for(0.0, stats, now)
+/// 参照系的公开诊断摘要，供管理台展示当前生效的延迟口径与活跃评分维度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSummary {
+    pub latency_mode: &'static str,
+    pub has_throughput_dim: bool,
+    pub has_cache_dim: bool,
 }
 
-/// 探索口粮。`_total` 保留在签名里是为了调用方语义清晰（口粮与分数是两个维度），
-/// 但不再参与计算——口粮只该由"证据够不够"决定，不该由分数高低决定。
-pub fn exploration_floor_for(_total: f64, stats: &Stats, now: i64) -> f64 {
-    let effective = stats.effective_samples(now);
-    // 从没被采样过：没有证据，口粮直接给满。
-    if effective <= 0.0 {
-        return EXPLORATION * MAX_STALE_FACTOR;
+/// 返回该参照帧下真正参与总分加权的维度摘要（与 `score_all_with_frame` 完全同源）。
+pub fn frame_summary(
+    frame: &[Candidate],
+    cheapest_in_group: Option<Multiplier>,
+    now: i64,
+) -> FrameSummary {
+    let reference = Reference::of(frame, cheapest_in_group, now);
+    FrameSummary {
+        latency_mode: match reference.latency_mode {
+            LatencyMode::FirstToken => "first_token",
+            LatencyMode::Total => "total",
+            LatencyMode::None => "none",
+        },
+        has_throughput_dim: reference.has_throughput_dim,
+        has_cache_dim: reference.has_cache_dim,
     }
-    // 离"够信任"还差多少：不足 MIN_SAMPLES 时按比例补，够了就只吃基础口粮。
-    let factor = (MIN_SAMPLES as f64 / effective).clamp(1.0, MAX_STALE_FACTOR);
-    EXPLORATION * factor
+}
+
+/// 过期倍率降权系数，供管理台展示扣分因子。
+pub const STALE_PENALTY_FACTOR: f64 = STALE_PENALTY;
+
+/// 目标是否已有足够失败证据被判定为明显劣质（成功率低于 50% 且有效 Rated 样本 ≥ 3）。
+pub fn is_degraded(stats: &Stats, now: i64) -> bool {
+    stats.effective_rated_samples(now) >= DEGRADED_MIN_SAMPLES
+        && stats.success_rate < DEGRADED_SUCCESS_THRESHOLD
+}
+
+/// 乘法可靠度软门控：正常波动区（≥ 0.75）或有效 Rated 样本不足 3 条时为 1.0，避免偶发一次 429 误伤；
+/// 真实成功率持续跌破 0.75 时平滑折损，防止超低价抵消高失败率。
+pub fn reliability_gate(reliability: f64, stats: &Stats, now: i64) -> f64 {
+    if stats.effective_rated_samples(now) < DEGRADED_MIN_SAMPLES
+        || stats.success_rate >= RELIABILITY_GATE_KNEE
+    {
+        return 1.0;
+    }
+    if reliability >= RELIABILITY_GATE_KNEE {
+        1.0
+    } else {
+        (reliability / RELIABILITY_GATE_KNEE)
+            .clamp(MIN_SCORE, 1.0)
+            .powf(RELIABILITY_GATE_POWER)
+    }
+}
+
+/// 实时在途并发负载阻尼（Peak-EWMA / Least-Loaded 削峰）。
+///
+/// - `min_inflight` 是本层当前最闲目标的在途数：只对相对超额并发施加阻尼，低并发时恒为 1.0；
+/// - 未配并发上限时按 `1 / (1 + excess / 4)` 温和削峰；
+/// - 配了并发上限时叠加利用率二次阻尼，越接近上限越早分流。
+pub fn inflight_damping(inflight: u32, min_inflight: u32, max_concurrency: Option<u32>) -> f64 {
+    let excess = inflight.saturating_sub(min_inflight) as f64;
+    match max_concurrency {
+        Some(limit) if limit > 0 => {
+            let util = (inflight as f64 / limit as f64).min(2.0);
+            1.0 / (1.0 + 1.5 * util * util + excess / SOFT_CONCURRENCY_KNEE)
+        }
+        _ => 1.0 / (1.0 + excess / SOFT_CONCURRENCY_KNEE),
+    }
+}
+
+/// 冷启动平滑 UCB 分数奖励（仅针对健康/未证实劣质、样本不足 `MIN_SAMPLES` 的候选）。
+fn ucb_score_bonus(stats: &Stats, layer_eff: f64, now: i64) -> f64 {
+    if is_degraded(stats, now) {
+        return 0.0;
+    }
+    let eff = stats.effective_samples(now);
+    if eff >= MIN_SAMPLES as f64 {
+        return 0.0;
+    }
+    let n_total = layer_eff.max(MIN_SAMPLES as f64);
+    let fade = (1.0 - eff / MIN_SAMPLES as f64).clamp(0.0, 1.0);
+    UCB_COEFFICIENT * ((1.0 + n_total).ln() / (1.0 + eff)).sqrt() * fade
+}
+
+/// 基准锚点（主力 `core_weight = 1.0`）下的探索权重（供工具与测试调用）。
+pub fn exploration_floor(stats: &Stats, now: i64) -> f64 {
+    exploration_floor_for(1.0, stats, now)
+}
+
+/// 给定参考尺度下的探索权重（保持外部签名兼容，新算法内部同时结合 UCB）。
+pub fn exploration_floor_for(anchor_scale: f64, stats: &Stats, now: i64) -> f64 {
+    let scale = anchor_scale.max(1e-6);
+    if is_degraded(stats, now) {
+        return scale * DEGRADED_EXPLORATION_RATIO;
+    }
+    let bonus = ucb_score_bonus(stats, MIN_SAMPLES as f64 * 5.0, now);
+    let ucb_extra = ((SOFTMAX_BETA * bonus).exp() - 1.0).clamp(0.0, UCB_MAX_EXTRA_WEIGHT);
+    scale * (EXPLORATION + ucb_extra)
+}
+
+/// 按**单层内**的最高真实得分 `s_max` 计算平移不变 Softmax `core_weight` 与 UCB 探索权重。
+///
+/// 无论层内最高分落在 `0.95` 还是 `0.55`，主力 `core_weight` 恒为 `1.0`，
+/// 其余候选只按相对分差 `total - s_max` 衰减，彻底消灭幂律下溢与底权反噬。
+pub fn recompute_layer_exploration(scores: &mut [Score], stats: &[Stats], now: i64) {
+    if scores.is_empty() {
+        return;
+    }
+    let s_max = scores.iter().map(|s| s.total).fold(MIN_SCORE, f64::max);
+    let layer_eff: f64 = stats
+        .iter()
+        .map(|s| s.effective_samples(now))
+        .sum::<f64>()
+        .max(MIN_SAMPLES as f64);
+
+    for (score, stat) in scores.iter_mut().zip(stats.iter()) {
+        let core = (SOFTMAX_BETA * (score.total - s_max)).exp();
+        let floor = if is_degraded(stat, now) {
+            DEGRADED_EXPLORATION_RATIO
+        } else {
+            EXPLORATION
+        };
+        let bonus = ucb_score_bonus(stat, layer_eff, now);
+        let ucb_extra = if bonus > 0.0 {
+            let boosted = (SOFTMAX_BETA * (score.total + bonus - s_max)).exp();
+            (boosted - core).clamp(0.0, UCB_MAX_EXTRA_WEIGHT)
+        } else {
+            0.0
+        };
+        score.core_weight = core;
+        score.exploration = floor + ucb_extra;
+    }
 }
 
 /// 按 §9.4 给一组候选打分。
-///
-/// `cheapest_in_group` 是整个分组内最低的有效倍率；倍率是账号级属性，用分组
-/// 作参照系才能让"同一个账号在不同模型下的倍率得分一致"。
 pub fn score_all(
     candidates: &[Candidate],
     weights: SchedulingWeights,
@@ -599,13 +1042,6 @@ pub fn score_all(
 }
 
 /// 同 [`score_all`]，但**参照系只从 `frame` 里取**。
-///
-/// 后台需要给"不能参与调度"的行也算一个参考分（停用账号：管理员想知道重新启用
-/// 它大概是什么水平），但这些行绝不能定义参照系——一个已经下线的账号只要历史
-/// 样本够快，就会按"帧内最优"把全部在用目标的性能各维压下去（§9.4）。调度器
-/// 没有这个毛病：它交给 [`score_all`] 的就是 `eligible` 那一批。
-///
-/// `frame` 为空等价于"一个热目标都没有"：性能各维对所有人取中性分。
 pub fn score_all_with_frame(
     candidates: &[Candidate],
     frame: &[Candidate],
@@ -614,10 +1050,50 @@ pub fn score_all_with_frame(
     now: i64,
 ) -> Vec<Score> {
     let reference = Reference::of(frame, cheapest_in_group, now);
-    candidates
+    let mut scores: Vec<Score> = candidates
         .iter()
         .map(|candidate| score_one(candidate, &reference, weights, now))
-        .collect()
+        .collect();
+    // 以参照帧（为空时退回 candidates）的最高分为 Softmax 平移基准。
+    let s_max = if frame.is_empty() {
+        scores.iter().map(|s| s.total).fold(MIN_SCORE, f64::max)
+    } else {
+        frame
+            .iter()
+            .map(|c| score_one(c, &reference, weights, now).total)
+            .fold(MIN_SCORE, f64::max)
+    };
+    let layer_eff: f64 = if frame.is_empty() {
+        candidates
+            .iter()
+            .map(|c| c.stats.effective_samples(now))
+            .sum::<f64>()
+    } else {
+        frame
+            .iter()
+            .map(|c| c.stats.effective_samples(now))
+            .sum::<f64>()
+    }
+    .max(MIN_SAMPLES as f64);
+
+    for (score, candidate) in scores.iter_mut().zip(candidates.iter()) {
+        let core = (SOFTMAX_BETA * (score.total - s_max)).exp();
+        let floor = if is_degraded(&candidate.stats, now) {
+            DEGRADED_EXPLORATION_RATIO
+        } else {
+            EXPLORATION
+        };
+        let bonus = ucb_score_bonus(&candidate.stats, layer_eff, now);
+        let ucb_extra = if bonus > 0.0 {
+            let boosted = (SOFTMAX_BETA * (score.total + bonus - s_max)).exp();
+            (boosted - core).clamp(0.0, UCB_MAX_EXTRA_WEIGHT)
+        } else {
+            0.0
+        };
+        score.core_weight = core;
+        score.exploration = floor + ucb_extra;
+    }
+    scores
 }
 
 fn score_one(
@@ -627,53 +1103,93 @@ fn score_one(
     now: i64,
 ) -> Score {
     let own = candidate.multiplier.to_f64();
-    // 免费或倍率为 0 时没有比值可言，直接给满分。
     let multiplier = if own <= 0.0 {
         1.0
-    } else if reference.cheapest <= 0.0 {
-        // 参照系里有一个免费目标：自己不免费就只能算最低分档，但不至于 0。
-        MIN_SCORE
+    } else if reference.has_free {
+        if reference.cheapest_paid > 0.0 {
+            ((reference.cheapest_paid / own).clamp(0.0, 1.0) * PAID_VS_FREE_FACTOR)
+                .clamp(MIN_SCORE, 1.0)
+        } else {
+            MIN_SCORE
+        }
+    } else if reference.cheapest_paid > 0.0 {
+        (reference.cheapest_paid / own).clamp(0.0, 1.0)
     } else {
-        (reference.cheapest / own).clamp(0.0, 1.0)
+        1.0
     };
 
-    // 冷启动：有效样本不足时性能各维用保守中性分，倍率维正常参与（§9.4）。
-    let (reliability, first_token, throughput, cache_hit) = if candidate.stats.is_warm(now) {
-        let reliability = candidate.stats.success_rate.clamp(0.0, 1.0);
-        let first_token =
-            if candidate.stats.first_token_ms > 0.0 && reference.fastest_first_token.is_finite() {
-                (reference.fastest_first_token / candidate.stats.first_token_ms).clamp(0.0, 1.0)
-            } else {
-                NEUTRAL
-            };
+    let eff = candidate.stats.effective_rated_samples(now);
+    let reliability = if eff >= MIN_SAMPLES as f64 {
+        candidate.stats.success_rate.clamp(0.0, 1.0)
+    } else if eff <= 0.0 {
+        NEUTRAL
+    } else {
+        let sr = candidate.stats.success_rate.clamp(0.0, 1.0);
+        ((sr * eff + NEUTRAL * RELIABILITY_PRIOR_WEIGHT) / (eff + RELIABILITY_PRIOR_WEIGHT))
+            .clamp(0.0, 1.0)
+    };
+
+    let fallback_perf = NEUTRAL.min(reliability);
+    let (first_token, throughput, cache_hit) = if candidate.stats.is_perf_warm(now) {
+        let first_token = match reference.latency_mode {
+            LatencyMode::FirstToken => {
+                let lat = candidate.stats.effective_first_token_ms();
+                if lat > 0.0 && reference.fastest_latency.is_finite() {
+                    (reference.fastest_latency / lat).clamp(0.0, 1.0)
+                } else {
+                    fallback_perf
+                }
+            }
+            LatencyMode::Total => {
+                let lat = candidate.stats.effective_total_ms();
+                if lat > 0.0 && reference.fastest_latency.is_finite() {
+                    (reference.fastest_latency / lat).clamp(0.0, 1.0)
+                } else {
+                    fallback_perf
+                }
+            }
+            LatencyMode::None => fallback_perf,
+        };
         let throughput = if candidate.stats.output_tps > 0.0 && reference.highest_tps > 0.0 {
             (candidate.stats.output_tps / reference.highest_tps).clamp(0.0, 1.0)
         } else {
-            NEUTRAL
+            fallback_perf
         };
-        // 缓存命中率同样天然 0-1。上游从没上报过缓存用量（`cache_samples == 0`）
-        // 时取中性分：那是「不知道」，不是「没命中」，按 0 计等于凭上游的
-        // 上报习惯惩罚一个可能很好的目标。
         let cache_hit = if candidate.stats.cache_samples == 0 {
-            NEUTRAL
+            fallback_perf
         } else {
             candidate.stats.cache_hit.clamp(0.0, 1.0)
         };
-        (reliability, first_token, throughput, cache_hit)
+        (first_token, throughput, cache_hit)
     } else {
-        (NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL)
+        (fallback_perf, fallback_perf, fallback_perf)
     };
 
-    let total = (multiplier * f64::from(weights.multiplier)
-        + reliability * f64::from(weights.reliability)
-        + first_token * f64::from(weights.first_token)
-        + throughput * f64::from(weights.throughput)
-        + cache_hit * f64::from(weights.cache_hit))
-        / f64::from(SchedulingWeights::TOTAL);
-    let total = if candidate.multiplier_stale {
-        total * STALE_PENALTY
+    let mut weighted_sum =
+        multiplier * f64::from(weights.multiplier) + reliability * f64::from(weights.reliability);
+    let mut active_weight = f64::from(weights.multiplier + weights.reliability);
+    if reference.latency_mode != LatencyMode::None {
+        weighted_sum += first_token * f64::from(weights.first_token);
+        active_weight += f64::from(weights.first_token);
+    }
+    if reference.has_throughput_dim {
+        weighted_sum += throughput * f64::from(weights.throughput);
+        active_weight += f64::from(weights.throughput);
+    }
+    if reference.has_cache_dim {
+        weighted_sum += cache_hit * f64::from(weights.cache_hit);
+        active_weight += f64::from(weights.cache_hit);
+    }
+    let raw_total = if active_weight > 0.0 {
+        weighted_sum / active_weight
     } else {
-        total
+        NEUTRAL
+    };
+    let gated = raw_total * reliability_gate(reliability, &candidate.stats, now);
+    let total = if candidate.multiplier_stale {
+        gated * STALE_PENALTY
+    } else {
+        gated
     };
 
     let total = total.clamp(MIN_SCORE, 1.0);
@@ -684,17 +1200,19 @@ fn score_one(
         throughput,
         cache_hit,
         total,
-        // 口粮按这个候选**自己的**分数分量封顶：分配必须以评分为主导（§9.5）。
-        exploration: exploration_floor_for(total, &candidate.stats, now),
+        exploration: 0.0,
+        core_weight: 0.0,
     }
 }
 
-/// 一个候选的基础抽签权重：`score^k` 加上与分数无关的探索口粮。
-///
-/// 单独抽出来，是因为软粘性的倍数必须按**同一把尺子**反解（见 [`affinity_boost`]），
-/// 两处各算一遍迟早会漂移。
+/// 一个候选的基础抽签权重：平移不变 Softmax 核心权重加上探索权重。
 pub fn base_weight(score: &Score) -> f64 {
-    score.total.max(MIN_SCORE).powi(POWER) + score.exploration
+    let core = if score.core_weight > 0.0 {
+        score.core_weight
+    } else {
+        (SOFTMAX_BETA * (score.total.clamp(MIN_SCORE, 1.0) - 1.0)).exp()
+    };
+    core + score.exploration.max(0.0)
 }
 
 /// 让软粘性命中的候选拿到 `retention` 留存概率所需的权重倍数（§10.1 修订）。
@@ -852,9 +1370,12 @@ mod tests {
                 // （now = NOW）判定为新鲜。last_sample_at 为 0 在新语义里是
                 // "采样时刻未知"，等价于完全过期，不能拿来当"刚采过"。
                 weight: MIN_SAMPLES as f64,
+                perf_weight: MIN_SAMPLES as f64,
                 success_rate: success,
                 first_token_ms,
+                first_token_dev_ms: 0.0,
                 total_ms: first_token_ms * 4.0,
+                total_dev_ms: 0.0,
                 output_tps: tps,
                 // 命中率给个中间值而不是 0：本函数默认所有候选在这一维上
                 // 相同，各用例只考察它自己那条规则，别让恒定低分把总分压
@@ -862,6 +1383,9 @@ mod tests {
                 cache_hit: 0.5,
                 cache_samples: MIN_SAMPLES,
                 last_sample_at: NOW,
+                last_success_at: NOW,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         }
     }
@@ -920,8 +1444,10 @@ mod tests {
     #[test]
     fn cold_targets_use_a_neutral_performance_score_but_a_real_multiplier_score() {
         let mut cold = warm("0.1", 1.0, 100.0, 100.0);
-        // 可信判据是**有效样本量**（时间衰减后的 weight），不是累计条数。
-        cold.stats.weight = (MIN_SAMPLES - 1) as f64;
+        // 尚无任何观测时可靠性与性能各维均为中性分；有少量观测但不足门槛时，
+        // 性能三维仍取中性分，可靠性则按贝叶斯先验平滑收缩（见下一个测试）。
+        cold.stats.weight = 0.0;
+        cold.stats.perf_weight = 0.0;
         let candidates = vec![cold, warm("0.2", 1.0, 900.0, 40.0)];
         let scores = score_all(&candidates, SchedulingWeights::default(), None, NOW);
 
@@ -938,6 +1464,7 @@ mod tests {
         // 一个只跑过两次、恰好很快的目标不该把所有成熟目标压成低分。
         let mut lucky = warm("0.5", 1.0, 10.0, 500.0);
         lucky.stats.weight = 2.0;
+        lucky.stats.perf_weight = 2.0;
         // 另有两个成熟目标，参照系才成立（只有一个热目标时全体中性，见下一个测试）。
         let candidates = vec![
             lucky,
@@ -1006,6 +1533,7 @@ mod tests {
                     total: Duration::from_millis(400),
                     output_tokens: Some(30),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 NOW,
             );
@@ -1040,6 +1568,7 @@ mod tests {
                     total: Duration::from_millis(400),
                     output_tokens: Some(30),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 at,
             );
@@ -1067,14 +1596,20 @@ mod tests {
             stats: Stats {
                 samples: 300,
                 weight: 300.0,
+                perf_weight: 300.0,
                 success_rate: 1.0,
                 first_token_ms: 200.0,
+                first_token_dev_ms: 0.0,
                 total_ms: 1_000.0,
+                total_dev_ms: 0.0,
                 output_tps: 80.0,
                 cache_hit: 0.5,
                 cache_samples: 300,
                 // 一周前采样过。
                 last_sample_at: NOW - week,
+                last_success_at: NOW - week,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         };
         let normal = |id: &str, first_ms: f64| Candidate {
@@ -1084,13 +1619,19 @@ mod tests {
             stats: Stats {
                 samples: 300,
                 weight: 300.0,
+                perf_weight: 300.0,
                 success_rate: 1.0,
                 first_token_ms: first_ms,
+                first_token_dev_ms: 0.0,
                 total_ms: 4_000.0,
+                total_dev_ms: 0.0,
                 output_tps: 30.0,
                 cache_hit: 0.5,
                 cache_samples: 300,
                 last_sample_at: NOW,
+                last_success_at: NOW,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         };
 
@@ -1138,6 +1679,7 @@ mod tests {
                     total: Duration::from_millis(4_000),
                     output_tokens: Some(30),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 at,
             );
@@ -1168,6 +1710,7 @@ mod tests {
                     total: Duration::from_millis(1_000),
                     output_tokens: Some(80),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 NOW,
             );
@@ -1188,13 +1731,19 @@ mod tests {
         let mut stats = Stats {
             samples: 300,
             weight: 300.0,
+            perf_weight: 300.0,
             success_rate: 1.0,
             first_token_ms: 200.0,
+            first_token_dev_ms: 0.0,
             total_ms: 1_000.0,
+            total_dev_ms: 0.0,
             output_tps: 80.0,
             cache_hit: 0.5,
             cache_samples: 300,
             last_sample_at: NOW - week,
+            last_success_at: NOW - week,
+            rated_weight: None,
+            last_rated_at: 0,
         };
         assert!(!stats.is_warm(NOW), "一周没采样时不可信");
 
@@ -1207,6 +1756,7 @@ mod tests {
                 total: Duration::from_millis(1_000),
                 output_tokens: Some(80),
                 cache_hit: None,
+                sticky_kept: false,
             },
             NOW,
         );
@@ -1232,6 +1782,7 @@ mod tests {
                     total: Duration::from_millis(1_000),
                     output_tokens: Some(80),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 at,
             );
@@ -1249,13 +1800,19 @@ mod tests {
         let stats = Stats {
             samples: 500,
             weight: 500.0,
+            perf_weight: 500.0,
             success_rate: 1.0,
             first_token_ms: 100.0,
+            first_token_dev_ms: 0.0,
             total_ms: 400.0,
+            total_dev_ms: 0.0,
             output_tps: 50.0,
             cache_hit: 0.5,
             cache_samples: 500,
             last_sample_at: 0,
+            last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
         };
         assert_eq!(stats.effective_samples(1_000_000), 0.0);
         assert!(!stats.is_warm(1_000_000));
@@ -1282,14 +1839,20 @@ mod tests {
             samples: 500,
             // 老库没有 weight 列，兜底用累计条数。
             weight: 0.0,
+            perf_weight: 0.0,
             success_rate: 1.0,
             first_token_ms: 100.0,
+            first_token_dev_ms: 0.0,
             total_ms: 400.0,
+            total_dev_ms: 0.0,
             output_tps: 50.0,
             cache_hit: 0.4,
             cache_samples: 500,
             // 老库也没有"真正的采样时刻"。
             last_sample_at: 0,
+            last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
             updated_at: 1_000_000,
         }]);
         let stats = registry.stats(
@@ -1310,11 +1873,9 @@ mod tests {
             0.0,
             "采样时刻未知等于完全过期"
         );
-        // 快照目标本身还没有分数，口粮取基础值——它到底该拿多少要看评分，
-        // 而"封顶后口粮不会淹没评分"由 `the_floor_never_drowns_the_score` 保证。
         assert!(
-            exploration_floor_for(NEUTRAL, &stats, 1_000_000) >= EXPLORATION,
-            "陈旧目标至少拿到基础口粮"
+            exploration_floor_for(1.0, &stats, 1_000_000) >= EXPLORATION,
+            "陈旧目标至少拿到相对基础口粮"
         );
     }
 
@@ -1347,16 +1908,20 @@ mod tests {
             ..Stats::default()
         };
         let thin_floor = exploration_floor(&thin, 1_000);
-        assert!(thin_floor > EXPLORATION, "证据不足必须放大：{thin_floor}");
         assert!(
-            thin_floor <= EXPLORATION * MAX_STALE_FACTOR + 1e-12,
-            "但不得超过上限"
+            thin_floor > EXPLORATION,
+            "证据不足必须通过 UCB 放大：{thin_floor}"
+        );
+        assert!(
+            thin_floor <= EXPLORATION + UCB_MAX_EXTRA_WEIGHT + 1e-12,
+            "但不得超过 UCB 探索上限"
         );
 
-        // 从没采样过的目标直接给满，否则永远攒不到 MIN_SAMPLES。
+        // 从没采样过的目标拿到的探索权重严格大于已有 1 条样本的目标。
+        let brand_new = exploration_floor(&Stats::default(), 1_000);
         assert!(
-            (exploration_floor(&Stats::default(), 1_000) - EXPLORATION * MAX_STALE_FACTOR).abs()
-                < 1e-12
+            brand_new >= thin_floor,
+            "零样本目标的 UCB 探索权重不应低于已有样本的目标：{brand_new} vs {thin_floor}"
         );
     }
 
@@ -1366,7 +1931,7 @@ mod tests {
         let hot = score(0.95);
         let stale_but_untouched = score(0.55);
         let stale_with_allowance = Score {
-            exploration: EXPLORATION * MAX_STALE_FACTOR,
+            exploration: EXPLORATION + UCB_MAX_EXTRA_WEIGHT,
             ..stale_but_untouched
         };
         let without = simulate(&[hot, stale_but_untouched], 40_000);
@@ -1482,12 +2047,13 @@ mod tests {
                     total: Duration::from_millis(100),
                     output_tokens: None,
                     cache_hit: Some(1.0),
+                    sticky_kept: false,
                 },
                 NOW,
             );
         }
         let warm_hit = stats.cache_hit;
-        // 之后 20 次全不命中：EWMA 必须一路下来，而不是卡在 1.0。
+        // 之后 20 次粘性续轮仍全不命中（证明该站点确实不做缓存）：EWMA 必须一路下来。
         for _ in 0..20 {
             stats.observe(
                 &Sample {
@@ -1497,6 +2063,7 @@ mod tests {
                     total: Duration::from_millis(100),
                     output_tokens: None,
                     cache_hit: Some(0.0),
+                    sticky_kept: true,
                 },
                 NOW,
             );
@@ -1721,6 +2288,7 @@ mod tests {
                 cache_hit: 0.0,
                 total: 0.0,
                 exploration: EXPLORATION,
+                core_weight: 0.0,
             },
             score(0.9),
         ];
@@ -1738,6 +2306,7 @@ mod tests {
             cache_hit: total,
             total,
             exploration: EXPLORATION,
+            core_weight: 0.0,
         }
     }
 
@@ -1794,12 +2363,18 @@ mod tests {
                     total: Duration::from_millis(4000),
                     output_tokens: Some(400),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 0,
             );
         }
         assert!((stats.first_token_ms - 1000.0).abs() < 1.0);
-        assert!((stats.output_tps - 100.0).abs() < 1.0);
+        // 流式优先扣除首字耗时（4s - 1s = 3s）：400 / 3s = 133.33 token/s。
+        assert!(
+            (stats.output_tps - (400.0 / 3.0)).abs() < 1.0,
+            "实际 {}",
+            stats.output_tps
+        );
 
         // 变快之后要在几十个样本内跟上，而不是被历史拖住。
         for _ in 0..20 {
@@ -1811,6 +2386,7 @@ mod tests {
                     total: Duration::from_millis(1000),
                     output_tokens: Some(400),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 0,
             );
@@ -1829,6 +2405,7 @@ mod tests {
                 total: Duration::from_millis(4000),
                 output_tokens: Some(400),
                 cache_hit: None,
+                sticky_kept: false,
             },
             0,
         );
@@ -1843,6 +2420,7 @@ mod tests {
                 total: Duration::from_millis(200),
                 output_tokens: None,
                 cache_hit: None,
+                sticky_kept: false,
             },
             0,
         );
@@ -1868,6 +2446,7 @@ mod tests {
                     total: Duration::from_millis(2_000),
                     output_tokens: Some(200),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 NOW,
             );
@@ -1885,6 +2464,7 @@ mod tests {
                 total: Duration::from_millis(20_000),
                 output_tokens: Some(900),
                 cache_hit: None,
+                sticky_kept: false,
             },
             NOW,
         );
@@ -1925,6 +2505,7 @@ mod tests {
                 total: Duration::from_millis(30_000),
                 output_tokens: None,
                 cache_hit: None,
+                sticky_kept: false,
             },
             NOW,
         );
@@ -1956,6 +2537,7 @@ mod tests {
                     total: Duration::from_millis(28_000),
                     output_tokens: Some(800),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 at,
             );
@@ -1994,6 +2576,7 @@ mod tests {
                     total: Duration::from_millis(3000),
                     output_tokens: Some(300),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 at,
             );
@@ -2072,6 +2655,7 @@ mod tests {
                     total: Duration::from_millis(10),
                     output_tokens: None,
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 0,
             );
@@ -2083,54 +2667,461 @@ mod tests {
         );
     }
 
-    /// 证据充足的目标只吃基础口粮：这是「配比不生效」的根因（§9.5）。
-    ///
-    /// 现场（AwsClaude / opus-5-5）：四个账号样本 21941/2192/568，早就够了，
-    /// 却因闲置 >2h 一律拿到满档口粮 0.24，而 score^8 只有 0.20~0.28 —— 口粮
-    /// 占了层内权重一半以上，实测配比因此被抹平 12 个百分点。
+    /// 平移不变 Softmax + 相对保底口粮：无论层内总分落在高位还是低位，主力核心权重
+    /// 恒为 1.0，温目标底权恒为 2%，永远不会出现口粮反过来淹没评分分化的现象。
     #[test]
     fn the_floor_never_drowns_the_score() {
         let warm = Stats {
             samples: 500,
             weight: 500.0,
+            perf_weight: 500.0,
             last_sample_at: 1_000,
+            last_success_at: 1_000,
             ..Stats::default()
         };
-        // 生产现场观测时刻：这些账号最后一次采样就在最近（闲置 2 小时量级）。
         let now = 1_000 + 7_200;
-        // 证据充足时，无论分数高低，都只吃基础口粮。
-        for total in [0.30_f64, 0.60, 0.85, 0.95] {
-            let floor = exploration_floor_for(total, &warm, now);
-            assert!(
-                (floor - EXPLORATION).abs() < 1e-12,
-                "证据充足的目标只该吃基础口粮，实际 {floor}"
-            );
-        }
+        let floor = exploration_floor_for(1.0, &warm, now);
+        assert!(
+            (floor - EXPLORATION).abs() < 1e-12,
+            "证据充足的目标只吃 2% 基础底权，实际 {floor}"
+        );
+        assert!(floor < 0.05, "温目标口粮绝不能超过主力权重的 5%：{floor}");
     }
 
     /// 封顶之后，四个真实账号的配比必须回到评分主导。
     #[test]
     fn the_allocation_follows_the_scores_again() {
         let totals = [0.852_f64, 0.826, 0.820, 0.817];
-        let stale = Stats {
-            samples: MIN_SAMPLES,
-            last_sample_at: 0,
-            ..Stats::default()
-        };
-        let now = 1_000_000;
-        let weights: Vec<f64> = totals
-            .iter()
-            .map(|t| t.max(MIN_SCORE).powi(POWER) + exploration_floor_for(*t, &stale, now))
-            .collect();
+        let stats = vec![
+            Stats {
+                samples: MIN_SAMPLES,
+                last_sample_at: 0,
+                ..Stats::default()
+            };
+            totals.len()
+        ];
+        let mut scores: Vec<Score> = totals.iter().map(|&t| score(t)).collect();
+        recompute_layer_exploration(&mut scores, &stats, 1_000_000);
+        let weights: Vec<f64> = scores.iter().map(base_weight).collect();
         let sum: f64 = weights.iter().sum();
         let share: Vec<f64> = weights.iter().map(|w| w / sum).collect();
         assert!(
-            share.iter().all(|s| *s > 0.18 && *s < 0.32),
-            "配比应当接近均分：{share:?}"
+            share.iter().all(|s| *s > 0.18 && *s < 0.34),
+            "配比应当按评分合理分布：{share:?}"
         );
         assert!(share[0] > share[3], "分数最高的必须拿到更多：{share:?}");
-        let floor = exploration_floor_for(totals[0], &stale, now);
-        let core = totals[0].powi(POWER);
-        assert!(floor < core, "口粮 {floor} 必须小于分数分量 {core}");
+        assert!(
+            scores[0].exploration < scores[0].core_weight,
+            "探索分量 {} 必须小于主力核心权重 {}",
+            scores[0].exploration,
+            scores[0].core_weight
+        );
+    }
+
+    /// **线上回归**：持续失败的故障账号不能靠失败样本续命 `is_perf_warm`，
+    /// 也不能凭异常 629 tps 霸占全组性能参照系。
+    #[test]
+    fn failing_samples_never_keep_a_broken_target_in_the_reference_frame() {
+        let mut broken = warm("0.20", 0.02, 5000.0, 629.8);
+        // 近期全是失败：perf_weight 已衰减，或者直接靠健康门限被踢出参照系。
+        let healthy_a = warm("0.23", 1.0, 5200.0, 22.5);
+        let healthy_b = warm("0.28", 0.95, 6800.0, 45.0);
+        // 再喂 20 次失败，验证 observe 不会推进 perf_weight。
+        let mut stats = Stats::default();
+        for _ in 0..20 {
+            stats.observe(
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: false,
+                    first_token: None,
+                    total: Duration::from_millis(200),
+                    output_tokens: None,
+                    cache_hit: None,
+                    sticky_kept: false,
+                },
+                NOW,
+            );
+        }
+        assert!(stats.is_warm(NOW), "总样本量应反映持续失败观测");
+        assert!(
+            !stats.is_perf_warm(NOW),
+            "纯失败样本绝不能推进成功性能样本权重"
+        );
+
+        let scores = score_all(
+            &[broken.clone(), healthy_a, healthy_b],
+            SchedulingWeights::default(),
+            None,
+            NOW,
+        );
+        // 参照系只由两个健康账号（22.5 / 45.0 tps）定义：healthy_b 应拿吞吐满分，
+        // healthy_a 拿 0.5，而不是被 629.8 压成 0.04。
+        assert!(
+            (scores[1].throughput - 0.5).abs() < 0.01,
+            "健康账号不得被 2% 成功率故障账号压死：{:?}",
+            scores[1]
+        );
+        assert_eq!(scores[2].throughput, 1.0);
+        // 故障账号的探索口粮应被压到 DEGRADED_EXPLORATION_RATIO（0.8%），而不是基础 2%。
+        broken.stats.perf_weight = 0.0;
+        assert!(
+            (scores[0].exploration - DEGRADED_EXPLORATION_RATIO).abs() < 1e-9,
+            "故障目标只能拿到 0.8% 探活口粮：{:?}",
+            scores[0]
+        );
+    }
+
+    /// **线上回归**：冷启动下连续失败的账号可靠性必须按贝叶斯收缩下降，不再伪装 0.60。
+    #[test]
+    fn cold_target_reliability_shrinks_with_real_failures() {
+        let mut failing_cold = warm("0.02", 0.13, 1000.0, 30.0);
+        failing_cold.stats.weight = 8.9;
+        failing_cold.stats.perf_weight = 1.0;
+        let healthy = warm("0.10", 1.0, 1000.0, 30.0);
+        let scores = score_all(
+            &[failing_cold, healthy],
+            SchedulingWeights::default(),
+            None,
+            NOW,
+        );
+        assert!(
+            scores[0].reliability < 0.30,
+            "8.9 条有效样本且成功率 0.13 时可靠性必须远低于中性 0.60，实际 {}",
+            scores[0].reliability
+        );
+        // 持续失败的超低价坏目标不能压低健康目标的倍率分，且缺失性能维不高于自身可靠性。
+        assert_eq!(
+            scores[1].multiplier, 1.0,
+            "健康账号的倍率参照系不得被 87% 失败的超低价坏账号拉低：{:?}",
+            scores[1]
+        );
+        assert!(
+            scores[0].throughput <= scores[0].reliability + 1e-9,
+            "坏目标缺失性能样本时不得白拿 0.60 中性分：{:?}",
+            scores[0]
+        );
+        // 且已满足 eff>=3 && sr<0.5，不再享受冷启动放大口粮。
+        assert!(
+            scores[0].exploration < scores[1].exploration,
+            "已知劣质冷目标口粮必须低于健康温目标：{} vs {}",
+            scores[0].exploration,
+            scores[1].exploration
+        );
+    }
+
+    /// **线上回归**：单次观测 TPS 有物理上限（500），且 >=3 健康候选时参照系抗离群。
+    #[test]
+    fn outlier_tps_is_capped_on_observe_and_in_reference_frame() {
+        let mut stats = Stats::default();
+        stats.observe(
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(500)),
+                total: Duration::from_millis(7_000),
+                output_tokens: Some(15_861),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW,
+        );
+        assert!(
+            stats.output_tps <= MAX_OBSERVABLE_TPS + 1e-9,
+            "单次虚报 token 的 TPS 必须受物理上限约束：{}",
+            stats.output_tps
+        );
+
+        // 3 个健康候选：一个报 500 tps，另两个真实 40 / 30 tps → 参照系封顶 40*3 = 120。
+        let candidates = vec![
+            warm("0.5", 1.0, 1000.0, 500.0),
+            warm("0.5", 1.0, 1000.0, 40.0),
+            warm("0.5", 1.0, 1000.0, 30.0),
+        ];
+        let scores = score_all(&candidates, SchedulingWeights::default(), None, NOW);
+        assert!(
+            (scores[1].throughput - (40.0 / 120.0)).abs() < 0.01,
+            "抗离群保护应避免把 40 tps 压成 0.08：{:?}",
+            scores[1]
+        );
+    }
+
+    /// **线上回归**：组内存在免费目标（0 倍率）时，付费目标之间仍保留价格梯度。
+    #[test]
+    fn free_target_preserves_price_gradient_among_paid_targets() {
+        let candidates = vec![
+            warm("0", 1.0, 1000.0, 50.0),
+            warm("0.10", 1.0, 1000.0, 50.0),
+            warm("0.20", 1.0, 1000.0, 50.0),
+        ];
+        let scores = score_all(&candidates, SchedulingWeights::default(), None, NOW);
+        assert_eq!(scores[0].multiplier, 1.0);
+        assert!(
+            (scores[1].multiplier - PAID_VS_FREE_FACTOR).abs() < 1e-9,
+            "最便宜付费目标应得折扣分：{:?}",
+            scores[1]
+        );
+        assert!(
+            (scores[2].multiplier - PAID_VS_FREE_FACTOR * 0.5).abs() < 1e-9,
+            "贵一倍的付费目标应明显低于便宜付费目标：{:?}",
+            scores[2]
+        );
+        assert!(scores[0].multiplier > scores[1].multiplier);
+        assert!(scores[1].multiplier > scores[2].multiplier);
+    }
+
+    /// **线上回归**：全组无首字延迟（非流式）或无缓存上报（生图）时动态重归一化权重，
+    /// 不再用 0.6 中性分整体拉低总分。
+    #[test]
+    fn missing_dimensions_are_renormalized_instead_of_dragging_down_totals() {
+        let make = |mult: &str, tps: f64| {
+            let mut c = warm(mult, 1.0, 0.0, tps);
+            c.stats.cache_samples = 0;
+            c.stats.cache_hit = 0.0;
+            c
+        };
+        let candidates = vec![make("0.10", 50.0), make("0.20", 25.0)];
+        let scores = score_all(&candidates, SchedulingWeights::default(), None, NOW);
+        // 候选 0 在所有有效维（倍率、可靠性、吞吐）均为 1.0，总分必须是 1.0，
+        // 不应因为没有首字和缓存就被拖低到 0.90。
+        assert!(
+            (scores[0].total - 1.0).abs() < 1e-9,
+            "全优目标在无效维自动重归一化后总分应为 1.0：{:?}",
+            scores[0]
+        );
+        assert!(scores[1].total < scores[0].total);
+    }
+
+    /// 跨维度融合：本维度冷启动时可借用同目标其它维度的可靠性与吞吐，
+    /// 但绝不把非流式的延迟混进流式首字，也不把流式首字混进非流式。
+    #[test]
+    fn cross_dimension_blending_shares_reliability_without_mixing_streaming_ttft() {
+        let registry = Registry::new();
+        let resp_stream = Dimension {
+            protocol: Protocol::OpenAiResponses,
+            streaming: true,
+        };
+        let chat_stream = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let chat_non_stream = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: false,
+        };
+        for _ in 0..20 {
+            registry.observe(
+                "t1",
+                resp_stream,
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: true,
+                    first_token: Some(Duration::from_millis(800)),
+                    total: Duration::from_millis(4_000),
+                    output_tokens: Some(160),
+                    cache_hit: Some(0.85),
+                    sticky_kept: false,
+                },
+                NOW,
+            );
+        }
+        let borrowed_stream = registry.effective_stats("t1", chat_stream, NOW);
+        assert!(
+            borrowed_stream.is_warm(NOW),
+            "同目标流式跨协议应能借到足够先验"
+        );
+        assert!((borrowed_stream.first_token_ms - 800.0).abs() < 1.0);
+        assert!(borrowed_stream.output_tps > 0.0);
+        assert!((borrowed_stream.cache_hit - 0.85).abs() < 1e-6);
+
+        let borrowed_non_stream = registry.effective_stats("t1", chat_non_stream, NOW);
+        assert_eq!(
+            borrowed_non_stream.first_token_ms, 0.0,
+            "非流式绝不能借用流式的首字延迟"
+        );
+        assert!(borrowed_non_stream.output_tps > 0.0);
+    }
+
+    /// **v2 回归**：时间感知自适应 EWMA——闲置/冷却 20 分钟后恢复的目标只需 1~2 次
+    /// 正常观测即可大幅摆脱陈旧坏值，不再像固定 α=0.2 那样拖延十几轮。
+    #[test]
+    fn adaptive_ewma_recovers_quickly_after_idle_gap() {
+        let mut stats = Stats::default();
+        stats.observe(
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(20_000)),
+                total: Duration::from_millis(40_000),
+                output_tokens: Some(100),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW,
+        );
+        // 闲置 20 分钟后恢复，首字降到 1000ms。
+        stats.observe(
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(1_000)),
+                total: Duration::from_millis(3_000),
+                output_tokens: Some(100),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 20 * 60,
+        );
+        assert!(
+            stats.first_token_ms < 6_000.0,
+            "闲置 20 分钟后新样本应占主导权重，实际 {}",
+            stats.first_token_ms
+        );
+    }
+
+    /// **v2 回归**：均值相同但抖动悬殊时，上尾偏差（`effective_first_token_ms`）必须拉开差距。
+    #[test]
+    fn jittery_target_scores_lower_than_steady_target_with_same_mean() {
+        let steady = warm("0.5", 1.0, 3_000.0, 50.0);
+        let mut jittery = warm("0.5", 1.0, 3_000.0, 50.0);
+        jittery.stats.first_token_dev_ms = 6_000.0;
+        let scores = score_all(&[steady, jittery], SchedulingWeights::default(), None, NOW);
+        assert_eq!(scores[0].first_token, 1.0);
+        assert!(
+            scores[1].first_token < 0.6,
+            "高抖动账号必须被有效延迟拉低得分：{:?}",
+            scores[1]
+        );
+        assert!(scores[0].total > scores[1].total);
+    }
+
+    /// **v2 回归**：纯非流式（`first_token_ms == 0`）仍能通过有效总耗时+抖动识别卡顿账号。
+    #[test]
+    fn non_streaming_evaluates_latency_via_effective_total_ms() {
+        let mut fast = warm("0.10", 1.0, 0.0, 45.0);
+        fast.stats.total_ms = 4_200.0;
+        fast.stats.total_dev_ms = 1_500.0;
+        let mut laggy = warm("0.10", 1.0, 0.0, 41.0);
+        laggy.stats.total_ms = 34_900.0;
+        laggy.stats.total_dev_ms = 30_000.0;
+
+        let scores = score_all(&[fast, laggy], SchedulingWeights::default(), None, NOW);
+        assert_eq!(scores[0].first_token, 1.0);
+        assert!(
+            scores[1].first_token < 0.2,
+            "非流式百秒级卡顿账号必须在延迟维被显著拉低：{:?}",
+            scores[1]
+        );
+        assert!(scores[0].total > scores[1].total);
+    }
+
+    /// **v2 回归**：粘性去混杂缓存采样——无粘性首轮 0 命中不应轻易打穿高缓存账号。
+    #[test]
+    fn unsticky_zero_cache_hits_decay_more_gently_than_sticky_misses() {
+        let mut unsticky = Stats::default();
+        let mut sticky = Stats::default();
+        for s in [&mut unsticky, &mut sticky] {
+            for _ in 0..10 {
+                s.observe(
+                    &Sample {
+                        kind: SampleKind::Rated,
+                        success: true,
+                        first_token: None,
+                        total: Duration::from_millis(500),
+                        output_tokens: Some(50),
+                        cache_hit: Some(0.9),
+                        sticky_kept: true,
+                    },
+                    NOW,
+                );
+            }
+        }
+        // 连续 3 条 0 命中：无粘性首轮应保持高位，而粘性续轮确实不命中则明显下降。
+        for _ in 0..3 {
+            unsticky.observe(
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: true,
+                    first_token: None,
+                    total: Duration::from_millis(500),
+                    output_tokens: Some(50),
+                    cache_hit: Some(0.0),
+                    sticky_kept: false,
+                },
+                NOW,
+            );
+            sticky.observe(
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: true,
+                    first_token: None,
+                    total: Duration::from_millis(500),
+                    output_tokens: Some(50),
+                    cache_hit: Some(0.0),
+                    sticky_kept: true,
+                },
+                NOW,
+            );
+        }
+        assert!(
+            unsticky.cache_hit > sticky.cache_hit + 0.2,
+            "无粘性首轮 0 命中应轻柔衰减，避免混杂偏差：unsticky={} vs sticky={}",
+            unsticky.cache_hit,
+            sticky.cache_hit
+        );
+    }
+
+    /// **v2 回归**：乘法可靠度软门控——即使在“省钱优先（倍率权重 55%）”预设下，
+    /// 免费但只有 20% 成功率的坏账号也绝不能压过 100% 成功的付费账号。
+    #[test]
+    fn reliability_gate_prevents_cheap_broken_target_from_beating_healthy_one() {
+        let save_money = SchedulingWeights {
+            multiplier: 55,
+            reliability: 15,
+            first_token: 5,
+            throughput: 10,
+            cache_hit: 15,
+        };
+        let cheap_broken = warm("0.01", 0.20, 1_000.0, 50.0);
+        let healthy = warm("0.20", 1.0, 1_000.0, 50.0);
+        let scores = score_all(&[cheap_broken, healthy], save_money, None, NOW);
+        assert!(
+            scores[1].total > scores[0].total * 2.0,
+            "省钱预设下 20% 成功率故障账号也必须被可靠度门控狠狠压制：{scores:?}"
+        );
+    }
+
+    /// **v2 回归**：平移不变 Softmax——无论全场分数落在 0.95/0.83 还是 0.55/0.43，
+    /// 相同 0.12 分差必须给出完全一致的流量比例，彻底消除 `score^8` 水位漂移。
+    #[test]
+    fn softmax_weighting_is_shift_invariant_across_score_levels() {
+        let warm_stats = vec![warm("0.5", 1.0, 1000.0, 50.0).stats; 2];
+        let mut high = vec![score(0.95), score(0.83)];
+        let mut low = vec![score(0.55), score(0.43)];
+        recompute_layer_exploration(&mut high, &warm_stats, NOW);
+        recompute_layer_exploration(&mut low, &warm_stats, NOW);
+
+        let high_ratio = base_weight(&high[0]) / base_weight(&high[1]);
+        let low_ratio = base_weight(&low[0]) / base_weight(&low[1]);
+        assert!(
+            (high_ratio - low_ratio).abs() < 1e-9,
+            "平移不变 Softmax 在不同绝对水位上必须给出一致倍率：{high_ratio} vs {low_ratio}"
+        );
+    }
+
+    /// **v2 回归**：实时在途并发削峰——低并发不干扰，超额在途越多权重阻尼越强。
+    #[test]
+    fn inflight_damping_sheds_load_monotonically() {
+        assert_eq!(inflight_damping(0, 0, None), 1.0);
+        assert_eq!(inflight_damping(5, 5, None), 1.0);
+        let d4 = inflight_damping(4, 0, None);
+        let d12 = inflight_damping(12, 0, None);
+        assert!((d4 - 0.5).abs() < 1e-9, "超额 4 个在途应折半：{d4}");
+        assert!(
+            d12 < d4 && d12 <= 0.25 + 1e-9,
+            "超额 12 个应降至 0.25：{d12}"
+        );
+        // 配了并发上限且接近满载时阻尼更强。
+        let near_cap = inflight_damping(9, 0, Some(10));
+        assert!(near_cap < inflight_damping(9, 0, None));
     }
 }

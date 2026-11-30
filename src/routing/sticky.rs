@@ -270,11 +270,30 @@ fn stable_prefix(body: &serde_json::Value) -> Vec<u8> {
 }
 
 /// 稳定序列化：`serde_json::Value` 的对象是 `BTreeMap`，键序天然有序，
-/// 所以同一份内容永远得到同一段字节。
+/// 递归剔除各轮会移动的 `cache_control` 断点标记，防止缓存断点微调破坏粘性前缀哈希。
 fn canonical(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),
-        other => other.to_string(),
+        other => strip_cache_control(other).to_string(),
+    }
+}
+
+fn strip_cache_control(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "cache_control" {
+                    continue;
+                }
+                out.insert(k.clone(), strip_cache_control(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(strip_cache_control).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -388,12 +407,37 @@ impl Bindings {
         now: i64,
         context_bytes: usize,
     ) {
+        // 读锁快路径：热会话反复命中同一个 Key 时，只锁该条目内部的 Mutex 原地刷新，
+        // 避免每次请求都争抢全局写锁阻塞所有并发 get/bind/export。
+        if let Ok(guard) = self.inner.read()
+            && let Some(entry) = guard.get(&key)
+            && entry.group_id == group_id
+            && entry.logical_model == logical_model
+            && let Ok(mut state) = entry.state.lock()
+        {
+            let migrated_at = if state.target_id == target_id {
+                state.migrated_at
+            } else {
+                tracing::info!(
+                    target = target_id,
+                    from = state.target_id.as_str(),
+                    "粘性绑定迁移到另一个目标（§10.1 修订）"
+                );
+                Some(now)
+            };
+            state.target_id = target_id.to_string();
+            state.credential_digest = credential_digest.map(str::to_string);
+            state.bound_at = now;
+            state.last_used_at = now;
+            state.migrated_at = migrated_at;
+            state.context_bytes = Some(context_bytes as i64);
+            return;
+        }
+
         let mut guard = crate::sync::write(&self.inner);
         if guard.len() >= MAX_BINDINGS && !guard.contains_key(&key) {
             evict_oldest(&mut guard);
         }
-        // 迁移迟滞的锚点必须只在**目标真的变了**的时候推进。每次成功都重绑
-        // 会把 bound_at/last_used_at 一起刷到现在，用它们做迟滞等于没做。
         let previous = guard.get(&key).and_then(|entry| {
             entry
                 .state
@@ -402,8 +446,9 @@ impl Bindings {
                 .map(|state| (state.target_id.clone(), state.migrated_at))
         });
         let migrated_at = match &previous {
+            None => None,
             Some((previous, migrated_at)) if *previous == target_id => *migrated_at,
-            _ => Some(now),
+            Some(_) => Some(now),
         };
         if let Some((previous, _)) = &previous
             && previous != target_id
@@ -435,6 +480,51 @@ impl Bindings {
     pub fn clear(&self, key: &Key) {
         if let Ok(mut guard) = self.inner.write() {
             guard.remove(key);
+        }
+    }
+
+    /// 清除指向某个目标的全部粘性绑定，返回清除条数（供运维排障或切换流量使用）。
+    pub fn clear_for_target(&self, target_id: &str) -> usize {
+        if let Ok(mut guard) = self.inner.write() {
+            let before = guard.len();
+            guard.retain(|_, entry| {
+                entry
+                    .state
+                    .lock()
+                    .map(|state| state.target_id != target_id)
+                    .unwrap_or(false)
+            });
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
+    }
+
+    /// 清除指向一组目标的全部粘性绑定（如按账号清空），返回清除条数。
+    pub fn clear_for_targets(&self, target_ids: &std::collections::HashSet<&str>) -> usize {
+        if let Ok(mut guard) = self.inner.write() {
+            let before = guard.len();
+            guard.retain(|_, entry| {
+                entry
+                    .state
+                    .lock()
+                    .map(|state| !target_ids.contains(state.target_id.as_str()))
+                    .unwrap_or(false)
+            });
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
+    }
+
+    /// 清空全部粘性绑定，返回清除条数。
+    pub fn clear_all(&self) -> usize {
+        if let Ok(mut guard) = self.inner.write() {
+            let before = guard.len();
+            guard.clear();
+            before
+        } else {
+            0
         }
     }
 
@@ -484,13 +574,15 @@ impl Bindings {
 
     /// 清除过期或指向已消失目标的绑定。
     pub fn prune(&self, live_targets: &[String], now: i64) {
+        let live: std::collections::HashSet<&str> =
+            live_targets.iter().map(String::as_str).collect();
         if let Ok(mut guard) = self.inner.write() {
             guard.retain(|_, entry| {
                 let Ok(state) = entry.state.lock() else {
                     return false;
                 };
                 now - state.last_used_at < TTL.as_secs() as i64
-                    && live_targets.iter().any(|id| *id == state.target_id)
+                    && live.contains(state.target_id.as_str())
             });
         }
     }
@@ -606,6 +698,9 @@ pub fn recently_migrated(now: i64, migrated_at: Option<i64>) -> bool {
 
 /// 刚迁移过时门槛要乘的倍数。
 pub const SETTLE_MARGIN_FACTOR: f64 = 3.0;
+/// 紧急逃逸可靠度阈值：低于 `NEUTRAL (0.60)` 的 0.55 意味着目标正在真实失败
+///（冷启动无失败目标恒 ≥ 0.60，绝不误触发），此时绕过迁移冷却/沉降期立即逃逸。
+pub const EMERGENCY_ESCAPE_RELIABILITY: f64 = 0.55;
 
 /// 这条绑定现在还在迁移冷却里吗（§10.1 修订）。
 pub fn migrate_cooling_down(now: i64, migrated_at: Option<i64>) -> bool {
@@ -741,6 +836,38 @@ mod tests {
         // 这里只钉住语义上的关系，避免 clippy 的 assertions_on_constants）。
         const _: () = assert!(MIGRATE_SETTLE > MIGRATE_COOLDOWN);
         const _: () = assert!(SETTLE_MARGIN_FACTOR > 1.0);
+    }
+
+    /// **线上回归**：首次建立绑定不是迁移，绝不能写入 `migrated_at`，
+    /// 否则新会话一诞生就自带 10 分钟冷却 + 1 小时 3 倍沉降门槛。
+    #[test]
+    fn first_bind_sets_no_migration_anchor_until_target_changes() {
+        let bindings = Bindings::new();
+        let key = Key("k1".into());
+
+        // 首次绑定：migrated_at 必须为 None。
+        bindings.bind(key.clone(), "g1", "m1", "tgt_a", None, 1_000, 8_192);
+        let first = bindings.get(&key, 1_010).unwrap();
+        assert_eq!(first.migrated_at, None);
+        assert!(!migrate_cooling_down(1_010, first.migrated_at));
+        assert!(!recently_migrated(1_010, first.migrated_at));
+
+        // 同一目标续绑：依然不是迁移，保持 None。
+        bindings.bind(key.clone(), "g1", "m1", "tgt_a", None, 1_050, 16_384);
+        let same = bindings.get(&key, 1_060).unwrap();
+        assert_eq!(same.migrated_at, None);
+
+        // 真正换了目标：此刻才记录迁移锚点，进入冷却与沉降期。
+        bindings.bind(key.clone(), "g1", "m1", "tgt_b", None, 1_100, 20_000);
+        let migrated = bindings.get(&key, 1_110).unwrap();
+        assert_eq!(migrated.migrated_at, Some(1_100));
+        assert!(migrate_cooling_down(1_110, migrated.migrated_at));
+        assert!(recently_migrated(1_110, migrated.migrated_at));
+
+        // 迁移后继续在 tgt_b 上成功调用：锚点保持 1_100，不被推到现在。
+        bindings.bind(key.clone(), "g1", "m1", "tgt_b", None, 1_500, 24_000);
+        let settled = bindings.get(&key, 1_510).unwrap();
+        assert_eq!(settled.migrated_at, Some(1_100));
     }
 
     fn project_key(body: &serde_json::Value) -> Option<Key> {
@@ -1075,6 +1202,62 @@ mod tests {
         assert!(
             bindings.get(&newer, MAX_BINDINGS as i64 - 1).is_some(),
             "较新的绑定不该被淘汰"
+        );
+    }
+
+    /// Anthropic 客户端每轮都会把 `cache_control` 断点往最新消息挪动；
+    /// 粘性前缀提取必须忽略 `cache_control`，避免缓存击穿与会话漂移。
+    #[test]
+    fn stable_prefix_ignores_shifting_cache_control_markers() {
+        let turn1 = json!({
+            "system": [
+                {
+                    "type": "text",
+                    "text": "你是一个严谨的代码审查助手",
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "第一轮问题", "cache_control": { "type": "ephemeral" } }
+                    ]
+                }
+            ]
+        });
+        let turn2 = json!({
+            "system": [
+                {
+                    "type": "text",
+                    "text": "你是一个严谨的代码审查助手"
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "第一轮问题" }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "第一轮回答" }]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "第二轮追问", "cache_control": { "type": "ephemeral" } }
+                    ]
+                }
+            ]
+        });
+
+        let (k1, _) = derive_prefix(&turn1).unwrap();
+        let (k2, _) = derive_prefix(&turn2).unwrap();
+        assert_eq!(
+            k1, k2,
+            "仅 cache_control 断点位置变化时必须产出同一个粘性前缀 Key"
         );
     }
 }

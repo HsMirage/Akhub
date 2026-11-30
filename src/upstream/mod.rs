@@ -89,6 +89,9 @@ fn build_client(resolver: GuardedResolver) -> reqwest::Result<reqwest::Client> {
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(32)
         .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("akhub/", env!("CARGO_PKG_VERSION")))
         .connector_layer(LiteralGuardLayer {

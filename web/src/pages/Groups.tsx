@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
 import { validateMultiplier } from "../lib/format";
-import type { Data } from "../lib/store";
+import type { Data, DataPatch } from "../lib/store";
 import {
   Badge,
   Button,
@@ -69,11 +69,12 @@ function GroupAlerts({ alerts }: { alerts: GroupAlert[] }) {
 
 export function Groups({
   data,
-  refresh,
+  patch,
   refreshSoon,
 }: {
   data: Data;
-  refresh: () => Promise<unknown>;
+  refresh?: () => Promise<unknown>;
+  patch?: DataPatch;
   refreshSoon: () => void;
 }) {
   const toast = useToast();
@@ -112,8 +113,7 @@ export function Groups({
     <>
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">分组</h2>
-          <span className="section-desc">分组之间不共享账号、Key 与调度</span>
+          <span className="section-desc">分组之间不共享账号、Key 与调度 · 支持独立倍率上限、调度权重与队列边界</span>
           <div className="section-actions">
             <Button size="sm" variant="primary" icon={<IconPlus />} onClick={() => setEditing("new")}>
               新建分组
@@ -272,8 +272,14 @@ export function Groups({
         onClose={() => setEditing(null)}
         onSaved={async (created) => {
           setEditing(null);
-          if (created) setReveal(created);
-          await refresh();
+          if (created) {
+            patch?.((current) => ({
+              ...current,
+              groups: [...current.groups, created.group],
+            }));
+            setReveal(created);
+          }
+          refreshSoon();
         }}
       />
 
@@ -319,7 +325,13 @@ export function Groups({
           void (async () => {
             try {
               const result = await api.regenerateKey(confirm!.group.id);
-              await refresh();
+              patch?.((current) => ({
+                ...current,
+                groups: current.groups.map((item) =>
+                  item.id === result.group.id ? result.group : item,
+                ),
+              }));
+              refreshSoon();
               setReveal(result);
             } catch (cause) {
               toast.error(cause instanceof Error ? cause.message : "操作失败");
@@ -566,7 +578,7 @@ function GroupDrawer({
 
         <FormSection
           title="调度权重"
-          description="只影响同层内的流量分配，低优先级层永远不会被越过"
+          description="Scoring v2：按活跃维度动态重归一，可靠度跌破 75% 时触发乘法软门控，再经 Softmax exp(10·Δs) 与实时并发削峰分配同层流量。"
         >
           <Field label="五个维度的相对权重" error={weightsError ?? undefined}>
             {() => (
@@ -583,6 +595,37 @@ function GroupDrawer({
                       {preset.label}
                     </Button>
                   ))}
+                  {weightSum > 0 && weightSum !== 100 && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      title="按当前各维比例自动缩放至总和 100"
+                      onClick={() => {
+                        const raw = WEIGHT_FIELDS.map(({ key }) =>
+                          Math.max(0, Number(weights[key]) || 0),
+                        );
+                        const sum = raw.reduce((a, b) => a + b, 0);
+                        if (sum <= 0) return;
+                        const scaled = raw.map((v) => Math.floor((v * 100) / sum));
+                        let rem = 100 - scaled.reduce((a, b) => a + b, 0);
+                        const order = raw
+                          .map((v, idx) => ({ idx, frac: ((v * 100) / sum) % 1 }))
+                          .sort((a, b) => b.frac - a.frac);
+                        for (let i = 0; i < rem; i++) {
+                          scaled[order[i % order.length]!.idx]! += 1;
+                        }
+                        setWeights({
+                          multiplier: String(scaled[0]),
+                          reliability: String(scaled[1]),
+                          cache_hit: String(scaled[2]),
+                          throughput: String(scaled[3]),
+                          first_token: String(scaled[4]),
+                        });
+                      }}
+                    >
+                      自动归一到 100
+                    </Button>
+                  )}
                   <Button size="sm" variant="ghost" onClick={() => applyPreset(DEFAULT_WEIGHTS)}>
                     恢复默认
                   </Button>

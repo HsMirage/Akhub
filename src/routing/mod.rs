@@ -624,25 +624,8 @@ pub fn plan(
         return Err(failure(model_name, group, &reasons, wait, filtered));
     }
 
-    // 归一化参照系：倍率是账号级属性，用整个分组作参照系，同一个账号在不同
-    // 模型下才会得到一致的倍率得分（§9.4）。
-    let cheapest_in_group = group
-        .models
-        .values()
-        .flat_map(|model| model.targets.iter())
-        .filter(|target| target.account.enabled && target.target.enabled)
-        .map(|target| {
-            context
-                .multipliers
-                .effective(
-                    &target.account,
-                    group.group.multiplier_limit,
-                    context.now_unix,
-                )
-                .value
-        })
-        .min();
-
+    // 参照系按优先级层独立计算：避免低优先级备用层（如免费/极慢备线）压缩主力层的
+    // 倍率与延迟区分度，同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
     let scoring: Vec<score::Candidate> = eligible
         .iter()
         .map(|(target, multiplier, _)| score::Candidate {
@@ -657,43 +640,89 @@ pub fn plan(
                 )
                 .status
                 == multiplier::Status::Stale,
-            stats: context.perf.stats(
+            stats: context.perf.effective_stats(
                 &target.target.id,
                 score::Dimension {
                     protocol: context.protocol,
                     streaming: context.streaming,
                 },
+                context.now_unix,
             ),
         })
         .collect();
-    let scores = score::score_all(
-        &scoring,
-        group.group.weights,
-        cheapest_in_group,
-        context.now_unix,
-    );
+    let stats_list: Vec<score::Stats> = scoring.iter().map(|c| c.stats).collect();
+    let mut scores = vec![
+        score::Score {
+            multiplier: score::NEUTRAL,
+            reliability: score::NEUTRAL,
+            first_token: score::NEUTRAL,
+            throughput: score::NEUTRAL,
+            cache_hit: score::NEUTRAL,
+            total: score::NEUTRAL,
+            exploration: 0.0,
+            core_weight: 0.0,
+        };
+        scoring.len()
+    ];
+    let mut layer_indices: std::collections::BTreeMap<i32, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, (target, _, _)) in eligible.iter().enumerate() {
+        layer_indices.entry(target.priority).or_default().push(idx);
+    }
+    for indices in layer_indices.values() {
+        let layer_candidates: Vec<score::Candidate> =
+            indices.iter().map(|&i| scoring[i].clone()).collect();
+        // 多候选层按层内独立参照系打分，防止低优先级免费/慢速备线压缩主力层抽签区分度；
+        // 单候选层无层内竞争，沿用模型级参照系以保留跨层分数可比性。
+        let frame = if layer_candidates.len() >= 2 {
+            &layer_candidates
+        } else {
+            &scoring
+        };
+        let layer_scores = score::score_all_with_frame(
+            &layer_candidates,
+            frame,
+            group.group.weights,
+            None,
+            context.now_unix,
+        );
+        for (&idx, sc) in indices.iter().zip(layer_scores) {
+            scores[idx] = sc;
+        }
+    }
 
     // 本次请求真正需要的能力（§14.2 的 requested_capabilities）。
     let requested = context.translation.requested_capabilities();
-    let candidates: Vec<Candidate> = eligible
+    let candidates: Vec<(Candidate, score::Stats)> = eligible
         .into_iter()
         .zip(scores)
-        .map(|((target, multiplier, endpoints), score)| {
+        .zip(stats_list)
+        .map(|(((target, multiplier, endpoints), score), stats)| {
             let catalog_discouraged = catalog_discouraged(&target, &requested);
-            Candidate {
-                target,
-                multiplier,
-                score,
-                endpoints,
-                catalog_discouraged,
-            }
+            (
+                Candidate {
+                    target,
+                    multiplier,
+                    score,
+                    endpoints,
+                    catalog_discouraged,
+                },
+                stats,
+            )
         })
         .collect();
 
-    let cheapest = candidates.iter().map(|c| c.multiplier).min();
-    let dearest = candidates.iter().map(|c| c.multiplier).max();
+    let cheapest = candidates.iter().map(|(c, _)| c.multiplier).min();
+    let dearest = candidates.iter().map(|(c, _)| c.multiplier).max();
     Ok(Plan {
-        layers: into_layers(candidates, affinity, context.request_bytes, random),
+        layers: into_layers(
+            candidates,
+            context.health,
+            affinity,
+            context.request_bytes,
+            context.now_unix,
+            random,
+        ),
         cheapest,
         dearest,
         filtered,
@@ -715,36 +744,48 @@ fn catalog_discouraged(target: &TargetView, requested: &[&'static str]) -> bool 
 /// "降级只在故障切换时生效"——层内的无损目标全部试完之前，需要丢弃 thinking
 /// 的目标根本轮不到。
 fn into_layers(
-    mut candidates: Vec<Candidate>,
+    mut candidates: Vec<(Candidate, score::Stats)>,
+    health: &health::Registry,
     affinity: Option<&str>,
     request_bytes: usize,
+    now_unix: i64,
     random: &mut impl FnMut() -> f64,
 ) -> Vec<Layer> {
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.target.priority));
+    candidates.sort_by_key(|(candidate, _)| std::cmp::Reverse(candidate.target.priority));
 
-    let mut layers: Vec<Layer> = Vec::new();
-    for candidate in candidates {
-        let priority = candidate.target.priority;
-        match layers.last_mut() {
-            Some(layer) if layer.priority == priority => layer.candidates.push(candidate),
-            _ => layers.push(Layer {
-                priority,
-                candidates: vec![candidate],
-            }),
+    let mut grouped: Vec<(i32, Vec<(Candidate, score::Stats)>)> = Vec::new();
+    for item in candidates {
+        let priority = item.0.target.priority;
+        match grouped.last_mut() {
+            Some((layer_prio, items)) if *layer_prio == priority => items.push(item),
+            _ => grouped.push((priority, vec![item])),
         }
     }
 
-    for layer in &mut layers {
+    let mut layers: Vec<Layer> = Vec::with_capacity(grouped.len());
+    for (priority, mut items) in grouped {
+        // 层内按本层最高真实分重算平移不变 Softmax 核心权重与 UCB 探索权重。
+        let mut layer_scores: Vec<score::Score> = items.iter().map(|(c, _)| c.score).collect();
+        let layer_stats: Vec<score::Stats> = items.iter().map(|(_, s)| *s).collect();
+        score::recompute_layer_exploration(&mut layer_scores, &layer_stats, now_unix);
+        for ((candidate, _), updated) in items.iter_mut().zip(layer_scores) {
+            candidate.score = updated;
+        }
+
         // 按偏好档分成三段：目录无异议的无损目标、目录存疑的无损目标、需要降级的
         // 目标（§14.8、§16.6）。档与档之间是硬顺序，档内才抽签。
         let mut buckets: [Vec<Candidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for candidate in layer.candidates.drain(..) {
+        for (candidate, _) in items {
             buckets[candidate.preference() as usize].push(candidate);
         }
-        layer.candidates = buckets
+        let ordered = buckets
             .into_iter()
-            .flat_map(|bucket| shuffle(bucket, affinity, request_bytes, random))
+            .flat_map(|bucket| shuffle(bucket, health, affinity, request_bytes, random))
             .collect();
+        layers.push(Layer {
+            priority,
+            candidates: ordered,
+        });
     }
     layers
 }
@@ -804,39 +845,58 @@ const AFFINITY_BOOST_CAP: f64 = 64.0;
 /// 放大（§10.1 修订的软粘性）。它只影响**层内**顺序，不跨层。
 fn shuffle(
     candidates: Vec<Candidate>,
+    health: &health::Registry,
     affinity: Option<&str>,
     request_bytes: usize,
     random: &mut impl FnMut() -> f64,
 ) -> Vec<Candidate> {
     let scores: Vec<score::Score> = candidates.iter().map(|c| c.score).collect();
-    let boost: Vec<f64> = match affinity {
-        Some(id) => {
-            let weights: Vec<f64> = scores.iter().map(score::base_weight).collect();
-            match candidates
-                .iter()
-                .position(|candidate| candidate.target.target.id == id)
-            {
-                Some(bound) => {
-                    // 安全阀：绑定目标落后越多，留存率越低（§10.1 修订）。
-                    //
-                    // 这里必须是**连续**降级，不能是一道悬崖。早先写成
-                    // "落后超过阈值就完全不倾斜"，而生产上四个账号的分数是
-                    // 0.845/0.817/0.740/0.684——后两个刚好越过 0.10 的线，
-                    // 于是它们的会话每一轮都 100% 重抽签，比原设计还糟。
-                    let best = scores.iter().map(|s| s.total).fold(f64::MIN, f64::max);
-                    let lag = (best - scores[bound].total).max(0.0);
-                    let retention = score::soft_affinity_retention(
-                        affinity_retention(request_bytes),
-                        lag,
-                        SOFT_AFFINITY_MAX_LAG,
-                    );
-                    score::affinity_boost(&weights, bound, retention, AFFINITY_BOOST_CAP)
-                }
-                None => Vec::new(),
-            }
+    // 实时在途并发削峰：同时感知账号级与目标级在途请求，按相对超额并发平滑分流。
+    let inflights: Vec<u32> = candidates
+        .iter()
+        .map(|c| {
+            health
+                .account(&c.target.account.id)
+                .inflight()
+                .max(health.target(&c.target.target.id).inflight())
+        })
+        .collect();
+    let min_inflight = inflights.iter().copied().min().unwrap_or(0);
+    let mut boost: Vec<f64> = candidates
+        .iter()
+        .zip(&inflights)
+        .map(|(c, &inflight)| {
+            let max_conc = c.target.target.limits.max_concurrency.or(c
+                .target
+                .account
+                .limits
+                .max_concurrency);
+            score::inflight_damping(inflight, min_inflight, max_conc)
+        })
+        .collect();
+
+    if let Some(id) = affinity
+        && let Some(bound) = candidates
+            .iter()
+            .position(|candidate| candidate.target.target.id == id)
+    {
+        // 用未阻尼的评分基准权重反解软亲和倍数，再与独立的在途负载阻尼相乘：
+        // 空闲时完整保留粘性留存率，绑定目标拥堵时仍能自然把突发并发分流出去，
+        // 不再被反解公式抵消掉负载阻尼。
+        let undamped_weights: Vec<f64> = scores.iter().map(score::base_weight).collect();
+        let best = scores.iter().map(|s| s.total).fold(f64::MIN, f64::max);
+        let lag = (best - scores[bound].total).max(0.0);
+        let retention = score::soft_affinity_retention(
+            affinity_retention(request_bytes),
+            lag,
+            SOFT_AFFINITY_MAX_LAG,
+        );
+        let affinity_mult =
+            score::affinity_boost(&undamped_weights, bound, retention, AFFINITY_BOOST_CAP);
+        for (b, m) in boost.iter_mut().zip(affinity_mult) {
+            *b *= m;
         }
-        None => Vec::new(),
-    };
+    }
     let order = score::weighted_order_with(&scores, &boost, random);
     let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
     order
@@ -985,6 +1045,31 @@ pub fn pin_is_outpaced(plan: &Plan, pinned_id: &str, margin: f64) -> bool {
         Some(pinned) => score_is_outpaced(pinned.score.total, best, margin),
         None => false,
     }
+}
+
+/// 在位目标是否已发生真实可靠性劣化，需要绕过迁移冷却/沉降期立即逃逸。
+///
+/// 仅当在位目标可靠度跌破 `EMERGENCY_ESCAPE_RELIABILITY (0.55)`（说明已有明确失败，
+/// 不会误伤 ≥ 0.60 的冷启动健康目标）且同层存在更健康的无损同行时触发。
+pub fn pin_needs_emergency_escape(plan: &Plan, pinned_id: &str) -> bool {
+    let Some(layer) = plan.layers.first() else {
+        return false;
+    };
+    let Some(pinned) = layer
+        .candidates
+        .iter()
+        .find(|candidate| candidate.target.target.id == pinned_id)
+    else {
+        return false;
+    };
+    if pinned.score.reliability < sticky::EMERGENCY_ESCAPE_RELIABILITY {
+        return layer.candidates.iter().any(|candidate| {
+            candidate.preference() == 0
+                && candidate.target.target.id != pinned_id
+                && candidate.score.reliability > pinned.score.reliability + 0.15
+        });
+    }
+    false
 }
 
 /// 挑战者是不是已经明显超过在位者（§10.1 修订的纯数值部分）。
@@ -2076,6 +2161,7 @@ mod tests {
                     total: std::time::Duration::from_millis(400),
                     output_tokens: Some(50),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 now,
             );
@@ -2089,6 +2175,7 @@ mod tests {
                     total: std::time::Duration::from_millis(20_000),
                     output_tokens: Some(5),
                     cache_hit: None,
+                    sticky_kept: false,
                 },
                 now,
             );
@@ -2106,5 +2193,60 @@ mod tests {
         // 而绑定领先的 fast 时，倾斜照常生效（随机源固定为 0，必中权重最高者）。
         let planned = plan(&group, "glm-4.6", &ctx, Some("fast"), &mut zero).unwrap();
         assert_eq!(planned.layers[0].candidates[0].target.target.id, "fast");
+    }
+
+    /// **v2 回归**：突发高并发下，实时在途请求数多的账号必须通过 `inflight_damping`
+    /// 自动削峰，将后续流量平滑分流给同层空闲健康账号。
+    #[test]
+    fn busy_target_sheds_burst_traffic_via_inflight_damping() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let a1 = account("a1", "0.5", Protocol::OpenAiChat, true);
+        let a2 = account("a2", "0.5", Protocol::OpenAiChat, true);
+        let group = group_with("1.0", vec![target("busy", a1, 50), target("idle", a2, 50)]);
+        // 模拟 busy 账号此刻压了 12 个在途请求，idle 为 0。
+        let mut admissions = Vec::new();
+        for _ in 0..12 {
+            let adm = fixture
+                .health
+                .try_admit(
+                    health::Caller {
+                        account_id: "a1",
+                        key_id: None,
+                        target_id: "busy",
+                    },
+                    health::AdmissionLimits::default(),
+                    100,
+                )
+                .unwrap();
+            admissions.push(adm);
+        }
+        assert_eq!(fixture.health.account("a1").inflight(), 12);
+        assert_eq!(fixture.health.account("a2").inflight(), 0);
+
+        let ctx = context!(fixture, view, translation);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut idle_picks = 0usize;
+        for _ in 0..2_000 {
+            let planned = plan(&group, "glm-4.6", &ctx, None, &mut random).unwrap();
+            if planned.layers[0].candidates[0].target.target.id == "idle" {
+                idle_picks += 1;
+            }
+        }
+        let idle_share = idle_picks as f64 / 2_000.0;
+        // 同分下 busy 背 12 个超额并发 → damping = 1/(1+12/4) = 0.25 → idle 应拿走约 80%。
+        assert!(
+            idle_share > 0.72,
+            "12 并发压身时同层空闲账号应拿走七成以上流量，实际 {:.1}%",
+            idle_share * 100.0
+        );
+        drop(admissions);
     }
 }
