@@ -275,29 +275,38 @@ fn jitter(base: Duration) -> Duration {
     Duration::from_secs_f64((secs * factor).max(1.0))
 }
 
+/// 单轮清理达到批次上限仍有积压时的短间隔续跑等待，确保高写入吞吐下不会越积越多，
+/// 同时保留批间与轮间写锁窗口，不饿死热路径落盘。
+const CLEANUP_CATCHUP_INTERVAL: Duration = Duration::from_secs(5);
+
 /// 过期清理：请求记录保留期、粘性绑定与性能快照（§24.2、§22）。
 async fn cleanup(state: Weak<AppState>) {
-    let mut ticker = tokio::time::interval(CLEANUP_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
         let Some(state) = state.upgrade() else {
             return;
         };
-        cleanup_once(&state, crate::storage::now_unix()).await;
+        let has_backlog = cleanup_once(&state, crate::storage::now_unix()).await;
+        drop(state);
+        let wait = if has_backlog {
+            CLEANUP_CATCHUP_INTERVAL
+        } else {
+            CLEANUP_INTERVAL
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
-/// 一轮清理。每类过期数据都**分批**删到删完：一次删几十万行会长时间占着
-/// 写锁，而只删一批又会让积压永远追不上。
-pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
+/// 一轮清理。每类过期数据都**分批**删到删完：单轮最多删 `MAX_PRUNE_BATCHES_PER_CYCLE` 批，
+/// 批间让出写锁；若达到上限且仍有积压则返回 `true`，由调度循环按短间隔续跑直至清空。
+pub(crate) async fn cleanup_once(state: &AppState, now: i64) -> bool {
     // 保留期为 0 表示"不保留历史明细"：记录器已经不再落库，但调成 0 之前
     // 攒下的历史也必须清掉，而不是永远留在库里（§24.2）。
     let retention_days = state.settings.get().retention_days;
     let history_cutoff = now - i64::from(retention_days) * 86_400;
 
     let store = &state.store;
-    prune_all("过期请求记录", || {
+    let mut has_backlog = false;
+    has_backlog |= prune_all("过期请求记录", || {
         store.prune_request_records(history_cutoff, PRUNE_BATCH)
     })
     .await;
@@ -322,22 +331,22 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
     }
     // 审计日志保留 90 天，防止 admin_audit_log 无限增长。
     let audit_cutoff = now - 90 * 86_400;
-    prune_all("过期审计日志", || {
+    has_backlog |= prune_all("过期审计日志", || {
         store.prune_audit_log(audit_cutoff, PRUNE_BATCH)
     })
     .await;
-    prune_all("过期 Responses 状态", || {
+    has_backlog |= prune_all("过期 Responses 状态", || {
         store.prune_response_states(now, PRUNE_BATCH)
     })
     .await;
     // 生图任务的定位记录按自己的到期时间清理（§14.9）：它不是保留期
     // 概念，而是"这个任务 ID 还能不能问"。
-    prune_all("过期异步生图任务定位", || {
+    has_backlog |= prune_all("过期异步生图任务定位", || {
         store.prune_image_tasks(now, PRUNE_BATCH)
     })
     .await;
     // 托管后台任务与响应状态共用保留期（计划 §29.1）。
-    prune_all("过期托管后台任务", || {
+    has_backlog |= prune_all("过期托管后台任务", || {
         store.prune_background_tasks(now, PRUNE_BATCH)
     })
     .await;
@@ -352,25 +361,31 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) {
     if let Err(error) = store.optimize().await {
         tracing::warn!(%error, "定期 PRAGMA optimize 失败");
     }
+    has_backlog
 }
 
-/// 每轮清理每类表最多执行的批次数（40 × 5,000 = 20 万行），避免调短保留期时
-/// 连续几百个删表事务长时间饿死热路径写入。
+/// 每轮清理每类表最多执行的批次数（40 × 5,000 = 20 万行），单轮到上限后先完成
+/// 本轮维护并由外层循环短间隔续跑，避免长时间连续占用写锁。
 const MAX_PRUNE_BATCHES_PER_CYCLE: usize = 40;
 
 /// 反复执行一批删除，直到某一批不满或达到单轮上限。批与批之间短暂休眠 50ms，
-/// 给请求落盘与配置写入留出充足的写锁窗口。
-async fn prune_all<F, Fut>(what: &str, mut batch: F)
+/// 给请求落盘与配置写入留出充足的写锁窗口；返回 `true` 表示达到单轮上限仍有积压。
+async fn prune_all<F, Fut>(what: &str, mut batch: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<u64>>,
 {
     let mut total = 0u64;
-    for _ in 0..MAX_PRUNE_BATCHES_PER_CYCLE {
+    let mut hit_cap = false;
+    for batch_idx in 0..MAX_PRUNE_BATCHES_PER_CYCLE {
         match batch().await {
             Ok(removed) => {
                 total += removed;
                 if removed < PRUNE_BATCH as u64 {
+                    break;
+                }
+                if batch_idx + 1 == MAX_PRUNE_BATCHES_PER_CYCLE {
+                    hit_cap = true;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -382,8 +397,9 @@ where
         }
     }
     if total > 0 {
-        tracing::info!(removed = total, "已清理{what}");
+        tracing::info!(removed = total, has_backlog = hit_cap, "已清理{what}");
     }
+    hit_cap
 }
 
 #[cfg(test)]
