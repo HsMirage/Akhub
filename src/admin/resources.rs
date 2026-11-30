@@ -3847,12 +3847,15 @@ pub async fn reset_target_perf(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| AdminError::not_found("调度目标不存在"))?;
-    state.runtime.perf.reset_target(&target.id);
-    state
-        .store
-        .delete_perf_snapshots_for_target(&target.id)
-        .await
-        .map_err(AdminError::internal)?;
+    {
+        let _guard = state.runtime.snapshot_lock.lock().await;
+        state.runtime.perf.reset_target(&target.id);
+        state
+            .store
+            .delete_perf_snapshots_for_target(&target.id)
+            .await
+            .map_err(AdminError::internal)?;
+    }
     audit(&state, &admin, "reset_target_perf", &id).await;
     Ok(Json(json!({
         "ok": true,
@@ -3875,6 +3878,7 @@ pub async fn clear_sticky(
 ) -> AdminResult<Json<Value>> {
     let filter = body.map(|Json(b)| b).unwrap_or_default();
     let cleared = if let Some(target_id) = filter.target_id.as_deref() {
+        let _guard = state.runtime.snapshot_lock.lock().await;
         let mem = state.runtime.sticky.clear_for_target(target_id);
         let db = state
             .store
@@ -3894,6 +3898,7 @@ pub async fn clear_sticky(
             .map(|t| t.id.clone())
             .collect();
         let ids: std::collections::HashSet<&str> = id_vec.iter().map(String::as_str).collect();
+        let _guard = state.runtime.snapshot_lock.lock().await;
         let mem = state.runtime.sticky.clear_for_targets(&ids);
         let db = state
             .store
@@ -3902,6 +3907,7 @@ pub async fn clear_sticky(
             .map_err(AdminError::internal)?;
         mem.max(db as usize)
     } else {
+        let _guard = state.runtime.snapshot_lock.lock().await;
         let mem = state.runtime.sticky.clear_all();
         let db = state
             .store

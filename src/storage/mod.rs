@@ -439,12 +439,31 @@ async fn migrate_v26_to_v27(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// v27 → v28：移除冗余/无效索引并建立覆盖索引与目标时间索引。
+/// v27 → v28：补齐 target_perf_snapshot.rated_weight/last_rated_at 列，移除冗余/无效索引并建立覆盖索引。
 async fn migrate_v27_to_v28(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .context("开始 v28 迁移事务失败")?;
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('target_perf_snapshot')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 target_perf_snapshot 列清单失败")?;
+    if !existing.iter().any(|name| name == "rated_weight") {
+        sqlx::query("ALTER TABLE target_perf_snapshot ADD COLUMN rated_weight REAL")
+            .execute(&mut *tx)
+            .await
+            .context("v28 迁移新增 target_perf_snapshot.rated_weight 失败")?;
+    }
+    if !existing.iter().any(|name| name == "last_rated_at") {
+        sqlx::query(
+            "ALTER TABLE target_perf_snapshot ADD COLUMN last_rated_at INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v28 迁移新增 target_perf_snapshot.last_rated_at 失败")?;
+    }
     for (stmt, what) in [
         (
             "DROP INDEX IF EXISTS idx_attempts_request",

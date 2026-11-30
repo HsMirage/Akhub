@@ -650,10 +650,14 @@ impl Store {
             .execute(&mut *tx)
             .await?;
 
-            // 使用 INSERT OR REPLACE 直接写入，免去对每条全新请求无意义执行一次 DELETE 探测。
+            // 重写同一 request_id 时先清掉该条旧的尝试明细，防止新列表更短时遗留更大 seq 的脏行。
+            sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
+                .bind(&record.request_id)
+                .execute(&mut *tx)
+                .await?;
             for attempt in &record.attempts_detail {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO request_attempts (request_id, seq, target_id, account_id,
+                    "INSERT INTO request_attempts (request_id, seq, target_id, account_id,
                         upstream_model, endpoint, started_at, duration_ms, outcome,
                         error_code, upstream_status, effort, counts_against_budget,
                         key_id, key_label)
@@ -2013,8 +2017,9 @@ impl Store {
                 "INSERT OR REPLACE INTO target_perf_snapshot (target_id, protocol, streaming,
                     samples, weight, perf_weight, success_rate, first_token_ms,
                     first_token_dev_ms, total_ms, total_dev_ms, output_tps, cache_hit,
-                    cache_samples, last_sample_at, last_success_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    cache_samples, last_sample_at, last_success_at, rated_weight,
+                    last_rated_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&row.target_id)
             .bind(row.protocol.as_str())
@@ -2032,6 +2037,8 @@ impl Store {
             .bind(row.cache_samples)
             .bind(row.last_sample_at)
             .bind(row.last_success_at)
+            .bind(row.rated_weight)
+            .bind(row.last_rated_at)
             .bind(row.updated_at)
             .execute(&mut *tx)
             .await?;
@@ -2071,6 +2078,8 @@ impl Store {
                     cache_samples: row.try_get("cache_samples")?,
                     last_sample_at: row.try_get("last_sample_at")?,
                     last_success_at: row.try_get("last_success_at")?,
+                    rated_weight: row.try_get("rated_weight")?,
+                    last_rated_at: row.try_get("last_rated_at")?,
                     updated_at: row.try_get("updated_at")?,
                 })
             })
@@ -2532,6 +2541,10 @@ pub struct PerfSnapshotRow {
     pub last_sample_at: i64,
     /// 最近一次成功采样时刻，用于衰减 `perf_weight`。
     pub last_success_at: i64,
+    /// 仅由 `Rated` 观测累积的可靠性权重（`None` 表示旧快照兼容回退，`Some(0.0)` 表示仅有 `TimingOnly` 样本）。
+    pub rated_weight: Option<f64>,
+    /// 最近一次 `Rated` 采样时刻，用于衰减 `rated_weight`。
+    pub last_rated_at: i64,
     pub updated_at: i64,
 }
 
@@ -3068,6 +3081,8 @@ mod tests {
             cache_samples: 12,
             last_sample_at: 9_990,
             last_success_at: 9_980,
+            rated_weight: Some(25.0),
+            last_rated_at: 9_970,
             updated_at: 10_000,
         };
         let stale = PerfSnapshotRow {

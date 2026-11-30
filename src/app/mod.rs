@@ -286,6 +286,9 @@ pub struct Runtime {
     pub perf: score::Registry,
     /// 会话粘性绑定。
     pub sticky: sticky::Bindings,
+    /// 快照刷盘（`flush_snapshots`）与管理台清除操作（`reset_target_perf` / `clear_sticky`）之间的串行锁，
+    /// 防止重置前已导出的旧内存快照在数据库删除之后提交覆盖。
+    pub snapshot_lock: tokio::sync::Mutex<()>,
     /// 倍率状态与宽限期。
     pub multipliers: Arc<multiplier::Registry>,
     /// 分组级排队总容量。
@@ -323,6 +326,7 @@ impl Default for Runtime {
             health: Default::default(),
             perf: Default::default(),
             sticky: Default::default(),
+            snapshot_lock: tokio::sync::Mutex::new(()),
             multipliers: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),

@@ -281,12 +281,15 @@ impl Stats {
         if sample.kind == SampleKind::Excluded {
             return;
         }
+        // 必须先读取旧的 Rated 有效量，再更新总 weight / last_sample_at：
+        // 否则默认 Stats（rated_weight = None）在首条 Rated 观测时会回退读到刚加完 1 的 weight，
+        // 误把首条 Rated 权重算成 2。
+        let prev_rated = self.effective_rated_samples(now);
         self.weight = self.effective_samples(now) + 1.0;
         self.samples = self.samples.saturating_add(1);
         self.last_sample_at = now;
         if sample.kind == SampleKind::Rated {
             let alpha_rated = adaptive_alpha(self.last_rated_at, now);
-            let prev_rated = self.effective_rated_samples(now);
             self.rated_weight = Some(prev_rated + 1.0);
             self.last_rated_at = now;
             self.success_rate = ewma_with(
@@ -507,6 +510,8 @@ impl Registry {
                     cache_samples: value.cache_samples as i64,
                     last_sample_at: value.last_sample_at,
                     last_success_at: value.last_success_at,
+                    rated_weight: value.rated_weight,
+                    last_rated_at: value.last_rated_at,
                     updated_at: now,
                 });
             }
@@ -561,8 +566,8 @@ impl Registry {
                     cache_samples: row.cache_samples.max(0) as u64,
                     last_sample_at: row.last_sample_at,
                     last_success_at,
-                    rated_weight: None,
-                    last_rated_at: 0,
+                    rated_weight: row.rated_weight,
+                    last_rated_at: row.last_rated_at,
                 },
             );
         }
@@ -1846,6 +1851,8 @@ mod tests {
             // 老库也没有"真正的采样时刻"。
             last_sample_at: 0,
             last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
             updated_at: 1_000_000,
         }]);
         let stats = registry.stats(

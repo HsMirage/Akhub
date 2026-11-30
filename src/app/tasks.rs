@@ -95,6 +95,7 @@ async fn snapshots(state: Weak<AppState>) {
 
 /// 立即把快照写一次盘。关闭前也会调用一次，避免丢掉最后一分钟的数据。
 pub async fn flush_snapshots(state: &AppState) {
+    let _guard = state.runtime.snapshot_lock.lock().await;
     let now = crate::storage::now_unix();
 
     let bindings = state.runtime.sticky.export();

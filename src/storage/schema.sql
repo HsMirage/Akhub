@@ -200,6 +200,10 @@ CREATE TABLE IF NOT EXISTS target_perf_snapshot (
     last_sample_at  INTEGER NOT NULL DEFAULT 0,
     -- 最近一次成功采样时刻，用于衰减 perf_weight。
     last_success_at INTEGER NOT NULL DEFAULT 0,
+    -- 仅由 Rated 观测累积的可靠性权重（NULL 表示历史旧快照尚未分列，0 表示仅有 TimingOnly 样本）。
+    rated_weight    REAL,
+    -- 最近一次 Rated 采样时刻，用于衰减 rated_weight。
+    last_rated_at   INTEGER NOT NULL DEFAULT 0,
     updated_at      INTEGER NOT NULL,
     PRIMARY KEY (target_id, protocol, streaming)
 );
