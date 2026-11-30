@@ -11,19 +11,37 @@ use std::time::Duration;
 use crate::domain::{Multiplier, Protocol, SchedulingWeights};
 use crate::storage::store::PerfSnapshotRow;
 
-/// EWMA 的基础平滑系数（高频流量下约等于"最近 10 次请求主导当前值"）。
+/// 性能指标（首字/总耗时/吞吐/缓存）的 EWMA 基础平滑系数。
 const ALPHA: f64 = 0.2;
-/// 时间感知 EWMA 的加速遗忘半衰期（秒）：闲置 10 分钟后旧均值衰减一半，
+/// 性能指标的时间感知 EWMA 加速遗忘半衰期（秒）：闲置 10 分钟后旧均值衰减一半，
 /// 让慢账号或刚从冷却恢复的目标在 2~3 次正常请求内快速摆脱陈旧坏指标。
 const EWMA_HALF_LIFE_SECS: f64 = 600.0;
-/// 自适应平滑系数上限：再久没采样也保留一点历史惯性，避免单次噪声剧烈震荡。
+/// 性能指标自适应平滑系数上限。
 const MAX_ADAPTIVE_ALPHA: f64 = 0.85;
+/// 可靠性 EWMA 专用参数：与性能指标拆分，避免闲置几分钟后的单次偶发 404/524
+/// 就把高样本满血目标打穿 0.75 软门控。
+/// - 基础平滑系数 0.10（约 10 次有效窗口，与 `MIN_SAMPLES` 对齐）；
+/// - 失败更新上限封顶 0.18：单次偶发失败最多将 1.0 拉到 0.82（安全高于 0.75 门控线），
+///   连续 3 次失败才温和进门控、5~7 次持续失败才进 0.8% 劣质档；
+/// - 成功更新允许较快恢复（半衰期 1 小时、上限 0.50），修好后能及时回血。
+const RELIABILITY_ALPHA: f64 = 0.10;
+const RELIABILITY_HALF_LIFE_SECS: f64 = 3600.0;
+const RELIABILITY_FAIL_MAX_ALPHA: f64 = 0.18;
+const RELIABILITY_SUCCESS_MAX_ALPHA: f64 = 0.50;
 /// 单次延迟毛刺相对当前均值的温和截断倍数（极端毛刺仍完整计入偏差 `*_dev_ms`）。
 const LATENCY_SPIKE_CAP: f64 = 4.0;
 /// 有效延迟的尾延迟偏差系数：`effective_latency = mean + 0.5 * dev`（近似 P75-P85 上尾）。
 const TAIL_DEV_FACTOR: f64 = 0.5;
 /// 无粘性首轮请求拿到 0 缓存命中时的学习率折扣（去除“新探索账号接首轮冷请求”的混杂偏差）。
 const COLD_CACHE_ZERO_DISCOUNT: f64 = 0.25;
+/// 未上报缓存用量时的中性分（低于 0.60，防止隐藏缓存字段反而压过诚实上报中等命中的站点）。
+pub const CACHE_NEUTRAL: f64 = 0.5;
+/// 缓存命中率小样本贝叶斯先验权重（等价于 3 条中性观测，防止仅 1 条幸运样本拿满分）。
+const CACHE_PRIOR_WEIGHT: f64 = 3.0;
+/// 激活缓存维度所需的最低健康目标缓存采样条数。
+const MIN_CACHE_ACTIVATION_SAMPLES: u64 = 3;
+/// 倍率双基准融合权重：50% 相对分组倍率上限余量 + 50% 相对同层在役健康最便宜目标比价。
+const MULTIPLIER_LIMIT_WEIGHT: f64 = 0.5;
 /// 乘法可靠度软门控的拐点与指数：
 /// 正常波动区（≥ 0.75）及少量样本的偶发单次抖动零折损，由可靠性权重正常区分；
 /// 当目标积累了 ≥ 3 条有效观测且成功率跌破 0.75 时平滑压制，彻底杜绝“超低倍率抵消高失败率”。
@@ -73,10 +91,11 @@ const REFERENCE_MIN_SUCCESS_RATE: f64 = 0.70;
 const PAID_VS_FREE_FACTOR: f64 = 0.85;
 /// 单次观测输出速度的物理上限（token/s），挡住上游虚报巨额 output_tokens 的离群值。
 const MAX_OBSERVABLE_TPS: f64 = 500.0;
-/// 流式扣除首字延迟计算解码吞吐的最小生成窗口与最小输出 Token 数。
-const MIN_DECODE_WINDOW: Duration = Duration::from_millis(50);
-const MIN_DECODE_TOKENS: u64 = 8;
-/// 健康参照系候选数 ≥ 3 时的抗离群倍数封顶（相对次优值）。
+/// 流式扣除首字延迟计算解码吞吐的最小生成窗口与最小输出 Token 数：
+/// 避免缓冲型上游尾部几百毫秒集中吐块产生 400+ tps 脉冲，短窗退回端到端速度。
+const MIN_DECODE_WINDOW: Duration = Duration::from_millis(1_000);
+const MIN_DECODE_TOKENS: u64 = 32;
+/// 健康参照系候选数 ≥ 2 时的抗离群倍数封顶（相对次优值），防止单个脉冲压垮对手。
 const OUTLIER_TPS_RATIO: f64 = 3.0;
 const OUTLIER_TTFT_RATIO: f64 = 4.0;
 /// 跨维度借用同目标历史先验时的有效样本折扣系数。
@@ -289,7 +308,7 @@ impl Stats {
         self.samples = self.samples.saturating_add(1);
         self.last_sample_at = now;
         if sample.kind == SampleKind::Rated {
-            let alpha_rated = adaptive_alpha(self.last_rated_at, now);
+            let alpha_rated = adaptive_reliability_alpha(self.last_rated_at, now, sample.success);
             self.rated_weight = Some(prev_rated + 1.0);
             self.last_rated_at = now;
             self.success_rate = ewma_with(
@@ -360,7 +379,7 @@ impl Stats {
     }
 }
 
-/// 时间感知自适应平滑系数：高频时保持 `ALPHA (0.2)` 平稳抗噪，
+/// 性能指标的时间感知自适应平滑系数：高频时保持 `ALPHA (0.2)` 平稳抗噪，
 /// 闲置或冷却较久后自动放大到最高 `0.85`，让恢复中的目标只需 2~3 条样本快速摆脱旧坏值。
 fn adaptive_alpha(prev_at: i64, now: i64) -> f64 {
     if prev_at <= 0 || now <= prev_at {
@@ -369,6 +388,23 @@ fn adaptive_alpha(prev_at: i64, now: i64) -> f64 {
     let dt = (now - prev_at) as f64;
     let forget = 0.5f64.powf(dt / EWMA_HALF_LIFE_SECS);
     (1.0 - (1.0 - ALPHA) * forget).clamp(ALPHA, MAX_ADAPTIVE_ALPHA)
+}
+
+/// 可靠性专用的非对称自适应平滑系数：
+/// - 失败观测严格限幅在 `[0.10, 0.18]`，避免目标闲置几分钟后偶发 1 次失败就跌穿 `0.75` 门控线；
+/// - 成功观测在闲置/恢复期最高放大到 `0.50`，让修好后的目标更快回血。
+fn adaptive_reliability_alpha(prev_at: i64, now: i64, success: bool) -> f64 {
+    let cap = if success {
+        RELIABILITY_SUCCESS_MAX_ALPHA
+    } else {
+        RELIABILITY_FAIL_MAX_ALPHA
+    };
+    if prev_at <= 0 || now <= prev_at {
+        return RELIABILITY_ALPHA;
+    }
+    let dt = (now - prev_at) as f64;
+    let forget = 0.5f64.powf(dt / RELIABILITY_HALF_LIFE_SECS);
+    (1.0 - (1.0 - RELIABILITY_ALPHA) * forget).clamp(RELIABILITY_ALPHA, cap)
 }
 
 fn ewma_with(current: f64, observation: f64, alpha: f64) -> f64 {
@@ -427,11 +463,22 @@ impl Registry {
         Self::default()
     }
 
-    /// 记录一次真实请求的采样。
+    /// 记录一次真实请求的采样。非流式维度绝不写入 `first_token`，避免与 `total_ms` 倒挂。
     pub fn observe(&self, target_id: &str, dimension: Dimension, sample: &Sample, now: i64) {
         let entry = self.entry(target_id);
         let mut stats = crate::sync::lock(&entry);
-        stats.entry(dimension).or_default().observe(sample, now);
+        let normalized = if !dimension.streaming && sample.first_token.is_some() {
+            Sample {
+                first_token: None,
+                ..*sample
+            }
+        } else {
+            *sample
+        };
+        stats
+            .entry(dimension)
+            .or_default()
+            .observe(&normalized, now);
     }
 
     /// 读取一个目标在某个维度上的当前统计。
@@ -547,6 +594,13 @@ impl Registry {
             } else {
                 (0.0, 0)
             };
+            // 清理旧版（v1.1.58 及更早）遗留在非流式维度上的 `first_token_ms`，
+            // 确保非流式维度始终以 `total_ms` 作为延迟基准。
+            let (first_token_ms, first_token_dev_ms) = if row.streaming {
+                (row.first_token_ms, row.first_token_dev_ms)
+            } else {
+                (0.0, 0.0)
+            };
             stats.insert(
                 Dimension {
                     protocol: row.protocol,
@@ -557,8 +611,8 @@ impl Registry {
                     weight,
                     perf_weight,
                     success_rate: row.success_rate,
-                    first_token_ms: row.first_token_ms,
-                    first_token_dev_ms: row.first_token_dev_ms,
+                    first_token_ms,
+                    first_token_dev_ms,
                     total_ms: row.total_ms,
                     total_dev_ms: row.total_dev_ms,
                     output_tps: row.output_tps,
@@ -763,11 +817,23 @@ enum LatencyMode {
     None,
 }
 
+/// 评分参照系的附加语义上下文（分组倍率上限、是否流式、跨层价格覆盖）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameOptions {
+    /// 手动覆盖参照系里的最便宜倍率（测试或跨层统一口径用）。
+    pub cheapest_in_group: Option<Multiplier>,
+    /// 分组倍率上限：提供时倍率分融合 50% 相对分组上限余量 + 50% 相对同层在役健康最便宜目标比价。
+    pub multiplier_limit: Option<Multiplier>,
+    /// 当前维度是否流式：`Some(false)` 时延迟参照系严格使用 `LatencyMode::Total`。
+    pub streaming: Option<bool>,
+}
+
 /// 归一化的参照系。
 #[derive(Debug, Clone, Copy)]
 struct Reference {
     has_free: bool,
     cheapest_paid: f64,
+    multiplier_limit: Option<f64>,
     latency_mode: LatencyMode,
     fastest_latency: f64,
     highest_tps: f64,
@@ -776,8 +842,9 @@ struct Reference {
 }
 
 impl Reference {
-    fn of(candidates: &[Candidate], cheapest_in_group: Option<Multiplier>, now: i64) -> Self {
-        let (has_free, cheapest_paid) = match cheapest_in_group {
+    fn of(candidates: &[Candidate], options: FrameOptions, now: i64) -> Self {
+        let multiplier_limit = options.multiplier_limit.map(Multiplier::to_f64);
+        let (has_free, cheapest_paid) = match options.cheapest_in_group {
             Some(override_min) => {
                 let raw = override_min.to_f64();
                 if raw <= 0.0 {
@@ -822,14 +889,22 @@ impl Reference {
             })
             .collect();
 
-        let has_cache_dim = candidates
+        // 缓存维度仅在健康热目标中存在有效采样（≥ MIN_CACHE_ACTIVATION_SAMPLES），
+        // 且并非全员确认 0 命中时激活，避免 1 条偶然样本或无缓存模型浪费权重。
+        let cache_reporters: Vec<&Candidate> = warm
             .iter()
-            .any(|c| c.stats.is_perf_warm(now) && c.stats.cache_samples > 0);
+            .copied()
+            .filter(|c| c.stats.cache_samples >= MIN_CACHE_ACTIVATION_SAMPLES)
+            .collect();
+        let has_cache_dim = !cache_reporters.is_empty()
+            && (cache_reporters.iter().any(|c| c.stats.cache_hit > 0.0)
+                || warm.iter().any(|c| c.stats.cache_samples == 0));
 
         if warm.len() < MIN_FRAME_TARGETS {
             return Self {
                 has_free,
                 cheapest_paid,
+                multiplier_limit,
                 latency_mode: LatencyMode::None,
                 fastest_latency: f64::INFINITY,
                 highest_tps: 0.0,
@@ -838,13 +913,16 @@ impl Reference {
             };
         }
 
-        // 优先用流式有效首字；若全组都没有首字（纯非流式模型），改用有效总耗时+抖动，
-        // 既不在展示层造假 first_token_ms，又能精准识别非流式下的百秒长尾卡顿账号。
-        let mut ttfts: Vec<f64> = warm
-            .iter()
-            .map(|c| c.stats.effective_first_token_ms())
-            .filter(|v| *v > 0.0)
-            .collect();
+        // 流式维度优先用有效首字；非流式维度（streaming == Some(false)）或全组无首字时
+        // 严格使用有效总耗时+抖动，避免历史非流式残留的 first_token_ms 污染参照系。
+        let mut ttfts: Vec<f64> = if options.streaming == Some(false) {
+            Vec::new()
+        } else {
+            warm.iter()
+                .map(|c| c.stats.effective_first_token_ms())
+                .filter(|v| *v > 0.0)
+                .collect()
+        };
         let (latency_mode, fastest_latency) = if !ttfts.is_empty() {
             ttfts.sort_by(f64::total_cmp);
             let best = match ttfts.as_slice() {
@@ -883,13 +961,13 @@ impl Reference {
         let highest_tps = match tpss.as_slice() {
             [] => 0.0,
             [only] => *only,
-            [first, _second] => *first,
             [first, second, ..] => first.min(*second * OUTLIER_TPS_RATIO),
         };
 
         Self {
             has_free,
             cheapest_paid,
+            multiplier_limit,
             latency_mode,
             fastest_latency,
             highest_tps,
@@ -913,7 +991,23 @@ pub fn frame_summary(
     cheapest_in_group: Option<Multiplier>,
     now: i64,
 ) -> FrameSummary {
-    let reference = Reference::of(frame, cheapest_in_group, now);
+    frame_summary_with_options(
+        frame,
+        FrameOptions {
+            cheapest_in_group,
+            ..FrameOptions::default()
+        },
+        now,
+    )
+}
+
+/// 带分组倍率上限与流式标记的参照帧诊断摘要（与 `score_all_with_options` 完全同源）。
+pub fn frame_summary_with_options(
+    frame: &[Candidate],
+    options: FrameOptions,
+    now: i64,
+) -> FrameSummary {
+    let reference = Reference::of(frame, options, now);
     FrameSummary {
         latency_mode: match reference.latency_mode {
             LatencyMode::FirstToken => "first_token",
@@ -1049,7 +1143,27 @@ pub fn score_all_with_frame(
     cheapest_in_group: Option<Multiplier>,
     now: i64,
 ) -> Vec<Score> {
-    let reference = Reference::of(frame, cheapest_in_group, now);
+    score_all_with_options(
+        candidates,
+        frame,
+        weights,
+        FrameOptions {
+            cheapest_in_group,
+            ..FrameOptions::default()
+        },
+        now,
+    )
+}
+
+/// 带分组倍率上限与流式标记的完整评分入口（调度器与管理台共用同一实现）。
+pub fn score_all_with_options(
+    candidates: &[Candidate],
+    frame: &[Candidate],
+    weights: SchedulingWeights,
+    options: FrameOptions,
+    now: i64,
+) -> Vec<Score> {
+    let reference = Reference::of(frame, options, now);
     let mut scores: Vec<Score> = candidates
         .iter()
         .map(|candidate| score_one(candidate, &reference, weights, now))
@@ -1105,17 +1219,36 @@ fn score_one(
     let own = candidate.multiplier.to_f64();
     let multiplier = if own <= 0.0 {
         1.0
-    } else if reference.has_free {
-        if reference.cheapest_paid > 0.0 {
-            ((reference.cheapest_paid / own).clamp(0.0, 1.0) * PAID_VS_FREE_FACTOR)
-                .clamp(MIN_SCORE, 1.0)
-        } else {
-            MIN_SCORE
-        }
-    } else if reference.cheapest_paid > 0.0 {
-        (reference.cheapest_paid / own).clamp(0.0, 1.0)
     } else {
-        1.0
+        let limit_score = reference.multiplier_limit.map(|lim| {
+            if lim > 0.0 {
+                (1.0 - own / lim).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let rel_score = if reference.has_free {
+            if reference.cheapest_paid > 0.0 {
+                Some(
+                    ((reference.cheapest_paid / own).clamp(0.0, 1.0) * PAID_VS_FREE_FACTOR)
+                        .clamp(MIN_SCORE, 1.0),
+                )
+            } else {
+                Some(MIN_SCORE)
+            }
+        } else if reference.cheapest_paid > 0.0 {
+            Some((reference.cheapest_paid / own).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        match (limit_score, rel_score) {
+            (Some(ls), Some(rs)) => {
+                MULTIPLIER_LIMIT_WEIGHT * ls + (1.0 - MULTIPLIER_LIMIT_WEIGHT) * rs
+            }
+            (Some(ls), None) => ls,
+            (None, Some(rs)) => rs,
+            (None, None) => 1.0,
+        }
     };
 
     let eff = candidate.stats.effective_rated_samples(now);
@@ -1130,6 +1263,7 @@ fn score_one(
     };
 
     let fallback_perf = NEUTRAL.min(reliability);
+    let cache_fallback = CACHE_NEUTRAL.min(reliability);
     let (first_token, throughput, cache_hit) = if candidate.stats.is_perf_warm(now) {
         let first_token = match reference.latency_mode {
             LatencyMode::FirstToken => {
@@ -1155,14 +1289,20 @@ fn score_one(
         } else {
             fallback_perf
         };
-        let cache_hit = if candidate.stats.cache_samples == 0 {
-            fallback_perf
+        let cs = candidate.stats.cache_samples;
+        let cache_hit = if cs == 0 {
+            cache_fallback
+        } else if cs < MIN_SAMPLES {
+            let raw = candidate.stats.cache_hit.clamp(0.0, 1.0);
+            let n = cs as f64;
+            ((raw * n + cache_fallback * CACHE_PRIOR_WEIGHT) / (n + CACHE_PRIOR_WEIGHT))
+                .clamp(0.0, 1.0)
         } else {
             candidate.stats.cache_hit.clamp(0.0, 1.0)
         };
         (first_token, throughput, cache_hit)
     } else {
-        (fallback_perf, fallback_perf, fallback_perf)
+        (fallback_perf, fallback_perf, cache_fallback)
     };
 
     let mut weighted_sum =
@@ -2024,7 +2164,7 @@ mod tests {
             None,
             NOW,
         );
-        assert_eq!(scores[0].cache_hit, NEUTRAL, "没上报 ≠ 没命中");
+        assert_eq!(scores[0].cache_hit, CACHE_NEUTRAL, "没上报 ≠ 没命中");
         assert_eq!(scores[1].cache_hit, 0.0, "真的一次没命中就该是 0");
         assert!(scores[0].total > scores[1].total);
     }
@@ -3123,5 +3263,217 @@ mod tests {
         // 配了并发上限且接近满载时阻尼更强。
         let near_cap = inflight_damping(9, 0, Some(10));
         assert!(near_cap < inflight_damping(9, 0, None));
+    }
+
+    /// **线上回归（v1.1.60）**：倍率双基准融合（50% 相对分组上限余量 + 50% 同层在役最便宜比价），
+    /// 彻底解决 0.35 / 0.40 冷却后 0.50 / 0.40 / 0.35 全员变 1.00 的失真。
+    #[test]
+    fn hybrid_multiplier_blends_group_limit_headroom_and_peer_ratio() {
+        let limit = Some(multiplier("0.50"));
+        let opts = FrameOptions {
+            cheapest_in_group: None,
+            multiplier_limit: limit,
+            streaming: Some(true),
+        };
+        let t35 = warm("0.35", 1.0, 1_000.0, 50.0);
+        let t40 = warm("0.40", 1.0, 1_000.0, 50.0);
+        let t50 = warm("0.50", 1.0, 1_000.0, 50.0);
+
+        // 1. 三者均在役：cheapest=0.35，同时考虑上限余量（0.30/0.20/0.00）与比价（1.00/0.875/0.70）
+        let all = vec![t35.clone(), t40.clone(), t50.clone()];
+        let s_all = score_all_with_options(&all, &all, SchedulingWeights::default(), opts, NOW);
+        assert!((s_all[0].multiplier - 0.65).abs() < 1e-6);
+        assert!((s_all[1].multiplier - 0.5375).abs() < 1e-6);
+        assert!((s_all[2].multiplier - 0.35).abs() < 1e-6);
+
+        // 2. 0.35 与 0.40 冷却，仅 0.50 在役：不再全员 1.00，仍保持 0.35 > 0.40 > 0.50
+        let s_one = score_all_with_options(
+            &all,
+            std::slice::from_ref(&t50),
+            SchedulingWeights::default(),
+            opts,
+            NOW,
+        );
+        assert!((s_one[0].multiplier - 0.65).abs() < 1e-6);
+        assert!((s_one[1].multiplier - 0.60).abs() < 1e-6);
+        assert!((s_one[2].multiplier - 0.50).abs() < 1e-6);
+        assert!(s_one[0].multiplier > s_one[1].multiplier);
+        assert!(s_one[1].multiplier > s_one[2].multiplier);
+
+        // 3. 全员冷却（参照帧为空）：退回纯上限余量（0.30 / 0.20 / 0.00），绝不塌缩为全 1.00
+        let s_empty = score_all_with_options(&all, &[], SchedulingWeights::default(), opts, NOW);
+        assert!((s_empty[0].multiplier - 0.30).abs() < 1e-6);
+        assert!((s_empty[1].multiplier - 0.20).abs() < 1e-6);
+        assert!((s_empty[2].multiplier - 0.00).abs() < 1e-6);
+    }
+
+    /// **线上回归（v1.1.60）**：可靠性 EWMA 拆稳——闲置 10 分钟后的单次偶发失败
+    /// 绝不把满血目标打穿 0.75 门控线，而持续失败仍能稳步压入劣质档。
+    #[test]
+    fn reliability_ewma_tolerates_a_single_blip_after_idle_without_tripping_gate() {
+        let mut stats = Stats::default();
+        for i in 0..20 {
+            stats.observe(
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: true,
+                    first_token: Some(Duration::from_millis(500)),
+                    total: Duration::from_millis(2_000),
+                    output_tokens: Some(100),
+                    cache_hit: None,
+                    sticky_kept: false,
+                },
+                NOW + i * 5,
+            );
+        }
+        // 闲置 10 分钟后遭遇 1 次偶发 404/524
+        let after_idle = NOW + 20 * 5 + 600;
+        stats.observe(
+            &Sample {
+                kind: SampleKind::Rated,
+                success: false,
+                first_token: None,
+                total: Duration::from_millis(1_000),
+                output_tokens: None,
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            after_idle,
+        );
+        assert!(
+            stats.success_rate >= 0.82 - 1e-6,
+            "闲置后单次偶发失败不得把可靠性砸穿 0.75 门控线：{}",
+            stats.success_rate
+        );
+        assert_eq!(
+            reliability_gate(stats.success_rate, &stats, after_idle),
+            1.0,
+            "单次偶发失败不得误触发乘法软门控"
+        );
+
+        // 连续再失败 6 次：真实持续故障必须跌入劣质档
+        for j in 1..=6 {
+            stats.observe(
+                &Sample {
+                    kind: SampleKind::Rated,
+                    success: false,
+                    first_token: None,
+                    total: Duration::from_millis(1_000),
+                    output_tokens: None,
+                    cache_hit: None,
+                    sticky_kept: false,
+                },
+                after_idle + j * 5,
+            );
+        }
+        assert!(
+            is_degraded(&stats, after_idle + 30),
+            "持续失败必须进入劣质档：sr={}",
+            stats.success_rate
+        );
+    }
+
+    /// **线上回归（v1.1.60）**：缓存命中率小样本贝叶斯收缩 + 健康有效样本激活门槛。
+    #[test]
+    fn cache_hit_shrinks_small_samples_and_requires_healthy_reporters() {
+        let mut lucky_one = warm("0.4", 1.0, 1_000.0, 50.0);
+        lucky_one.stats.cache_samples = 1;
+        lucky_one.stats.cache_hit = 0.841;
+
+        let mut zero_many = warm("0.5", 1.0, 1_000.0, 50.0);
+        zero_many.stats.cache_samples = 176;
+        zero_many.stats.cache_hit = 0.0;
+
+        let cands = vec![lucky_one, zero_many];
+        let summary = frame_summary(&cands, None, NOW);
+        assert!(
+            !summary.has_cache_dim,
+            "仅 1 条幸运样本且其余健康目标均为 0 时不得激活缓存维度"
+        );
+        let scores = score_all(&cands, SchedulingWeights::default(), None, NOW);
+        assert!(
+            scores[0].cache_hit < 0.65,
+            "1 条缓存样本必须向中性分收缩，不得直接拿 0.841：{}",
+            scores[0].cache_hit
+        );
+    }
+
+    /// **线上回归（v1.1.60）**：非流式维度清理遗留 `first_token_ms` 并强制使用 `LatencyMode::Total`。
+    #[test]
+    fn non_streaming_dimension_always_uses_total_ms_and_clears_legacy_ttft() {
+        let registry = Registry::new();
+        registry.restore(&[PerfSnapshotRow {
+            target_id: "t1".into(),
+            protocol: Protocol::OpenAiChat,
+            streaming: false,
+            samples: 50,
+            weight: 50.0,
+            perf_weight: 50.0,
+            success_rate: 1.0,
+            first_token_ms: 28_090.0,
+            first_token_dev_ms: 0.0,
+            total_ms: 11_140.0,
+            total_dev_ms: 500.0,
+            output_tps: 35.0,
+            cache_hit: 0.7,
+            cache_samples: 50,
+            last_sample_at: NOW,
+            last_success_at: NOW,
+            rated_weight: Some(50.0),
+            last_rated_at: NOW,
+            updated_at: NOW,
+        }]);
+        let dim = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: false,
+        };
+        let restored = registry.stats("t1", dim);
+        assert_eq!(restored.first_token_ms, 0.0, "非流式恢复必须清掉旧首字字段");
+
+        let mut a = warm("0.5", 1.0, 28_000.0, 35.0);
+        a.stats.total_ms = 10_000.0;
+        let mut b = warm("0.5", 1.0, 5_000.0, 35.0);
+        b.stats.total_ms = 20_000.0;
+        let opts = FrameOptions {
+            streaming: Some(false),
+            ..FrameOptions::default()
+        };
+        let pair = vec![a, b];
+        let summary = frame_summary_with_options(&pair, opts, NOW);
+        assert_eq!(summary.latency_mode, "total");
+        let scores = score_all_with_options(&pair, &pair, SchedulingWeights::default(), opts, NOW);
+        assert!(scores[0].first_token > scores[1].first_token);
+    }
+
+    /// **线上回归（v1.1.60）**：短解码脉冲窗（< 1s）退回端到端 TPS，且 2 候选即启用 3× 抗离群封顶。
+    #[test]
+    fn short_decode_window_falls_back_to_total_tps_and_two_candidates_cap_outliers() {
+        let mut stats = Stats::default();
+        stats.observe(
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(6_648)),
+                total: Duration::from_millis(7_193),
+                output_tokens: Some(260),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW,
+        );
+        assert!(
+            stats.output_tps < 50.0,
+            "545ms 短解码脉冲必须退回端到端 TPS（~36），不得拉到 477：{}",
+            stats.output_tps
+        );
+
+        let bursty = warm("0.5", 1.0, 1_000.0, 487.4);
+        let normal = warm("0.5", 1.0, 1_000.0, 30.0);
+        let scores = score_all(&[bursty, normal], SchedulingWeights::default(), None, NOW);
+        assert!(
+            (scores[1].throughput - (1.0 / OUTLIER_TPS_RATIO)).abs() < 0.01,
+            "2 候选场景也应启用 3× 抗离群封顶，避免把 30 tps 压到 0.06：{:?}",
+            scores[1]
+        );
     }
 }

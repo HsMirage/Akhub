@@ -646,10 +646,12 @@ const ModelBlock = memo(function ModelBlock({
                     const baseShare = target.base_share ?? share;
                     const hasDampingShift =
                       damping < 0.98 && Math.abs(baseShare - share) >= 0.015;
-                    const latencyMs =
-                      target.first_token_ms ?? target.total_ms;
                     const latencyIsTotal =
-                      target.first_token_ms == null && target.total_ms != null;
+                      score?.latency_mode === "total" ||
+                      (target.first_token_ms == null && target.total_ms != null);
+                    const latencyMs = latencyIsTotal
+                      ? (target.total_ms ?? target.first_token_ms)
+                      : (target.first_token_ms ?? target.total_ms);
                     const latencyDev = latencyIsTotal
                       ? score?.total_dev_ms
                       : score?.first_token_dev_ms;
@@ -698,7 +700,7 @@ const ModelBlock = memo(function ModelBlock({
                               <span className="stack" style={{ gap: 4 }}>
                                 <span>
                                   倍率 {score.multiplier.toFixed(2)}（贡献{" "}
-                                  {(contrib?.multiplier ?? 0).toFixed(3)}）
+                                  {(contrib?.multiplier ?? 0).toFixed(3)} · 上限余量与同层比价各半）
                                 </span>
                                 <span>
                                   可靠性 {score.reliability.toFixed(2)}（贡献{" "}
