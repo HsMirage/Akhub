@@ -938,8 +938,9 @@ async fn targets_expose_runtime_status_scores_and_effective_limits() {
     assert_eq!(target["inflight"], 0);
     // 目标没有自己的覆盖时，实际限制就是账号的。
     assert_eq!(target["effective_limits"]["rpm"], 600);
-    // 没有样本时性能三维是中性分，倍率维是全组最便宜 → 满分。
-    assert_eq!(target["score"]["multiplier"], 1.0);
+    // 没有样本时性能三维是中性分；倍率维按 50% 上限余量（1 - 0.5/1 = 0.5）
+    // + 50% 同层比价（0.5/0.5 = 1.0）融合，应为 0.75。
+    assert_eq!(target["score"]["multiplier"], 0.75);
     assert_eq!(target["score"]["warm"], false);
     assert_eq!(target["score"]["samples"], 0);
 
@@ -1123,11 +1124,13 @@ async fn the_group_reference_ignores_disabled_accounts() {
         .find(|row| row["account_id"] == account_ids[1].as_str())
         .expect("停用账号的目标行照常显示");
 
-    // 在用的 0.5 就是参照系里最便宜的 → 倍率分满分。若停用账号的 0.1 混进参照系，
-    // 这里会变成 0.1/0.5 = 0.2，后台评分与调度器当场对不上。
-    assert_eq!(live["score"]["multiplier"], 1.0, "{live}");
-    // 停用行按同一个参照系算（大于最便宜会被夹到 1.0），但它在界面上占 0% 权重。
-    assert_eq!(dead["score"]["multiplier"], 1.0, "{dead}");
+    // 在用的 0.5 是参照系里最便宜的，按上限 1.0 融合计算：
+    // 0.5 × (1 - 0.5/1.0) + 0.5 × (0.5/0.5) = 0.75。
+    // 若停用账号的 0.1 混进参照系，这里会被拉低到 0.5 × 0.5 + 0.5 × 0.2 = 0.35。
+    assert_eq!(live["score"]["multiplier"], 0.75, "{live}");
+    // 停用行（0.1）按同一个参照系算：0.5 × (1 - 0.1/1.0) + 0.5 × 1.0 = 0.95，
+    // 但它在界面上占 0% 权重。
+    assert_eq!(dead["score"]["multiplier"], 0.95, "{dead}");
 }
 /// 参照系只由**能参与调度**的目标定义，性能三维也不例外（§9.4）。
 ///
@@ -1225,32 +1228,32 @@ async fn the_score_frame_ignores_targets_that_cannot_be_scheduled() {
     let live = row(&targets[1]);
     let slower = row(&targets[2]);
 
-    // 在用最快的是 A（2000ms / 10 tok/s），参照系里就该是它：三项满分。
+    // 在用最快的是 A（2000ms / 10 tok/s），参照系里就该是它：性能两项满分。
     // 停用那个 100ms / 100 tok/s 若混进参照系，这里会变成 0.05 / 0.1。
+    // 三方倍率均为 1.0 且分组上限为 1.0：上限余量 0.0、同层比价 1.0 → 融合倍率分 0.5。
     assert_eq!(live["score"]["first_token"], 1.0, "{live}");
     assert_eq!(live["score"]["throughput"], 1.0, "{live}");
-    assert_eq!(live["score"]["multiplier"], 1.0, "{live}");
-    // 缓存命中率维没有样本（这里的样本不带 usage），按中性分 0.6 计——
-    // 它是第五维，所以总分不再是 1.0，但四维满分时仍应明显高于 0.9。
-    assert_eq!(live["score"]["cache_hit"], 0.6, "{live}");
+    assert_eq!(live["score"]["multiplier"], 0.5, "{live}");
+    // 缓存命中率维没有样本（这里的样本不带 usage），按未上报中性分 0.5 计。
+    assert_eq!(live["score"]["cache_hit"], 0.5, "{live}");
     // 贡献值也要下发：界面靠它算「这一维占总分百分之几」，缺了会显示 NaN。
-    // 默认权重里命中率是 15，所以 0.6 × 15 / 100 = 0.09。
+    // 默认权重里命中率是 15，所以 0.5 × 15 / 100 = 0.075。
     assert!(
         live["score"]["contribution"]["cache_hit"]
             .as_f64()
-            .is_some_and(|value| (value - 0.09).abs() < 1e-6),
-        "缓存维贡献应为 0.6 × 15 / 100 = 0.09：{live}"
+            .is_some_and(|value| (value - 0.075).abs() < 1e-6),
+        "缓存维贡献应为 0.5 × 15 / 100 = 0.075：{live}"
     );
     assert!(
-        live["score"]["total"].as_f64().unwrap() > 0.9,
-        "参照系里三项满分的目标总分不该被压下去：{live}"
+        live["score"]["total"].as_f64().unwrap() > 0.8,
+        "参照系里速度满分且可靠性满分的目标总分应高于 0.8（倍率触顶 0.5）：{live}"
     );
     // B 的比值必须相对**在用**的那一个算：2000/4000 与 5/10。
     assert_eq!(slower["score"]["first_token"], 0.5, "{slower}");
     assert_eq!(slower["score"]["throughput"], 0.5, "{slower}");
     // 停用行照常给一个参考分（重新启用大概什么水平），只是不参与参照系。
     let dead = row(&targets[0]);
-    assert_eq!(dead["score"]["multiplier"], 1.0, "{dead}");
+    assert_eq!(dead["score"]["multiplier"], 0.5, "{dead}");
 }
 
 /// 配置版本乐观锁（§7.4）：带上对不上的版本写 → 409，带上当前版本 → 成功，
@@ -1861,11 +1864,12 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
     let (a, b) = (row(&targets[0]), row(&targets[1]));
 
     // 两个账号都有样本，两行都必须显示出数字——这正是原先只显示一个账号的地方。
-    // 流式吞吐优先扣除首字延迟（1000ms - 900ms = 100ms → 40/0.1 = 400 tps；
-    // 1000ms - 300ms = 700ms → 80/0.7 ≈ 114.2857 tps），反映真实解码速度。
+    // 这里的样本 total = 1000ms，扣除首字后解码窗口分别为 100ms / 700ms，
+    // 均短于 MIN_DECODE_WINDOW（1000ms），为避免末尾脉冲造成 TPS 虚高，
+    // 统一退回端到端速度（40 / 1.0 = 40 tps、80 / 1.0 = 80 tps）。
     assert_eq!(a["first_token_ms"], 900.0, "{a}");
     assert!(
-        (a["output_tps"].as_f64().unwrap() - 400.0).abs() < 1e-6,
+        (a["output_tps"].as_f64().unwrap() - 40.0).abs() < 1e-6,
         "{a}"
     );
     assert_eq!(
@@ -1873,8 +1877,8 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
         "另一个维度的账号也必须显示首字：{b}"
     );
     assert!(
-        (b["output_tps"].as_f64().unwrap() - (80.0 / 0.7)).abs() < 1e-6,
-        "另一个维度的账号也必须显示真实解码速度：{b}"
+        (b["output_tps"].as_f64().unwrap() - 80.0).abs() < 1e-6,
+        "另一个维度的账号也必须显示端到端速度：{b}"
     );
 
     // 数字来自哪一批请求要说清楚，否则没人知道它和评分是不是一个口径。
