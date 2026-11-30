@@ -2841,9 +2841,14 @@ fn model_scores(
         .filter(|value| value.3)
         .map(candidate)
         .collect();
-    let default_summary = crate::routing::score::frame_summary(&frame, None, now);
+    let options = crate::routing::score::FrameOptions {
+        cheapest_in_group: None,
+        multiplier_limit: Some(group.group.multiplier_limit),
+        streaming: Some(dimension.streaming),
+    };
+    let default_summary = crate::routing::score::frame_summary_with_options(&frame, options, now);
     let mut scores =
-        crate::routing::score::score_all_with_frame(&candidates, &frame, weights, None, now);
+        crate::routing::score::score_all_with_options(&candidates, &frame, weights, options, now);
     let mut summaries = vec![default_summary; candidates.len()];
 
     // 按优先级层与调度器 `routing::plan` 严格对齐：多候选层（≥ 2 可调度）独立建参照系，
@@ -2861,12 +2866,13 @@ fn model_scores(
         } else {
             &frame
         };
-        let layer_summary = crate::routing::score::frame_summary(layer_frame, None, now);
-        let mut layer_scores = crate::routing::score::score_all_with_frame(
+        let layer_summary =
+            crate::routing::score::frame_summary_with_options(layer_frame, options, now);
+        let mut layer_scores = crate::routing::score::score_all_with_options(
             &layer_candidates,
             layer_frame,
             weights,
-            None,
+            options,
             now,
         );
         let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].5).collect();

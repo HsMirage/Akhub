@@ -679,11 +679,15 @@ pub fn plan(
         } else {
             &scoring
         };
-        let layer_scores = score::score_all_with_frame(
+        let layer_scores = score::score_all_with_options(
             &layer_candidates,
             frame,
             group.group.weights,
-            None,
+            score::FrameOptions {
+                cheapest_in_group: None,
+                multiplier_limit: Some(group.group.multiplier_limit),
+                streaming: Some(context.streaming),
+            },
             context.now_unix,
         );
         for (&idx, sc) in indices.iter().zip(layer_scores) {
