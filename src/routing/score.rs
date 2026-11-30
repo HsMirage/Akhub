@@ -171,6 +171,10 @@ pub struct Stats {
     pub last_sample_at: i64,
     /// 最近一次**成功**采样时刻（Unix 秒）。0 表示从未成功采样过。
     pub last_success_at: i64,
+    /// 仅由 `Rated`（计入可靠性）观测累积的可衰减权重；`None` 表示尚未单独跟踪（兼容旧快照与手工构造）。
+    pub rated_weight: Option<f64>,
+    /// 最近一次 `Rated` 采样时刻（Unix 秒）。0 表示从未有过 `Rated` 观测。
+    pub last_rated_at: i64,
 }
 
 /// 闲置 `idle_secs` 之后样本权重的残留比例（半衰期见 `SAMPLE_HALF_LIFE_SECS`）。
@@ -198,6 +202,8 @@ impl Default for Stats {
             cache_samples: 0,
             last_sample_at: 0,
             last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
         }
     }
 }
@@ -217,6 +223,21 @@ impl Stats {
             return 0.0;
         }
         self.weight * decay_factor((now - self.last_sample_at).max(0) as f64)
+    }
+
+    /// 到 `now` 为止仅由 `Rated` 观测贡献的有效可靠性样本量：
+    /// `TimingOnly` 观测绝不抬高此权重，防止仅有性能样本却无可靠性证据的目标拿到满分。
+    pub fn effective_rated_samples(&self, now: i64) -> f64 {
+        match self.rated_weight {
+            Some(rw) => {
+                if rw <= 0.0 || self.last_rated_at <= 0 {
+                    0.0
+                } else {
+                    rw * decay_factor((now - self.last_rated_at).max(0) as f64)
+                }
+            }
+            None => self.effective_samples(now),
+        }
     }
 
     /// 到 `now` 为止的**有效成功性能样本量**：只由成功观测推进并按 24h 半衰期衰减。
@@ -260,16 +281,22 @@ impl Stats {
         if sample.kind == SampleKind::Excluded {
             return;
         }
-        let alpha_all = adaptive_alpha(self.last_sample_at, now);
         self.weight = self.effective_samples(now) + 1.0;
         self.samples = self.samples.saturating_add(1);
         self.last_sample_at = now;
         if sample.kind == SampleKind::Rated {
+            let alpha_rated = adaptive_alpha(self.last_rated_at, now);
+            let prev_rated = self.effective_rated_samples(now);
+            self.rated_weight = Some(prev_rated + 1.0);
+            self.last_rated_at = now;
             self.success_rate = ewma_with(
                 self.success_rate,
                 if sample.success { 1.0 } else { 0.0 },
-                alpha_all,
+                alpha_rated,
             );
+        } else if self.rated_weight.is_none() {
+            // TimingOnly 不计入可靠性权重，首次出现时锁定为 0（避免后续回退到总 weight）。
+            self.rated_weight = Some(0.0);
         }
 
         // 失败请求的延迟没有意义，且绝不刷新 perf_weight / last_success_at。
@@ -534,6 +561,8 @@ impl Registry {
                     cache_samples: row.cache_samples.max(0) as u64,
                     last_sample_at: row.last_sample_at,
                     last_success_at,
+                    rated_weight: None,
+                    last_rated_at: 0,
                 },
             );
         }
@@ -578,7 +607,7 @@ pub fn blend_dimension_stats(
     now: i64,
 ) -> Stats {
     let primary = map.get(&dimension).copied().unwrap_or_default();
-    if primary.is_warm(now) && primary.is_perf_warm(now) {
+    if primary.effective_rated_samples(now) >= MIN_SAMPLES as f64 && primary.is_perf_warm(now) {
         return primary;
     }
     if map.len() <= 1 && (map.is_empty() || map.contains_key(&dimension)) {
@@ -587,31 +616,34 @@ pub fn blend_dimension_stats(
 
     let mut blended = primary;
 
-    // 1. 可靠性与总样本量先验（可靠性与入口协议基本无关）。
+    // 1. 可靠性与总样本量先验（可靠性与入口协议基本无关，仅融合 Rated 证据）。
     let eff_p = primary.effective_samples(now);
-    let rel_gap = (MIN_SAMPLES as f64 - eff_p).max(0.0);
+    let rated_p = primary.effective_rated_samples(now);
+    let rel_gap = (MIN_SAMPLES as f64 - rated_p).max(0.0);
     if rel_gap > 0.0
-        && let Some((_, donor, donor_eff)) = map
+        && let Some((_, donor, donor_rated)) = map
             .iter()
             .filter(|(dim, _)| **dim != dimension)
-            .map(|(dim, st)| (*dim, *st, st.effective_samples(now)))
+            .map(|(dim, st)| (*dim, *st, st.effective_rated_samples(now)))
             .filter(|(_, _, eff)| *eff > 0.0)
             .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
     {
-        let eff_d = (donor_eff * CROSS_DIM_DISCOUNT).min(rel_gap);
+        let eff_d = (donor_rated * CROSS_DIM_DISCOUNT).min(rel_gap);
         if eff_d > 0.0 {
-            let total_eff = eff_p + eff_d;
-            blended.success_rate = if eff_p > 0.0 {
-                (primary.success_rate * eff_p + donor.success_rate * eff_d) / total_eff
+            let total_rated = rated_p + eff_d;
+            blended.success_rate = if rated_p > 0.0 {
+                (primary.success_rate * rated_p + donor.success_rate * eff_d) / total_rated
             } else {
                 donor.success_rate
             };
-            blended.weight = total_eff;
+            blended.weight = (eff_p + eff_d).max(total_rated);
             blended.last_sample_at = now;
+            blended.rated_weight = Some(total_rated);
+            blended.last_rated_at = now;
         }
     }
 
-    // 2. 性能指标先验（吞吐与缓存可跨协议借用；首字延迟仅同为流式时借用）。
+    // 2. 性能指标先验（吞吐与缓存可跨协议借用；首字延迟严格只采信有效流式证据）。
     let perf_p = primary.effective_perf_samples(now);
     let perf_gap = (MIN_SAMPLES as f64 - perf_p).max(0.0);
     if perf_gap > 0.0
@@ -645,18 +677,46 @@ pub fn blend_dimension_stats(
         }
     }
 
-    // 3. 流式首字延迟：只从同目标的其它流式协议借用（如 Responses ↔ Chat/Messages）。
-    if dimension.streaming
-        && primary.first_token_ms <= 0.0
-        && let Some((_, donor, _)) = map
-            .iter()
-            .filter(|(dim, st)| **dim != dimension && dim.streaming && st.first_token_ms > 0.0)
-            .map(|(dim, st)| (*dim, *st, st.effective_perf_samples(now)))
-            .filter(|(_, _, eff)| *eff > 0.0)
-            .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
-    {
-        blended.first_token_ms = donor.first_token_ms;
-        blended.first_token_dev_ms = donor.first_token_dev_ms;
+    // 3. 流式首字延迟：只依据同为流式的维度证据（如 Responses ↔ Chat/Messages），
+    //    绝不允许非流式的新样本把已经衰减失效的旧首字延迟重新“复活”为热态参照。
+    if dimension.streaming {
+        let primary_ft_weight = if primary.first_token_ms > 0.0 {
+            perf_p
+        } else {
+            0.0
+        };
+        let ft_gap = (MIN_SAMPLES as f64 - primary_ft_weight).max(0.0);
+        let mut total_ft_weight = primary_ft_weight;
+        if ft_gap > 0.0
+            && let Some((_, donor, donor_ft_perf)) = map
+                .iter()
+                .filter(|(dim, st)| **dim != dimension && dim.streaming && st.first_token_ms > 0.0)
+                .map(|(dim, st)| (*dim, *st, st.effective_perf_samples(now)))
+                .filter(|(_, _, eff)| *eff > 0.0)
+                .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+        {
+            let eff_ft_d = (donor_ft_perf * CROSS_DIM_DISCOUNT).min(ft_gap);
+            if eff_ft_d > 0.0 {
+                total_ft_weight = primary_ft_weight + eff_ft_d;
+                if primary_ft_weight > 0.0 {
+                    blended.first_token_ms = (primary.first_token_ms * primary_ft_weight
+                        + donor.first_token_ms * eff_ft_d)
+                        / total_ft_weight;
+                    blended.first_token_dev_ms = (primary.first_token_dev_ms * primary_ft_weight
+                        + donor.first_token_dev_ms * eff_ft_d)
+                        / total_ft_weight;
+                } else {
+                    blended.first_token_ms = donor.first_token_ms;
+                    blended.first_token_dev_ms = donor.first_token_dev_ms;
+                }
+            }
+        }
+        // 非流式维度把 perf_weight 补成热态，但真实流式首字证据仍不足时，必须清空过期首字，
+        // 迫使延迟评分回退而不是拿陈年旧值污染参照系。
+        if blended.is_perf_warm(now) && total_ft_weight < MIN_SAMPLES as f64 {
+            blended.first_token_ms = 0.0;
+            blended.first_token_dev_ms = 0.0;
+        }
     }
 
     blended
@@ -746,20 +806,16 @@ impl Reference {
             }
         };
 
-        let healthy_warm: Vec<&Candidate> = candidates
+        // 严格保留健康门槛：绝不让高失败率的故障目标凭历史成功样本定义性能参照系；
+        // 健康热样本不足两个时，交由下方 MIN_FRAME_TARGETS 中性回退处理。
+        let warm: Vec<&Candidate> = candidates
             .iter()
             .filter(|c| {
-                c.stats.is_perf_warm(now) && c.stats.success_rate >= REFERENCE_MIN_SUCCESS_RATE
+                c.stats.is_perf_warm(now)
+                    && !is_degraded(&c.stats, now)
+                    && c.stats.success_rate >= REFERENCE_MIN_SUCCESS_RATE
             })
             .collect();
-        let warm: Vec<&Candidate> = if healthy_warm.len() >= MIN_FRAME_TARGETS {
-            healthy_warm
-        } else {
-            candidates
-                .iter()
-                .filter(|c| c.stats.is_perf_warm(now))
-                .collect()
-        };
 
         let has_cache_dim = candidates
             .iter()
@@ -867,16 +923,16 @@ pub fn frame_summary(
 /// 过期倍率降权系数，供管理台展示扣分因子。
 pub const STALE_PENALTY_FACTOR: f64 = STALE_PENALTY;
 
-/// 目标是否已有足够失败证据被判定为明显劣质（成功率低于 50% 且有效样本 ≥ 3）。
+/// 目标是否已有足够失败证据被判定为明显劣质（成功率低于 50% 且有效 Rated 样本 ≥ 3）。
 pub fn is_degraded(stats: &Stats, now: i64) -> bool {
-    stats.effective_samples(now) >= DEGRADED_MIN_SAMPLES
+    stats.effective_rated_samples(now) >= DEGRADED_MIN_SAMPLES
         && stats.success_rate < DEGRADED_SUCCESS_THRESHOLD
 }
 
-/// 乘法可靠度软门控：正常波动区（≥ 0.75）或样本不足 3 条时为 1.0，避免偶发一次 429 误伤；
+/// 乘法可靠度软门控：正常波动区（≥ 0.75）或有效 Rated 样本不足 3 条时为 1.0，避免偶发一次 429 误伤；
 /// 真实成功率持续跌破 0.75 时平滑折损，防止超低价抵消高失败率。
 pub fn reliability_gate(reliability: f64, stats: &Stats, now: i64) -> f64 {
-    if stats.effective_samples(now) < DEGRADED_MIN_SAMPLES
+    if stats.effective_rated_samples(now) < DEGRADED_MIN_SAMPLES
         || stats.success_rate >= RELIABILITY_GATE_KNEE
     {
         return 1.0;
@@ -1057,7 +1113,7 @@ fn score_one(
         1.0
     };
 
-    let eff = candidate.stats.effective_samples(now);
+    let eff = candidate.stats.effective_rated_samples(now);
     let reliability = if eff >= MIN_SAMPLES as f64 {
         candidate.stats.success_rate.clamp(0.0, 1.0)
     } else if eff <= 0.0 {
@@ -1323,6 +1379,8 @@ mod tests {
                 cache_samples: MIN_SAMPLES,
                 last_sample_at: NOW,
                 last_success_at: NOW,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         }
     }
@@ -1545,6 +1603,8 @@ mod tests {
                 // 一周前采样过。
                 last_sample_at: NOW - week,
                 last_success_at: NOW - week,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         };
         let normal = |id: &str, first_ms: f64| Candidate {
@@ -1565,6 +1625,8 @@ mod tests {
                 cache_samples: 300,
                 last_sample_at: NOW,
                 last_success_at: NOW,
+                rated_weight: None,
+                last_rated_at: 0,
             },
         };
 
@@ -1675,6 +1737,8 @@ mod tests {
             cache_samples: 300,
             last_sample_at: NOW - week,
             last_success_at: NOW - week,
+            rated_weight: None,
+            last_rated_at: 0,
         };
         assert!(!stats.is_warm(NOW), "一周没采样时不可信");
 
@@ -1742,6 +1806,8 @@ mod tests {
             cache_samples: 500,
             last_sample_at: 0,
             last_success_at: 0,
+            rated_weight: None,
+            last_rated_at: 0,
         };
         assert_eq!(stats.effective_samples(1_000_000), 0.0);
         assert!(!stats.is_warm(1_000_000));

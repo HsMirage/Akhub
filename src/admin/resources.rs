@@ -3848,6 +3848,11 @@ pub async fn reset_target_perf(
         .find(|t| t.id == id)
         .ok_or_else(|| AdminError::not_found("调度目标不存在"))?;
     state.runtime.perf.reset_target(&target.id);
+    state
+        .store
+        .delete_perf_snapshots_for_target(&target.id)
+        .await
+        .map_err(AdminError::internal)?;
     audit(&state, &admin, "reset_target_perf", &id).await;
     Ok(Json(json!({
         "ok": true,
@@ -3862,7 +3867,7 @@ pub struct ClearStickyBody {
     pub account_id: Option<String>,
 }
 
-/// 清空粘性绑定（支持按目标、按账号或全局清空）。
+/// 清空粘性绑定（支持按目标、按账号或全局清空，同时清理数据库持久化快照防止重启复活）。
 pub async fn clear_sticky(
     State(state): State<SharedState>,
     admin: Admin,
@@ -3870,21 +3875,40 @@ pub async fn clear_sticky(
 ) -> AdminResult<Json<Value>> {
     let filter = body.map(|Json(b)| b).unwrap_or_default();
     let cleared = if let Some(target_id) = filter.target_id.as_deref() {
-        state.runtime.sticky.clear_for_target(target_id)
+        let mem = state.runtime.sticky.clear_for_target(target_id);
+        let db = state
+            .store
+            .delete_sticky_bindings_for_target(target_id)
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
     } else if let Some(account_id) = filter.account_id.as_deref() {
         let targets = state
             .store
             .list_targets()
             .await
             .map_err(AdminError::internal)?;
-        let ids: std::collections::HashSet<&str> = targets
+        let id_vec: Vec<String> = targets
             .iter()
             .filter(|t| t.account_id == account_id)
-            .map(|t| t.id.as_str())
+            .map(|t| t.id.clone())
             .collect();
-        state.runtime.sticky.clear_for_targets(&ids)
+        let ids: std::collections::HashSet<&str> = id_vec.iter().map(String::as_str).collect();
+        let mem = state.runtime.sticky.clear_for_targets(&ids);
+        let db = state
+            .store
+            .delete_sticky_bindings_for_targets(&id_vec)
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
     } else {
-        state.runtime.sticky.clear_all()
+        let mem = state.runtime.sticky.clear_all();
+        let db = state
+            .store
+            .delete_sticky_bindings_all()
+            .await
+            .map_err(AdminError::internal)?;
+        mem.max(db as usize)
     };
     audit(
         &state,

@@ -34,6 +34,40 @@ use crate::health;
 use crate::routing::score;
 use crate::storage::store::RequestRecord;
 
+/// 上游真实活动时间戳（无锁共享）：供早提交心跳路径在等待首个语义事件期间，
+/// 收到上游真实字节（含注释/心跳帧）时刷新结算器的空闲计时器，避免假超时；
+/// 网关自己合成的 `: keep-alive\n\n` 绝不调用 `touch()`。
+pub struct UpstreamActivity {
+    origin: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl UpstreamActivity {
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn touch(&self) {
+        let elapsed = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_ms
+            .fetch_max(elapsed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn last_instant(&self) -> tokio::time::Instant {
+        let ms = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.origin + Duration::from_millis(ms)
+    }
+}
+
+impl Default for UpstreamActivity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 流式请求在结束时才结算的一切。
 pub struct StreamSettlement {
     pub state: SharedState,
@@ -65,6 +99,8 @@ pub struct StreamSettlement {
     pub admission: Option<health::Admission>,
     /// Responses 入口才有的状态链补写计划。
     pub responses: Option<ResponsesCompletion>,
+    /// 早提交心跳路径共享的上游真实活动时钟（收到上游注释/心跳帧时由 `responses_ready` 刷新）。
+    pub upstream_activity: Option<std::sync::Arc<UpstreamActivity>>,
     /// 流式过程中解析阶段丢掉的能力（§14.8）。
     ///
     /// 响应头在流开始前就发出去了，中途才知道的降级只能落到请求记录里——
@@ -96,6 +132,8 @@ pub struct ResponsesCompletion {
     pub state: SharedState,
     pub chain: ChainPlan,
     pub pending: PendingState,
+    /// 宽限期早提交时 `response.created` 尚未到达，后续由 `responses_ready` 延迟捕获的上游响应 ID。
+    pub delayed_upstream_id: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     pub entry_body: std::sync::Arc<Value>,
     pub entry_protocol: Protocol,
     pub retention_days: u32,
@@ -169,6 +207,7 @@ pub fn settle_stream(
     let (parts, body) = response.into_parts();
     let protocol = settlement.protocol;
     let idle_timeout = settlement.idle_timeout;
+    let upstream_activity = settlement.upstream_activity.clone();
     let request_id = settlement.record.request_id.clone();
     let drain_budget = settlement.drain_budget;
     let is_image_endpoint = settlement
@@ -206,6 +245,7 @@ pub fn settle_stream(
         upstream: Box::pin(body.into_data_stream()),
         sender,
         idle_timeout,
+        upstream_activity,
         drain_budget,
         client_gone: std::sync::Arc::clone(&client_gone),
         request_id: request_id.clone(),
@@ -230,6 +270,8 @@ struct UpstreamPump {
     upstream: TokioUpstream,
     sender: tokio::sync::mpsc::Sender<UpstreamChunk>,
     idle_timeout: Option<Duration>,
+    /// 早提交心跳等待阶段的上游真实活动时钟。
+    upstream_activity: Option<std::sync::Arc<UpstreamActivity>>,
     /// 客户端断开后继续读上游的墙钟上限（`client_gone_drain`）。
     drain_budget: Duration,
     /// 下游已经走了（响应体被丢弃）。
@@ -249,6 +291,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         mut upstream,
         sender,
         idle_timeout,
+        upstream_activity,
         drain_budget,
         client_gone,
         request_id,
@@ -313,7 +356,13 @@ async fn pump_upstream(pump: UpstreamPump) {
                 //    防止 client_gone_drain=0 时首块即超时。
                 let limit = match gone_at {
                     Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
-                    None => idle_timeout.map(|idle| idle.saturating_sub(last_real_activity.elapsed())),
+                    None => idle_timeout.map(|idle| {
+                        let effective_last = upstream_activity
+                            .as_ref()
+                            .map(|a| last_real_activity.max(a.last_instant()))
+                            .unwrap_or(last_real_activity);
+                        idle.saturating_sub(effective_last.elapsed())
+                    }),
                 };
                 match limit {
                     Some(wait) => tokio::time::timeout(wait, upstream.next()).await,
@@ -774,9 +823,16 @@ fn settle_one(
     }
     settlement.state.recorder.record(record);
 
-    let Some(completion) = settlement.responses else {
+    let Some(mut completion) = settlement.responses else {
         return;
     };
+    if completion.pending.upstream_id.is_none()
+        && let Some(slot) = &completion.delayed_upstream_id
+        && let Ok(guard) = slot.lock()
+        && let Some(id) = guard.as_ref()
+    {
+        completion.pending.upstream_id = Some(id.clone());
+    }
     // 客户端断开要分两种：上游的最终对象已经完整送达（正文早就吐完，只是
     // 下游没等到收尾就关了连接），这次回答其实是完整的——删掉状态链会让
     // 用户下一次引用凭空得到 `response_state_expired`。只有真的没有最终对象

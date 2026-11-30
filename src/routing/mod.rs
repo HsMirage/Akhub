@@ -880,13 +880,10 @@ fn shuffle(
             .iter()
             .position(|candidate| candidate.target.target.id == id)
     {
-        // 在负载阻尼后的有效权重上反解软亲和倍数：绑定目标如果本身很堵，
-        // 突发并发仍会自然溢出到其余健康目标。
-        let damped_weights: Vec<f64> = scores
-            .iter()
-            .zip(&boost)
-            .map(|(s, d)| score::base_weight(s) * *d)
-            .collect();
+        // 用未阻尼的评分基准权重反解软亲和倍数，再与独立的在途负载阻尼相乘：
+        // 空闲时完整保留粘性留存率，绑定目标拥堵时仍能自然把突发并发分流出去，
+        // 不再被反解公式抵消掉负载阻尼。
+        let undamped_weights: Vec<f64> = scores.iter().map(score::base_weight).collect();
         let best = scores.iter().map(|s| s.total).fold(f64::MIN, f64::max);
         let lag = (best - scores[bound].total).max(0.0);
         let retention = score::soft_affinity_retention(
@@ -895,7 +892,7 @@ fn shuffle(
             SOFT_AFFINITY_MAX_LAG,
         );
         let affinity_mult =
-            score::affinity_boost(&damped_weights, bound, retention, AFFINITY_BOOST_CAP);
+            score::affinity_boost(&undamped_weights, bound, retention, AFFINITY_BOOST_CAP);
         for (b, m) in boost.iter_mut().zip(affinity_mult) {
             *b *= m;
         }

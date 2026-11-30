@@ -389,7 +389,11 @@ impl TaskRunner {
 
         match outcome {
             Ok((upstream_id, output)) => {
-                let sealed = state.cipher.seal(output.to_string().as_bytes()).ok();
+                let sealed = crate::gateway::responses::seal_response_body(
+                    &state.cipher,
+                    output.to_string().as_bytes(),
+                )
+                .ok();
                 let _ = self
                     .commit(&task_id, status::COMPLETED, upstream_id, sealed, None)
                     .await;
@@ -495,7 +499,7 @@ pub async fn lookup(
     let mut object = public_object(&task, id);
     // 完成的任务把保存的输出解回来；解密失败时不编造内容。
     if let Some(sealed) = task.sealed_output.as_ref() {
-        if let Ok(plaintext) = state.cipher.open(sealed)
+        if let Ok(plaintext) = crate::gateway::responses::open_response_body(&state.cipher, sealed)
             && let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&plaintext)
         {
             if let Some(saved_object) = saved.as_object()

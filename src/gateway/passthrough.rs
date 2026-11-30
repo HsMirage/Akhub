@@ -250,6 +250,9 @@ enum AttemptFailure {
         retry_after: Option<Duration>,
         /// 上游的错误响应体（有上限）。403 的真假凭据失效判定要看它（§12.3）。
         upstream_body: Option<Vec<u8>>,
+        /// 明确确认的结构性目标故障（如 400 缺模型 `model_not_found` / `no available channel`），
+        /// 需要走 2 次触发的 60s..3600s 长退避，而不影响其他普通 400。
+        structural: bool,
     },
     /// 明确属于下游请求本身的问题，切换到别的目标也是同样结果。
     /// 装箱是因为 `Response` 比其余变体大一个数量级，而这是**失败**分支：
@@ -346,6 +349,7 @@ impl AttemptFailure {
             upstream_status: None,
             retry_after: None,
             upstream_body: None,
+            structural: false,
         }
     }
 
@@ -356,6 +360,7 @@ impl AttemptFailure {
                 message,
                 retry_after,
                 upstream_body,
+                structural,
                 ..
             } => Self::Switchable {
                 code,
@@ -363,6 +368,7 @@ impl AttemptFailure {
                 message,
                 upstream_status: Some(status),
                 retry_after,
+                structural,
             },
             terminal => terminal,
         }
@@ -1884,6 +1890,7 @@ impl Walk<'_> {
                                 key_id: credential.as_ref().map(|key| key.id.clone()),
                                 endpoint: Some(seed.endpoint),
                             },
+                            delayed_upstream_id: seed.delayed_upstream_id,
                             entry_body: std::sync::Arc::clone(&self.forward.body),
                             entry_protocol: self.forward.endpoint.protocol(),
                             retention_days: self.forward.state.settings.get().response_state_days,
@@ -1916,6 +1923,7 @@ impl Walk<'_> {
                             record,
                             admission: Some(admission),
                             responses,
+                            upstream_activity: success.upstream_activity,
                             degraded: success.degraded.unwrap_or_else(translate::degradation_sink),
                             // 客户端断开后继续读完上游的时限（§26.3 修订）。
                             drain_budget: self.forward.state.settings.get().client_gone_drain,
@@ -2219,6 +2227,7 @@ impl Walk<'_> {
                 upstream_status,
                 retry_after,
                 upstream_body,
+                structural,
             }) => {
                 let key: &str = credential.as_ref().map(|c| c.secret.as_ref()).unwrap_or("");
                 let redactor = crate::security::redact::ErrorRedactor::new(
@@ -2233,7 +2242,13 @@ impl Walk<'_> {
                         .map(|value| redactor.payload(&value))
                         .unwrap_or_else(|| redactor.message(&message)),
                 );
-                let mut outcome = classify_outcome(code, upstream_status, retry_after);
+                let mut outcome = classify_outcome(
+                    code,
+                    upstream_status,
+                    retry_after,
+                    structural,
+                    self.forward.endpoint.is_native_only(),
+                );
                 // 401 与 403 分开看（§12.3）。判据只作用于这两个状态码：402/429
                 // 根本不是"凭据不对"的信号，拿它们去查正文会把已经判定的额度耗尽
                 // 与限流降级成普通故障，而它们的 `Retry-After` 正等着被消费。
@@ -2459,6 +2474,7 @@ impl Walk<'_> {
                                 upstream_status: Some(status),
                                 retry_after: None,
                                 upstream_body: Some(body),
+                                structural: false,
                             });
                         }
                         let detail = upstream_error_message(&body)
@@ -2476,6 +2492,7 @@ impl Walk<'_> {
                             upstream_status: Some(status),
                             retry_after: None,
                             upstream_body: Some(body),
+                            structural: false,
                         });
                         plan = self.endpoint_plan(candidate, &rejected).unwrap_or_default();
                     }
@@ -3228,6 +3245,8 @@ struct Success {
     usage_detail: Option<stream::UsageBreakdown>,
     /// 流式 Responses：提交时先落骨架状态，流结束后据此补写完整历史。
     stream_state: Option<StreamStateSeed>,
+    /// 早提交心跳等待阶段的上游真实活动时钟，用于防止上游注释帧期间假超时。
+    upstream_activity: Option<Arc<settle::UpstreamActivity>>,
     /// 流式过程中解析阶段丢掉的能力（§14.8）。非流式为 None。
     degraded: Option<translate::DegradationSink>,
 }
@@ -3236,25 +3255,37 @@ struct Success {
 struct StreamStateSeed {
     gateway_id: String,
     upstream_id: Option<String>,
+    delayed_upstream_id: Option<Arc<std::sync::Mutex<Option<String>>>>,
     endpoint: String,
 }
 
 /// 将健康准入绑定到流式响应的完整生命周期。
 /// 把网关错误码与上游状态码翻译成健康状态机的事件（§12.3）。
+///
+/// - `structural = true`：明确确认的渠道缺模型等结构性目标错误（含 400 `model_not_found`），直接走结构性熔断；
+/// - `auxiliary_endpoint = true`：仅原生转发的辅助端点（如 `count_tokens` / `compact` / 图片）返回 404/405 时
+///   只换候选，绝不触发目标级结构性冷却，避免拖垮同一目标的推理流量；
+/// - 推理端点穷尽全部可用端点后仍返回 404/405，才计入目标级结构性熔断。
 fn classify_outcome(
     code: ErrorCode,
     upstream: Option<StatusCode>,
     retry_after: Option<Duration>,
+    structural: bool,
+    auxiliary_endpoint: bool,
 ) -> health::Outcome {
+    if structural {
+        return health::Outcome::StructuralFault;
+    }
     match upstream {
         Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => health::Outcome::KeyInvalid,
         Some(StatusCode::PAYMENT_REQUIRED) => health::Outcome::QuotaExhausted { retry_after },
         Some(StatusCode::TOO_MANY_REQUESTS) => health::Outcome::RateLimited { retry_after },
-        // 目标级 404/405（全部端点尝试后仍不存在）：只作用于当前目标（账号 + 模型），
-        // 绝不连累同账号其他模型，但必须计入目标结构性熔断与可靠度评分，
-        // 否则永久缺模型的低价目标会持续中签并引发 25%–78% 首跳重试风暴。
         Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => {
-            health::Outcome::StructuralFault
+            if auxiliary_endpoint {
+                health::Outcome::Neutral
+            } else {
+                health::Outcome::StructuralFault
+            }
         }
         // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
@@ -3476,6 +3507,7 @@ async fn attempt_inner(
             usage_parts: stream::usage_parts(&parsed),
             usage_detail: Some(stream::usage_breakdown(&parsed)),
             stream_state: None,
+            upstream_activity: None,
             degraded: None,
         });
     }
@@ -3580,6 +3612,7 @@ async fn commit_stream(
             Some(StreamStateSeed {
                 gateway_id: gateway,
                 upstream_id: None,
+                delayed_upstream_id: None,
                 endpoint: prepared.endpoint.as_str().to_string(),
             })
         } else {
@@ -3670,6 +3703,7 @@ async fn commit_stream(
             usage_parts: (None, None),
             usage_detail: None,
             stream_state,
+            upstream_activity: None,
             degraded: Some(degraded),
         });
     }
@@ -3703,12 +3737,16 @@ async fn commit_stream(
                         responses::Durability::MemoryOnly,
                     );
                     let clock = stream::first_content_clock();
+                    let activity = Arc::new(settle::UpstreamActivity::new());
+                    let delayed_upstream_id = Arc::new(std::sync::Mutex::new(upstream_id.clone()));
                     let body = stream::keep_alive_until_ready(
                         responses_ready(
                             response,
                             sniffer,
                             gateway.clone(),
                             forward.request_id.to_string(),
+                            Arc::clone(&activity),
+                            Arc::clone(&delayed_upstream_id),
                         ),
                         forward.state.settings.get().keep_alive_interval,
                         clock.clone(),
@@ -3734,8 +3772,10 @@ async fn commit_stream(
                         stream_state: Some(StreamStateSeed {
                             gateway_id: gateway,
                             upstream_id,
+                            delayed_upstream_id: Some(delayed_upstream_id),
                             endpoint: prepared.endpoint.as_str().to_string(),
                         }),
+                        upstream_activity: Some(activity),
                         degraded: None,
                     });
                 }
@@ -3796,8 +3836,10 @@ async fn commit_stream(
                                 stream_state: Some(StreamStateSeed {
                                     gateway_id: gateway.clone(),
                                     upstream_id: upstream_id.clone(),
+                                    delayed_upstream_id: None,
                                     endpoint: prepared.endpoint.as_str().to_string(),
                                 }),
+                                upstream_activity: None,
                                 // 同协议原样透传：没有解析，也就没有解析侧降级。
                                 degraded: None,
                             });
@@ -3926,6 +3968,7 @@ async fn commit_stream(
                     usage_parts: (None, None),
                     usage_detail: None,
                     stream_state: None,
+                    upstream_activity: None,
                     degraded: None,
                 });
             }
@@ -3958,6 +4001,7 @@ async fn commit_stream(
                     usage_parts: (None, None),
                     usage_detail: None,
                     stream_state: None,
+                    upstream_activity: None,
                     degraded: None,
                 });
             }
@@ -3975,34 +4019,55 @@ async fn commit_stream(
 
 /// 宽限期过后继续嗅探 Responses 上游，直到首个语义事件，再交出改写 ID 的
 /// 响应体；首个语义事件之前失败只能按流内错误帧收尾（响应头已经发出）。
+///
+/// 期间收到的每一块真实上游字节（含注释/心跳帧）都会刷新 `activity`，避免
+/// 结算器误判空闲超时；同时在改写 ID 之前捕获延迟到达的上游 `response.created` ID。
 async fn responses_ready(
     mut response: reqwest::Response,
     mut sniffer: stream::Sniffer,
     gateway: String,
     request_id: String,
+    activity: Arc<settle::UpstreamActivity>,
+    delayed_upstream_id: Arc<std::sync::Mutex<Option<String>>>,
 ) -> Result<Body, axum::body::Bytes> {
     let failed = |code: ErrorCode, message: &str| {
         crate::protocol::stream_error(Protocol::OpenAiResponses, code, message, Some(&request_id))
     };
+    let capture_id = |bytes: &[u8]| {
+        if let Ok(mut guard) = delayed_upstream_id.lock()
+            && guard.is_none()
+            && let Some(id) = stream::first_response_id(bytes)
+        {
+            *guard = Some(id);
+        }
+    };
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) => match sniffer.push(&chunk) {
-                stream::Verdict::Pending => continue,
-                stream::Verdict::Semantic => {
-                    return Ok(translate::passthrough_responses_stream(
-                        sniffer.take_buffer(),
-                        response,
-                        &gateway,
-                        &request_id,
-                    ));
+            Ok(Some(chunk)) => {
+                if !chunk.is_empty() {
+                    activity.touch();
+                    capture_id(&chunk);
                 }
-                stream::Verdict::Error(message) => {
-                    return Err(failed(
-                        ErrorCode::UpstreamProtocolError,
-                        &format!("上游流式响应报错：{message}"),
-                    ));
+                match sniffer.push(&chunk) {
+                    stream::Verdict::Pending => continue,
+                    stream::Verdict::Semantic => {
+                        let prefix = sniffer.take_buffer();
+                        capture_id(&prefix);
+                        return Ok(translate::passthrough_responses_stream(
+                            prefix,
+                            response,
+                            &gateway,
+                            &request_id,
+                        ));
+                    }
+                    stream::Verdict::Error(message) => {
+                        return Err(failed(
+                            ErrorCode::UpstreamProtocolError,
+                            &format!("上游流式响应报错：{message}"),
+                        ));
+                    }
                 }
-            },
+            }
             Ok(None) => {
                 return Err(failed(
                     ErrorCode::UpstreamProtocolError,
@@ -4164,6 +4229,7 @@ async fn commit_body(
         usage_parts: stream::usage_parts(&parsed),
         usage_detail: Some(stream::usage_breakdown(&parsed)),
         stream_state: None,
+        upstream_activity: None,
         degraded: None,
     })
 }
@@ -4374,6 +4440,7 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: retry_after.map(Duration::from_secs),
             upstream_body: Some(body.to_vec()),
+            structural: false,
         });
     }
 
@@ -4478,11 +4545,12 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
+            structural: false,
         });
     }
     // 渠道自己没有这个模型（现场 2026-11-21，可达鸭-cursor：`unknown provider for
-    // model claude-opus-5.5`）：与请求无关，换渠道；按故障计，让这个目标冷却，
-    // 否则新会话会被反复分到它。必须先于可归因判定——那句话里有 "unknown"。
+    // model claude-opus-5.5`）：与请求无关，换渠道；按结构性故障计，连续 2 次触发
+    // 60s..3600s 长退避，否则低价缺模型目标会反复中签。必须先于可归因判定。
     if is_channel_missing_model(status, &message) {
         tracing::warn!(
             request_id = forward.request_id,
@@ -4503,6 +4571,7 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
+            structural: true,
         });
     }
     // 会话被上游钉在别的渠道上（§13.3）：换账号可能就过，且不是账号故障。
@@ -5987,7 +6056,9 @@ mod tests {
             classify_outcome(
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::PAYMENT_REQUIRED),
-                Some(Duration::from_secs(60))
+                Some(Duration::from_secs(60)),
+                false,
+                false,
             ),
             health::Outcome::QuotaExhausted { .. }
         ));
@@ -5995,7 +6066,9 @@ mod tests {
             classify_outcome(
                 ErrorCode::RateLimited,
                 Some(StatusCode::TOO_MANY_REQUESTS),
-                None
+                None,
+                false,
+                false,
             ),
             health::Outcome::RateLimited { .. }
         ));
@@ -6037,7 +6110,9 @@ mod tests {
             classify_outcome(
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::UNAUTHORIZED),
-                None
+                None,
+                false,
+                false,
             ),
             health::Outcome::KeyInvalid
         ));
@@ -6045,7 +6120,9 @@ mod tests {
             classify_outcome(
                 ErrorCode::RateLimited,
                 Some(StatusCode::TOO_MANY_REQUESTS),
-                None
+                None,
+                false,
+                false,
             ),
             health::Outcome::RateLimited { .. }
         ));
@@ -6053,28 +6130,64 @@ mod tests {
             classify_outcome(
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::INTERNAL_SERVER_ERROR),
-                None
+                None,
+                false,
+                false,
             ),
             health::Outcome::Fault
         ));
         // 没能发出去的请求不该算目标的故障。
         assert!(matches!(
-            classify_outcome(ErrorCode::RateLimited, None, None),
+            classify_outcome(ErrorCode::RateLimited, None, None, false, false),
             health::Outcome::Neutral
         ));
         // 无状态码的超时记为 Outcome::Timeout（连续 3 次短熔断，避免假死上游拖死请求）；
         // 上游自己报 504 记为普通故障。
         assert!(matches!(
-            classify_outcome(ErrorCode::UpstreamTimeout, None, None),
+            classify_outcome(ErrorCode::UpstreamTimeout, None, None, false, false),
             health::Outcome::Timeout
         ));
         assert!(matches!(
             classify_outcome(
                 ErrorCode::UpstreamTimeout,
                 Some(StatusCode::GATEWAY_TIMEOUT),
-                None
+                None,
+                false,
+                false,
             ),
             health::Outcome::Fault
+        ));
+        // 推理端点 404/405 或确认缺模型的 400 归为 StructuralFault；
+        // 辅助端点（如 count_tokens）404 仅作 Neutral 换候选，绝不冷却推理目标。
+        assert!(matches!(
+            classify_outcome(
+                ErrorCode::UpstreamExhausted,
+                Some(StatusCode::NOT_FOUND),
+                None,
+                false,
+                false,
+            ),
+            health::Outcome::StructuralFault
+        ));
+        assert!(matches!(
+            classify_outcome(
+                ErrorCode::UnsupportedParameter,
+                Some(StatusCode::NOT_FOUND),
+                None,
+                false,
+                true,
+            ),
+            health::Outcome::Neutral
+        ));
+        assert!(matches!(
+            classify_outcome(
+                ErrorCode::UpstreamExhausted,
+                Some(StatusCode::BAD_REQUEST),
+                None,
+                true,
+                false,
+            ),
+            health::Outcome::StructuralFault
         ));
     }
 

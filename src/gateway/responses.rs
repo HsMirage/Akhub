@@ -936,7 +936,10 @@ pub fn record_state(
 const GZIP_MAGIC: &[u8; 4] = b"AKGZ";
 
 /// 对可重放正文先做快速 Gzip 压缩再 AEAD 密封（仅压缩更小时启用，可降低 70%–85% 落库体积）。
-fn seal_response_body(cipher: &crate::security::Cipher, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn seal_response_body(
+    cipher: &crate::security::Cipher,
+    raw: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     use std::io::Write as _;
     let mut encoded = Vec::with_capacity((raw.len() / 4).max(64) + GZIP_MAGIC.len());
     encoded.extend_from_slice(GZIP_MAGIC);

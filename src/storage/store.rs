@@ -232,17 +232,34 @@ impl Store {
 
     /// 写入或更新一条托管后台任务（计划 §29.1）。
     pub async fn upsert_background_task(&self, task: &BackgroundTaskRow) -> Result<()> {
-        let sealed_output = match &task.sealed_output {
-            Some(body) if body.len() > MAX_RESPONSE_STATE_BODY => {
-                tracing::warn!(
-                    id = %task.id,
-                    bytes = body.len(),
-                    limit = MAX_RESPONSE_STATE_BODY,
-                    "托管后台任务输出超过存储上限，已放弃保存正文"
-                );
-                None
-            }
-            other => other.as_ref(),
+        let oversized = task
+            .sealed_output
+            .as_ref()
+            .is_some_and(|body| body.len() > MAX_RESPONSE_STATE_BODY);
+        let (status, error_code, sealed_output) = if oversized {
+            tracing::warn!(
+                id = %task.id,
+                bytes = task.sealed_output.as_ref().map_or(0, Vec::len),
+                limit = MAX_RESPONSE_STATE_BODY,
+                "托管后台任务输出超过存储上限，标记任务失败以避免返回空完成态"
+            );
+            let next_status = if task.status == "completed" {
+                "failed"
+            } else {
+                task.status.as_str()
+            };
+            let next_error = task
+                .error_code
+                .as_deref()
+                .unwrap_or("output_too_large")
+                .to_string();
+            (next_status, Some(next_error), None)
+        } else {
+            (
+                task.status.as_str(),
+                task.error_code.clone(),
+                task.sealed_output.as_ref(),
+            )
         };
         sqlx::query(
             "INSERT INTO background_tasks (id, group_id, logical_model, account_id, target_id,
@@ -255,19 +272,22 @@ impl Store {
                 heartbeat_at = excluded.heartbeat_at,
                 finished_at = excluded.finished_at,
                 error_code = excluded.error_code,
-                sealed_output = COALESCE(excluded.sealed_output, background_tasks.sealed_output)",
+                sealed_output = CASE
+                    WHEN excluded.status = 'failed' AND excluded.error_code = 'output_too_large' THEN NULL
+                    ELSE COALESCE(excluded.sealed_output, background_tasks.sealed_output)
+                END",
         )
         .bind(&task.id)
         .bind(&task.group_id)
         .bind(&task.logical_model)
         .bind(&task.account_id)
         .bind(&task.target_id)
-        .bind(&task.status)
+        .bind(status)
         .bind(&task.upstream_id)
         .bind(task.created_at)
         .bind(task.heartbeat_at)
         .bind(task.finished_at)
-        .bind(&task.error_code)
+        .bind(&error_code)
         .bind(sealed_output)
         .bind(task.expires_at)
         .execute(&self.pool)
@@ -1789,6 +1809,47 @@ impl Store {
         Ok(affected)
     }
 
+    /// 清除单个目标的持久化粘性绑定，避免重启后恢复已手动清除的绑定。
+    pub async fn delete_sticky_bindings_for_target(&self, target_id: &str) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM sticky_bindings WHERE target_id = ?")
+            .bind(target_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
+    /// 清除一组目标的持久化粘性绑定（如按账号清空）。
+    pub async fn delete_sticky_bindings_for_targets(&self, target_ids: &[String]) -> Result<u64> {
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "DELETE FROM sticky_bindings WHERE target_id IN (",
+        );
+        let mut separated = builder.separated(", ");
+        for id in target_ids {
+            separated.push_bind(id);
+        }
+        separated.push_unseparated(")");
+        let affected = builder
+            .build()
+            .persistent(false)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
+    /// 清空全部持久化粘性绑定。
+    pub async fn delete_sticky_bindings_all(&self) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM sticky_bindings")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
+    }
+
     /// 归还空闲页（§22）。只在库处于 `auto_vacuum = INCREMENTAL` 时生效：
     /// 新建的库在打开时就设成这个模式；更早建的库是 NONE，切换必须做一次全量
     /// VACUUM（锁全库、临时占用双倍空间），这里不替运维做这个决定，直接跳过。
@@ -2027,6 +2088,16 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        Ok(affected)
+    }
+
+    /// 删除单个目标的全部持久化性能快照，配合管理台重置性能历史操作，防止重启后复活旧劣化样本。
+    pub async fn delete_perf_snapshots_for_target(&self, target_id: &str) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM target_perf_snapshot WHERE target_id = ?")
+            .bind(target_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(affected)
     }
 
