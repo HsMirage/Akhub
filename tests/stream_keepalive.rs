@@ -718,3 +718,176 @@ async fn a_non_streaming_request_keeps_its_own_content_type() {
         .unwrap();
     assert!(text.contains("hello"), "{text:?}");
 }
+
+/// **线上回归（v1.1.61）**：上游交出 200 头后在首字前沉默超过 `first_content_grace`
+/// （客户端已收到保活心跳），随后未吐出任何语义内容就报错或断流时，
+/// 仍必须无缝切换到下一个健康候选并返回完整回答。
+#[tokio::test]
+async fn a_pre_content_failure_after_keepalive_still_fails_over_to_next_target() {
+    async fn silent_then_error() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"The service is temporarily unavailable.\"}}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    async fn healthy_backup() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let bad_url = spawn_router(
+        Router::new().route("/v1/messages", post(silent_then_error)),
+        (),
+    )
+    .await;
+    let good_url = spawn_router(
+        Router::new().route("/v1/messages", post(healthy_backup)),
+        (),
+    )
+    .await;
+
+    let akhub = spawn_akhub_with(
+        Settings {
+            first_content_grace: Duration::from_millis(200),
+            keep_alive_interval: Duration::from_millis(150),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    // 主力层放 bad（priority 50），备用层放 good（priority 1），保证先打 bad 再切 good。
+    let primary = TargetSpec::new(
+        "bad-primary",
+        &bad_url,
+        Protocol::AnthropicMessages,
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5",
+        50,
+    )
+    .pinned();
+    wire_target(&akhub, primary).await;
+    let mut backup = TargetSpec::new(
+        "good-backup",
+        &good_url,
+        Protocol::AnthropicMessages,
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5",
+        50,
+    )
+    .pinned();
+    backup.priority = 1;
+    wire_target(&akhub, backup).await;
+
+    let response = request(
+        &akhub,
+        Protocol::AnthropicMessages,
+        body(Protocol::AnthropicMessages),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(text.contains("keep-alive"), "宽限期后应先发心跳：{text:?}");
+    assert!(
+        text.contains("recovered"),
+        "首字前沉默超宽限期后报错必须自动切到备用目标并返回正文：{text:?}"
+    );
+    assert!(
+        !text.contains("event: error"),
+        "成功切号后客户端不应看到错误帧：{text:?}"
+    );
+}
+
+/// **线上回归（v1.1.61）**：持续发送非语义帧（如 SSE 心跳/状态帧）的长推理在临近
+/// `request_timeout` 时必须平滑交接给响应体（由 `stream_idle_timeout` 守护），
+/// 不得被 `attempt()` 总超时提前掐断。
+#[tokio::test]
+async fn active_non_semantic_stream_hands_over_before_request_timeout() {
+    async fn chatty_then_semantic() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            ));
+            // 持续 2.2s 每 150ms 发送一条非语义 ping 帧（超过 request_timeout=1.5s）
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                yield Ok::<_, std::io::Error>(Bytes::from(
+                    "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                ));
+            }
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"still-alive\"}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let url = spawn_router(
+        Router::new().route("/v1/messages", post(chatty_then_semantic)),
+        (),
+    )
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            request_timeout: Duration::from_millis(1500),
+            first_content_grace: Duration::from_millis(200),
+            keep_alive_interval: Duration::from_millis(150),
+            stream_idle_timeout: Duration::from_secs(5),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&akhub, &url, Protocol::AnthropicMessages).await;
+
+    let response = request(
+        &akhub,
+        Protocol::AnthropicMessages,
+        body(Protocol::AnthropicMessages),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("still-alive"),
+        "持续发非语义帧的长推理不得在 request_timeout 处被强杀：{text:?}"
+    );
+    assert!(
+        !text.contains("event: error"),
+        "平滑交接后不应产出错误帧：{text:?}"
+    );
+}

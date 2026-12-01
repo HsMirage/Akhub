@@ -516,6 +516,31 @@ struct Walk<'a> {
     /// 会话键（第 4 级）对应的"同一项目"前缀键：会话键成功时一并绑定，
     /// 下一条新会话没有自己的绑定时，靠它软亲和到项目常用的账号上。
     project_key: Option<sticky::Key>,
+    /// 最近一次发起上游尝试的目标，供客户端提前断开（Drop）补记 `client_gone` 时归因。
+    active_target: Option<Arc<TargetView>>,
+    /// 是否已经落盘（或已移交 `settle::settle_stream` 负责落盘）；未置位而 Drop 说明
+    /// 客户端在首个语义内容到达前断开，需要补记 `client_gone`。
+    recorded: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        if self
+            .recorded
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut record = self.record_for(None, StatusCode::OK, None, None);
+        if let Some(target) = &self.active_target {
+            record.target_id = Some(target.target.id.clone());
+            record.account_id = Some(target.account.id.clone());
+            record.upstream_model = Some(target.target.upstream_model.clone());
+        }
+        record.error_code = Some(crate::gateway::error::CLIENT_GONE.to_string());
+        record.first_token_ms = None;
+        self.forward.state.recorder.record(record);
+    }
 }
 
 /// 一次请求里"用过哪把 Key"的记录（§4.2.1）。
@@ -850,6 +875,8 @@ async fn forward_inner(
         // 绑定指向哪个目标同样在下面填充，用于判断"到底粘住了没有"（§24.1）。
         bound_target_id: None,
         project_key: None,
+        active_target: None,
+        recorded: std::sync::atomic::AtomicBool::new(false),
     };
 
     // 粘性键必须在**抽签之前**推导出来：弱身份（稳定前缀）的绑定要作为抽签的
@@ -1813,6 +1840,7 @@ impl Walk<'_> {
         credential: Option<Arc<crate::credential::Credential>>,
         digest: Option<String>,
     ) -> Attempted {
+        self.active_target = Some(Arc::clone(&candidate.target));
         self.attempted
             .push((candidate.target.target.id.clone(), digest.clone()));
         self.telemetry.attempts += 1;
@@ -1901,6 +1929,10 @@ impl Walk<'_> {
                     let strip = self.forward.endpoint.protocol() == Protocol::OpenAiChat
                         && !self.forward.endpoint.is_image()
                         && !forward_body_requests_usage(&self.forward.body);
+                    // 流式请求的落盘与 client_gone 结算正式移交 `settle_stream`，
+                    // 解除 Walk 的 Drop 补记以免重复写记录。
+                    self.recorded
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     Attempted::Done(Flow::Done(settle::settle_stream(
                         success.response,
                         settle::StreamSettlement {
@@ -1927,6 +1959,8 @@ impl Walk<'_> {
                             degraded: success.degraded.unwrap_or_else(translate::degradation_sink),
                             // 客户端断开后继续读完上游的时限（§26.3 修订）。
                             drain_budget: self.forward.state.settings.get().client_gone_drain,
+                            // 流中途失败时按本目标条件解绑，避免客户重试仍被钉死在刚挂的账号。
+                            sticky_key: sticky_key.as_ref().map(|(key, _)| key.clone()),
                             // 异常结束（EOF / 客户端断开）时按上游口径补发计费终止帧。
                             billing: Some(settle::BillingContext {
                                 endpoint: self.forward.endpoint,
@@ -2851,17 +2885,25 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        Ok(self
-            .forward
-            .state
-            .runtime
-            .health
-            .try_admit(
+        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
+            self.forward
+                .state
+                .runtime
+                .health
+                .try_admit_emergency_probe(
+                    pool_id,
+                    caller,
+                    admission_limits(candidate, credential),
+                    self.estimated_tokens,
+                )?
+        } else {
+            self.forward.state.runtime.health.try_admit(
                 caller,
                 admission_limits(candidate, credential),
                 self.estimated_tokens,
             )?
-            .with_shared_key(shared))
+        };
+        Ok(admission.with_shared_key(shared))
     }
 
     /// 这个账号的 Key 池里是不是有多把启用中的 Key（§4.2.1）。
@@ -2884,18 +2926,27 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        Ok(self
-            .forward
-            .state
-            .runtime
-            .health
-            .admit_with_permit(
+        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
+            self.forward
+                .state
+                .runtime
+                .health
+                .admit_with_permit_emergency_probe(
+                    pool_id,
+                    caller,
+                    admission_limits(candidate, credential),
+                    self.estimated_tokens,
+                    permit,
+                )?
+        } else {
+            self.forward.state.runtime.health.admit_with_permit(
                 caller,
                 admission_limits(candidate, credential),
                 self.estimated_tokens,
                 permit,
             )?
-            .with_shared_key(shared))
+        };
+        Ok(admission.with_shared_key(shared))
     }
 
     fn check(
@@ -2970,6 +3021,8 @@ impl Walk<'_> {
     ///
     /// 上游那句原文才是真实原因；网关只补上协议与 request id，不做二次解释。
     fn opaque_response(&self) -> Response {
+        self.recorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let (status, message, public) = self.last_opaque.clone().unwrap_or((
             StatusCode::BAD_REQUEST,
             "上游返回 400".into(),
@@ -2994,6 +3047,8 @@ impl Walk<'_> {
     /// 第一家的 400 原样发出去，客户端会以为这是改参数就能解决的错误。上游
     /// 真实状态码照样进请求记录与尝试明细（`upstream_status`）。
     fn filtered_response(&self) -> Response {
+        self.recorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let (_, message, public) = self.last_filtered.clone().unwrap_or((
             StatusCode::UNPROCESSABLE_ENTITY,
             "上游内容审核拒绝了这份请求".into(),
@@ -3030,6 +3085,8 @@ impl Walk<'_> {
         upstream_status: Option<StatusCode>,
         response: Response,
     ) -> Response {
+        self.recorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.forward.state.recorder.record(self.record_for(
             candidate,
             status,
@@ -3287,6 +3344,11 @@ fn classify_outcome(
                 health::Outcome::StructuralFault
             }
         }
+        // 上游已返回 2xx 响应头但首字前由网关主动放弃的空闲超时：按 Timeout 计入超时熔断，
+        // 同时保留请求记录中真实的上游 200 状态码；上游 408 / 504 仍归为 Fault。
+        Some(status) if status.is_success() && code == ErrorCode::UpstreamTimeout => {
+            health::Outcome::Timeout
+        }
         // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
         None => match code {
@@ -3539,6 +3601,7 @@ async fn attempt_inner(
             response,
             status,
             headers_wait,
+            timeout.saturating_sub(headers_wait),
             crate::security::redact::ErrorRedactor::new(&account.name, &account.base_url, &api_key),
             Some(credential),
         )
@@ -3583,6 +3646,7 @@ async fn commit_stream(
     response: reqwest::Response,
     status: StatusCode,
     headers_wait: Duration,
+    remaining_budget: Duration,
     redactor: crate::security::redact::ErrorRedactor,
     // 这次尝试用的那把 Key（§4.2.1 的不变量 A）：Responses 状态链要记住它。
     credential: Option<&Arc<crate::credential::Credential>>,
@@ -3590,6 +3654,26 @@ async fn commit_stream(
     let downstream = forward.endpoint.protocol();
     let upstream_protocol = prepared.endpoint.protocol();
     let headers = response.headers().clone();
+    let settings = forward.state.settings.get();
+    let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
+    // 只有当剩余总预算大于 `first_content_grace` 时，外层 `early_stream_response`
+    // 才会先于总超时发心跳保活；此时把内层首字前可切换窗口延展到“距离 attempt 总超时
+    // 留出安全交接余量”，兼顾：
+    // 1) 上游在首字前沉默数十秒后报错/断流仍可无缝切换至下一健康候选；
+    // 2) 若上游持续发送非语义帧且临近 attempt 总超时，平滑交接给响应体（由 stream_idle_timeout 守护）；
+    // 3) 当 `request_timeout <= first_content_grace` 时，维持 `first_content_grace` 不提前交接 200，
+    //    让首字前总超时如实返回 504 `upstream_timeout`。
+    let pre_content_grace = if external_keepalive && remaining_budget > settings.first_content_grace
+    {
+        let handover_margin =
+            (remaining_budget / 10).clamp(Duration::from_millis(200), Duration::from_secs(5));
+        remaining_budget
+            .saturating_sub(handover_margin)
+            .max(settings.first_content_grace)
+    } else {
+        settings.first_content_grace
+    };
+    let idle_timeout = settings.stream_idle_timeout;
 
     if upstream_protocol != downstream {
         // 先给内部结算器完整用量，再由 settle_stream 按下游需求移除
@@ -3640,10 +3724,11 @@ async fn commit_stream(
                 // 解析阶段丢掉的能力（如 Anthropic 签名）通过它汇总到结算（§14.8）。
                 degraded: sink,
                 redactor: stream_redactor,
+                idle_timeout: external_keepalive.then_some(idle_timeout),
             })
             .await
         });
-        let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
+        let grace = tokio::time::Instant::now() + pre_content_grace;
         let (body, first_token, first_content) =
             match tokio::time::timeout_at(grace, committing.as_mut()).await {
                 Ok(Ok(committed)) => (committed.body, Some(committed.first_token), None),
@@ -3717,12 +3802,25 @@ async fn commit_stream(
         let mut sniffer = stream::Sniffer::new(downstream);
         let mut upstream_id: Option<String> = None;
         let gateway;
-        let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
+        let grace = tokio::time::Instant::now() + pre_content_grace;
         loop {
-            // 无论是否已收到上游 `response.created`，首字宽限期一律生效，
-            // 避免上游返回 200 头后在首帧前静默挂死 600 秒。
-            let next = match tokio::time::timeout_at(grace, response.chunk()).await {
+            let chunk_deadline = if external_keepalive {
+                grace.min(tokio::time::Instant::now() + idle_timeout)
+            } else {
+                grace
+            };
+            let next = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
                 Ok(next) => next,
+                Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
+                    return Err(AttemptFailure::switchable(
+                        ErrorCode::UpstreamTimeout,
+                        format!(
+                            "账号「{}」的流式响应在首个语义内容前空闲超时",
+                            target.account.name
+                        ),
+                    )
+                    .with_status(status));
+                }
                 Err(_elapsed) => {
                     let gateway = responses::gateway_id();
                     record_response_state(
@@ -3885,13 +3983,15 @@ async fn commit_stream(
     let started = Instant::now();
     let mut response = response;
     let mut sniffer = stream::Sniffer::new(downstream);
-    // 首个语义事件的宽限期（§13.4 修订）：期内维持"可切换"，超时则交出响应头、
-    // 改用带心跳的转发。上游首字动辄几十秒到几分钟，继续攥着响应头不放会让
-    // CDN 把"零字节"判成源站无响应（Cloudflare 约 100 秒后回 524）。
-    let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
+    let grace = tokio::time::Instant::now() + pre_content_grace;
 
     loop {
-        let chunk = match tokio::time::timeout_at(grace, response.chunk()).await {
+        let chunk_deadline = if external_keepalive {
+            grace.min(tokio::time::Instant::now() + idle_timeout)
+        } else {
+            grace
+        };
+        let chunk = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）。
             Ok(Ok(None)) => {
@@ -3915,6 +4015,17 @@ async fn commit_stream(
                         "账号「{}」的流式响应中断：{}",
                         target.account.name,
                         safe_reason(&error)
+                    ),
+                )
+                .with_status(status));
+            }
+            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选。
+            Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
+                return Err(AttemptFailure::switchable(
+                    ErrorCode::UpstreamTimeout,
+                    format!(
+                        "账号「{}」的流式响应在首个语义内容前空闲超时",
+                        target.account.name
                     ),
                 )
                 .with_status(status));

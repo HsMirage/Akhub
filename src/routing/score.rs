@@ -615,7 +615,12 @@ impl Registry {
                     first_token_dev_ms,
                     total_ms: row.total_ms,
                     total_dev_ms: row.total_dev_ms,
-                    output_tps: row.output_tps,
+                    // 清理历史快照中因上游虚报巨额 output_tokens 遗留的超物理上限 TPS。
+                    output_tps: if row.output_tps.is_finite() {
+                        row.output_tps.clamp(0.0, MAX_OBSERVABLE_TPS)
+                    } else {
+                        0.0
+                    },
                     cache_hit: row.cache_hit,
                     cache_samples: row.cache_samples.max(0) as u64,
                     last_sample_at: row.last_sample_at,
@@ -3475,5 +3480,40 @@ mod tests {
             "2 候选场景也应启用 3× 抗离群封顶，避免把 30 tps 压到 0.06：{:?}",
             scores[1]
         );
+    }
+
+    /// **线上回归（v1.1.61）**：启动恢复历史快照时，超物理上限的异常 TPS 必须夹逼到 `MAX_OBSERVABLE_TPS`。
+    #[test]
+    fn restore_clamps_poisoned_legacy_output_tps() {
+        let registry = Registry::new();
+        registry.restore(&[PerfSnapshotRow {
+            target_id: "t1".into(),
+            protocol: Protocol::AnthropicMessages,
+            streaming: true,
+            samples: 415,
+            weight: 20.0,
+            perf_weight: 20.0,
+            success_rate: 1.0,
+            first_token_ms: 1_500.0,
+            first_token_dev_ms: 100.0,
+            total_ms: 3_700.0,
+            total_dev_ms: 200.0,
+            output_tps: 10_570.9,
+            cache_hit: 0.0,
+            cache_samples: 0,
+            last_sample_at: NOW,
+            last_success_at: NOW,
+            rated_weight: Some(20.0),
+            last_rated_at: NOW,
+            updated_at: NOW,
+        }]);
+        let stats = registry.stats(
+            "t1",
+            Dimension {
+                protocol: Protocol::AnthropicMessages,
+                streaming: true,
+            },
+        );
+        assert_eq!(stats.output_tps, MAX_OBSERVABLE_TPS);
     }
 }

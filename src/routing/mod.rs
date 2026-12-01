@@ -172,6 +172,8 @@ pub struct Candidate {
     /// 这只是**初判**，不是硬性不合格：目录可能过时，而真实请求结果才是最高
     /// 优先级的证据。所以它只让这个候选在层内排到后面，不把它踢出计划。
     pub catalog_discouraged: bool,
+    /// 本候选是否属于"整池深度瞬时冷却"时放出的提前单飞紧急探活目标（携带逻辑模型池 ID）。
+    pub emergency_probe_pool: Option<String>,
 }
 
 impl Candidate {
@@ -453,11 +455,23 @@ pub fn check_eligibility(
         key_id: Some(key.credential_digest.as_str()),
         target_id: &target.target.id,
     };
-    context
-        .health
-        .check(caller, limits)
-        .map_err(|reason| Ineligible::Unavailable(reason, Some(key.credential_digest.clone())))?;
+    context.health.check(caller, limits).map_err(|reason| {
+        Ineligible::Unavailable(reason, key_scope_digest(reason, &key.credential_digest))
+    })?;
     Ok((effective.value, choices))
+}
+
+/// 只有真正归因于某把凭据的状态才附带 Key 摘要；目标级冷却（`Cooling`）按目标隔离，
+/// 不误标为 Key 冷却，同时让同模型的多个冷却目标能正常聚合成 `冷却中×N`。
+fn key_scope_digest(reason: health::Unavailable, digest: &str) -> Option<String> {
+    match reason {
+        health::Unavailable::Cooling | health::Unavailable::NoKey => None,
+        health::Unavailable::KeyInvalid
+        | health::Unavailable::QuotaExhausted
+        | health::Unavailable::ConcurrencyFull
+        | health::Unavailable::RateLimited
+        | health::Unavailable::ExceedsTokenLimit => Some(digest.to_string()),
+    }
 }
 
 /// 这次请求该用账号里的哪把 Key 做**资格判定**（§4.2.1）。
@@ -500,8 +514,8 @@ fn resolve_key<'a>(
     //
     // 全部失败时优先报"忙"：那意味着等一会儿可能就好了，调用方应当排队而不是
     // 下沉到下一层；只有每一把都是硬性不合格才报"坏"（§13.6）。
-    let mut queueable: Option<(health::Unavailable, String)> = None;
-    let mut hard: Option<(health::Unavailable, String)> = None;
+    let mut queueable: Option<(health::Unavailable, Option<String>)> = None;
+    let mut hard: Option<(health::Unavailable, Option<String>)> = None;
     for key in enabled() {
         let limits = health::AdmissionLimits {
             account: target.account.limits,
@@ -516,15 +530,21 @@ fn resolve_key<'a>(
         match context.health.check(caller, limits) {
             Ok(()) => return Ok(key),
             Err(reason) if reason.is_queueable() => {
-                queueable.get_or_insert_with(|| (reason, key.credential_digest.clone()));
+                queueable.get_or_insert_with(|| {
+                    (reason, key_scope_digest(reason, &key.credential_digest))
+                });
             }
             Err(reason) => {
-                hard.get_or_insert_with(|| (reason, key.credential_digest.clone()));
+                // 只要存在健康 Key 且仅被目标级 Cooling 拦下，结果应确定性地报 Cooling，
+                // 不受前序已失效 Key 的排列顺序影响，确保规划器与整池探活能识别冷却目标。
+                if matches!(reason, health::Unavailable::Cooling) || hard.is_none() {
+                    hard = Some((reason, key_scope_digest(reason, &key.credential_digest)));
+                }
             }
         }
     }
     let (reason, digest) = queueable.or(hard).expect("至少有一把启用的 Key");
-    Err(Ineligible::Unavailable(reason, Some(digest)))
+    Err(Ineligible::Unavailable(reason, digest))
 }
 
 /// 为一个逻辑模型排出完整的尝试计划。
@@ -569,14 +589,19 @@ pub fn plan(
         });
     }
 
-    let mut eligible: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>)> = Vec::new();
+    type EligibleEntry = (Arc<TargetView>, Multiplier, Vec<Choice>, Option<String>);
+    let mut eligible: Vec<EligibleEntry> = Vec::new();
+    let mut cooling_fallbacks: Vec<(Arc<TargetView>, Duration)> = Vec::new();
     let mut reasons: Vec<Ineligible> = Vec::new();
+    let now_instant = tokio::time::Instant::now();
     // 最早能自己恢复的那个目标还要等多久（§13.6）。只认冷却：别的拦路者
     // 不会自己好，等多久都没用。
     let mut wait: Option<Duration> = None;
     for target in &model.targets {
         match check_eligibility(group, target, context) {
-            Ok((multiplier, choices)) => eligible.push((Arc::clone(target), multiplier, choices)),
+            Ok((multiplier, choices)) => {
+                eligible.push((Arc::clone(target), multiplier, choices, None));
+            }
             Err(reason) => {
                 if matches!(
                     reason,
@@ -584,9 +609,10 @@ pub fn plan(
                 ) && let Some(remaining) = context
                     .health
                     .target(&target.target.id)
-                    .cooldown_remaining(tokio::time::Instant::now())
+                    .cooldown_remaining(now_instant)
                 {
                     wait = Some(wait.map_or(remaining, |earliest| earliest.min(remaining)));
+                    cooling_fallbacks.push((Arc::clone(target), remaining));
                 }
                 // "忙"不是"坏"：暂时满载的目标仍然进入计划，由排队环节处理。
                 if reason.is_queueable()
@@ -608,9 +634,51 @@ pub fn plan(
                             context.now_unix,
                         )
                         .value;
-                    eligible.push((Arc::clone(target), multiplier, choices));
+                    eligible.push((Arc::clone(target), multiplier, choices, None));
                 }
                 reasons.push(reason);
+            }
+        }
+    }
+
+    // 整池全员深度瞬时冷却（最早到期 > 30s，短排队无法等待）时，每 20s 放行 1 个
+    // 池级单飞探活候选（优先高优先级层、其次最早到期），上游恢复后可秒级自愈而不必干等 3~5 分钟。
+    if eligible.is_empty()
+        && wait.is_some_and(|w| w > health::ALL_COOLING_PROBE_MIN_REMAINING)
+        && !cooling_fallbacks.is_empty()
+        && context
+            .health
+            .can_emergency_probe_pool(&model.model.id, now_instant)
+    {
+        cooling_fallbacks
+            .sort_by_key(|(target, remaining)| (std::cmp::Reverse(target.priority), *remaining));
+        for (target, _) in cooling_fallbacks {
+            if !context
+                .health
+                .target(&target.target.id)
+                .can_emergency_probe(now_instant)
+            {
+                continue;
+            }
+            if let Ok(choices) = endpoints::choices(
+                &target.account,
+                context.endpoint,
+                context.translation,
+                context.evidence,
+                context.allow_degrade,
+                context.now,
+                &[],
+            ) {
+                let multiplier = context
+                    .multipliers
+                    .effective(
+                        &target.account,
+                        group.group.multiplier_limit,
+                        context.now_unix,
+                    )
+                    .value;
+                eligible.push((target, multiplier, choices, Some(model.model.id.clone())));
+                break;
             }
         }
     }
@@ -628,7 +696,7 @@ pub fn plan(
     // 倍率与延迟区分度，同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
     let scoring: Vec<score::Candidate> = eligible
         .iter()
-        .map(|(target, multiplier, _)| score::Candidate {
+        .map(|(target, multiplier, _, _)| score::Candidate {
             target_id: target.target.id.clone(),
             multiplier: *multiplier,
             multiplier_stale: context
@@ -666,7 +734,7 @@ pub fn plan(
     ];
     let mut layer_indices: std::collections::BTreeMap<i32, Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (idx, (target, _, _)) in eligible.iter().enumerate() {
+    for (idx, (target, _, _, _)) in eligible.iter().enumerate() {
         layer_indices.entry(target.priority).or_default().push(idx);
     }
     for indices in layer_indices.values() {
@@ -701,19 +769,22 @@ pub fn plan(
         .into_iter()
         .zip(scores)
         .zip(stats_list)
-        .map(|(((target, multiplier, endpoints), score), stats)| {
-            let catalog_discouraged = catalog_discouraged(&target, &requested);
-            (
-                Candidate {
-                    target,
-                    multiplier,
-                    score,
-                    endpoints,
-                    catalog_discouraged,
-                },
-                stats,
-            )
-        })
+        .map(
+            |(((target, multiplier, endpoints, emergency_probe_pool), score), stats)| {
+                let catalog_discouraged = catalog_discouraged(&target, &requested);
+                (
+                    Candidate {
+                        target,
+                        multiplier,
+                        score,
+                        endpoints,
+                        catalog_discouraged,
+                        emergency_probe_pool,
+                    },
+                    stats,
+                )
+            },
+        )
         .collect();
 
     let cheapest = candidates.iter().map(|(c, _)| c.multiplier).min();

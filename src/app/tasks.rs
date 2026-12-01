@@ -186,6 +186,10 @@ async fn model_sync(state: Weak<AppState>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 每个账号的下一次同步时刻；不在这里的账号表示从未同步过，立即执行。
     let mut next_run: HashMap<String, Instant> = HashMap::new();
+    // 连续同步失败次数：对长期 403/401/429 的账号指数退避（最长 6 小时），
+    // 并在重复失败时降级到 DEBUG，避免每 30 分钟在生产日志里刷屏。
+    let mut fail_streaks: HashMap<String, u32> = HashMap::new();
+    const MAX_SYNC_BACKOFF: Duration = Duration::from_secs(6 * 3600);
     loop {
         ticker.tick().await;
         let Some(state) = state.upgrade() else {
@@ -234,29 +238,64 @@ async fn model_sync(state: Weak<AppState>) {
             let done = Instant::now();
             let interval = state.settings.get().model_sync;
             for (account, result) in chunk.iter().zip(results) {
-                match result {
+                let wait = match result {
                     Ok(count) => {
-                        tracing::debug!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            managed = count,
-                            "完成一轮模型同步"
-                        );
+                        let recovered = fail_streaks.remove(&account.id).is_some_and(|n| n > 0);
+                        if recovered {
+                            tracing::info!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                managed = count,
+                                "模型自动同步已恢复"
+                            );
+                        } else {
+                            tracing::debug!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                managed = count,
+                                "完成一轮模型同步"
+                            );
+                        }
+                        interval
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            error = %format!("{error:#}"),
-                            "模型自动同步失败"
-                        );
+                        let streak = fail_streaks
+                            .entry(account.id.clone())
+                            .and_modify(|n| *n = n.saturating_add(1))
+                            .or_insert(1);
+                        let factor = 1u32 << (*streak - 1).min(3);
+                        let backoff = interval.saturating_mul(factor).min(MAX_SYNC_BACKOFF);
+                        if *streak == 1 {
+                            tracing::warn!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "模型自动同步失败"
+                            );
+                        } else {
+                            tracing::debug!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                streak = *streak,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "模型自动同步持续失败，继续退避"
+                            );
+                        }
+                        backoff
                     }
-                }
-                next_run.insert(account.id.clone(), done + jitter(interval));
+                };
+                next_run.insert(account.id.clone(), done + jitter(wait));
             }
         }
         // 已删除或已关闭托管的账号不再保留调度项。
         next_run.retain(|id, _| {
+            accounts
+                .iter()
+                .any(|a| a.auto_sync && a.enabled && &a.id == id)
+        });
+        fail_streaks.retain(|id, _| {
             accounts
                 .iter()
                 .any(|a| a.auto_sync && a.enabled && &a.id == id)

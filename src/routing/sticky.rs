@@ -483,6 +483,24 @@ impl Bindings {
         }
     }
 
+    /// 仅当绑定当前仍指向指定目标时才清除，避免流中途失败结算误删已被并发迁移的新绑定。
+    pub fn clear_if_target(&self, key: &Key, target_id: &str) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            let matches = guard.get(key).is_some_and(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .map(|state| state.target_id == target_id)
+                    .unwrap_or(false)
+            });
+            if matches {
+                guard.remove(key);
+                return true;
+            }
+        }
+        false
+    }
+
     /// 清除指向某个目标的全部粘性绑定，返回清除条数（供运维排障或切换流量使用）。
     pub fn clear_for_target(&self, target_id: &str) -> usize {
         if let Ok(mut guard) = self.inner.write() {
@@ -1259,5 +1277,19 @@ mod tests {
             k1, k2,
             "仅 cache_control 断点位置变化时必须产出同一个粘性前缀 Key"
         );
+    }
+
+    /// **线上回归（v1.1.61）**：流中途失败按目标条件解绑，只清指向该故障目标的绑定。
+    #[test]
+    fn clear_if_target_only_evicts_matching_binding() {
+        let table = Bindings::default();
+        let key = Key("conv_1".into());
+        table.bind(key.clone(), "grp", "model", "tgt_a", Some("k1"), 100, 1024);
+
+        assert!(!table.clear_if_target(&key, "tgt_b"));
+        assert_eq!(table.get(&key, 101).unwrap().target_id, "tgt_a");
+
+        assert!(table.clear_if_target(&key, "tgt_a"));
+        assert!(table.get(&key, 101).is_none());
     }
 }
