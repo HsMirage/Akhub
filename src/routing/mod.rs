@@ -172,8 +172,8 @@ pub struct Candidate {
     /// 这只是**初判**，不是硬性不合格：目录可能过时，而真实请求结果才是最高
     /// 优先级的证据。所以它只让这个候选在层内排到后面，不把它踢出计划。
     pub catalog_discouraged: bool,
-    /// 本候选是否属于"整池深度瞬时冷却"时放出的提前单飞紧急探活目标。
-    pub emergency_probe: bool,
+    /// 本候选是否属于"整池深度瞬时冷却"时放出的提前单飞紧急探活目标（携带逻辑模型池 ID）。
+    pub emergency_probe_pool: Option<String>,
 }
 
 impl Candidate {
@@ -535,9 +535,11 @@ fn resolve_key<'a>(
                 });
             }
             Err(reason) => {
-                hard.get_or_insert_with(|| {
-                    (reason, key_scope_digest(reason, &key.credential_digest))
-                });
+                // 只要存在健康 Key 且仅被目标级 Cooling 拦下，结果应确定性地报 Cooling，
+                // 不受前序已失效 Key 的排列顺序影响，确保规划器与整池探活能识别冷却目标。
+                if matches!(reason, health::Unavailable::Cooling) || hard.is_none() {
+                    hard = Some((reason, key_scope_digest(reason, &key.credential_digest)));
+                }
             }
         }
     }
@@ -587,7 +589,8 @@ pub fn plan(
         });
     }
 
-    let mut eligible: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, bool)> = Vec::new();
+    type EligibleEntry = (Arc<TargetView>, Multiplier, Vec<Choice>, Option<String>);
+    let mut eligible: Vec<EligibleEntry> = Vec::new();
     let mut cooling_fallbacks: Vec<(Arc<TargetView>, Duration)> = Vec::new();
     let mut reasons: Vec<Ineligible> = Vec::new();
     let now_instant = tokio::time::Instant::now();
@@ -597,7 +600,7 @@ pub fn plan(
     for target in &model.targets {
         match check_eligibility(group, target, context) {
             Ok((multiplier, choices)) => {
-                eligible.push((Arc::clone(target), multiplier, choices, false));
+                eligible.push((Arc::clone(target), multiplier, choices, None));
             }
             Err(reason) => {
                 if matches!(
@@ -631,7 +634,7 @@ pub fn plan(
                             context.now_unix,
                         )
                         .value;
-                    eligible.push((Arc::clone(target), multiplier, choices, false));
+                    eligible.push((Arc::clone(target), multiplier, choices, None));
                 }
                 reasons.push(reason);
             }
@@ -639,10 +642,13 @@ pub fn plan(
     }
 
     // 整池全员深度瞬时冷却（最早到期 > 30s，短排队无法等待）时，每 20s 放行 1 个
-    // 单飞探活候选（优先高优先级层、其次最早到期），上游恢复后可秒级自愈而不必干等 3~5 分钟。
+    // 池级单飞探活候选（优先高优先级层、其次最早到期），上游恢复后可秒级自愈而不必干等 3~5 分钟。
     if eligible.is_empty()
         && wait.is_some_and(|w| w > health::ALL_COOLING_PROBE_MIN_REMAINING)
         && !cooling_fallbacks.is_empty()
+        && context
+            .health
+            .can_emergency_probe_pool(&model.model.id, now_instant)
     {
         cooling_fallbacks
             .sort_by_key(|(target, remaining)| (std::cmp::Reverse(target.priority), *remaining));
@@ -671,7 +677,7 @@ pub fn plan(
                         context.now_unix,
                     )
                     .value;
-                eligible.push((target, multiplier, choices, true));
+                eligible.push((target, multiplier, choices, Some(model.model.id.clone())));
                 break;
             }
         }
@@ -764,7 +770,7 @@ pub fn plan(
         .zip(scores)
         .zip(stats_list)
         .map(
-            |(((target, multiplier, endpoints, emergency_probe), score), stats)| {
+            |(((target, multiplier, endpoints, emergency_probe_pool), score), stats)| {
                 let catalog_discouraged = catalog_discouraged(&target, &requested);
                 (
                     Candidate {
@@ -773,7 +779,7 @@ pub fn plan(
                         score,
                         endpoints,
                         catalog_discouraged,
-                        emergency_probe,
+                        emergency_probe_pool,
                     },
                     stats,
                 )

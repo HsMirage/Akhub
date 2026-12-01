@@ -298,6 +298,13 @@ impl TargetStatus {
 /// 正常路径由 \`retain\` 按"当前配置里还存在的账号/目标"清理；这是兜底。
 const MAX_TRACKED: usize = 5_000;
 
+/// 逻辑模型级整池紧急探活节流状态：保证同一逻辑模型在 20 秒窗口内至多发出 1 次紧急探活。
+#[derive(Default)]
+struct EmergencyPoolState {
+    inflight: bool,
+    last_at: Option<Instant>,
+}
+
 /// 所有账号与目标的动态状态。
 #[derive(Default)]
 pub struct Registry {
@@ -308,6 +315,8 @@ pub struct Registry {
     /// 不必先拿账号条目再进它的内部锁（§19.4）。
     keys: RwLock<HashMap<String, Arc<KeyState>>>,
     targets: RwLock<HashMap<String, Arc<TargetState>>>,
+    /// 按逻辑模型 ID 跟踪整池紧急探活占用与最近探活时刻。
+    emergency_pools: RwLock<HashMap<String, Arc<Mutex<EmergencyPoolState>>>>,
 }
 
 impl Registry {
@@ -328,6 +337,27 @@ impl Registry {
     /// 取出（必要时创建）目标状态。
     pub fn target(&self, target_id: &str) -> Arc<TargetState> {
         get_or_insert(&self.targets, target_id, TargetState::new)
+    }
+
+    fn emergency_pool(&self, pool_id: &str) -> Arc<Mutex<EmergencyPoolState>> {
+        get_or_insert(&self.emergency_pools, pool_id, || {
+            Mutex::new(EmergencyPoolState::default())
+        })
+    }
+
+    /// 检查该逻辑模型池此刻是否允许发起一次整池单飞紧急探活（无在途探活且距上次探活已满 20 秒）。
+    pub fn can_emergency_probe_pool(&self, pool_id: &str, now: Instant) -> bool {
+        let Ok(guard) = self.emergency_pools.read() else {
+            return true;
+        };
+        let Some(pool) = guard.get(pool_id) else {
+            return true;
+        };
+        let state = crate::sync::lock(pool);
+        !state.inflight
+            && state
+                .last_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ALL_COOLING_PROBE_INTERVAL)
     }
 
     /// 丢弃已经不在配置里的账号、Key 与目标状态，避免内存随改配置无限增长。
@@ -423,6 +453,9 @@ impl Registry {
         }
         if let Ok(mut targets) = self.targets.write() {
             targets.clear();
+        }
+        if let Ok(mut pools) = self.emergency_pools.write() {
+            pools.clear();
         }
     }
 }
@@ -1010,6 +1043,10 @@ pub struct Admission {
     shared_key: bool,
     /// 本次准入是否为"整池全冷却"时的提前单飞探活：探活失败仅释放半开占用，不叠加抬升冷却级别。
     emergency_probe: bool,
+    /// 若本次占用了逻辑模型级紧急探活池锁，保存该池状态及占用前的上次探活时刻（供未发上游取消时回滚）。
+    emergency_pool: Option<(Arc<Mutex<EmergencyPoolState>>, Option<Instant>)>,
+    /// 若本次占用了目标级紧急探活，保存占用前的上次探活时刻（供未发上游取消时回滚）。
+    prev_target_emergency_probe: Option<Instant>,
     settled: bool,
 }
 
@@ -1060,7 +1097,16 @@ impl Admission {
         // 并发名额随 `_permit` 析构自动归还，不再人为 add_permits 破坏管理员缩容。
         self.release_account_half_open();
         self.release_key_half_open();
-        crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+        crate::sync::lock(&self.target.circuit).undo_emergency_probe(
+            self.half_open,
+            self.emergency_probe,
+            self.prev_target_emergency_probe,
+        );
+        if let Some((pool, prev_at)) = &self.emergency_pool {
+            let mut state = crate::sync::lock(pool);
+            state.inflight = false;
+            state.last_at = *prev_at;
+        }
     }
 
     /// 上报结果并释放半开名额。
@@ -1228,6 +1274,13 @@ impl Admission {
                 }
             }
         }
+        if let Some((pool, _)) = &self.emergency_pool {
+            let mut state = crate::sync::lock(pool);
+            state.inflight = false;
+            if matches!(outcome, Outcome::Success) {
+                state.last_at = None;
+            }
+        }
     }
 }
 
@@ -1244,6 +1297,9 @@ impl Drop for Admission {
             self.release_account_half_open();
             self.release_key_half_open();
             crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+            if let Some((pool, _)) = &self.emergency_pool {
+                crate::sync::lock(pool).inflight = false;
+            }
         }
     }
 }
@@ -1281,17 +1337,24 @@ impl Registry {
         limits: L,
         estimated_tokens: u64,
     ) -> Result<Admission, Unavailable> {
-        self.admit(caller.into(), limits.into(), estimated_tokens, None, false)
+        self.admit(caller.into(), limits.into(), estimated_tokens, None, None)
     }
 
-    /// 整池深度冷却时的单飞紧急探活准入：仅在满足探活间隔且尚无并发探活时放行 1 个请求。
+    /// 整池深度冷却时的单飞紧急探活准入：同一逻辑模型池（`pool_id`）每 20 秒最多放行 1 个探活请求。
     pub fn try_admit_emergency_probe<'a, C: Into<Caller<'a>>, L: Into<AdmissionLimits>>(
         &self,
+        pool_id: &str,
         caller: C,
         limits: L,
         estimated_tokens: u64,
     ) -> Result<Admission, Unavailable> {
-        self.admit(caller.into(), limits.into(), estimated_tokens, None, true)
+        self.admit(
+            caller.into(),
+            limits.into(),
+            estimated_tokens,
+            None,
+            Some(pool_id),
+        )
     }
 
     /// 用排队时已经赢到的并发名额准入。
@@ -1310,13 +1373,14 @@ impl Registry {
             limits.into(),
             estimated_tokens,
             Some(permit),
-            false,
+            None,
         )
     }
 
-    /// 整池深度冷却紧急探活在排队拿到并发名额后的准入入口，保留单飞紧急探活资格。
+    /// 整池深度冷却紧急探活在排队拿到并发名额后的准入入口，保留池级与目标级单飞探活资格。
     pub fn admit_with_permit_emergency_probe<'a, C: Into<Caller<'a>>, L: Into<AdmissionLimits>>(
         &self,
+        pool_id: &str,
         caller: C,
         limits: L,
         estimated_tokens: u64,
@@ -1327,7 +1391,7 @@ impl Registry {
             limits.into(),
             estimated_tokens,
             Some(permit),
-            true,
+            Some(pool_id),
         )
     }
 
@@ -1337,7 +1401,7 @@ impl Registry {
         limits: AdmissionLimits,
         estimated_tokens: u64,
         permit: Option<CapacityPermit>,
-        allow_emergency_probe: bool,
+        emergency_probe_pool: Option<&str>,
     ) -> Result<Admission, Unavailable> {
         let account = self.account(caller.account_id);
         let key = self.keyed(caller.account_id, caller.key_id);
@@ -1372,9 +1436,25 @@ impl Registry {
             },
             None => (false, false),
         };
+        let mut acquired_pool: Option<(Arc<Mutex<EmergencyPoolState>>, Option<Instant>)> = None;
         let (half_open, emergency_probe, prev_emergency_probe) = {
+            if let Some(pool_id) = emergency_probe_pool {
+                let pool = self.emergency_pool(pool_id);
+                let mut state = crate::sync::lock(&pool);
+                let pool_ready = !state.inflight
+                    && state.last_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= ALL_COOLING_PROBE_INTERVAL
+                    });
+                if pool_ready {
+                    let prev_at = state.last_at;
+                    state.inflight = true;
+                    state.last_at = Some(now);
+                    drop(state);
+                    acquired_pool = Some((pool, prev_at));
+                }
+            }
             let mut circuit = crate::sync::lock(&target.circuit);
-            let entered = if allow_emergency_probe {
+            let entered = if acquired_pool.is_some() {
                 circuit.try_enter_emergency_probe(
                     now,
                     ALL_COOLING_PROBE_INTERVAL,
@@ -1385,14 +1465,29 @@ impl Registry {
                     .try_enter(now)
                     .map(|half_open| (half_open, false, None))
             };
-            entered.map_err(|()| {
-                if let Some(key) = &key {
-                    crate::sync::lock(&key.quota).undo_half_open(key_half_open);
-                    key.release_invalid_probe(key_invalid_probe);
+            match entered {
+                Ok((half_open, is_emergency, prev_target_at)) => {
+                    if !is_emergency && let Some((pool, prev_at)) = acquired_pool.take() {
+                        let mut state = crate::sync::lock(&pool);
+                        state.inflight = false;
+                        state.last_at = prev_at;
+                    }
+                    (half_open, is_emergency, prev_target_at)
                 }
-                crate::sync::lock(&account.quota).undo_half_open(account_half_open);
-                Unavailable::Cooling
-            })?
+                Err(()) => {
+                    if let Some((pool, prev_at)) = acquired_pool.take() {
+                        let mut state = crate::sync::lock(&pool);
+                        state.inflight = false;
+                        state.last_at = prev_at;
+                    }
+                    if let Some(key) = &key {
+                        crate::sync::lock(&key.quota).undo_half_open(key_half_open);
+                        key.release_invalid_probe(key_invalid_probe);
+                    }
+                    crate::sync::lock(&account.quota).undo_half_open(account_half_open);
+                    return Err(Unavailable::Cooling);
+                }
+            }
         };
 
         // 名额先拿，额度后扣：拿不到名额时不能留下已扣的限流计数，也不能白白消耗紧急探活间隔。
@@ -1413,6 +1508,11 @@ impl Registry {
                             emergency_probe,
                             prev_emergency_probe,
                         );
+                        if let Some((pool, prev_at)) = acquired_pool.take() {
+                            let mut state = crate::sync::lock(&pool);
+                            state.inflight = false;
+                            state.last_at = prev_at;
+                        }
                         if let Some(key) = &key {
                             crate::sync::lock(&key.quota).undo_half_open(key_half_open);
                             key.release_invalid_probe(key_invalid_probe);
@@ -1455,6 +1555,11 @@ impl Registry {
                 emergency_probe,
                 prev_emergency_probe,
             );
+            if let Some((pool, prev_at)) = acquired_pool.take() {
+                let mut state = crate::sync::lock(&pool);
+                state.inflight = false;
+                state.last_at = prev_at;
+            }
             if let Some(key) = &key {
                 crate::sync::lock(&key.quota).undo_half_open(key_half_open);
                 key.release_invalid_probe(key_invalid_probe);
@@ -1488,6 +1593,8 @@ impl Registry {
             reservations,
             shared_key: false,
             emergency_probe,
+            emergency_pool: acquired_pool,
+            prev_target_emergency_probe: prev_emergency_probe,
             settled: false,
         })
     }
@@ -3086,13 +3193,16 @@ mod tests {
     async fn emergency_probe_allows_single_flight_recovery_during_deep_transient_cooldown() {
         let registry = Registry::new();
         let c = caller("acc", "tgt");
+        let c2 = caller("acc2", "tgt2");
 
-        // 连续瞬时故障把目标推入深度冷却（> 30s）：10s -> 20s -> 40s -> 80s
-        for _ in 0..CONSECUTIVE_TRIP {
-            registry
-                .try_admit(c, Limits::default(), 0)
-                .unwrap()
-                .settle(Outcome::Fault, None);
+        // 两个目标均推入深度冷却（> 30s）：10s -> 20s -> 40s -> 80s
+        for target_caller in [c, c2] {
+            for _ in 0..CONSECUTIVE_TRIP {
+                registry
+                    .try_admit(target_caller, Limits::default(), 0)
+                    .unwrap()
+                    .settle(Outcome::Fault, None);
+            }
         }
         for _ in 0..3 {
             let rem = registry
@@ -3100,10 +3210,12 @@ mod tests {
                 .cooldown_remaining(Instant::now())
                 .unwrap();
             tokio::time::advance(rem + Duration::from_secs(1)).await;
-            registry
-                .try_admit(c, Limits::default(), 0)
-                .unwrap()
-                .settle(Outcome::Fault, None);
+            for target_caller in [c, c2] {
+                registry
+                    .try_admit(target_caller, Limits::default(), 0)
+                    .unwrap()
+                    .settle(Outcome::Fault, None);
+            }
         }
         let initial_level = registry.target("tgt").diagnostics().cooldown_level;
         assert!(
@@ -3116,34 +3228,41 @@ mod tests {
         // 刚进冷却未满 20s 间隔时拒绝紧急探活
         assert!(!registry.target("tgt").can_emergency_probe(Instant::now()));
 
-        // 满 20s 后仅允许单飞放行 1 个探活请求
+        // 满 20s 后同一逻辑模型池（pool-1）仅允许单飞放行 1 个探活请求（跨目标也受池锁保护）
         tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
         assert!(registry.target("tgt").can_emergency_probe(Instant::now()));
+        assert!(registry.can_emergency_probe_pool("pool-1", Instant::now()));
         let probe1 = registry
-            .try_admit_emergency_probe(c, Limits::default(), 0)
+            .try_admit_emergency_probe("pool-1", c, Limits::default(), 0)
             .expect("满探活间隔应放行第一个单飞紧急探活");
+        assert!(
+            !registry.can_emergency_probe_pool("pool-1", Instant::now()),
+            "池级紧急探活在途时同池不可再发起第二次探活"
+        );
         assert_eq!(
             registry
-                .try_admit_emergency_probe(c, Limits::default(), 0)
+                .try_admit_emergency_probe("pool-1", c2, Limits::default(), 0)
                 .err(),
             Some(Unavailable::Cooling),
-            "紧急探活在途期间其余并发请求不得穿透"
+            "同池另一个冷却目标在 20s 单飞窗口内也不得穿透"
         );
-        // 探活失败：释放半开占用，但不叠加抬升冷却级别，且下一个 20s 内不重复探活
+        // 探活失败：释放半开与池在途占用，不叠加抬升冷却级别，且下一个 20s 内池与目标均不重复探活
         probe1.settle(Outcome::Fault, None);
         assert_eq!(
             registry.target("tgt").diagnostics().cooldown_level,
             initial_level
         );
         assert!(!registry.target("tgt").can_emergency_probe(Instant::now()));
+        assert!(!registry.can_emergency_probe_pool("pool-1", Instant::now()));
 
-        // 再过 20s 上游恢复，一次紧急探活成功立即清零冷却
+        // 再过 20s 上游恢复，一次紧急探活成功立即清零冷却与池锁
         tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
         let probe2 = registry
-            .try_admit_emergency_probe(c, Limits::default(), 0)
+            .try_admit_emergency_probe("pool-1", c, Limits::default(), 0)
             .expect("下一个探活窗口应再次允许单飞探活");
         probe2.settle(Outcome::Success, None);
         assert!(registry.check(c, Limits::default()).is_ok());
+        assert!(registry.can_emergency_probe_pool("pool-1", Instant::now()));
 
         // 显式 429 Retry-After 冷却不得被提前紧急探活穿透
         registry.try_admit(c, Limits::default(), 0).unwrap().settle(

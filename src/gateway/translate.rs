@@ -64,6 +64,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         request_id,
         degraded,
         redactor,
+        idle_timeout,
     } = request;
     let started = Instant::now();
     let mut reader = sse::FrameReader::new();
@@ -73,7 +74,19 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
     let mut buffered = 0usize;
 
     loop {
-        let chunk = match response.chunk().await {
+        let next = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
+                Ok(next) => next,
+                Err(_elapsed) => {
+                    return Err(Failure::new(
+                        ErrorCode::UpstreamTimeout,
+                        format!("账号「{account}」的流式响应在首个语义内容前空闲超时"),
+                    ));
+                }
+            },
+            None => response.chunk().await,
+        };
+        let chunk = match next {
             Ok(Some(chunk)) => chunk,
             // 一个语义事件都没有就结束：这是损坏响应，允许换目标（§13.2）。
             Ok(None) => {
@@ -196,6 +209,8 @@ pub struct StreamRequest<'a> {
     pub request_id: &'a str,
     /// 解析阶段的能力降级收集器（§14.8）。
     pub degraded: DegradationSink,
+    /// 首字前单块上游读取的空闲超时；超时返回可切换的 `UpstreamTimeout`。
+    pub idle_timeout: Option<Duration>,
 }
 
 /// 共享的"这次流丢了什么能力"收集器（§14.8）。
@@ -909,6 +924,7 @@ mod tests {
             responses_id: None,
             request_id: "req_test",
             degraded: degradation_sink(),
+            idle_timeout: None,
         })
         .await
         .unwrap();
@@ -937,6 +953,7 @@ mod tests {
             responses_id: None,
             request_id: "req_test",
             degraded: degradation_sink(),
+            idle_timeout: None,
         })
         .await
         .err()
@@ -959,6 +976,7 @@ mod tests {
             responses_id: None,
             request_id: "req_test",
             degraded: degradation_sink(),
+            idle_timeout: None,
         })
         .await
         .err()
@@ -986,6 +1004,7 @@ mod tests {
             responses_id: None,
             request_id: "req_test",
             degraded: degradation_sink(),
+            idle_timeout: None,
         })
         .await
         .unwrap();

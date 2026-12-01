@@ -2885,12 +2885,13 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        let admission = if candidate.emergency_probe {
+        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
             self.forward
                 .state
                 .runtime
                 .health
                 .try_admit_emergency_probe(
+                    pool_id,
                     caller,
                     admission_limits(candidate, credential),
                     self.estimated_tokens,
@@ -2925,12 +2926,13 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        let admission = if candidate.emergency_probe {
+        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
             self.forward
                 .state
                 .runtime
                 .health
                 .admit_with_permit_emergency_probe(
+                    pool_id,
                     caller,
                     admission_limits(candidate, credential),
                     self.estimated_tokens,
@@ -3342,6 +3344,11 @@ fn classify_outcome(
                 health::Outcome::StructuralFault
             }
         }
+        // 上游已返回 2xx 响应头但首字前由网关主动放弃的空闲超时：按 Timeout 计入超时熔断，
+        // 同时保留请求记录中真实的上游 200 状态码；上游 408 / 504 仍归为 Fault。
+        Some(status) if status.is_success() && code == ErrorCode::UpstreamTimeout => {
+            health::Outcome::Timeout
+        }
         // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
         None => match code {
@@ -3717,6 +3724,7 @@ async fn commit_stream(
                 // 解析阶段丢掉的能力（如 Anthropic 签名）通过它汇总到结算（§14.8）。
                 degraded: sink,
                 redactor: stream_redactor,
+                idle_timeout: external_keepalive.then_some(idle_timeout),
             })
             .await
         });
