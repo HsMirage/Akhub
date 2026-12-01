@@ -113,6 +113,9 @@ pub struct StreamSettlement {
     /// 上游 newapi 流没正常收尾也会补一帧 usage 再结束，下游据此记账；akhub
     /// 此前只发错误事件就断流，sub2api 拿不到用量整条丢弃。这里带上请求体与
     /// 端点，结算时按上游口径（缓存并入输入）补出终止帧，让下游正常计费。
+    /// 本次流式请求绑定的主粘性键：流中途因上游异常失败时自动解绑（仅当仍指向本目标），
+    /// 避免用户立刻点击重试时再次被粘性钉死在刚刚中断的同一故障目标上。
+    pub sticky_key: Option<crate::routing::sticky::Key>,
     pub billing: Option<BillingContext>,
 }
 
@@ -731,6 +734,21 @@ fn settle_one(
     };
     if let Some(admission) = settlement.admission {
         admission.settle_with_diag(outcome, usage, diag_code, None);
+    }
+    // 流中途失败时解绑对话级粘性（仅当仍指向本目标），让客户立即重试时能够切到其他健康目标。
+    if matches!(ending, Ending::Failed(_))
+        && let Some(key) = &settlement.sticky_key
+        && settlement
+            .state
+            .runtime
+            .sticky
+            .clear_if_target(key, &settlement.target_id)
+    {
+        tracing::info!(
+            target = %settlement.target_id,
+            error_code = ?ending.error_code(),
+            "流中途异常结束，已自动解除该对话粘性绑定以便重试切号"
+        );
     }
 
     // 写完才断开的已在 `SettlementGuard::settle` 归为 Completed（§9.3 修订）；

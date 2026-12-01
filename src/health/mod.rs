@@ -34,6 +34,10 @@ const RATIO_TRIP: f64 = 0.5;
 const COOLDOWN_BASE: Duration = Duration::from_secs(5);
 /// 瞬时故障冷却上限。再长就该由管理员处理，而不是让目标无限期消失。
 const COOLDOWN_CAP: Duration = Duration::from_secs(300);
+/// 全员深度冷却时，单飞紧急探活的最小间隔（避免惊群，同时让上游恢复后 20 秒内自愈）。
+pub const ALL_COOLING_PROBE_INTERVAL: Duration = Duration::from_secs(20);
+/// 只有最早到期冷却仍超过该阈值（无法靠排队短等）时，才启用整池单飞紧急探活。
+pub const ALL_COOLING_PROBE_MIN_REMAINING: Duration = Duration::from_secs(30);
 /// 结构性故障冷却基础时长与上限：60s → 180s → 540s → 1620s → 3600s（1 小时）。
 /// 仍保留单飞半开自愈，避免永久坏目标每 5 分钟持续消耗用户首跳。
 const STRUCTURAL_COOLDOWN_BASE: Duration = Duration::from_secs(60);
@@ -789,6 +793,15 @@ impl TargetState {
         crate::sync::lock(&self.circuit).cooldown_remaining(now)
     }
 
+    /// 当逻辑模型下全部目标均在深度瞬时冷却时，检查本目标此刻是否允许放行一次单飞探活。
+    pub fn can_emergency_probe(&self, now: Instant) -> bool {
+        crate::sync::lock(&self.circuit).can_emergency_probe(
+            now,
+            ALL_COOLING_PROBE_INTERVAL,
+            ALL_COOLING_PROBE_MIN_REMAINING,
+        )
+    }
+
     /// 目标熔断器的最近故障诊断摘要，供管理台展示冷却原因与退避级别。
     pub fn diagnostics(&self) -> CircuitDiagnostics {
         crate::sync::lock(&self.circuit).diagnostics()
@@ -995,6 +1008,8 @@ pub struct Admission {
     ///
     /// 默认关闭：探针、后台测试这类不带池语义的调用不该凭空产生 Key 状态。
     shared_key: bool,
+    /// 本次准入是否为"整池全冷却"时的提前单飞探活：探活失败仅释放半开占用，不叠加抬升冷却级别。
+    emergency_probe: bool,
     settled: bool,
 }
 
@@ -1178,7 +1193,9 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if circuit.generation == self.target_generation {
+                if self.emergency_probe {
+                    circuit.undo_half_open(self.half_open);
+                } else if circuit.generation == self.target_generation {
                     circuit.on_fault(now);
                 } else {
                     circuit.undo_half_open(self.half_open);
@@ -1189,7 +1206,9 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if circuit.generation == self.target_generation {
+                if self.emergency_probe {
+                    circuit.undo_half_open(self.half_open);
+                } else if circuit.generation == self.target_generation {
                     circuit.on_structural_fault(now);
                 } else {
                     circuit.undo_half_open(self.half_open);
@@ -1200,7 +1219,9 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if circuit.generation == self.target_generation {
+                if self.emergency_probe {
+                    circuit.undo_half_open(self.half_open);
+                } else if circuit.generation == self.target_generation {
                     circuit.on_timeout(now);
                 } else {
                     circuit.undo_half_open(self.half_open);
@@ -1260,7 +1281,17 @@ impl Registry {
         limits: L,
         estimated_tokens: u64,
     ) -> Result<Admission, Unavailable> {
-        self.admit(caller.into(), limits.into(), estimated_tokens, None)
+        self.admit(caller.into(), limits.into(), estimated_tokens, None, false)
+    }
+
+    /// 整池深度冷却时的单飞紧急探活准入：仅在满足探活间隔且尚无并发探活时放行 1 个请求。
+    pub fn try_admit_emergency_probe<'a, C: Into<Caller<'a>>, L: Into<AdmissionLimits>>(
+        &self,
+        caller: C,
+        limits: L,
+        estimated_tokens: u64,
+    ) -> Result<Admission, Unavailable> {
+        self.admit(caller.into(), limits.into(), estimated_tokens, None, true)
     }
 
     /// 用排队时已经赢到的并发名额准入。
@@ -1274,7 +1305,13 @@ impl Registry {
         estimated_tokens: u64,
         permit: CapacityPermit,
     ) -> Result<Admission, Unavailable> {
-        self.admit(caller.into(), limits.into(), estimated_tokens, Some(permit))
+        self.admit(
+            caller.into(),
+            limits.into(),
+            estimated_tokens,
+            Some(permit),
+            false,
+        )
     }
 
     fn admit(
@@ -1283,6 +1320,7 @@ impl Registry {
         limits: AdmissionLimits,
         estimated_tokens: u64,
         permit: Option<CapacityPermit>,
+        allow_emergency_probe: bool,
     ) -> Result<Admission, Unavailable> {
         let account = self.account(caller.account_id);
         let key = self.keyed(caller.account_id, caller.key_id);
@@ -1317,16 +1355,26 @@ impl Registry {
             },
             None => (false, false),
         };
-        let half_open = crate::sync::lock(&target.circuit)
-            .try_enter(now)
-            .map_err(|()| {
+        let (half_open, emergency_probe) = {
+            let mut circuit = crate::sync::lock(&target.circuit);
+            let entered = if allow_emergency_probe {
+                circuit.try_enter_emergency_probe(
+                    now,
+                    ALL_COOLING_PROBE_INTERVAL,
+                    ALL_COOLING_PROBE_MIN_REMAINING,
+                )
+            } else {
+                circuit.try_enter(now).map(|half_open| (half_open, false))
+            };
+            entered.map_err(|()| {
                 if let Some(key) = &key {
                     crate::sync::lock(&key.quota).undo_half_open(key_half_open);
                     key.release_invalid_probe(key_invalid_probe);
                 }
                 crate::sync::lock(&account.quota).undo_half_open(account_half_open);
                 Unavailable::Cooling
-            })?;
+            })?
+        };
 
         // 名额先拿，额度后扣：拿不到名额时不能留下已扣的限流计数。
         let permit = match permit {
@@ -1412,6 +1460,7 @@ impl Registry {
             target_generation,
             reservations,
             shared_key: false,
+            emergency_probe,
             settled: false,
         })
     }
@@ -1569,6 +1618,10 @@ enum Phase {
 #[derive(Debug)]
 struct Circuit {
     cooldown_until: Option<Instant>,
+    /// 本轮冷却开始时刻，用于限制全池冷却时单飞紧急探活的最小等待间隔。
+    cooldown_started_at: Option<Instant>,
+    /// 上一次提前单飞紧急探活的触发时刻。
+    last_emergency_probe: Option<Instant>,
     /// 指数冷却的级别。成功一次即清零。
     level: u32,
     /// 当前是否处于结构性故障冷却（退避阶梯 60s..3600s）。
@@ -1591,6 +1644,8 @@ impl Default for Circuit {
     fn default() -> Self {
         Self {
             cooldown_until: None,
+            cooldown_started_at: None,
+            last_emergency_probe: None,
             level: 0,
             structural: false,
             half_open_taken: false,
@@ -1666,6 +1721,51 @@ impl Circuit {
         }
     }
 
+    /// 整池深度瞬时冷却期间是否允许放行一次单飞紧急探活。
+    ///
+    /// 严守四条护栏：
+    /// 1. 必须正处于冷却且尚无并发探活（`!half_open_taken`）；
+    /// 2. 绝不违背上游明确返回的 `429 Retry-After`（`!rate_limited`）或结构性 404/403（`!structural`）；
+    /// 3. 剩余冷却必须超过 `min_remaining`（短冷却交给 `await_recovery` 正常等待）；
+    /// 4. 距本轮冷却开始或上次紧急探活已满 `interval`（防惊群、保底 20s 节流）。
+    fn can_emergency_probe(
+        &self,
+        now: Instant,
+        interval: Duration,
+        min_remaining: Duration,
+    ) -> bool {
+        if self.half_open_taken || self.rate_limited || self.structural {
+            return false;
+        }
+        if !matches!(self.phase(now), Phase::Cooling) {
+            return false;
+        }
+        if !self
+            .cooldown_remaining(now)
+            .is_some_and(|rem| rem > min_remaining)
+        {
+            return false;
+        }
+        self.last_emergency_probe
+            .or(self.cooldown_started_at)
+            .is_some_and(|since| now.saturating_duration_since(since) >= interval)
+    }
+
+    /// 尝试以"整池冷却单飞紧急探活"方式进入；返回 `(half_open_taken, is_emergency_probe)`。
+    fn try_enter_emergency_probe(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        min_remaining: Duration,
+    ) -> Result<(bool, bool), ()> {
+        if self.can_emergency_probe(now, interval, min_remaining) {
+            self.half_open_taken = true;
+            self.last_emergency_probe = Some(now);
+            return Ok((true, true));
+        }
+        self.try_enter(now).map(|half_open| (half_open, false))
+    }
+
     /// 准入在后续步骤失败时回退半开占用。
     fn undo_half_open(&mut self, taken: bool) {
         if taken {
@@ -1683,6 +1783,8 @@ impl Circuit {
         self.consecutive_structural = 0;
         self.consecutive_timeouts = 0;
         self.cooldown_until = None;
+        self.cooldown_started_at = None;
+        self.last_emergency_probe = None;
         self.half_open_taken = false;
         self.level = 0;
         self.structural = false;
@@ -1703,6 +1805,8 @@ impl Circuit {
             self.level = self.level.saturating_add(1);
         }
         self.cooldown_until = Some(now + wait);
+        self.cooldown_started_at = Some(now);
+        self.last_emergency_probe = None;
         self.half_open_taken = false;
         self.rate_limited = false;
         self.structural = false;
@@ -1739,6 +1843,8 @@ impl Circuit {
                 self.backoff_for(self.level)
             };
             self.cooldown_until = Some(now + wait);
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.rate_limited = false;
             self.generation = self.generation.wrapping_add(1);
             return;
@@ -1751,6 +1857,8 @@ impl Circuit {
         if tripped {
             self.level = self.level.saturating_add(1);
             self.cooldown_until = Some(now + self.backoff_for(self.level));
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.consecutive = 0;
             self.rate_limited = false;
             self.structural = false;
@@ -1772,6 +1880,8 @@ impl Circuit {
             self.structural = true;
             self.level = self.level.saturating_add(1);
             self.cooldown_until = Some(now + self.structural_backoff_for(self.level));
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.rate_limited = false;
             self.generation = self.generation.wrapping_add(1);
             return;
@@ -1781,6 +1891,8 @@ impl Circuit {
             self.structural = true;
             self.level = self.level.saturating_add(1);
             self.cooldown_until = Some(now + self.structural_backoff_for(self.level));
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.consecutive = 0;
             self.consecutive_structural = 0;
             self.rate_limited = false;
@@ -1799,6 +1911,8 @@ impl Circuit {
             self.half_open_taken = false;
             self.level = self.level.saturating_add(1);
             self.cooldown_until = Some(now + self.backoff_for(self.level));
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.rate_limited = false;
             self.generation = self.generation.wrapping_add(1);
             return;
@@ -1812,6 +1926,8 @@ impl Circuit {
             self.level = self.level.saturating_add(1);
             let wait = self.backoff_for(self.level).max(Duration::from_secs(15));
             self.cooldown_until = Some(now + wait);
+            self.cooldown_started_at = Some(now);
+            self.last_emergency_probe = None;
             self.consecutive = 0;
             self.consecutive_timeouts = 0;
             self.rate_limited = false;
@@ -2920,5 +3036,79 @@ mod tests {
         );
         first_probe.settle(Outcome::Success, None);
         assert!(registry.check(key_a, Limits::default()).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emergency_probe_allows_single_flight_recovery_during_deep_transient_cooldown() {
+        let registry = Registry::new();
+        let c = caller("acc", "tgt");
+
+        // 连续瞬时故障把目标推入深度冷却（> 30s）：10s -> 20s -> 40s -> 80s
+        for _ in 0..CONSECUTIVE_TRIP {
+            registry
+                .try_admit(c, Limits::default(), 0)
+                .unwrap()
+                .settle(Outcome::Fault, None);
+        }
+        for _ in 0..3 {
+            let rem = registry
+                .target("tgt")
+                .cooldown_remaining(Instant::now())
+                .unwrap();
+            tokio::time::advance(rem + Duration::from_secs(1)).await;
+            registry
+                .try_admit(c, Limits::default(), 0)
+                .unwrap()
+                .settle(Outcome::Fault, None);
+        }
+        let initial_level = registry.target("tgt").diagnostics().cooldown_level;
+        assert!(
+            registry
+                .target("tgt")
+                .cooldown_remaining(Instant::now())
+                .unwrap()
+                > ALL_COOLING_PROBE_MIN_REMAINING
+        );
+        // 刚进冷却未满 20s 间隔时拒绝紧急探活
+        assert!(!registry.target("tgt").can_emergency_probe(Instant::now()));
+
+        // 满 20s 后仅允许单飞放行 1 个探活请求
+        tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
+        assert!(registry.target("tgt").can_emergency_probe(Instant::now()));
+        let probe1 = registry
+            .try_admit_emergency_probe(c, Limits::default(), 0)
+            .expect("满探活间隔应放行第一个单飞紧急探活");
+        assert_eq!(
+            registry
+                .try_admit_emergency_probe(c, Limits::default(), 0)
+                .err(),
+            Some(Unavailable::Cooling),
+            "紧急探活在途期间其余并发请求不得穿透"
+        );
+        // 探活失败：释放半开占用，但不叠加抬升冷却级别，且下一个 20s 内不重复探活
+        probe1.settle(Outcome::Fault, None);
+        assert_eq!(
+            registry.target("tgt").diagnostics().cooldown_level,
+            initial_level
+        );
+        assert!(!registry.target("tgt").can_emergency_probe(Instant::now()));
+
+        // 再过 20s 上游恢复，一次紧急探活成功立即清零冷却
+        tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
+        let probe2 = registry
+            .try_admit_emergency_probe(c, Limits::default(), 0)
+            .expect("下一个探活窗口应再次允许单飞探活");
+        probe2.settle(Outcome::Success, None);
+        assert!(registry.check(c, Limits::default()).is_ok());
+
+        // 显式 429 Retry-After 冷却不得被提前紧急探活穿透
+        registry.try_admit(c, Limits::default(), 0).unwrap().settle(
+            Outcome::RateLimited {
+                retry_after: Some(Duration::from_secs(120)),
+            },
+            None,
+        );
+        tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
+        assert!(!registry.target("tgt").can_emergency_probe(Instant::now()));
     }
 }
