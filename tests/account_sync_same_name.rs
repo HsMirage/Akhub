@@ -11,7 +11,7 @@ use std::sync::Arc;
 use akhub::app::{AppState, Settings};
 use serde_json::{Value, json};
 
-async fn spawn() -> (String, reqwest::Client, tempfile::TempDir) {
+async fn spawn_with_state() -> (String, reqwest::Client, Arc<AppState>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::bootstrap(dir.path(), Settings::default())
         .await
@@ -34,7 +34,12 @@ async fn spawn() -> (String, reqwest::Client, tempfile::TempDir) {
         )]))
         .build()
         .unwrap();
-    (format!("http://{addr}"), client, dir)
+    (format!("http://{addr}"), client, state, dir)
+}
+
+async fn spawn() -> (String, reqwest::Client, tempfile::TempDir) {
+    let (base, client, _state, dir) = spawn_with_state().await;
+    (base, client, dir)
 }
 
 fn write(
@@ -634,11 +639,23 @@ async fn sync_rejects_private_url_when_peer_disallows_private_network() {
 
 #[tokio::test]
 async fn sync_keeps_new_api_user_id_and_token_paired() {
-    let (base, client, _dir) = spawn().await;
+    let (base, client, state, _dir) = spawn_with_state().await;
     setup_admin(&base, &client).await;
 
     let g1 = create_group(&base, &client, "主组").await;
     let g2 = create_group(&base, &client, "从组").await;
+
+    let read_token = |account_id: String, state: Arc<AppState>| async move {
+        let sealed = state
+            .store
+            .account_sealed_new_api_token(&account_id)
+            .await
+            .unwrap();
+        sealed.map(|bytes| {
+            let plain = state.cipher.open(&bytes).unwrap();
+            (bytes, String::from_utf8(plain.to_vec()).unwrap())
+        })
+    };
 
     // 场景 A：源账号无独立令牌，从组有独立令牌 + user_id=99；同步 user_id=42 时不应破坏从组已有组合。
     let acc_no_tok = create_account(
@@ -687,8 +704,15 @@ async fn sync_keeps_new_api_user_id_and_token_paired() {
     let peer_after = get_account(&base, &client, peer_with_tok["id"].as_str().unwrap()).await;
     assert_eq!(peer_after["has_new_api_token"], true);
     assert_eq!(peer_after["new_api_user_id"], "99");
+    let (_, peer_a_plain) = read_token(
+        peer_with_tok["id"].as_str().unwrap().to_string(),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer_a_plain, "peer-own-token");
 
-    // 场景 B：源账号已存令牌 + user_id=42，从组有旧令牌 + user_id=99；同步 user_id=42 时连同源令牌一并同步。
+    // 场景 B：源账号已存令牌 + user_id=42，从组有旧令牌 + user_id=99；同步 user_id=42 时连同源令牌一并独立密封同步。
     let acc_with_tok = create_account(
         &base,
         &client,
@@ -719,13 +743,12 @@ async fn sync_keeps_new_api_user_id_and_token_paired() {
         }),
     )
     .await;
+    let src_id = acc_with_tok["id"].as_str().unwrap();
+    let peer_id = peer_old_tok["id"].as_str().unwrap();
     let resp2 = write(
         &client,
         reqwest::Method::PATCH,
-        format!(
-            "{base}/admin/api/accounts/{}",
-            acc_with_tok["id"].as_str().unwrap()
-        ),
+        format!("{base}/admin/api/accounts/{src_id}"),
     )
     .json(&json!({
         "new_api_user_id": "42",
@@ -735,9 +758,173 @@ async fn sync_keeps_new_api_user_id_and_token_paired() {
     .await
     .unwrap();
     assert_eq!(resp2.status(), 200);
-    let peer_after2 = get_account(&base, &client, peer_old_tok["id"].as_str().unwrap()).await;
+    let peer_after2 = get_account(&base, &client, peer_id).await;
     assert_eq!(peer_after2["has_new_api_token"], true);
     assert_eq!(peer_after2["new_api_user_id"], "42");
+    let (src_ct, src_pt) = read_token(src_id.to_string(), Arc::clone(&state))
+        .await
+        .unwrap();
+    let (peer_ct, peer_pt) = read_token(peer_id.to_string(), Arc::clone(&state))
+        .await
+        .unwrap();
+    assert_eq!(src_pt, "source-token-a");
+    assert_eq!(peer_pt, "source-token-a");
+    assert_ne!(src_ct, peer_ct, "源与目标不得共享密文");
+
+    // 场景 C：仅轮换源令牌（PATCH 不含 new_api_user_id）时，目标一并写入与新令牌配对的源 user_id。
+    let resp3 = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{peer_id}"),
+    )
+    .json(&json!({
+        "new_api_token": "peer-token-c",
+        "new_api_user_id": "99",
+        "sync_same_name": false
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp3.status(), 200);
+
+    let rotate_tok = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{src_id}"),
+    )
+    .json(&json!({
+        "new_api_token": "source-token-a-prime",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(rotate_tok.status(), 200);
+    let peer_after3 = get_account(&base, &client, peer_id).await;
+    assert_eq!(peer_after3["new_api_user_id"], "42");
+    let (_, peer_pt3) = read_token(peer_id.to_string(), Arc::clone(&state))
+        .await
+        .unwrap();
+    assert_eq!(peer_pt3, "source-token-a-prime");
+
+    // 场景 D：目标与源指向不同站点时，不得将源站点的 New API 令牌复制到不同站点。
+    let diff_src = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "异站同名",
+            "base_url": "https://site-a.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "new_api",
+            "new_api_token": "site-a-secret",
+            "new_api_user_id": "10",
+        }),
+    )
+    .await;
+    let diff_peer = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "异站同名",
+            "base_url": "https://site-b.example.com",
+            "keys": [{"api_key": "sk-2"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "manual",
+        }),
+    )
+    .await;
+    let resp4 = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!(
+            "{base}/admin/api/accounts/{}",
+            diff_src["id"].as_str().unwrap()
+        ),
+    )
+    .json(&json!({
+        "new_api_token": "site-a-secret-2",
+        "new_api_user_id": "10",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp4.status(), 200);
+    let diff_peer_id = diff_peer["id"].as_str().unwrap();
+    assert!(
+        read_token(diff_peer_id.to_string(), Arc::clone(&state))
+            .await
+            .is_none(),
+        "不得把 site-a 的令牌复制到 site-b"
+    );
+
+    // 场景 E：目标正使用站点级凭据时，源的残缺令牌（无 user_id）不得覆盖目标。
+    let site_resp = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/new-api-sites"),
+    )
+    .json(&json!({
+        "base_url": "https://sitecred.example.com",
+        "user_id": "77",
+        "access_token": "site-wide-token"
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(site_resp.status(), 200);
+
+    let manual_leftover = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "站点凭据号",
+            "base_url": "https://sitecred.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "manual",
+            "new_api_token": "orphan-token-no-uid",
+        }),
+    )
+    .await;
+    let site_peer = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "站点凭据号",
+            "base_url": "https://sitecred.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "new_api",
+        }),
+    )
+    .await;
+    let resp5 = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!(
+            "{base}/admin/api/accounts/{}",
+            manual_leftover["id"].as_str().unwrap()
+        ),
+    )
+    .json(&json!({
+        "calibration": "1.1",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp5.status(), 200);
+    let site_peer_id = site_peer["id"].as_str().unwrap();
+    let site_peer_after = get_account(&base, &client, site_peer_id).await;
+    assert_eq!(site_peer_after["calibration"], "1.1");
+    assert_eq!(site_peer_after["has_new_api_token"], false);
+    assert_eq!(site_peer_after["uses_site_credentials"], true);
 }
 
 #[tokio::test]
@@ -747,6 +934,7 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
 
     let g1 = create_group(&base, &client, "一组").await;
     let g2 = create_group(&base, &client, "二组").await;
+    let g3 = create_group(&base, &client, "三组").await;
 
     let acc1 = create_account(
         &base,
@@ -785,7 +973,8 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
         "base_url": "https://changed.example.com",
         "sync_same_name": true,
         "sync_expected_name": "过期原名",
-        "sync_expected_peer_ids": [acc2_id]
+        "sync_expected_group_id": g1,
+        "sync_expected_peers": [{"id": acc2_id, "group_id": g2}]
     }))
     .send()
     .await
@@ -799,8 +988,8 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
             .contains("sync_scope_changed")
     );
 
-    // 2) 预览目标集合缺少已存在的同名账号：返回 409 sync_scope_changed，不写入。
-    let stale_peers = write(
+    // 2) 预览目标所属分组已过期（即使账号 ID 相同但目标已迁到其他分组）：返回 409 sync_scope_changed。
+    let stale_peer_group = write(
         &client,
         reqwest::Method::PATCH,
         format!("{base}/admin/api/accounts/{acc1_id}"),
@@ -809,13 +998,14 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
         "base_url": "https://changed.example.com",
         "sync_same_name": true,
         "sync_expected_name": "站点X",
-        "sync_expected_peer_ids": []
+        "sync_expected_group_id": g1,
+        "sync_expected_peers": [{"id": acc2_id, "group_id": g3}]
     }))
     .send()
     .await
     .unwrap();
-    assert_eq!(stale_peers.status(), 409);
-    let body2: Value = stale_peers.json().await.unwrap();
+    assert_eq!(stale_peer_group.status(), 409);
+    let body2: Value = stale_peer_group.json().await.unwrap();
     assert!(
         body2["error"]
             .as_str()
@@ -827,7 +1017,7 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
         "https://x.example.com"
     );
 
-    // 3) 传入与当前一致的预览源名与目标集合：成功同步。
+    // 3) 传入与当前一致的预览源名、源分组与目标列表：成功同步。
     let matched = write(
         &client,
         reqwest::Method::PATCH,
@@ -837,7 +1027,8 @@ async fn sync_rejects_when_expected_preview_scope_changed() {
         "base_url": "https://changed.example.com",
         "sync_same_name": true,
         "sync_expected_name": "站点X",
-        "sync_expected_peer_ids": [acc2_id]
+        "sync_expected_group_id": g1,
+        "sync_expected_peers": [{"id": acc2_id, "group_id": g2}]
     }))
     .send()
     .await

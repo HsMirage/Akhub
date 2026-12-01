@@ -1030,29 +1030,15 @@ function AccountDrawer({
   };
   const [confirmedScope, setConfirmedScope] = useState<{
     sourceName: string;
+    sourceGroupId: string | null;
     peers: Account[];
   }>(() => ({
     sourceName: account?.name ?? "",
+    sourceGroupId: account?.group_id ?? null,
     peers: findPeersFor(data.accounts, account),
   }));
-  const [scopeRefreshPending, setScopeRefreshPending] = useState(false);
   const [scopeChangedNotice, setScopeChangedNotice] = useState<string | null>(null);
   const sameNamePeers = confirmedScope.peers;
-  useEffect(() => {
-    if (!scopeRefreshPending || !account) return;
-    const latestSource = data.accounts.find((item) => item.id === account.id) ?? account;
-    const latestPeers = findPeersFor(data.accounts, latestSource);
-    setConfirmedScope({
-      sourceName: latestSource.name,
-      peers: latestPeers,
-    });
-    setScopeRefreshPending(false);
-    setScopeChangedNotice(
-      latestPeers.length > 0
-        ? "其他会话已修改同名账号列表，上方受影响分组已刷新，请核对后再次点击「保存」。"
-        : "同步范围已刷新：其他分组当前已无同名账号，再次点击「保存」将仅更新当前账号。",
-    );
-  }, [scopeRefreshPending, data.accounts, account]);
   const [syncSameName, setSyncSameName] = useState(true);
   /** 改分组待确认时暂存的提交内容（§4.2.2）。 */
   const [pendingMove, setPendingMove] = useState<AccountInput | null>(null);
@@ -1272,9 +1258,50 @@ function AccountDrawer({
         cause.status === 409 &&
         cause.message.includes("sync_scope_changed")
       ) {
-        await onRefreshed();
-        setScopeRefreshPending(true);
-        toast.error("同名账号同步范围已变化，已刷新预览，请核对后重新保存");
+        // 直接发起一次在 409 之后开始的全新拉取，不复用可能在冲突前已发出的在途 refresh。
+        try {
+          const fresh = await api.accounts();
+          void onRefreshed();
+          const latestSource = fresh.data.find((item) => item.id === account.id);
+          if (!latestSource) {
+            toast.error("该账号已被其他会话删除");
+            return;
+          }
+          const latestPeers = findPeersFor(fresh.data, latestSource);
+          const serverRenamed = latestSource.name !== confirmedScope.sourceName;
+          const userEditedName = form.name !== confirmedScope.sourceName;
+          const userEditedGroup = form.group_id !== (confirmedScope.sourceGroupId ?? "");
+
+          // 若管理员未手动改名/改分组，用服务端最新值刷新草稿，避免再次保存时把外部改名改回旧名。
+          if (!userEditedName && serverRenamed) {
+            set("name", latestSource.name);
+          }
+          if (!userEditedGroup && (latestSource.group_id ?? "") !== (confirmedScope.sourceGroupId ?? "")) {
+            set("group_id", latestSource.group_id ?? "");
+          }
+          setConfirmedScope({
+            sourceName: latestSource.name,
+            sourceGroupId: latestSource.group_id,
+            peers: latestPeers,
+          });
+          const renameWarning =
+            serverRenamed && userEditedName
+              ? `注意：该账号在服务端已被改名为「${latestSource.name}」，请确认是否仍要改名为「${form.name.trim()}」。`
+              : serverRenamed
+                ? `该账号在服务端已改名为「${latestSource.name}」，表单名称已随之对齐。`
+                : "";
+          setScopeChangedNotice(
+            latestPeers.length > 0
+              ? `${renameWarning}其他会话已修改同名账号范围，上方受影响分组已刷新，请核对后再次点击「保存」。`
+              : `${renameWarning}同步范围已刷新：其他分组当前已无同名账号，再次点击「保存」将仅更新当前账号。`,
+          );
+          toast.error("同名账号同步范围已变化，已刷新预览，请核对后重新保存");
+        } catch {
+          setScopeChangedNotice(
+            "同名账号同步范围已变化，但拉取最新列表失败；请稍后重试保存以刷新预览。",
+          );
+          toast.error("同步范围已变化，但刷新预览失败，请稍后重试");
+        }
       } else {
         toast.error(cause instanceof Error ? cause.message : "保存失败");
       }
@@ -1310,7 +1337,12 @@ function AccountDrawer({
     if (editing && sameNamePeers.length > 0 && syncSameName) {
       payload.sync_same_name = true;
       payload.sync_expected_name = confirmedScope.sourceName;
-      payload.sync_expected_peer_ids = sameNamePeers.map((peer) => peer.id);
+      if (confirmedScope.sourceGroupId !== null) {
+        payload.sync_expected_group_id = confirmedScope.sourceGroupId;
+      }
+      payload.sync_expected_peers = sameNamePeers
+        .filter((peer): peer is Account & { group_id: string } => peer.group_id !== null)
+        .map((peer) => ({ id: peer.id, group_id: peer.group_id }));
     }
     // 改分组会把整台账号的模型搬到另一个分组（§4.2.2）：旧分组可能因此少了
     // 这些模型，先让管理员看清后果再发。取消分配同样要确认一次——它意味着

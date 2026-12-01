@@ -241,8 +241,10 @@ export interface AccountInput {
   sync_same_name?: boolean;
   /** 打开抽屉预览同步范围时看到的源账号原名，供后端校验同步范围未漂移。 */
   sync_expected_name?: string;
-  /** 打开抽屉预览确认的同名账号 ID 列表，供后端校验同步集合未变化。 */
-  sync_expected_peer_ids?: string[];
+  /** 打开抽屉预览同步范围时看到的源账号原分组 ID，供后端校验同步范围未漂移。 */
+  sync_expected_group_id?: string;
+  /** 打开抽屉预览确认的同名账号列表（含各自原分组 ID），供后端校验同步集合未变化。 */
+  sync_expected_peers?: { id: string; group_id: string }[];
 }
 
 /**
