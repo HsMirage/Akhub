@@ -218,7 +218,7 @@ pub fn settle_stream(
         .as_ref()
         .is_some_and(|ctx| ctx.endpoint.is_image());
     let billing = settlement.billing.as_ref().map(|ctx| {
-        let input_estimate = crate::gateway::passthrough::estimate_tokens(
+        let input_estimate = crate::gateway::passthrough::estimate_input_tokens(
             ctx.endpoint,
             ctx.request_bytes,
             &ctx.body,
@@ -287,6 +287,13 @@ struct UpstreamPump {
     protocol: Protocol,
 }
 
+/// 收到上游错误帧但尚未拿到真实用量时，短暂等待上游补发尾帧 `usage` 的上限。
+///
+/// 正常上游发完错误帧立刻关连接（0ms 结束）；若上游在紧随其后的 TCP 分块里补发真实
+/// `usage`，这段短暂窗口能让「错误帧之前注入的用量帧」拿到真实用量而非估算，消除结果对
+/// TCP 分块边界的依赖。超时后立刻按纯输入估算下发错误并收尾，绝不长期占用准入名额。
+const POST_ERROR_USAGE_WAIT: Duration = Duration::from_millis(500);
+
 /// 跑完整条上游流：边读边转发、边累计用量，读完后按结局结算（§26.3）。
 async fn pump_upstream(pump: UpstreamPump) {
     let UpstreamPump {
@@ -305,7 +312,11 @@ async fn pump_upstream(pump: UpstreamPump) {
     let mut saw_error_frame = false;
     let mut upstream_broken = false;
     let mut usage_injected = false;
-    let mut error_probe = crate::protocol::sse::FrameReader::new();
+    let mut frame_buf = Vec::<u8>::new();
+    // 暂存尚未拿到真实用量的错误帧及其等待截止时刻（及其后到达的尾帧），保证
+    // 错误帧之前的用量帧不受 TCP 分块边界影响。
+    let mut pending_error: Option<(axum::body::Bytes, tokio::time::Instant)> = None;
+    let mut pending_after_error = Vec::<axum::body::Bytes>::new();
     // 下游走掉之后继续读的起点（None = 下游还在）。
     let mut gone_at: Option<tokio::time::Instant> = None;
     let mut last_real_activity = tokio::time::Instant::now();
@@ -353,19 +364,25 @@ async fn pump_upstream(pump: UpstreamPump) {
             next = async {
                 // 等待上限按阶段计算：
                 //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）；
+                //  * 错误帧暂存等待尾帧 usage 阶段——最多等 POST_ERROR_USAGE_WAIT（500ms）；
                 //  * 正常阶段——从"上次收到真实上游字节"起算的空闲超时（合成 `: keep-alive`
                 //    心跳帧不刷新该时钟，彻底消除心跳抵消空闲超时造成的僵尸流）；
                 //  * 图片流（idle_timeout == None）——客户端在线时不按 drain_budget 强切，
                 //    防止 client_gone_drain=0 时首块即超时。
                 let limit = match gone_at {
                     Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
-                    None => idle_timeout.map(|idle| {
-                        let effective_last = upstream_activity
-                            .as_ref()
-                            .map(|a| last_real_activity.max(a.last_instant()))
-                            .unwrap_or(last_real_activity);
-                        idle.saturating_sub(effective_last.elapsed())
-                    }),
+                    None => match pending_error.as_ref() {
+                        Some((_, deadline)) => {
+                            Some(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                        }
+                        None => idle_timeout.map(|idle| {
+                            let effective_last = upstream_activity
+                                .as_ref()
+                                .map(|a| last_real_activity.max(a.last_instant()))
+                                .unwrap_or(last_real_activity);
+                            idle.saturating_sub(effective_last.elapsed())
+                        }),
+                    },
                 };
                 match limit {
                     Some(wait) => tokio::time::timeout(wait, upstream.next()).await,
@@ -374,6 +391,11 @@ async fn pump_upstream(pump: UpstreamPump) {
             } => match next {
                 Ok(next) => next,
                 Err(_) => {
+                    // 若正在短暂等待错误帧后的尾帧 usage：超时不判成 upstream_timeout，
+                    // 而是直接跳出循环、按已有用量（或纯输入估算）刷出错误帧并收尾。
+                    if gone_at.is_none() && pending_error.is_some() {
+                        break 'pump;
+                    }
                     // 等待超时：正常阶段是上游卡住（upstream_timeout）；drain 阶段
                     // 是客户端早就走了、上游也安静了——那是 client_gone，不是超时。
                     guard.accounting.finish();
@@ -425,6 +447,9 @@ async fn pump_upstream(pump: UpstreamPump) {
                     gone_at = Some(tokio::time::Instant::now());
                 }
                 if gone_at.is_some() {
+                    frame_buf.clear();
+                    pending_error = None;
+                    pending_after_error.clear();
                     // drain 只为拿用量：收尾与用量都到了就不再等上游关流。
                     if settled_usage(&guard.accounting) {
                         break;
@@ -434,38 +459,65 @@ async fn pump_upstream(pump: UpstreamPump) {
                 // 错误帧之前先补一帧「只有 usage、没有终止信号」的用量帧：下游读到
                 // 错误就停止解析后续帧，顺序反了用量永远进不了它的计费统计。
                 //
-                // 按帧边界切块转发：error_probe 与游标同步消费同一份字节，跨块半帧
-                // 由 error_probe 内部缓冲拼回，游标只在完整帧处推进。
-                let frames = error_probe.push(&chunk);
-                let mut cursor = 0usize;
-                for frame in &frames {
-                    let Some(end) = crate::protocol::sse::find_frame_end(&chunk, cursor) else {
-                        break;
-                    };
-                    if is_error_frame(frame) {
-                        saw_error_frame = true;
-                        if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
-                            push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
-                            usage_injected = true;
-                        }
+                // 按完整 SSE 帧边界缓冲后再判定并转发：避免半帧提前下发，导致错误帧
+                // 跨块到达时把用量帧插进半截 JSON 里破坏 SSE 格式；且遇到尚无真实
+                // 用量的错误帧时先暂存等待短暂尾帧窗口，消除对 TCP 分块边界的依赖。
+                for segment in chunk.split_inclusive(|b| *b == b'\n') {
+                    if frame_buf.len().saturating_add(segment.len()) > 64 * 1024 * 1024 {
+                        let flushed = std::mem::take(&mut frame_buf);
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(axum::body::Bytes::from(flushed)),
+                            &mut gone_at,
+                        )
+                        .await;
                     }
-                    push(
-                        &sender,
-                        UpstreamChunk::Data(axum::body::Bytes::copy_from_slice(
-                            &chunk[cursor..end],
-                        )),
-                        &mut gone_at,
+                    frame_buf.extend_from_slice(segment);
+                    if crate::protocol::sse::find_frame_end(
+                        &frame_buf,
+                        frame_buf.len().saturating_sub(4),
                     )
-                    .await;
-                    cursor = end;
+                    .is_some()
+                    {
+                        let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
+                        if pending_error.is_some() {
+                            pending_after_error.push(raw_frame);
+                            continue;
+                        }
+                        let parsed =
+                            crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+                        if is_error_frame(&parsed) {
+                            saw_error_frame = true;
+                            let has_real_input =
+                                guard.accounting.input_tokens().is_some_and(|n| n > 0);
+                            if !usage_injected && !has_real_input {
+                                pending_error = Some((
+                                    raw_frame,
+                                    tokio::time::Instant::now() + POST_ERROR_USAGE_WAIT,
+                                ));
+                                continue;
+                            }
+                            if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
+                                push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                                usage_injected = true;
+                            }
+                        }
+                        push(&sender, UpstreamChunk::Data(raw_frame), &mut gone_at).await;
+                    }
                 }
-                if cursor < chunk.len() {
-                    push(
-                        &sender,
-                        UpstreamChunk::Data(axum::body::Bytes::copy_from_slice(&chunk[cursor..])),
-                        &mut gone_at,
-                    )
-                    .await;
+                // 暂存错误帧期间一旦收到了尾帧真实用量，立刻按「用量 → 错误 → 尾帧」刷出。
+                if pending_error.is_some()
+                    && guard.accounting.input_tokens().is_some_and(|n| n > 0)
+                    && let Some((err_frame, _)) = pending_error.take()
+                {
+                    if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
+                        push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                        usage_injected = true;
+                    }
+                    push(&sender, UpstreamChunk::Data(err_frame), &mut gone_at).await;
+                    for trailing in pending_after_error.drain(..) {
+                        push(&sender, UpstreamChunk::Data(trailing), &mut gone_at).await;
+                    }
                 }
             }
             // 上游断流与正常读完都走统一收尾：结算后先补计费/终止帧，最后才发
@@ -477,16 +529,44 @@ async fn pump_upstream(pump: UpstreamPump) {
             None => break,
         }
     }
-    if let Some(frame) = error_probe.finish()
-        && is_error_frame(&frame)
-    {
-        saw_error_frame = true;
+    if !frame_buf.is_empty() {
+        let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
+        if pending_error.is_some() {
+            pending_after_error.push(raw_frame);
+        } else {
+            let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+            if is_error_frame(&parsed) {
+                saw_error_frame = true;
+                if gone_at.is_none()
+                    && !usage_injected
+                    && let Some(usage_frame) = guard.usage_only_frame()
+                {
+                    push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                    usage_injected = true;
+                }
+            }
+            if gone_at.is_none() {
+                push(&sender, UpstreamChunk::Data(raw_frame), &mut gone_at).await;
+            }
+        }
     }
     // 上游刚读完那一刻下游可能才断开：收尾前再看一眼，别把 client_gone 记成成功。
     if gone_at.is_none() && client_gone.load(std::sync::atomic::Ordering::Relaxed) {
         gone_at = Some(tokio::time::Instant::now());
     }
     guard.accounting.finish();
+    // 若暂存了错误帧（尾帧未到或流在等待期内结束），在结算前按最终观测用量（或估算）刷出。
+    if let Some((err_frame, _)) = pending_error.take()
+        && gone_at.is_none()
+    {
+        if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
+            push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+        }
+        push(&sender, UpstreamChunk::Data(err_frame), &mut gone_at).await;
+        for trailing in pending_after_error.drain(..) {
+            push(&sender, UpstreamChunk::Data(trailing), &mut gone_at).await;
+        }
+    }
 
     // 结局：错误帧 > 客户端断开 > 上游错误 > 完整写完 > 其余断流。
     //
@@ -539,19 +619,23 @@ fn settled_usage(accounting: &StreamAccounting) -> bool {
     accounting.answer_completed() && accounting.output_tokens().is_some()
 }
 
-/// 错误帧：裸 error 事件，或 Responses 的 `response.failed`（错误在 `response.error`
-/// 里，`frame_error` 认不出来）。后者漏判时用量帧就补不到错误之前，下游计 0。
+/// 错误帧：裸 error 事件，或 Responses 的 `response.failed` / `response.error` /
+/// `response.status == "failed"`（错误在 `response.error` 里，`frame_error` 认不出来）。
+/// 后者漏判时用量帧就补不到错误之前，下游计 0。
 fn is_error_frame(frame: &crate::protocol::sse::Frame) -> bool {
     crate::protocol::frame_error(frame).is_some()
-        || frame.event.as_deref() == Some("response.failed")
+        || matches!(
+            frame.event.as_deref(),
+            Some("response.failed" | "response.error")
+        )
         || serde_json::from_str::<serde_json::Value>(&frame.data)
             .ok()
-            .and_then(|v| {
-                v.get("type")
-                    .and_then(|t| t.as_str())
-                    .map(|t| t == "response.failed")
+            .is_some_and(|v| {
+                matches!(
+                    v.get("type").and_then(|t| t.as_str()),
+                    Some("response.failed" | "response.error")
+                ) || v.pointer("/response/status").and_then(|t| t.as_str()) == Some("failed")
             })
-            .unwrap_or(false)
 }
 
 /// 把一帧交给下游；发送失败说明下游已经走了，记下这个时刻。

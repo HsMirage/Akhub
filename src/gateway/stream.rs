@@ -284,10 +284,13 @@ fn error_message(event: Option<&str>, payload: Option<&serde_json::Value>) -> Op
             .and_then(|value| value.get("type"))
             .and_then(serde_json::Value::as_str)
             == Some("error");
-    let error = payload.and_then(|value| value.get("error"));
+    let error = payload
+        .and_then(|value| value.get("error"))
+        .filter(|error| !error.is_null());
     if is_error_event || error.is_some() {
         let message = error
             .and_then(|error| error.get("message"))
+            .or_else(|| payload.and_then(|value| value.get("message")))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("上游返回了错误事件");
         return Some(message.chars().take(200).collect());
@@ -753,24 +756,31 @@ impl StreamAccounting {
             return;
         };
         let kind = event.or_else(|| value.get("type").and_then(serde_json::Value::as_str));
-        if kind == Some("error") || value.get("error").is_some() {
-            let message = value
-                .get("error")
+        let non_null_error = value.get("error").filter(|error| !error.is_null());
+        let is_top_level_error = kind == Some("error") || non_null_error.is_some();
+        if is_top_level_error {
+            let message = non_null_error
                 .and_then(|error| error.get("message"))
+                .or_else(|| value.get("message"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("上游返回了错误事件");
             self.error = Some(message.chars().take(200).collect());
-            return;
         }
         // Responses 的失败收尾（§9.3 修订）：`response.failed` 是一次失败，不是
         // "上游把这次回答写完了"。字节早已发给下游、换不了号，但这条流必须记成
         // 失败：结算侧据此把 Completed 改判为 Failed（不计成功、写 error_code）。
-        let failure = responses_failure(kind, Some(&value));
+        let failure = if is_top_level_error {
+            None
+        } else {
+            responses_failure(kind, Some(&value))
+        };
         if let Some(message) = failure.as_ref() {
             self.error = Some(message.clone());
         }
-        // 先认终止信号，再吸收用量：收尾事件往往同时带上用量。
-        if failure.is_none() && answers_stop_signal(self.protocol, kind, &value) {
+        let failed = is_top_level_error || failure.is_some();
+        // 先认终止信号，再吸收用量：收尾事件往往同时带上用量。错误帧绝不算正常
+        // 写完，但若同帧自带 usage 仍应吸收，避免结算退回估算。
+        if !failed && answers_stop_signal(self.protocol, kind, &value) {
             self.stop_signalled = true;
         }
         match self.protocol {
@@ -791,7 +801,7 @@ impl StreamAccounting {
             }
             Protocol::OpenAiResponses => {
                 let response = value.get("response").unwrap_or(&value);
-                if failure.is_none()
+                if !failed
                     && matches!(
                         kind,
                         Some("response.completed" | "response.incomplete" | "response.failed")
@@ -799,7 +809,7 @@ impl StreamAccounting {
                 {
                     self.finished = Some(response.clone());
                 }
-                if let Some(usage) = response.get("usage") {
+                if let Some(usage) = response.get("usage").or_else(|| value.get("usage")) {
                     self.absorb_usage(usage);
                 }
             }
@@ -1565,5 +1575,61 @@ mod tests {
         );
         assert_eq!(accounting.error(), None);
         assert!(accounting.answer_completed());
+    }
+
+    /// 回归：`"error": null` 不是错误，嗅探与流式记账都不得误判失败或丢弃 usage。
+    #[test]
+    fn null_error_field_is_not_treated_as_stream_failure() {
+        assert_eq!(
+            feed(
+                Protocol::OpenAiChat,
+                &[
+                    "data: {\"id\":\"c1\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                ]
+            ),
+            Verdict::Semantic
+        );
+
+        let mut accounting = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut accounting,
+            &[
+                "data: {\"id\":\"c1\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"id\":\"c1\",\"error\":null,\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\n",
+            ],
+        );
+        assert_eq!(accounting.error(), None, "\"error\":null 不得判为流失败");
+        assert!(accounting.answer_completed());
+        assert_eq!(accounting.input_tokens(), Some(100));
+        assert_eq!(accounting.output_tokens(), Some(20));
+    }
+
+    /// 回归：错误帧同帧自带 usage 时，记录错误但不丢弃已上报的真实用量。
+    #[test]
+    fn top_level_error_frame_still_absorbs_usage() {
+        let mut chat = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut chat,
+            &[
+                "data: {\"error\":{\"message\":\"interrupted\"},\"usage\":{\"prompt_tokens\":888,\"completion_tokens\":42,\"total_tokens\":930}}\n\n",
+            ],
+        );
+        assert_eq!(chat.error(), Some("interrupted"));
+        assert!(!chat.answer_completed());
+        assert_eq!(chat.input_tokens(), Some(888));
+        assert_eq!(chat.output_tokens(), Some(42));
+
+        let mut resp = StreamAccounting::new(Protocol::OpenAiResponses);
+        feed_all(
+            &mut resp,
+            &[
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"boom\"},\"usage\":{\"input_tokens\":500,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":300}}}\n\n",
+            ],
+        );
+        assert_eq!(resp.error(), Some("boom"));
+        assert!(!resp.answer_completed());
+        assert_eq!(resp.input_tokens(), Some(500));
+        assert_eq!(resp.output_tokens(), Some(12));
+        assert_eq!(resp.usage_breakdown().cache_read, Some(300));
     }
 }

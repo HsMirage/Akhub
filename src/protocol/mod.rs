@@ -509,7 +509,10 @@ pub fn frame_error(frame: &sse::Frame) -> Option<String> {
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
             == Some("error");
-    let error = payload.as_ref().and_then(|value| value.get("error"));
+    let error = payload
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .filter(|error| !error.is_null());
     if !is_error_event && error.is_none() {
         return None;
     }
@@ -1263,6 +1266,25 @@ mod tests {
         assert!(
             terminal_usage_frames(Protocol::OpenAiChat, canonical::Usage::default(), None)
                 .is_empty()
+        );
+    }
+
+    /// `"error": null` 不是错误帧，跨协议流式解析也不得因它丢弃正常内容。
+    #[test]
+    fn null_error_field_is_ignored_by_frame_error_and_chat_parser() {
+        let frame = sse::parse_frame(
+            "data: {\"id\":\"c1\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        );
+        assert_eq!(frame_error(&frame), None);
+
+        let mut parser = openai_chat::StreamParser::new();
+        let data: Value = serde_json::from_str(&frame.data).unwrap();
+        let events = parser.push(&data);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::TextDelta { text, .. } if text == "ok")),
+            "含 error:null 的正常 chunk 不得被丢弃：{events:?}"
         );
     }
 }
