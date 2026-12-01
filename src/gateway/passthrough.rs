@@ -3649,19 +3649,20 @@ async fn commit_stream(
     let headers = response.headers().clone();
     let settings = forward.state.settings.get();
     let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
-    // 推理流式请求已由外层 `early_stream_response` 在 `first_content_grace` 后接管心跳，
-    // 内层把首字前可切换窗口延展到“距离 attempt 总超时留出安全交接余量”：
+    // 只有当剩余总预算大于 `first_content_grace` 时，外层 `early_stream_response`
+    // 才会先于总超时发心跳保活；此时把内层首字前可切换窗口延展到“距离 attempt 总超时
+    // 留出安全交接余量”，兼顾：
     // 1) 上游在首字前沉默数十秒后报错/断流仍可无缝切换至下一健康候选；
-    // 2) 若上游持续发送非语义帧且临近 attempt 总超时，平滑交接给响应体（由 stream_idle_timeout 守护），
-    //    避免把活跃长推理被总超时误杀。
-    let pre_content_grace = if external_keepalive {
-        let handover_margin = (remaining_budget / 10).clamp(
-            Duration::from_millis(200).min(remaining_budget),
-            Duration::from_secs(5),
-        );
+    // 2) 若上游持续发送非语义帧且临近 attempt 总超时，平滑交接给响应体（由 stream_idle_timeout 守护）；
+    // 3) 当 `request_timeout <= first_content_grace` 时，维持 `first_content_grace` 不提前交接 200，
+    //    让首字前总超时如实返回 504 `upstream_timeout`。
+    let pre_content_grace = if external_keepalive && remaining_budget > settings.first_content_grace
+    {
+        let handover_margin =
+            (remaining_budget / 10).clamp(Duration::from_millis(200), Duration::from_secs(5));
         remaining_budget
             .saturating_sub(handover_margin)
-            .max(settings.first_content_grace.min(remaining_budget))
+            .max(settings.first_content_grace)
     } else {
         settings.first_content_grace
     };
