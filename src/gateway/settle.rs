@@ -218,7 +218,7 @@ pub fn settle_stream(
         .as_ref()
         .is_some_and(|ctx| ctx.endpoint.is_image());
     let billing = settlement.billing.as_ref().map(|ctx| {
-        let input_estimate = crate::gateway::passthrough::estimate_tokens(
+        let input_estimate = crate::gateway::passthrough::estimate_input_tokens(
             ctx.endpoint,
             ctx.request_bytes,
             &ctx.body,
@@ -305,7 +305,7 @@ async fn pump_upstream(pump: UpstreamPump) {
     let mut saw_error_frame = false;
     let mut upstream_broken = false;
     let mut usage_injected = false;
-    let mut error_probe = crate::protocol::sse::FrameReader::new();
+    let mut frame_buf = Vec::<u8>::new();
     // 下游走掉之后继续读的起点（None = 下游还在）。
     let mut gone_at: Option<tokio::time::Instant> = None;
     let mut last_real_activity = tokio::time::Instant::now();
@@ -425,6 +425,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     gone_at = Some(tokio::time::Instant::now());
                 }
                 if gone_at.is_some() {
+                    frame_buf.clear();
                     // drain 只为拿用量：收尾与用量都到了就不再等上游关流。
                     if settled_usage(&guard.accounting) {
                         break;
@@ -434,38 +435,42 @@ async fn pump_upstream(pump: UpstreamPump) {
                 // 错误帧之前先补一帧「只有 usage、没有终止信号」的用量帧：下游读到
                 // 错误就停止解析后续帧，顺序反了用量永远进不了它的计费统计。
                 //
-                // 按帧边界切块转发：error_probe 与游标同步消费同一份字节，跨块半帧
-                // 由 error_probe 内部缓冲拼回，游标只在完整帧处推进。
-                let frames = error_probe.push(&chunk);
-                let mut cursor = 0usize;
-                for frame in &frames {
-                    let Some(end) = crate::protocol::sse::find_frame_end(&chunk, cursor) else {
-                        break;
-                    };
-                    if is_error_frame(frame) {
-                        saw_error_frame = true;
-                        if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
-                            push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
-                            usage_injected = true;
-                        }
+                // 按完整 SSE 帧边界缓冲后再判定并转发：避免半帧提前下发，导致错误帧
+                // 跨块到达时把用量帧插进半截 JSON 里破坏 SSE 格式。
+                for segment in chunk.split_inclusive(|b| *b == b'\n') {
+                    if frame_buf.len().saturating_add(segment.len()) > 64 * 1024 * 1024 {
+                        let flushed = std::mem::take(&mut frame_buf);
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(axum::body::Bytes::from(flushed)),
+                            &mut gone_at,
+                        )
+                        .await;
                     }
-                    push(
-                        &sender,
-                        UpstreamChunk::Data(axum::body::Bytes::copy_from_slice(
-                            &chunk[cursor..end],
-                        )),
-                        &mut gone_at,
+                    frame_buf.extend_from_slice(segment);
+                    if crate::protocol::sse::find_frame_end(
+                        &frame_buf,
+                        frame_buf.len().saturating_sub(4),
                     )
-                    .await;
-                    cursor = end;
-                }
-                if cursor < chunk.len() {
-                    push(
-                        &sender,
-                        UpstreamChunk::Data(axum::body::Bytes::copy_from_slice(&chunk[cursor..])),
-                        &mut gone_at,
-                    )
-                    .await;
+                    .is_some()
+                    {
+                        let raw_frame = std::mem::take(&mut frame_buf);
+                        let parsed =
+                            crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+                        if is_error_frame(&parsed) {
+                            saw_error_frame = true;
+                            if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
+                                push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                                usage_injected = true;
+                            }
+                        }
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(axum::body::Bytes::from(raw_frame)),
+                            &mut gone_at,
+                        )
+                        .await;
+                    }
                 }
             }
             // 上游断流与正常读完都走统一收尾：结算后先补计费/终止帧，最后才发
@@ -477,10 +482,26 @@ async fn pump_upstream(pump: UpstreamPump) {
             None => break,
         }
     }
-    if let Some(frame) = error_probe.finish()
-        && is_error_frame(&frame)
-    {
-        saw_error_frame = true;
+    if !frame_buf.is_empty() {
+        let raw_frame = std::mem::take(&mut frame_buf);
+        let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+        if is_error_frame(&parsed) {
+            saw_error_frame = true;
+            if gone_at.is_none()
+                && !usage_injected
+                && let Some(usage_frame) = guard.usage_only_frame()
+            {
+                push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+            }
+        }
+        if gone_at.is_none() {
+            push(
+                &sender,
+                UpstreamChunk::Data(axum::body::Bytes::from(raw_frame)),
+                &mut gone_at,
+            )
+            .await;
+        }
     }
     // 上游刚读完那一刻下游可能才断开：收尾前再看一眼，别把 client_gone 记成成功。
     if gone_at.is_none() && client_gone.load(std::sync::atomic::Ordering::Relaxed) {
@@ -539,19 +560,23 @@ fn settled_usage(accounting: &StreamAccounting) -> bool {
     accounting.answer_completed() && accounting.output_tokens().is_some()
 }
 
-/// 错误帧：裸 error 事件，或 Responses 的 `response.failed`（错误在 `response.error`
-/// 里，`frame_error` 认不出来）。后者漏判时用量帧就补不到错误之前，下游计 0。
+/// 错误帧：裸 error 事件，或 Responses 的 `response.failed` / `response.error` /
+/// `response.status == "failed"`（错误在 `response.error` 里，`frame_error` 认不出来）。
+/// 后者漏判时用量帧就补不到错误之前，下游计 0。
 fn is_error_frame(frame: &crate::protocol::sse::Frame) -> bool {
     crate::protocol::frame_error(frame).is_some()
-        || frame.event.as_deref() == Some("response.failed")
+        || matches!(
+            frame.event.as_deref(),
+            Some("response.failed" | "response.error")
+        )
         || serde_json::from_str::<serde_json::Value>(&frame.data)
             .ok()
-            .and_then(|v| {
-                v.get("type")
-                    .and_then(|t| t.as_str())
-                    .map(|t| t == "response.failed")
+            .is_some_and(|v| {
+                matches!(
+                    v.get("type").and_then(|t| t.as_str()),
+                    Some("response.failed" | "response.error")
+                ) || v.pointer("/response/status").and_then(|t| t.as_str()) == Some("failed")
             })
-            .unwrap_or(false)
 }
 
 /// 把一帧交给下游；发送失败说明下游已经走了，记下这个时刻。

@@ -1126,6 +1126,114 @@ async fn a_client_disconnect_still_drains_the_upstream_for_real_usage() {
     assert_eq!(stats.success_rate, 1.0, "客户端断开不得扣减可靠性");
 }
 
+/// **现场回归**：流中途上游报错且未报用量时，估算输入绝不能把 `max_tokens` 叠进去；
+/// 若上游在错误帧（或错误帧后的尾帧）里带回了真实 usage，记录页必须落真实用量而非估算。
+#[tokio::test]
+async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage() {
+    // 场景 1：小请求体 + 巨额 max_tokens(48000)，上游报错且无 usage。
+    async fn silent_error_handler() -> axum::response::Response {
+        let frames = [
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"The service is temporarily unavailable.\"}}\n\n",
+        ]
+        .concat();
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app1 = Router::new().route("/v1/chat/completions", post(silent_error_handler));
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l1, app1).await.unwrap() });
+
+    let akhub1 = spawn_akhub().await;
+    wire_target(
+        &akhub1,
+        TargetSpec::new(
+            "账号A",
+            &format!("http://{a1}"),
+            Protocol::OpenAiChat,
+            "gpt-6.2-astra",
+            "gpt-6.2-astra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    let res = client()
+        .post(format!("{}/v1/chat/completions", akhub1.base_url))
+        .bearer_auth(&akhub1.key)
+        .json(&json!({
+            "model": "gpt-6.2-astra",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "max_tokens": 48_000,
+            "messages": [{"role": "user", "content": "你好"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let _ = res.text().await.unwrap();
+    let record1 = wait_for_record(&akhub1, 1).await;
+    assert_eq!(
+        record1.error_code.as_deref(),
+        Some("upstream_protocol_error")
+    );
+    assert!(
+        record1.input_tokens.unwrap_or(0) > 0 && record1.input_tokens.unwrap_or(0) < 500,
+        "异常兜底输入估算不得叠加 max_tokens(48000)：{record1:?}"
+    );
+
+    // 场景 2：上游在 response.failed 之后补发一帧带真实 usage 的尾帧，Akhub 必须保留真实用量。
+    async fn trailing_usage_handler() -> axum::response::Response {
+        let frames = [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_up\",\"status\":\"failed\",\"error\":{\"message\":\"interrupted\"}}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12345,\"output_tokens\":678,\"total_tokens\":13023,\"input_tokens_details\":{\"cached_tokens\":9000}}}}\n\n",
+        ]
+        .concat();
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app2 = Router::new().route("/v1/responses", post(trailing_usage_handler));
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, app2).await.unwrap() });
+
+    let akhub2 = spawn_akhub().await;
+    wire_target(
+        &akhub2,
+        TargetSpec::new(
+            "账号B",
+            &format!("http://{a2}"),
+            Protocol::OpenAiResponses,
+            "gpt-6.2-astra",
+            "gpt-6.2-astra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    let res2 = client()
+        .post(format!("{}/v1/responses", akhub2.base_url))
+        .bearer_auth(&akhub2.key)
+        .json(&json!({"model": "gpt-6.2-astra", "stream": true, "input": "你好"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+    let _ = res2.text().await.unwrap();
+    let record2 = wait_for_record(&akhub2, 1).await;
+    assert_eq!(
+        record2.error_code.as_deref(),
+        Some("upstream_protocol_error")
+    );
+    assert_eq!(record2.input_tokens, Some(12345), "{record2:?}");
+    assert_eq!(record2.output_tokens, Some(678), "{record2:?}");
+    assert_eq!(record2.cache_read_tokens, Some(9000), "{record2:?}");
+}
+
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。
 async fn wait_for_record(
     akhub: &common::Akhub,

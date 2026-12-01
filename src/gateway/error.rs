@@ -32,6 +32,10 @@ pub(crate) fn upstream_response(
 }
 
 /// 完整错误帧不能透传；正常帧逐字保留，跨网络分块的半帧有界缓冲。
+///
+/// 遇到错误帧并脱敏后不再立刻掐断上游：某些兼容上游会在错误事件之后补发一帧
+/// 真实 `usage`，继续读完并只提取白名单数值用量，避免结算退回估算；错误之后的
+/// 其余未知文本/调试帧一律丢弃，绝不向客户端透传未脱敏内容。
 pub(crate) fn private_stream(
     body: axum::body::Body,
     protocol: Protocol,
@@ -43,34 +47,52 @@ pub(crate) fn private_stream(
     axum::body::Body::from_stream(async_stream::stream! {
         let mut input = body.into_data_stream();
         let mut buffer = Vec::new();
+        let mut saw_error = false;
         while let Some(chunk) = input.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(_) => {
-                    yield Ok::<_, std::io::Error>(crate::protocol::stream_error(protocol,
-                        ErrorCode::UpstreamProtocolError, "", Some(&request_id)));
+                    if !saw_error {
+                        yield Ok::<_, std::io::Error>(crate::protocol::stream_error(protocol,
+                            ErrorCode::UpstreamProtocolError, "", Some(&request_id)));
+                    }
                     return;
                 }
             };
             for segment in chunk.split_inclusive(|b| *b == b'\n') {
                 if buffer.len().saturating_add(segment.len()) > 64 * 1024 * 1024 {
-                    yield Ok(crate::protocol::stream_error(protocol,
-                        ErrorCode::UpstreamProtocolError, "", Some(&request_id)));
+                    if !saw_error {
+                        yield Ok(crate::protocol::stream_error(protocol,
+                            ErrorCode::UpstreamProtocolError, "", Some(&request_id)));
+                    }
                     return;
                 }
                 buffer.extend_from_slice(segment);
                 if crate::protocol::sse::find_frame_end(&buffer, buffer.len().saturating_sub(4)).is_some() {
-                    if is_error_frame(&buffer) {
-                        tracing::warn!(request_id, "供应商流式错误已脱敏");
-                        yield Ok(private_error_frame(&buffer, protocol, &request_id, &redactor));
-                        return;
+                    let raw = std::mem::take(&mut buffer);
+                    if saw_error {
+                        if let Some(usage_frame) = trailing_safe_usage_frame(&raw, protocol) {
+                            yield Ok(usage_frame);
+                        }
+                        continue;
                     }
-                    yield Ok(axum::body::Bytes::from(std::mem::take(&mut buffer)));
+                    if is_error_frame(&raw) {
+                        tracing::warn!(request_id, "供应商流式错误已脱敏");
+                        yield Ok(private_error_frame(&raw, protocol, &request_id, &redactor));
+                        saw_error = true;
+                        continue;
+                    }
+                    yield Ok(axum::body::Bytes::from(raw));
                 }
             }
         }
         if !buffer.is_empty() {
-            if is_error_frame(&buffer) {
+            if saw_error {
+                if let Some(usage_frame) = trailing_safe_usage_frame(&buffer, protocol) {
+                    yield Ok(usage_frame);
+                }
+            } else if is_error_frame(&buffer) {
+                tracing::warn!(request_id, "供应商流式错误已脱敏");
                 yield Ok(private_error_frame(&buffer, protocol, &request_id, &redactor));
             } else {
                 yield Ok(axum::body::Bytes::from(buffer));
@@ -109,6 +131,7 @@ fn private_error_frame(
 ) -> axum::body::Bytes {
     let frame = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(raw));
     let payload = serde_json::from_str::<serde_json::Value>(&frame.data).ok();
+    let safe_usage = payload.as_ref().and_then(extract_safe_usage);
     let detail = redactor.payload(payload.as_ref().unwrap_or(&serde_json::Value::Null));
     tracing::warn!(request_id, detail = %detail.as_str(), "上游流式错误原因（已脱敏）");
     // cyber_policy 是公开的 OpenAI 错误码，不含渠道信息：原样保留。sub2api 只认
@@ -124,6 +147,9 @@ fn private_error_frame(
             payload.and_then(|mut p| p.get_mut("response").map(serde_json::Value::take))
         && sanitize_failure(&mut response, redactor)
     {
+        if let Some(usage) = safe_usage {
+            response["usage"] = usage;
+        }
         if cyber {
             response["error"]["code"] = json!(CYBER_POLICY);
         }
@@ -133,16 +159,107 @@ fn private_error_frame(
                 .to_string(),
         );
     }
-    let frame = crate::protocol::stream_error_public(
+    let mut frame = crate::protocol::stream_error_public(
         protocol,
         ErrorCode::UpstreamProtocolError,
         &detail,
         Some(request_id),
     );
     if cyber {
-        with_cyber_code(&frame)
-    } else {
-        frame
+        frame = with_cyber_code(&frame);
+    }
+    if let Some(usage) = safe_usage {
+        frame = with_safe_usage(&frame, usage);
+    }
+    frame
+}
+
+/// 从上游 JSON 帧中只提取白名单纯数值 `usage`（绝不携带任何字符串或供应商字段）。
+fn extract_safe_usage(payload: &serde_json::Value) -> Option<serde_json::Value> {
+    let raw = payload
+        .pointer("/response/usage")
+        .or_else(|| payload.pointer("/message/usage"))
+        .or_else(|| payload.get("usage"))?;
+    sanitize_usage(raw)
+}
+
+/// 清洗 `usage` 对象：仅保留各协议标准 Token 整数字段及 `*_tokens_details` 整数子对象。
+fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = raw.as_object()?;
+    let mut clean = serde_json::Map::new();
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
+        if let Some(n) = obj.get(key).and_then(serde_json::Value::as_u64) {
+            clean.insert(key.into(), json!(n));
+        }
+    }
+    for detail_key in [
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "input_tokens_details",
+        "output_tokens_details",
+    ] {
+        if let Some(sub) = obj.get(detail_key).and_then(serde_json::Value::as_object) {
+            let mut sub_clean = serde_json::Map::new();
+            for (k, v) in sub {
+                if let Some(n) = v.as_u64() {
+                    sub_clean.insert(k.clone(), json!(n));
+                }
+            }
+            if !sub_clean.is_empty() {
+                clean.insert(detail_key.into(), serde_json::Value::Object(sub_clean));
+            }
+        }
+    }
+    (!clean.is_empty()).then_some(serde_json::Value::Object(clean))
+}
+
+/// 把已清洗的纯数值 `usage` 附加到网关构造的错误帧顶层，供外层结算吸收真实用量。
+fn with_safe_usage(frame: &axum::body::Bytes, usage: serde_json::Value) -> axum::body::Bytes {
+    let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(frame));
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&parsed.data) else {
+        return frame.clone();
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("usage".into(), usage);
+        return crate::protocol::sse::format_frame(parsed.event.as_deref(), &value.to_string());
+    }
+    frame.clone()
+}
+
+/// 错误帧之后若上游补发了携带真实 `usage` 的尾帧，提取并重编码为仅含白名单数值用量的
+/// 安全帧交给外层结算吸收；其余非用量尾帧一律丢弃，防止泄漏上游调试信息。
+fn trailing_safe_usage_frame(raw: &[u8], protocol: Protocol) -> Option<axum::body::Bytes> {
+    let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(raw));
+    if parsed.is_done_marker() || parsed.data.is_empty() {
+        return None;
+    }
+    let payload = serde_json::from_str::<serde_json::Value>(&parsed.data).ok()?;
+    let usage = extract_safe_usage(&payload)?;
+    match protocol {
+        Protocol::OpenAiChat => Some(crate::protocol::sse::format_frame(
+            None,
+            &json!({"choices": [], "usage": usage}).to_string(),
+        )),
+        Protocol::AnthropicMessages => Some(crate::protocol::sse::format_frame(
+            Some("message_delta"),
+            &json!({"type": "message_delta", "delta": {}, "usage": usage}).to_string(),
+        )),
+        Protocol::OpenAiResponses => Some(crate::protocol::sse::format_frame(
+            Some("response.in_progress"),
+            &json!({
+                "type": "response.in_progress",
+                "response": {"object": "response", "status": "in_progress", "output": [], "usage": usage}
+            })
+            .to_string(),
+        )),
     }
 }
 
@@ -191,6 +308,11 @@ pub(crate) fn sanitize_failure(value: &mut serde_json::Value, redactor: &ErrorRe
                     | "usage"
             )
         });
+        if let Some(usage) = object.get("usage").and_then(sanitize_usage) {
+            object.insert("usage".into(), usage);
+        } else {
+            object.remove("usage");
+        }
         object.insert(
             "error".into(),
             json!({"code":"upstream_protocol_error", "message":detail.as_str()}),
@@ -595,6 +717,55 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("upstream_protocol_error") && !text.contains("private_code"));
+    }
+
+    #[tokio::test]
+    async fn private_stream_preserves_sanitized_usage_on_and_after_error_frames() {
+        use axum::body::{Body, Bytes, to_bytes};
+        let redactor = ErrorRedactor::new("private-channel", "https://private.example", "tiny-key");
+
+        // 1) response.failed 顶层带 usage 且混入供应商字符串字段：只保留纯数值并移入 response.usage。
+        let top_usage = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"error\":{\"message\":\"private-channel failed\"}},\"usage\":{\"input_tokens\":1234,\"output_tokens\":56,\"input_tokens_details\":{\"cached_tokens\":900,\"vendor\":\"private-channel\"},\"debug\":\"tiny-key\"}}\n\n";
+        let out = String::from_utf8(
+            private_error_frame(
+                top_usage.as_bytes(),
+                Protocol::OpenAiResponses,
+                "req_u1",
+                &redactor,
+            )
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !out.contains("private-channel") && !out.contains("tiny-key"),
+            "{out}"
+        );
+        assert!(out.contains("\"input_tokens\":1234"), "{out}");
+        assert!(out.contains("\"output_tokens\":56"), "{out}");
+        assert!(out.contains("\"cached_tokens\":900"), "{out}");
+
+        // 2) Chat 裸错误帧自带 usage，以及错误帧之后上游补发的尾帧 usage 与杂项调试帧：
+        // 数值 usage 必须保留，错误后的杂项调试帧绝不透传。
+        let stream_input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"private-channel boom\"}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":321,\"completion_tokens\":45,\"debug\":\"private-channel\"}}\n\n",
+            "data: {\"debug\":\"private-channel trailing secret\"}\n\n",
+        );
+        let body = private_stream(
+            Body::from(Bytes::from_static(stream_input.as_bytes())),
+            Protocol::OpenAiChat,
+            "req_u2",
+            redactor,
+        );
+        let text = String::from_utf8(to_bytes(body, 10_000).await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("upstream_protocol_error"), "{text}");
+        assert!(text.contains("\"prompt_tokens\":321"), "{text}");
+        assert!(text.contains("\"completion_tokens\":45"), "{text}");
+        assert!(
+            !text.contains("private-channel") && !text.contains("trailing secret"),
+            "错误后的杂项调试帧绝不能透传：{text}"
+        );
     }
 
     #[test]

@@ -856,7 +856,7 @@ impl StreamParser {
 
     /// 解析一帧，返回零到多个中间事件。
     pub fn push(&mut self, data: &Value) -> Vec<Event> {
-        if data.get("error").is_some() {
+        if data.get("error").is_some_and(|error| !error.is_null()) {
             return Vec::new();
         }
         let mut events = Vec::new();

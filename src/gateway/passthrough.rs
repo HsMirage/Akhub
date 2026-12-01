@@ -774,7 +774,7 @@ async fn early_error_frame(
         .unwrap_or_default();
     let payload = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
-        .filter(|value| value.get("error").is_some());
+        .filter(|value| value.get("error").is_some_and(|error| !error.is_null()));
     match payload {
         Some(value) => sse_error_frame(protocol, &value.to_string()),
         None => {
@@ -5280,6 +5280,7 @@ fn rewrite_model(body: &mut serde_json::Value, upstream_model: &str) {
 /// 图生图就会被判成"超出 TPM 限额"，而且永远等不到窗口释放（单条请求就超过
 /// 整个窗口）。图片请求只按**文本字段**估算：JSON 入口数 prompt 一类的短字符串，
 /// multipart 入口只数非文件 part。
+/// 供 TPM 准入预留使用的总 Token 估算（输入 + 声明的最大输出，偏向保守）。
 pub(crate) fn estimate_tokens(
     endpoint: Endpoint,
     request_bytes: usize,
@@ -5298,6 +5299,77 @@ pub(crate) fn estimate_tokens(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
     input.saturating_add(output)
+}
+
+/// 供异常结束计费/记录兜底使用的**纯输入** Token 估算。
+///
+/// 与 [`estimate_tokens`]（TPM 保守预留）严格分开：
+/// 1. 绝不叠加 `max_tokens` / `max_completion_tokens` / `max_output_tokens`——那是输出
+///    上限，不是输入消耗（现场曾把 14 KB 请求平白多加 48,000、把大请求多加 128,000）；
+/// 2. 扣除明显非自然语言文本的膨胀字节（Responses 的 `encrypted_content` 推理密文与
+///    内联 base64 图片/文档），防止密文或图片本体把输入估算拉高数倍。
+pub(crate) fn estimate_input_tokens(
+    endpoint: Endpoint,
+    request_bytes: usize,
+    body: &serde_json::Value,
+    raw: Option<&RawBody>,
+) -> u64 {
+    if endpoint.is_image() {
+        return image_text_bytes(body, raw).div_ceil(BYTES_PER_TOKEN) as u64;
+    }
+    if request_bytes == 0 {
+        return 0;
+    }
+    let excluded = non_text_payload_bytes(body);
+    let effective = request_bytes.saturating_sub(excluded);
+    (effective / BYTES_PER_TOKEN).max(1) as u64
+}
+
+/// 不计入自然语言文本密度的非文本大字段长度门槛。
+const NON_TEXT_BLOB_MIN_BYTES: usize = 256;
+
+/// 统计请求 JSON 中明显属于密文或内联 base64 媒体的大字段字节数（迭代遍历，避免深层递归）。
+fn non_text_payload_bytes(body: &serde_json::Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Object(map) => {
+                let is_base64_source = map.get("type").and_then(serde_json::Value::as_str)
+                    == Some("base64")
+                    || map.contains_key("media_type");
+                for (key, value) in map {
+                    if let Some(text) = value.as_str() {
+                        if text.len() > NON_TEXT_BLOB_MIN_BYTES
+                            && (key == "encrypted_content"
+                                || (is_base64_source && key == "data")
+                                || (text.starts_with("data:") && text.contains(";base64,")))
+                        {
+                            total = total.saturating_add(text.len());
+                        }
+                    } else if value.is_object() || value.is_array() {
+                        stack.push(value);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        if text.len() > NON_TEXT_BLOB_MIN_BYTES
+                            && text.starts_with("data:")
+                            && text.contains(";base64,")
+                        {
+                            total = total.saturating_add(text.len());
+                        }
+                    } else if item.is_object() || item.is_array() {
+                        stack.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
 /// 超过这个长度的字符串按内联图片（base64/data URL）处理，不计入 Token 估算。
@@ -6313,6 +6385,43 @@ mod tests {
             estimate_tokens(Endpoint::ChatCompletions, 3_000, &json!({}), None),
             1_000
         );
+    }
+
+    /// 异常计费兜底估算只算输入：绝不能把 max_tokens 加进 input_tokens，且要扣除
+    /// Responses 加密推理密文与内联 base64 媒体膨胀字节。
+    #[test]
+    fn input_token_estimates_exclude_max_tokens_and_opaque_blobs() {
+        let chat_body = json!({
+            "model": "gpt-6.2-astra",
+            "max_tokens": 48_000,
+            "max_completion_tokens": 64_000,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert_eq!(
+            estimate_input_tokens(Endpoint::ChatCompletions, 14_639, &chat_body, None),
+            14_639 / 3
+        );
+
+        let encrypted = "E".repeat(300_000);
+        let data_url = format!("data:image/png;base64,{}", "A".repeat(120_000));
+        let anthropic_b64 = "B".repeat(90_000);
+        let responses_body = json!({
+            "model": "gpt-6.2-astra",
+            "max_output_tokens": 128_000,
+            "input": [
+                {"type": "reasoning", "encrypted_content": encrypted},
+                {"type": "input_image", "image_url": data_url},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": anthropic_b64}},
+                {"type": "message", "role": "user", "content": "hello"}
+            ]
+        });
+        let raw_len = serde_json::to_vec(&responses_body).unwrap().len();
+        let est = estimate_input_tokens(Endpoint::Responses, raw_len, &responses_body, None);
+        assert!(
+            est < 500,
+            "扣除密文、base64 与 max_output_tokens 后输入估算应回归文本量，实际 {est}"
+        );
+        assert!(est >= 1, "非空请求保底至少 1 token");
     }
 
     /// 图片请求的 token 口径：只数文本字段，绝不把图片字节按 3 字节一个 token
