@@ -778,7 +778,7 @@ async fn a_pre_content_failure_after_keepalive_still_fails_over_to_next_target()
         |_| {},
     )
     .await;
-    // 主力层放 bad（priority 0），备用层放 good（priority 1），保证先打 bad 再切 good。
+    // 主力层放 bad（priority 50），备用层放 good（priority 1），保证先打 bad 再切 good。
     let primary = TargetSpec::new(
         "bad-primary",
         &bad_url,
@@ -820,5 +820,74 @@ async fn a_pre_content_failure_after_keepalive_still_fails_over_to_next_target()
     assert!(
         !text.contains("event: error"),
         "成功切号后客户端不应看到错误帧：{text:?}"
+    );
+}
+
+/// **线上回归（v1.1.61）**：持续发送非语义帧（如 SSE 心跳/状态帧）的长推理在临近
+/// `request_timeout` 时必须平滑交接给响应体（由 `stream_idle_timeout` 守护），
+/// 不得被 `attempt()` 总超时提前掐断。
+#[tokio::test]
+async fn active_non_semantic_stream_hands_over_before_request_timeout() {
+    async fn chatty_then_semantic() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            ));
+            // 持续 2.2s 每 150ms 发送一条非语义 ping 帧（超过 request_timeout=1.5s）
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                yield Ok::<_, std::io::Error>(Bytes::from(
+                    "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                ));
+            }
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"still-alive\"}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let url = spawn_router(
+        Router::new().route("/v1/messages", post(chatty_then_semantic)),
+        (),
+    )
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            request_timeout: Duration::from_millis(1500),
+            first_content_grace: Duration::from_millis(200),
+            keep_alive_interval: Duration::from_millis(150),
+            stream_idle_timeout: Duration::from_secs(5),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&akhub, &url, Protocol::AnthropicMessages).await;
+
+    let response = request(
+        &akhub,
+        Protocol::AnthropicMessages,
+        body(Protocol::AnthropicMessages),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("still-alive"),
+        "持续发非语义帧的长推理不得在 request_timeout 处被强杀：{text:?}"
+    );
+    assert!(
+        !text.contains("event: error"),
+        "平滑交接后不应产出错误帧：{text:?}"
     );
 }

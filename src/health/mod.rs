@@ -1314,6 +1314,23 @@ impl Registry {
         )
     }
 
+    /// 整池深度冷却紧急探活在排队拿到并发名额后的准入入口，保留单飞紧急探活资格。
+    pub fn admit_with_permit_emergency_probe<'a, C: Into<Caller<'a>>, L: Into<AdmissionLimits>>(
+        &self,
+        caller: C,
+        limits: L,
+        estimated_tokens: u64,
+        permit: CapacityPermit,
+    ) -> Result<Admission, Unavailable> {
+        self.admit(
+            caller.into(),
+            limits.into(),
+            estimated_tokens,
+            Some(permit),
+            true,
+        )
+    }
+
     fn admit(
         &self,
         caller: Caller<'_>,
@@ -1355,7 +1372,7 @@ impl Registry {
             },
             None => (false, false),
         };
-        let (half_open, emergency_probe) = {
+        let (half_open, emergency_probe, prev_emergency_probe) = {
             let mut circuit = crate::sync::lock(&target.circuit);
             let entered = if allow_emergency_probe {
                 circuit.try_enter_emergency_probe(
@@ -1364,7 +1381,9 @@ impl Registry {
                     ALL_COOLING_PROBE_MIN_REMAINING,
                 )
             } else {
-                circuit.try_enter(now).map(|half_open| (half_open, false))
+                circuit
+                    .try_enter(now)
+                    .map(|half_open| (half_open, false, None))
             };
             entered.map_err(|()| {
                 if let Some(key) = &key {
@@ -1376,7 +1395,7 @@ impl Registry {
             })?
         };
 
-        // 名额先拿，额度后扣：拿不到名额时不能留下已扣的限流计数。
+        // 名额先拿，额度后扣：拿不到名额时不能留下已扣的限流计数，也不能白白消耗紧急探活间隔。
         let permit = match permit {
             Some(permit) => permit,
             None => {
@@ -1389,7 +1408,11 @@ impl Registry {
                 {
                     Ok(permit) => permit,
                     Err(_) => {
-                        crate::sync::lock(&target.circuit).undo_half_open(half_open);
+                        crate::sync::lock(&target.circuit).undo_emergency_probe(
+                            half_open,
+                            emergency_probe,
+                            prev_emergency_probe,
+                        );
                         if let Some(key) = &key {
                             crate::sync::lock(&key.quota).undo_half_open(key_half_open);
                             key.release_invalid_probe(key_invalid_probe);
@@ -1427,7 +1450,11 @@ impl Registry {
                 key.budget.cancel(reservations.key, now);
             }
             target.budget.cancel(reservations.target, now);
-            crate::sync::lock(&target.circuit).undo_half_open(half_open);
+            crate::sync::lock(&target.circuit).undo_emergency_probe(
+                half_open,
+                emergency_probe,
+                prev_emergency_probe,
+            );
             if let Some(key) = &key {
                 crate::sync::lock(&key.quota).undo_half_open(key_half_open);
                 key.release_invalid_probe(key_invalid_probe);
@@ -1751,19 +1778,36 @@ impl Circuit {
             .is_some_and(|since| now.saturating_duration_since(since) >= interval)
     }
 
-    /// 尝试以"整池冷却单飞紧急探活"方式进入；返回 `(half_open_taken, is_emergency_probe)`。
+    /// 尝试以"整池冷却单飞紧急探活"方式进入；返回 `(half_open_taken, is_emergency_probe, prev_last_emergency_probe)`。
     fn try_enter_emergency_probe(
         &mut self,
         now: Instant,
         interval: Duration,
         min_remaining: Duration,
-    ) -> Result<(bool, bool), ()> {
+    ) -> Result<(bool, bool, Option<Instant>), ()> {
         if self.can_emergency_probe(now, interval, min_remaining) {
+            let prev = self.last_emergency_probe;
             self.half_open_taken = true;
             self.last_emergency_probe = Some(now);
-            return Ok((true, true));
+            return Ok((true, true, prev));
         }
-        self.try_enter(now).map(|half_open| (half_open, false))
+        self.try_enter(now)
+            .map(|half_open| (half_open, false, None))
+    }
+
+    /// 准入在并发/限流阶段失败时回退半开占用；若是紧急探活一并还原探活时间戳，避免白耗间隔。
+    fn undo_emergency_probe(
+        &mut self,
+        taken: bool,
+        emergency_probe: bool,
+        prev_emergency_probe: Option<Instant>,
+    ) {
+        if taken {
+            self.half_open_taken = false;
+        }
+        if emergency_probe {
+            self.last_emergency_probe = prev_emergency_probe;
+        }
     }
 
     /// 准入在后续步骤失败时回退半开占用。

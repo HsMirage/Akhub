@@ -644,7 +644,8 @@ pub fn plan(
         && wait.is_some_and(|w| w > health::ALL_COOLING_PROBE_MIN_REMAINING)
         && !cooling_fallbacks.is_empty()
     {
-        cooling_fallbacks.sort_by_key(|(target, remaining)| (target.priority, *remaining));
+        cooling_fallbacks
+            .sort_by_key(|(target, remaining)| (std::cmp::Reverse(target.priority), *remaining));
         for (target, _) in cooling_fallbacks {
             if !context
                 .health

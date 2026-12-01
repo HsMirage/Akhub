@@ -2925,18 +2925,26 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        Ok(self
-            .forward
-            .state
-            .runtime
-            .health
-            .admit_with_permit(
+        let admission = if candidate.emergency_probe {
+            self.forward
+                .state
+                .runtime
+                .health
+                .admit_with_permit_emergency_probe(
+                    caller,
+                    admission_limits(candidate, credential),
+                    self.estimated_tokens,
+                    permit,
+                )?
+        } else {
+            self.forward.state.runtime.health.admit_with_permit(
                 caller,
                 admission_limits(candidate, credential),
                 self.estimated_tokens,
                 permit,
             )?
-            .with_shared_key(shared))
+        };
+        Ok(admission.with_shared_key(shared))
     }
 
     fn check(
@@ -3586,6 +3594,7 @@ async fn attempt_inner(
             response,
             status,
             headers_wait,
+            timeout.saturating_sub(headers_wait),
             crate::security::redact::ErrorRedactor::new(&account.name, &account.base_url, &api_key),
             Some(credential),
         )
@@ -3630,6 +3639,7 @@ async fn commit_stream(
     response: reqwest::Response,
     status: StatusCode,
     headers_wait: Duration,
+    remaining_budget: Duration,
     redactor: crate::security::redact::ErrorRedactor,
     // 这次尝试用的那把 Key（§4.2.1 的不变量 A）：Responses 状态链要记住它。
     credential: Option<&Arc<crate::credential::Credential>>,
@@ -3637,6 +3647,25 @@ async fn commit_stream(
     let downstream = forward.endpoint.protocol();
     let upstream_protocol = prepared.endpoint.protocol();
     let headers = response.headers().clone();
+    let settings = forward.state.settings.get();
+    let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
+    // 推理流式请求已由外层 `early_stream_response` 在 `first_content_grace` 后接管心跳，
+    // 内层把首字前可切换窗口延展到“距离 attempt 总超时留出安全交接余量”：
+    // 1) 上游在首字前沉默数十秒后报错/断流仍可无缝切换至下一健康候选；
+    // 2) 若上游持续发送非语义帧且临近 attempt 总超时，平滑交接给响应体（由 stream_idle_timeout 守护），
+    //    避免把活跃长推理被总超时误杀。
+    let pre_content_grace = if external_keepalive {
+        let handover_margin = (remaining_budget / 10).clamp(
+            Duration::from_millis(200).min(remaining_budget),
+            Duration::from_secs(5),
+        );
+        remaining_budget
+            .saturating_sub(handover_margin)
+            .max(settings.first_content_grace.min(remaining_budget))
+    } else {
+        settings.first_content_grace
+    };
+    let idle_timeout = settings.stream_idle_timeout;
 
     if upstream_protocol != downstream {
         // 先给内部结算器完整用量，再由 settle_stream 按下游需求移除
@@ -3690,23 +3719,8 @@ async fn commit_stream(
             })
             .await
         });
-        // 推理流式请求已由外层 `early_stream_response` 接管首字前保活心跳，
-        // 内层无需在 `first_content_grace` 后提前锁死单目标——只要首条语义内容尚未到达，
-        // 哪怕上游沉默几十秒后才断流或报错，仍可无缝切到下一个健康候选。
-        let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
-        let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
-        let (body, first_token, first_content) = if external_keepalive {
-            match committing.await {
-                Ok(committed) => (committed.body, Some(committed.first_token), None),
-                Err(failure) => {
-                    if let Some(seed) = &stream_state {
-                        responses::forget_pending(&forward.chain.group_id, &seed.gateway_id);
-                    }
-                    return Err(AttemptFailure::switchable(failure.code, failure.message)
-                        .with_status(status));
-                }
-            }
-        } else {
+        let grace = tokio::time::Instant::now() + pre_content_grace;
+        let (body, first_token, first_content) =
             match tokio::time::timeout_at(grace, committing.as_mut()).await {
                 Ok(Ok(committed)) => (committed.body, Some(committed.first_token), None),
                 Ok(Err(failure)) => {
@@ -3741,8 +3755,7 @@ async fn commit_stream(
                     );
                     (body, None, Some(clock))
                 }
-            }
-        };
+            };
         return Ok(Success {
             status,
             streamed: true,
@@ -3780,73 +3793,80 @@ async fn commit_stream(
         let mut sniffer = stream::Sniffer::new(downstream);
         let mut upstream_id: Option<String> = None;
         let gateway;
-        let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
-        let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
+        let grace = tokio::time::Instant::now() + pre_content_grace;
         loop {
-            // 推理流式请求已由外层 `early_stream_response` 发送保活心跳，继续在循环内
-            // 嗅探首条语义内容，确保宽限期后的首字前断流/报错仍可自动切换上游账号。
-            let next = if external_keepalive {
-                response.chunk().await
+            let chunk_deadline = if external_keepalive {
+                grace.min(tokio::time::Instant::now() + idle_timeout)
             } else {
-                match tokio::time::timeout_at(grace, response.chunk()).await {
-                    Ok(next) => next,
-                    Err(_elapsed) => {
-                        let gateway = responses::gateway_id();
-                        record_response_state(
-                            forward,
-                            target,
-                            prepared,
-                            &gateway,
-                            &serde_json::json!({"id": upstream_id}),
-                            None,
-                            upstream_protocol,
-                            credential,
-                            responses::Durability::MemoryOnly,
-                        );
-                        let clock = stream::first_content_clock();
-                        let activity = Arc::new(settle::UpstreamActivity::new());
-                        let delayed_upstream_id =
-                            Arc::new(std::sync::Mutex::new(upstream_id.clone()));
-                        let body = stream::keep_alive_until_ready(
-                            responses_ready(
-                                response,
-                                sniffer,
-                                gateway.clone(),
-                                forward.request_id.to_string(),
-                                Arc::clone(&activity),
-                                Arc::clone(&delayed_upstream_id),
-                            ),
-                            forward.state.settings.get().keep_alive_interval,
-                            clock.clone(),
-                            headers_wait + started.elapsed(),
-                        );
-                        let body = crate::gateway::error::private_stream(
-                            body,
-                            downstream,
-                            forward.request_id.as_str(),
-                            redactor.clone(),
-                        );
-                        return Ok(Success {
-                            status,
-                            streamed: true,
-                            response: build_response(forward, status, &headers, prepared, body),
-                            first_token: None,
-                            first_byte: Some(headers_wait + started.elapsed()),
-                            first_content: Some(clock),
-                            output_tokens: None,
-                            usage_tokens: None,
-                            usage_parts: (None, None),
-                            usage_detail: None,
-                            stream_state: Some(StreamStateSeed {
-                                gateway_id: gateway,
-                                upstream_id,
-                                delayed_upstream_id: Some(delayed_upstream_id),
-                                endpoint: prepared.endpoint.as_str().to_string(),
-                            }),
-                            upstream_activity: Some(activity),
-                            degraded: None,
-                        });
-                    }
+                grace
+            };
+            let next = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
+                Ok(next) => next,
+                Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
+                    return Err(AttemptFailure::switchable(
+                        ErrorCode::UpstreamTimeout,
+                        format!(
+                            "账号「{}」的流式响应在首个语义内容前空闲超时",
+                            target.account.name
+                        ),
+                    )
+                    .with_status(status));
+                }
+                Err(_elapsed) => {
+                    let gateway = responses::gateway_id();
+                    record_response_state(
+                        forward,
+                        target,
+                        prepared,
+                        &gateway,
+                        &serde_json::json!({"id": upstream_id}),
+                        None,
+                        upstream_protocol,
+                        credential,
+                        responses::Durability::MemoryOnly,
+                    );
+                    let clock = stream::first_content_clock();
+                    let activity = Arc::new(settle::UpstreamActivity::new());
+                    let delayed_upstream_id = Arc::new(std::sync::Mutex::new(upstream_id.clone()));
+                    let body = stream::keep_alive_until_ready(
+                        responses_ready(
+                            response,
+                            sniffer,
+                            gateway.clone(),
+                            forward.request_id.to_string(),
+                            Arc::clone(&activity),
+                            Arc::clone(&delayed_upstream_id),
+                        ),
+                        forward.state.settings.get().keep_alive_interval,
+                        clock.clone(),
+                        headers_wait + started.elapsed(),
+                    );
+                    let body = crate::gateway::error::private_stream(
+                        body,
+                        downstream,
+                        forward.request_id.as_str(),
+                        redactor.clone(),
+                    );
+                    return Ok(Success {
+                        status,
+                        streamed: true,
+                        response: build_response(forward, status, &headers, prepared, body),
+                        first_token: None,
+                        first_byte: Some(headers_wait + started.elapsed()),
+                        first_content: Some(clock),
+                        output_tokens: None,
+                        usage_tokens: None,
+                        usage_parts: (None, None),
+                        usage_detail: None,
+                        stream_state: Some(StreamStateSeed {
+                            gateway_id: gateway,
+                            upstream_id,
+                            delayed_upstream_id: Some(delayed_upstream_id),
+                            endpoint: prepared.endpoint.as_str().to_string(),
+                        }),
+                        upstream_activity: Some(activity),
+                        degraded: None,
+                    });
                 }
             };
             match next {
@@ -3954,18 +3974,15 @@ async fn commit_stream(
     let started = Instant::now();
     let mut response = response;
     let mut sniffer = stream::Sniffer::new(downstream);
-    // 推理流式请求已由外层 `early_stream_response` 接管首字前保活心跳，
-    // 内层不再在 `first_content_grace` 后锁死单目标，确保首字前沉默几十秒后报错/断流仍可切号。
-    let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
-    let grace = tokio::time::Instant::now() + forward.state.settings.get().first_content_grace;
+    let grace = tokio::time::Instant::now() + pre_content_grace;
 
     loop {
-        let next = if external_keepalive {
-            Ok(response.chunk().await)
+        let chunk_deadline = if external_keepalive {
+            grace.min(tokio::time::Instant::now() + idle_timeout)
         } else {
-            tokio::time::timeout_at(grace, response.chunk()).await
+            grace
         };
-        let chunk = match next {
+        let chunk = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）。
             Ok(Ok(None)) => {
@@ -3989,6 +4006,17 @@ async fn commit_stream(
                         "账号「{}」的流式响应中断：{}",
                         target.account.name,
                         safe_reason(&error)
+                    ),
+                )
+                .with_status(status));
+            }
+            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选。
+            Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
+                return Err(AttemptFailure::switchable(
+                    ErrorCode::UpstreamTimeout,
+                    format!(
+                        "账号「{}」的流式响应在首个语义内容前空闲超时",
+                        target.account.name
                     ),
                 )
                 .with_status(status));
