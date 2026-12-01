@@ -2420,9 +2420,11 @@ async fn fallback_sweep_tries_all_targets_beyond_normal_attempt_cap() {
         if i < 9 {
             up.fallback(Behavior::Status(503, None));
         }
+        // 将前 9 个失败目标优先级设为高于第 10 个恢复目标，确保第 10 个固定排在最后尝试
+        let priority = if i < 9 { 60 } else { 50 };
         let w = wire_target(
             &akhub,
-            TargetSpec::new(&format!("T{i}"), &up.base_url, CHAT, MODEL, MODEL, 50),
+            TargetSpec::new(&format!("T{i}"), &up.base_url, CHAT, MODEL, MODEL, priority),
         )
         .await;
         for _ in 0..2 {
@@ -2452,12 +2454,119 @@ async fn fallback_sweep_tries_all_targets_beyond_normal_attempt_cap() {
         200,
         "10 个全冷却目标中仅有 1 个恢复时，兜底遍历不应在第 8 个被截断"
     );
+    for up in &upstreams[..9] {
+        assert_eq!(up.requests(), 1, "前 9 个失败目标必须确定地先各被试探 1 次");
+    }
     assert_eq!(
         upstreams[9].requests(),
         1,
         "唯一恢复的第 10 个账号必须被命中"
     );
     let _ = wired;
+}
+
+/// 当目标 A 处于目标冷却且其 Key 正好达到并发上限时，不得因 Key 级 `ConcurrencyFull`
+/// 掩盖目标冷却而阻止同组其他冷却但已恢复的账号 B 进入兜底遍历。
+#[tokio::test]
+async fn cooling_target_with_busy_key_does_not_block_fallback_sweep_to_other_targets() {
+    let up_a = FakeUpstream::spawn().await;
+    up_a.fallback(Behavior::Status(503, None));
+    let up_b = FakeUpstream::spawn().await;
+
+    let akhub = spawn_akhub().await;
+    let a = wire_target(
+        &akhub,
+        TargetSpec::new("A", &up_a.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let b = wire_target(
+        &akhub,
+        TargetSpec::new("B", &up_b.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    // 给 A 的唯一 Key 设置并发上限 = 1 并重载配置
+    let one_slot = Limits {
+        max_concurrency: Some(1),
+        ..Limits::default()
+    };
+    let a_digest = akhub
+        .state
+        .runtime
+        .credentials
+        .current()
+        .keys_of(&a.account_id)[0]
+        .credential_digest
+        .clone();
+    let existing_keys = akhub
+        .state
+        .store
+        .list_account_key_rows(&a.account_id)
+        .await
+        .unwrap();
+    let updated_keys: Vec<akhub::storage::store::AccountKeyWrite> = existing_keys
+        .into_iter()
+        .map(|k| akhub::storage::store::AccountKeyWrite {
+            id: k.id,
+            label: k.label,
+            sealed_key: k.sealed_key,
+            credential_digest: a_digest.clone(),
+            limits: one_slot,
+            enabled: k.enabled,
+        })
+        .collect();
+    akhub
+        .state
+        .store
+        .replace_account_keys(&a.account_id, &updated_keys)
+        .await
+        .unwrap();
+    akhub.state.reload_config().await.unwrap();
+
+    // 把 A、B 都打入结构性 403 冷却
+    for w in [&a, &b] {
+        for _ in 0..2 {
+            akhub
+                .state
+                .runtime
+                .health
+                .try_admit(
+                    Caller {
+                        account_id: &w.account_id,
+                        key_id: None,
+                        target_id: &w.target_id,
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(Outcome::StructuralFault, None);
+        }
+    }
+
+    // 占住 A 的 Key 级唯一并发名额（使其 Key 处于 ConcurrencyFull）
+    let _held = akhub
+        .state
+        .runtime
+        .health
+        .try_admit_fallback_probe(
+            Caller {
+                account_id: &a.account_id,
+                key_id: Some(a_digest.as_str()),
+                target_id: &a.target_id,
+            },
+            akhub::health::AdmissionLimits {
+                key: one_slot,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+
+    // 即使 A 的 Key 并发满且目标 A 冷却，也不得把 A 归为“仅忙”从而阻止 B 进入兜底试探
+    let response = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(up_b.requests(), 1);
 }
 
 /// 兜底试探绝不触碰已停用或超倍率上限的账号。

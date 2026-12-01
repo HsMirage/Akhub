@@ -711,11 +711,8 @@ impl KeyState {
         self.budget.check(budget, now)
     }
 
-    /// 不消耗额度的资格检查（§9.1）。
-    ///
-    /// 只看**这一把 Key** 的额度；账号总额度由 [`TargetState::check`] 在同一轮
-    /// 检查里负责，调用方必须两级都过（§4.2.1）。
-    pub fn check(&self, budget: Limits, now: Instant) -> Result<(), Unavailable> {
+    /// 不消耗额度的健康熔断检查（不含并发/限流预算）。
+    fn check_health(&self, now: Instant) -> Result<(), Unavailable> {
         if self.key_invalid() {
             return Err(Unavailable::KeyInvalid);
         }
@@ -723,6 +720,15 @@ impl KeyState {
             Phase::Cooling | Phase::HalfOpenTaken => return Err(Unavailable::QuotaExhausted),
             Phase::Closed | Phase::HalfOpenAvailable => {}
         }
+        Ok(())
+    }
+
+    /// 不消耗额度的资格检查（§9.1）。
+    ///
+    /// 只看**这一把 Key** 的额度；账号总额度由 [`TargetState::check`] 在同一轮
+    /// 检查里负责，调用方必须两级都过（§4.2.1）。
+    pub fn check(&self, budget: Limits, now: Instant) -> Result<(), Unavailable> {
+        self.check_health(now)?;
         self.budget.check(budget, now)
     }
 
@@ -906,16 +912,19 @@ impl TargetState {
         limits: AdmissionLimits,
         now: Instant,
     ) -> Result<(), Unavailable> {
-        // 从粗到细：账号级熔断（站点额度）先拦，再拦凭据，最后是目标。
-        // 顺序影响错误码的可读性——账号整体不可用时不该报成某把 Key 的问题。
+        // 先全部判"坏不坏"（账号 → Key → 目标），再全部判"忙不忙"（Key → 账号 → 目标），
+        // 避免 Key 级并发已满掩盖目标级 Cooling 熔断。
         account.check(now)?;
         // `None` 表示这次调用不绑定具体凭据（探针、后台测试），跳过 Key 级判断。
         if let Some(key) = key {
-            key.check(limits.key, now)?;
+            key.check_health(now)?;
         }
         match crate::sync::lock(&self.circuit).phase(now) {
             Phase::Cooling | Phase::HalfOpenTaken => return Err(Unavailable::Cooling),
             Phase::Closed | Phase::HalfOpenAvailable => {}
+        }
+        if let Some(key) = key {
+            key.budget.check(limits.key, now)?;
         }
         account.budget.check(limits.account, now)?;
         self.budget.check(limits.target, now)
@@ -1142,16 +1151,31 @@ impl Admission {
 
     fn release_account_half_open(&self) {
         if self.account_half_open {
-            crate::sync::lock(&self.account.quota).release_half_open();
+            let mut quota = crate::sync::lock(&self.account.quota);
+            if quota.generation == self.account_generation {
+                quota.release_half_open();
+            }
         }
     }
 
     fn release_key_half_open(&self) {
         if let Some(key) = &self.key {
             if self.key_half_open {
-                crate::sync::lock(&key.quota).release_half_open();
+                let mut quota = crate::sync::lock(&key.quota);
+                if quota.generation == self.key_generation {
+                    quota.release_half_open();
+                }
             }
             key.release_invalid_probe(self.key_invalid_probe);
+        }
+    }
+
+    fn release_target_half_open(&self) {
+        if self.half_open {
+            let mut circuit = crate::sync::lock(&self.target.circuit);
+            if circuit.generation == self.target_generation {
+                circuit.undo_half_open(true);
+            }
         }
     }
 
@@ -1167,11 +1191,15 @@ impl Admission {
         // 并发名额随 `_permit` 析构自动归还，不再人为 add_permits 破坏管理员缩容。
         self.release_account_half_open();
         self.release_key_half_open();
-        crate::sync::lock(&self.target.circuit).undo_emergency_probe(
-            self.half_open,
-            self.emergency_probe,
-            self.prev_target_emergency_probe,
-        );
+        {
+            let mut circuit = crate::sync::lock(&self.target.circuit);
+            let same_gen = circuit.generation == self.target_generation;
+            circuit.undo_emergency_probe(
+                same_gen && self.half_open,
+                self.emergency_probe,
+                self.prev_target_emergency_probe,
+            );
+        }
         if let Some((pool, prev_at)) = &self.emergency_pool {
             let mut state = crate::sync::lock(pool);
             state.inflight = false;
@@ -1210,7 +1238,7 @@ impl Admission {
             Outcome::Neutral => {
                 self.release_account_half_open();
                 self.release_key_half_open();
-                crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+                self.release_target_half_open();
             }
             Outcome::Success => {
                 if let Some(key) = &self.key {
@@ -1218,22 +1246,16 @@ impl Admission {
                     let mut quota = crate::sync::lock(&key.quota);
                     if quota.generation == self.key_generation {
                         quota.on_success(now);
-                    } else {
-                        quota.undo_half_open(self.key_half_open);
                     }
                 }
                 let mut quota = crate::sync::lock(&self.account.quota);
                 if quota.generation == self.account_generation {
                     quota.on_success(now);
-                } else {
-                    quota.undo_half_open(self.account_half_open);
                 }
                 drop(quota);
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 if circuit.generation == self.target_generation {
                     circuit.on_success(now);
-                } else {
-                    circuit.undo_half_open(self.half_open);
                 }
             }
             Outcome::KeyInvalid => {
@@ -1243,10 +1265,12 @@ impl Admission {
                     }
                     let mut quota = crate::sync::lock(&key.quota);
                     quota.note_diag(error_code, upstream_status, now_unix);
-                    quota.undo_half_open(self.key_half_open);
+                    if quota.generation == self.key_generation {
+                        quota.undo_half_open(self.key_half_open);
+                    }
                 }
                 self.release_account_half_open();
-                crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+                self.release_target_half_open();
             }
             Outcome::QuotaExhausted { retry_after } => {
                 match &self.key {
@@ -1254,25 +1278,27 @@ impl Admission {
                         key.release_invalid_probe(self.key_invalid_probe);
                         let mut quota = crate::sync::lock(&key.quota);
                         quota.note_diag(error_code, upstream_status, now_unix);
-                        if !self.bypassed_key_quota && quota.generation == self.key_generation {
-                            quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
-                        } else {
-                            quota.undo_half_open(self.key_half_open);
+                        if quota.generation == self.key_generation {
+                            if !self.bypassed_key_quota {
+                                quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
+                            } else {
+                                quota.undo_half_open(self.key_half_open);
+                            }
                         }
                     }
                     None => {
                         let mut quota = crate::sync::lock(&self.account.quota);
                         quota.note_diag(error_code, upstream_status, now_unix);
-                        if !self.bypassed_account_quota
-                            && quota.generation == self.account_generation
-                        {
-                            quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
-                        } else {
-                            quota.undo_half_open(self.account_half_open);
+                        if quota.generation == self.account_generation {
+                            if !self.bypassed_account_quota {
+                                quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
+                            } else {
+                                quota.undo_half_open(self.account_half_open);
+                            }
                         }
                     }
                 }
-                crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+                self.release_target_half_open();
             }
             Outcome::RateLimited { retry_after } => {
                 self.release_account_half_open();
@@ -1284,27 +1310,30 @@ impl Admission {
                     key.release_invalid_probe(self.key_invalid_probe);
                     let mut quota = crate::sync::lock(&key.quota);
                     quota.note_diag(error_code, upstream_status, now_unix);
-                    if !self.bypassed_key_quota && quota.generation == self.key_generation {
-                        match retry_after {
-                            Some(wait) => quota.trip_rate_limited(now, wait),
-                            None => quota.on_fault(now),
+                    if quota.generation == self.key_generation {
+                        if !self.bypassed_key_quota {
+                            match retry_after {
+                                Some(wait) => quota.trip_rate_limited(now, wait),
+                                None => quota.on_fault(now),
+                            }
+                        } else {
+                            quota.undo_half_open(self.key_half_open);
                         }
-                    } else {
-                        quota.undo_half_open(self.key_half_open);
                     }
                     drop(quota);
-                    crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+                    self.release_target_half_open();
                 } else {
                     self.release_key_half_open();
                     let mut circuit = crate::sync::lock(&self.target.circuit);
                     circuit.note_diag(error_code, upstream_status, now_unix);
-                    if self.bypassed_target_circuit || circuit.generation != self.target_generation
-                    {
-                        circuit.undo_half_open(self.half_open);
-                    } else {
-                        match retry_after {
-                            Some(wait) => circuit.trip_rate_limited(now, wait),
-                            None => circuit.on_fault(now),
+                    if circuit.generation == self.target_generation {
+                        if self.bypassed_target_circuit {
+                            circuit.undo_half_open(self.half_open);
+                        } else {
+                            match retry_after {
+                                Some(wait) => circuit.trip_rate_limited(now, wait),
+                                None => circuit.on_fault(now),
+                            }
                         }
                     }
                 }
@@ -1314,12 +1343,12 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if self.emergency_probe || self.bypassed_target_circuit {
-                    circuit.undo_half_open(self.half_open);
-                } else if circuit.generation == self.target_generation {
-                    circuit.on_fault(now);
-                } else {
-                    circuit.undo_half_open(self.half_open);
+                if circuit.generation == self.target_generation {
+                    if self.emergency_probe || self.bypassed_target_circuit {
+                        circuit.undo_half_open(self.half_open);
+                    } else {
+                        circuit.on_fault(now);
+                    }
                 }
             }
             Outcome::StructuralFault => {
@@ -1327,12 +1356,12 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if self.emergency_probe || self.bypassed_target_circuit {
-                    circuit.undo_half_open(self.half_open);
-                } else if circuit.generation == self.target_generation {
-                    circuit.on_structural_fault(now);
-                } else {
-                    circuit.undo_half_open(self.half_open);
+                if circuit.generation == self.target_generation {
+                    if self.emergency_probe || self.bypassed_target_circuit {
+                        circuit.undo_half_open(self.half_open);
+                    } else {
+                        circuit.on_structural_fault(now);
+                    }
                 }
             }
             Outcome::Timeout => {
@@ -1340,12 +1369,12 @@ impl Admission {
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
                 circuit.note_diag(error_code, upstream_status, now_unix);
-                if self.emergency_probe || self.bypassed_target_circuit {
-                    circuit.undo_half_open(self.half_open);
-                } else if circuit.generation == self.target_generation {
-                    circuit.on_timeout(now);
-                } else {
-                    circuit.undo_half_open(self.half_open);
+                if circuit.generation == self.target_generation {
+                    if self.emergency_probe || self.bypassed_target_circuit {
+                        circuit.undo_half_open(self.half_open);
+                    } else {
+                        circuit.on_timeout(now);
+                    }
                 }
             }
         }
@@ -1371,7 +1400,7 @@ impl Drop for Admission {
             // 一直卡在"有人正在试运行"而永远无法恢复。
             self.release_account_half_open();
             self.release_key_half_open();
-            crate::sync::lock(&self.target.circuit).undo_half_open(self.half_open);
+            self.release_target_half_open();
             if let Some((pool, _)) = &self.emergency_pool {
                 crate::sync::lock(pool).inflight = false;
             }
@@ -3509,6 +3538,99 @@ mod tests {
             !registry
                 .key(&crate::credential::credential_id("acc", "k1"))
                 .key_invalid()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_reports_target_cooling_even_when_key_concurrency_is_full() {
+        let registry = Registry::new();
+        let c = Caller {
+            account_id: "acc",
+            key_id: Some("k1"),
+            target_id: "tgt",
+        };
+        let key_one_slot = AdmissionLimits {
+            key: Limits {
+                max_concurrency: Some(1),
+                ..Limits::default()
+            },
+            ..AdmissionLimits::default()
+        };
+
+        // 1. 占住 Key 唯一并发槽位
+        let _held = registry.try_admit(c, key_one_slot, 0).unwrap();
+        assert_eq!(
+            registry.check(c, key_one_slot),
+            Err(Unavailable::ConcurrencyFull)
+        );
+
+        // 2. 通过兜底通道把目标打进结构性 403 冷却（在 Key 仍满载的同时模拟目标熔断）
+        let c_no_key_limit = Caller {
+            account_id: "acc",
+            key_id: Some("k2"),
+            target_id: "tgt",
+        };
+        for _ in 0..STRUCTURAL_TRIP {
+            registry
+                .try_admit(c_no_key_limit, Limits::default(), 0)
+                .unwrap()
+                .settle(Outcome::StructuralFault, None);
+        }
+
+        // 3. check("k1") 必须优先报 Cooling 而非被 ConcurrencyFull 掩盖
+        assert_eq!(
+            registry.check(c, key_one_slot),
+            Err(Unavailable::Cooling),
+            "Key 并发满时不得掩盖目标级 Cooling 状态"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_generation_half_open_release_never_clears_newer_probe_slot() {
+        let registry = Registry::new();
+        let c = caller("acc", "tgt");
+
+        // 1. 先打进常规冷却（10s），等待到期后由 A 拿到第一代 half_open 名额
+        for _ in 0..CONSECUTIVE_TRIP {
+            registry
+                .try_admit(c, Limits::default(), 0)
+                .unwrap()
+                .settle(Outcome::Fault, None);
+        }
+        let rem1 = registry
+            .target("tgt")
+            .cooldown_remaining(Instant::now())
+            .unwrap();
+        tokio::time::advance(rem1 + Duration::from_secs(1)).await;
+        let a_old_half_open = registry.try_admit(c, Limits::default(), 0).unwrap();
+        assert!(a_old_half_open.is_half_open());
+
+        // 2. 兜底请求 B 成功治愈，随后 C 触发新一代冷却并由 D 拿到新一代 half_open 名额
+        let b_fallback = registry
+            .try_admit_fallback_probe(c, Limits::default(), 0)
+            .unwrap();
+        b_fallback.settle(Outcome::Success, None);
+
+        registry.try_admit(c, Limits::default(), 0).unwrap().settle(
+            Outcome::RateLimited {
+                retry_after: Some(Duration::from_secs(10)),
+            },
+            None,
+        );
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let _d_new_half_open = registry.try_admit(c, Limits::default(), 0).unwrap();
+        assert_eq!(
+            registry.check(c, Limits::default()),
+            Err(Unavailable::Cooling),
+            "D 持有新一代半开名额期间应拒绝并发请求"
+        );
+
+        // 3. 此时旧请求 A 以 Fault（或 Drop）结算：因 target_generation 已变，绝不能清掉 D 的名额
+        a_old_half_open.settle(Outcome::Fault, None);
+        assert_eq!(
+            registry.check(c, Limits::default()),
+            Err(Unavailable::Cooling),
+            "旧代半开结算不得清掉新一代半开占位"
         );
     }
 }

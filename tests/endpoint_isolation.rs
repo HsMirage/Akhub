@@ -68,7 +68,15 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
                 TargetSpec::new("A", &up.base_url, preferred, BAD, BAD, 50),
             )
             .await;
-            wire_extra_target(&hub, &wired.account_id, GOOD, GOOD).await;
+            let good_target_id = wire_extra_target(&hub, &wired.account_id, GOOD, GOOD).await;
+            let key_digest = hub
+                .state
+                .runtime
+                .credentials
+                .current()
+                .keys_of(&wired.account_id)[0]
+                .credential_digest
+                .clone();
             // 持续返回 404/405：连续 2 次目标级路由拒绝应让 BAD 目标进入冷却状态，
             // 且即使后续全员兜底继续试探 BAD，也绝不连累共用账号或 Key 的 GOOD 模型。
             up.fallback(Behavior::Status(status, None));
@@ -81,7 +89,7 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
                 hub.state.runtime.health.check(
                     akhub::health::Caller {
                         account_id: &wired.account_id,
-                        key_id: None,
+                        key_id: Some(key_digest.as_str()),
                         target_id: &wired.target_id,
                     },
                     akhub::domain::Limits::default(),
@@ -95,6 +103,19 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
                 assert!(result.status().is_client_error() || result.status().is_server_error());
                 result.bytes().await.unwrap();
             }
+            // 在恢复上游之前先直接核验 GOOD 目标、共用账号与共用 Key 均保持健康（未受兜底掩盖）
+            assert_eq!(
+                hub.state.runtime.health.check(
+                    akhub::health::Caller {
+                        account_id: &wired.account_id,
+                        key_id: Some(key_digest.as_str()),
+                        target_id: &good_target_id,
+                    },
+                    akhub::domain::Limits::default(),
+                ),
+                Ok(()),
+                "单模型 {status} 结构性熔断绝不能在恢复前污染共用账号或 Key 的 health 状态"
+            );
             // 恢复上游返回 200，验证 GOOD 模型完全未受 BAD 的 404/405 影响
             up.fallback(Behavior::Ok);
             let before_good = up.requests();
