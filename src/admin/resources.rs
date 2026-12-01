@@ -877,6 +877,12 @@ pub struct AccountPatch {
     /// 限额、自动同步与隐藏原始模型开关；各分组的所属分组、启停状态与默认优先级保持独立。
     #[serde(default)]
     pub sync_same_name: bool,
+    /// 可选：前端预览同步范围时看到的源账号原名。传入后会在写事务内校验其未变化。
+    #[serde(default)]
+    pub sync_expected_name: Option<String>,
+    /// 可选：前端预览同步范围时确认的目标同名账号 ID 列表。传入后会在写事务内校验集合一致。
+    #[serde(default)]
+    pub sync_expected_peer_ids: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -1699,6 +1705,7 @@ async fn prepare_same_name_sync(
     original_group_id: &str,
     original_name: &str,
     flags: SyncPatchFlags,
+    expected_peer_ids: Option<&[String]>,
     new_token: Option<&str>,
     existing_source_token: Option<&[u8]>,
     source_key_writes: Option<&[crate::storage::store::AccountKeyWrite]>,
@@ -1718,6 +1725,17 @@ async fn prepare_same_name_sync(
         })
         .cloned()
         .collect();
+    if let Some(expected) = expected_peer_ids {
+        let expected_set: std::collections::HashSet<&str> =
+            expected.iter().map(String::as_str).collect();
+        let actual_set: std::collections::HashSet<&str> =
+            peers.iter().map(|peer| peer.id.as_str()).collect();
+        if actual_set != expected_set {
+            return Err(AdminError::conflict(
+                "sync_scope_changed: 其他分组的同名账号列表已变化，请刷新预览后重新确认保存",
+            ));
+        }
+    }
     if peers.is_empty() {
         return Ok(Vec::new());
     }
@@ -1765,7 +1783,15 @@ async fn prepare_same_name_sync(
             peer.allow_private_network = source.allow_private_network;
         }
         if flags.base_url {
-            peer.base_url = source.base_url.clone();
+            // 即使只同步 base_url，也必须按目标账号自己的内网策略校验，防止把
+            // 内网地址写入禁止内网的目标账号。
+            peer.base_url = validate_base_url(&source.base_url, peer.allow_private_network)
+                .map_err(|err| {
+                    AdminError::new(
+                        err.status,
+                        format!("同步到分组「{group_name}」同名账号失败：{}", err.message),
+                    )
+                })?;
         } else if flags.allow_private_network {
             peer.base_url =
                 validate_base_url(&peer.base_url, peer.allow_private_network).map_err(|err| {
@@ -1789,9 +1815,6 @@ async fn prepare_same_name_sync(
         }
         if flags.manual_multiplier {
             peer.manual_multiplier = source.manual_multiplier;
-        }
-        if flags.new_api_user_id {
-            peer.new_api_user_id = source.new_api_user_id.clone();
         }
         if flags.new_api_group {
             peer.new_api_group = source.new_api_group.clone();
@@ -1823,6 +1846,11 @@ async fn prepare_same_name_sync(
             }
         }
 
+        // New API 的 `New-Api-User` 必须与访问令牌所属用户成对生效：
+        // - 显式更新了令牌：总是以新 nonce 同步令牌，并同步用户 ID；
+        // - 同步了非空用户 ID 且源账号已存令牌：一并同步源令牌以防与目标旧令牌失配；
+        // - 目标原本没有令牌且切到 New API：补齐源令牌；
+        // - 若本次不替换目标令牌且目标已有独立令牌：保留目标原用户 ID，避免 401 失配。
         let peer_had_token = state
             .store
             .account_sealed_new_api_token(&peer.id)
@@ -1832,12 +1860,16 @@ async fn prepare_same_name_sync(
         let peer_sealed_token = match &source_token_plain {
             Some((bytes, true)) => Some(state.cipher.seal(bytes).map_err(AdminError::internal)?),
             Some((bytes, false))
-                if !peer_had_token && peer.multiplier_mode == MultiplierMode::NewApi =>
+                if (flags.new_api_user_id && source.new_api_user_id.is_some())
+                    || (!peer_had_token && peer.multiplier_mode == MultiplierMode::NewApi) =>
             {
                 Some(state.cipher.seal(bytes).map_err(AdminError::internal)?)
             }
             _ => None,
         };
+        if flags.new_api_user_id && (peer_sealed_token.is_some() || !peer_had_token) {
+            peer.new_api_user_id = source.new_api_user_id.clone();
+        }
 
         let peer_site_available = state
             .store
@@ -1894,6 +1926,8 @@ pub async fn update_account(
     let original_name = account.name.clone();
     let original_group_id = account.group_id.clone();
     let sync_same_name = patch.sync_same_name;
+    let sync_expected_name = patch.sync_expected_name;
+    let sync_expected_peer_ids = patch.sync_expected_peer_ids;
     let sync_flags = SyncPatchFlags {
         name: patch.name.is_some(),
         allow_private_network: patch.allow_private_network.is_some(),
@@ -2050,18 +2084,37 @@ pub async fn update_account(
     });
     let sealed_token = token.map(|t| seal(&state, t)).transpose()?;
 
-    let peer_syncs = if sync_same_name && let Some(orig_group_id) = original_group_id.as_deref() {
-        prepare_same_name_sync(
-            &state,
-            &account,
-            orig_group_id,
-            &original_name,
-            sync_flags,
-            token,
-            existing_sealed_token.as_deref(),
-            key_writes.as_deref(),
-        )
-        .await?
+    let peer_syncs = if sync_same_name {
+        if let Some(expected_name) = sync_expected_name.as_deref()
+            && expected_name != original_name
+        {
+            return Err(AdminError::conflict(
+                "sync_scope_changed: 源账号名称已被其他会话修改，请刷新预览后重新确认保存",
+            ));
+        }
+        if let Some(orig_group_id) = original_group_id.as_deref() {
+            prepare_same_name_sync(
+                &state,
+                &account,
+                orig_group_id,
+                &original_name,
+                sync_flags,
+                sync_expected_peer_ids.as_deref(),
+                token,
+                existing_sealed_token.as_deref(),
+                key_writes.as_deref(),
+            )
+            .await?
+        } else if sync_expected_peer_ids
+            .as_deref()
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            return Err(AdminError::conflict(
+                "sync_scope_changed: 源账号已取消分组分配，请刷新预览后重新确认保存",
+            ));
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -2072,6 +2125,52 @@ pub async fn update_account(
     // （§4.2.3）、在关闭托管时收回选择集（§16.2）。
     state
         .write_config(admin.revision, async |tx| -> AdminResult<()> {
+            // 在写事务锁内再次核验源账号与同名集合，避免并发会话（尤其是 `*` 无条件
+            // 写入）把改动同步到预览之外的账号或覆盖目标账号的独立字段。
+            let tx_live_peers = if sync_same_name {
+                let tx_accounts = tx.list_accounts().await.map_err(AdminError::internal)?;
+                let tx_source = tx_accounts
+                    .iter()
+                    .find(|item| item.id == account.id)
+                    .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+                if tx_source.name != original_name || tx_source.group_id != original_group_id {
+                    return Err(AdminError::conflict(
+                        "sync_scope_changed: 源账号名称或所属分组已被其他会话修改，请刷新预览后重新确认保存",
+                    ));
+                }
+                let actual_peer_ids: std::collections::HashSet<&str> = if original_group_id
+                    .is_some()
+                {
+                    tx_accounts
+                        .iter()
+                        .filter(|other| {
+                            other.id != account.id
+                                && other.group_id.is_some()
+                                && other.group_id != original_group_id
+                                && other.name == original_name
+                        })
+                        .map(|other| other.id.as_str())
+                        .collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
+                let planned_peer_ids: std::collections::HashSet<&str> =
+                    peer_syncs.iter().map(|p| p.account.id.as_str()).collect();
+                if actual_peer_ids != planned_peer_ids {
+                    return Err(AdminError::conflict(
+                        "sync_scope_changed: 其他分组的同名账号列表已变化，请刷新预览后重新确认保存",
+                    ));
+                }
+                let live_by_id: HashMap<String, Account> = tx_accounts
+                    .into_iter()
+                    .filter(|item| planned_peer_ids.contains(item.id.as_str()))
+                    .map(|item| (item.id.clone(), item))
+                    .collect();
+                Some(live_by_id)
+            } else {
+                None
+            };
+
             tx.update_account(&account, sealed_token.as_deref())
                 .await
                 .map_err(|e| conflict_or_internal(e, "同一分组内账号名称已存在"))?;
@@ -2089,23 +2188,37 @@ pub async fn update_account(
                 .await
                 .map_err(AdminError::internal)?;
             for peer in &peer_syncs {
-                tx.update_account(&peer.account, peer.sealed_token.as_deref())
+                let mut to_write = peer.account.clone();
+                if let Some(live) = tx_live_peers
+                    .as_ref()
+                    .and_then(|map| map.get(&peer.account.id))
+                {
+                    if live.group_id != peer.account.group_id {
+                        return Err(AdminError::conflict(
+                            "sync_scope_changed: 同名账号的所属分组已变化，请刷新预览后重新确认保存",
+                        ));
+                    }
+                    // 保留写锁内最新的独立字段，防止并发修改启停/优先级被预读值覆盖。
+                    to_write.enabled = live.enabled;
+                    to_write.default_priority = live.default_priority;
+                }
+                tx.update_account(&to_write, peer.sealed_token.as_deref())
                     .await
                     .map_err(|e| {
                         conflict_or_internal(
                             e,
                             &format!(
                                 "分组「{}」里已经有叫「{}」的账号，无法同步改名",
-                                peer.group_name, peer.account.name
+                                peer.group_name, to_write.name
                             ),
                         )
                     })?;
                 if let Some(keys) = &peer.keys {
-                    tx.replace_account_keys(&peer.account.id, keys)
+                    tx.replace_account_keys(&to_write.id, keys)
                         .await
                         .map_err(AdminError::internal)?;
                 }
-                discovery::reconcile_in_tx(tx, &peer.account, peer.account.auto_sync)
+                discovery::reconcile_in_tx(tx, &to_write, to_write.auto_sync)
                     .await
                     .map_err(AdminError::internal)?;
             }

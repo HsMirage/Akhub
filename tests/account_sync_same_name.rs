@@ -565,3 +565,286 @@ async fn sync_new_api_token_and_reconciles_peer_targets() {
         .unwrap();
     assert_eq!(models2[0]["exposed_names"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn sync_rejects_private_url_when_peer_disallows_private_network() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "内网组").await;
+    let g2 = create_group(&base, &client, "公网组").await;
+
+    let acc1 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "共享站",
+            "base_url": "https://public.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "allow_private_network": true,
+        }),
+    )
+    .await;
+    let acc2 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "共享站",
+            "base_url": "https://public.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "allow_private_network": false,
+        }),
+    )
+    .await;
+    let acc1_id = acc1["id"].as_str().unwrap();
+    let acc2_id = acc2["id"].as_str().unwrap();
+
+    // 仅同步 base_url 到内网地址时，必须按公网组目标账号的 allow_private_network=false 校验并整批拒绝。
+    let resp = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "http://127.0.0.1:8080",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("公网组"),
+        "错误信息应指明失败分组: {body}"
+    );
+    assert_eq!(
+        get_account(&base, &client, acc1_id).await["base_url"],
+        "https://public.example.com"
+    );
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["base_url"],
+        "https://public.example.com"
+    );
+}
+
+#[tokio::test]
+async fn sync_keeps_new_api_user_id_and_token_paired() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "主组").await;
+    let g2 = create_group(&base, &client, "从组").await;
+
+    // 场景 A：源账号无独立令牌，从组有独立令牌 + user_id=99；同步 user_id=42 时不应破坏从组已有组合。
+    let acc_no_tok = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "无令牌站",
+            "base_url": "https://notok.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let peer_with_tok = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "无令牌站",
+            "base_url": "https://notok.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "new_api",
+            "new_api_token": "peer-own-token",
+            "new_api_user_id": "99",
+        }),
+    )
+    .await;
+    let resp = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!(
+            "{base}/admin/api/accounts/{}",
+            acc_no_tok["id"].as_str().unwrap()
+        ),
+    )
+    .json(&json!({
+        "new_api_user_id": "42",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let peer_after = get_account(&base, &client, peer_with_tok["id"].as_str().unwrap()).await;
+    assert_eq!(peer_after["has_new_api_token"], true);
+    assert_eq!(peer_after["new_api_user_id"], "99");
+
+    // 场景 B：源账号已存令牌 + user_id=42，从组有旧令牌 + user_id=99；同步 user_id=42 时连同源令牌一并同步。
+    let acc_with_tok = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "有令牌站",
+            "base_url": "https://tok.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "new_api",
+            "new_api_token": "source-token-a",
+            "new_api_user_id": "42",
+        }),
+    )
+    .await;
+    let peer_old_tok = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "有令牌站",
+            "base_url": "https://tok.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+            "multiplier_mode": "new_api",
+            "new_api_token": "peer-token-b",
+            "new_api_user_id": "99",
+        }),
+    )
+    .await;
+    let resp2 = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!(
+            "{base}/admin/api/accounts/{}",
+            acc_with_tok["id"].as_str().unwrap()
+        ),
+    )
+    .json(&json!({
+        "new_api_user_id": "42",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp2.status(), 200);
+    let peer_after2 = get_account(&base, &client, peer_old_tok["id"].as_str().unwrap()).await;
+    assert_eq!(peer_after2["has_new_api_token"], true);
+    assert_eq!(peer_after2["new_api_user_id"], "42");
+}
+
+#[tokio::test]
+async fn sync_rejects_when_expected_preview_scope_changed() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "一组").await;
+    let g2 = create_group(&base, &client, "二组").await;
+
+    let acc1 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "站点X",
+            "base_url": "https://x.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let acc2 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "站点X",
+            "base_url": "https://x.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let acc1_id = acc1["id"].as_str().unwrap();
+    let acc2_id = acc2["id"].as_str().unwrap();
+
+    // 1) 预览源账号名已过期：返回 409 sync_scope_changed，不写入。
+    let stale_name = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "https://changed.example.com",
+        "sync_same_name": true,
+        "sync_expected_name": "过期原名",
+        "sync_expected_peer_ids": [acc2_id]
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(stale_name.status(), 409);
+    let body: Value = stale_name.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("sync_scope_changed")
+    );
+
+    // 2) 预览目标集合缺少已存在的同名账号：返回 409 sync_scope_changed，不写入。
+    let stale_peers = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "https://changed.example.com",
+        "sync_same_name": true,
+        "sync_expected_name": "站点X",
+        "sync_expected_peer_ids": []
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(stale_peers.status(), 409);
+    let body2: Value = stale_peers.json().await.unwrap();
+    assert!(
+        body2["error"]
+            .as_str()
+            .unwrap()
+            .contains("sync_scope_changed")
+    );
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["base_url"],
+        "https://x.example.com"
+    );
+
+    // 3) 传入与当前一致的预览源名与目标集合：成功同步。
+    let matched = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "https://changed.example.com",
+        "sync_same_name": true,
+        "sync_expected_name": "站点X",
+        "sync_expected_peer_ids": [acc2_id]
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(matched.status(), 200);
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["base_url"],
+        "https://changed.example.com"
+    );
+}
