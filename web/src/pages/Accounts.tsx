@@ -1032,10 +1032,12 @@ function AccountDrawer({
     sourceName: string;
     sourceGroupId: string | null;
     peers: Account[];
+    accounts: Account[];
   }>(() => ({
     sourceName: account?.name ?? "",
     sourceGroupId: account?.group_id ?? null,
     peers: findPeersFor(data.accounts, account),
+    accounts: data.accounts,
   }));
   const [scopeChangedNotice, setScopeChangedNotice] = useState<string | null>(null);
   const sameNamePeers = confirmedScope.peers;
@@ -1061,7 +1063,7 @@ function AccountDrawer({
       .filter((peer) => {
         if (form.group_id && form.group_id === peer.group_id) return true;
         if (!isRenaming) return false;
-        return data.accounts.some(
+        return confirmedScope.accounts.some(
           (other) =>
             other.id !== peer.id &&
             other.id !== account.id &&
@@ -1071,13 +1073,13 @@ function AccountDrawer({
       })
       .map((peer) => groupName(peer.group_id));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing, account, syncSameName, trimmedName, isRenaming, form.group_id, sameNamePeers, data.accounts, data.groups]);
+  }, [editing, account, syncSameName, trimmedName, isRenaming, form.group_id, sameNamePeers, confirmedScope.accounts, data.groups]);
   /**
    * 目标分组的上限低于账号当前有效倍率时，迁过去它不会被调度（§11.5 的红线），
    * 而这件事在账号列表上完全看不出来——提前说一句。
    */
   const moveEligibilityNotice = (() => {
-    if (!editing || !account || form.group_id === (account.group_id ?? "")) return null;
+    if (!editing || !account || form.group_id === (confirmedScope.sourceGroupId ?? "")) return null;
     if (form.group_id === "") return null;
     const target = data.groups.find((group) => group.id === form.group_id);
     if (!target) return null;
@@ -1268,24 +1270,33 @@ function AccountDrawer({
             return;
           }
           const latestPeers = findPeersFor(fresh.data, latestSource);
-          const serverRenamed = latestSource.name !== confirmedScope.sourceName;
-          const userEditedName = form.name !== confirmedScope.sourceName;
-          const userEditedGroup = form.group_id !== (confirmedScope.sourceGroupId ?? "");
+          const prevSourceName = confirmedScope.sourceName;
+          const prevSourceGroupId = confirmedScope.sourceGroupId ?? "";
+          const serverRenamed = latestSource.name !== prevSourceName;
+          const nextGroupId = latestSource.group_id ?? "";
 
-          // 若管理员未手动改名/改分组，用服务端最新值刷新草稿，避免再次保存时把外部改名改回旧名。
-          if (!userEditedName && serverRenamed) {
-            set("name", latestSource.name);
-          }
-          if (!userEditedGroup && (latestSource.group_id ?? "") !== (confirmedScope.sourceGroupId ?? "")) {
-            set("group_id", latestSource.group_id ?? "");
-          }
+          // 用函数式更新比对最新草稿与提交前基线，仅同步未编辑字段，避免覆盖刷新期间的新输入。
+          let nameWasEdited = false;
+          setForm((current) => {
+            const next = { ...current };
+            if (current.name === prevSourceName && serverRenamed) {
+              next.name = latestSource.name;
+            } else if (current.name !== prevSourceName) {
+              nameWasEdited = true;
+            }
+            if (current.group_id === prevSourceGroupId && nextGroupId !== prevSourceGroupId) {
+              next.group_id = nextGroupId;
+            }
+            return next;
+          });
           setConfirmedScope({
             sourceName: latestSource.name,
             sourceGroupId: latestSource.group_id,
             peers: latestPeers,
+            accounts: fresh.data,
           });
           const renameWarning =
-            serverRenamed && userEditedName
+            serverRenamed && nameWasEdited
               ? `注意：该账号在服务端已被改名为「${latestSource.name}」，请确认是否仍要改名为「${form.name.trim()}」。`
               : serverRenamed
                 ? `该账号在服务端已改名为「${latestSource.name}」，表单名称已随之对齐。`
@@ -1347,7 +1358,7 @@ function AccountDrawer({
     // 改分组会把整台账号的模型搬到另一个分组（§4.2.2）：旧分组可能因此少了
     // 这些模型，先让管理员看清后果再发。取消分配同样要确认一次——它意味着
     // 这个账号名下的全部调度目标被撤下（§4.2.3）。
-    if (editing && form.group_id !== (account.group_id ?? "")) {
+    if (editing && form.group_id !== (confirmedScope.sourceGroupId ?? "")) {
       setPendingMove(payload);
       return;
     }
@@ -1836,7 +1847,7 @@ function AccountDrawer({
         editing && account ? (
           form.group_id === "" ? (
             <>
-              保存后「{account.name}」会从「{groupName(account.group_id)}」变成
+              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」变成
               <strong>未分配</strong>：它名下的全部调度目标会被撤下，正在服务
               这些模型的下游 Key 会立刻取不到它们。
               <br />
@@ -1844,7 +1855,7 @@ function AccountDrawer({
             </>
           ) : (
             <>
-              保存后「{account.name}」会从「{groupName(account.group_id)}」迁到「
+              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」迁到「
               {groupName(form.group_id)}」。
               <br />
               模型目录按下游模型名一起迁过去：新分组里还没有的下游模型名会自动建好；

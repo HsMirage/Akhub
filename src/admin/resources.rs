@@ -1897,7 +1897,11 @@ async fn sync_same_name_in_tx(
         //    若不替换目标已有独立令牌，则保留目标原 user_id。
         let peer_sealed_token = if on_same_site {
             match source_token_plain {
-                Some((bytes, true)) => {
+                Some((bytes, true))
+                    if source.new_api_user_id.is_some()
+                        || (!peer_site_available
+                            || peer.multiplier_mode != MultiplierMode::NewApi) =>
+                {
                     Some(state.cipher.seal(bytes).map_err(AdminError::internal)?)
                 }
                 Some((bytes, false))
