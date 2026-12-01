@@ -56,6 +56,8 @@ pub(crate) fn private_stream(
         let mut saw_error = false;
         let mut post_error_deadline: Option<tokio::time::Instant> = None;
         let mut post_error_frames = 0usize;
+        let mut seen_input_usage = false;
+        let mut seen_output_usage = false;
         loop {
             let next = match post_error_deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, input.next()).await {
@@ -90,9 +92,15 @@ pub(crate) fn private_stream(
                     let raw = std::mem::take(&mut buffer);
                     if saw_error {
                         post_error_frames += 1;
-                        if let Some(usage_frame) = trailing_safe_usage_frame(&raw, protocol) {
+                        if let Some((usage_frame, has_in, has_out)) =
+                            trailing_safe_usage_frame(&raw, protocol)
+                        {
+                            seen_input_usage |= has_in;
+                            seen_output_usage |= has_out;
                             yield Ok(usage_frame);
-                            return;
+                            if seen_input_usage && seen_output_usage {
+                                return;
+                            }
                         }
                         if post_error_frames >= MAX_POST_ERROR_FRAMES {
                             return;
@@ -102,9 +110,11 @@ pub(crate) fn private_stream(
                     if is_error_frame(&raw) {
                         tracing::warn!(request_id, "供应商流式错误已脱敏");
                         let redacted = private_error_frame(&raw, protocol, &request_id, &redactor);
-                        let already_has_usage = raw_frame_has_safe_usage(&raw);
+                        let (has_in, has_out) = raw_frame_usage_flags(&raw);
+                        seen_input_usage |= has_in;
+                        seen_output_usage |= has_out;
                         yield Ok(redacted);
-                        if already_has_usage {
+                        if seen_input_usage && seen_output_usage {
                             return;
                         }
                         saw_error = true;
@@ -117,7 +127,7 @@ pub(crate) fn private_stream(
         }
         if !buffer.is_empty() {
             if saw_error {
-                if let Some(usage_frame) = trailing_safe_usage_frame(&buffer, protocol) {
+                if let Some((usage_frame, _, _)) = trailing_safe_usage_frame(&buffer, protocol) {
                     yield Ok(usage_frame);
                 }
             } else if is_error_frame(&buffer) {
@@ -203,13 +213,21 @@ fn private_error_frame(
     frame
 }
 
-/// 原始错误帧里是否已经带了可用的白名单数值 `usage`。
-fn raw_frame_has_safe_usage(raw: &[u8]) -> bool {
+/// 判断清洗后的 `usage` 对象里是否已经分别包含输入用量与输出用量。
+fn usage_completeness(usage: &serde_json::Value) -> (bool, bool) {
+    let has_in = usage.get("input_tokens").is_some() || usage.get("prompt_tokens").is_some();
+    let has_out = usage.get("output_tokens").is_some() || usage.get("completion_tokens").is_some();
+    (has_in, has_out)
+}
+
+/// 原始错误帧里已经带了哪些白名单数值用量（输入 / 输出）。
+fn raw_frame_usage_flags(raw: &[u8]) -> (bool, bool) {
     let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(raw));
     serde_json::from_str::<serde_json::Value>(&parsed.data)
         .ok()
         .and_then(|payload| extract_safe_usage(&payload))
-        .is_some()
+        .map(|usage| usage_completeness(&usage))
+        .unwrap_or((false, false))
 }
 
 /// 从上游 JSON 帧中按优先级逐个候选提取白名单纯数值 `usage`（绝不携带任何字符串或供应商字段）。
@@ -285,32 +303,38 @@ fn with_safe_usage(frame: &axum::body::Bytes, usage: serde_json::Value) -> axum:
 }
 
 /// 错误帧之后若上游补发了携带真实 `usage` 的尾帧，提取并重编码为仅含白名单数值用量的
-/// 安全帧交给外层结算吸收；其余非用量尾帧一律丢弃，防止泄漏上游调试信息。
-fn trailing_safe_usage_frame(raw: &[u8], protocol: Protocol) -> Option<axum::body::Bytes> {
+/// 安全帧交给外层结算吸收，同时返回是否包含输入/输出用量；其余非用量尾帧一律丢弃，
+/// 防止泄漏上游调试信息。
+fn trailing_safe_usage_frame(
+    raw: &[u8],
+    protocol: Protocol,
+) -> Option<(axum::body::Bytes, bool, bool)> {
     let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(raw));
     if parsed.is_done_marker() || parsed.data.is_empty() {
         return None;
     }
     let payload = serde_json::from_str::<serde_json::Value>(&parsed.data).ok()?;
     let usage = extract_safe_usage(&payload)?;
-    match protocol {
-        Protocol::OpenAiChat => Some(crate::protocol::sse::format_frame(
+    let (has_in, has_out) = usage_completeness(&usage);
+    let frame = match protocol {
+        Protocol::OpenAiChat => crate::protocol::sse::format_frame(
             None,
             &json!({"choices": [], "usage": usage}).to_string(),
-        )),
-        Protocol::AnthropicMessages => Some(crate::protocol::sse::format_frame(
+        ),
+        Protocol::AnthropicMessages => crate::protocol::sse::format_frame(
             Some("message_delta"),
             &json!({"type": "message_delta", "delta": {}, "usage": usage}).to_string(),
-        )),
-        Protocol::OpenAiResponses => Some(crate::protocol::sse::format_frame(
+        ),
+        Protocol::OpenAiResponses => crate::protocol::sse::format_frame(
             Some("response.in_progress"),
             &json!({
                 "type": "response.in_progress",
                 "response": {"object": "response", "status": "in_progress", "output": [], "usage": usage}
             })
             .to_string(),
-        )),
-    }
+        ),
+    };
+    Some((frame, has_in, has_out))
 }
 
 const CYBER_POLICY: &str = "cyber_policy";
@@ -818,6 +842,27 @@ mod tests {
         assert!(
             !text.contains("private-channel") && !text.contains("trailing secret"),
             "错误后的杂项调试帧及敏感整数字段名绝不能透传：{text}"
+        );
+
+        // 3) 错误帧只带输入用量、下一帧才带输出用量：必须继续读取直到收齐输出用量。
+        let split_usage = concat!(
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"private-channel split\"},\"usage\":{\"input_tokens\":500}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":88}}\n\n",
+            "event: debug\ndata: {\"secret\":\"private-channel\"}\n\n",
+        );
+        let body_split = private_stream(
+            Body::from(Bytes::from_static(split_usage.as_bytes())),
+            Protocol::AnthropicMessages,
+            "req_u3",
+            ErrorRedactor::new("private-channel", "https://private.example", "tiny-key"),
+        );
+        let text_split =
+            String::from_utf8(to_bytes(body_split, 10_000).await.unwrap().to_vec()).unwrap();
+        assert!(text_split.contains("\"input_tokens\":500"), "{text_split}");
+        assert!(text_split.contains("\"output_tokens\":88"), "{text_split}");
+        assert!(
+            !text_split.contains("private-channel"),
+            "拆分尾帧场景同样不得泄漏敏感信息：{text_split}"
         );
     }
 
