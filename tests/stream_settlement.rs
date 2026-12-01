@@ -1184,16 +1184,30 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
         "异常兜底输入估算不得叠加 max_tokens(48000)：{record1:?}"
     );
 
-    // 场景 2：上游在 response.failed 之后补发一帧带真实 usage 的尾帧，Akhub 必须保留真实用量。
+    // 场景 2：上游在 response.failed 之后的**独立延迟分块**补发带真实 usage 的尾帧：
+    // 不仅 Akhub 记录必须落真实用量，下发给下游、排在 response.failed 之前的用量帧也必须
+    // 携带真实用量（12345）而不是估算，不受 TCP 分块边界影响。
     async fn trailing_usage_handler() -> axum::response::Response {
-        let frames = [
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"status\":\"in_progress\"}}\n\n",
-            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n",
-            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_up\",\"status\":\"failed\",\"error\":{\"message\":\"interrupted\"}}}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12345,\"output_tokens\":678,\"total_tokens\":13023,\"input_tokens_details\":{\"cached_tokens\":9000}}}}\n\n",
-        ]
-        .concat();
-        ([("content-type", "text/event-stream")], frames).into_response()
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\",\"status\":\"in_progress\"}}\n\n"
+            ));
+            yield Ok(axum::body::Bytes::from_static(
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\xe4\xbd\xa0\xe5\xa5\xbd\"}\n\n"
+            ));
+            yield Ok(axum::body::Bytes::from_static(
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_up\",\"status\":\"failed\",\"error\":{\"message\":\"interrupted\"}}}\n\n"
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            yield Ok(axum::body::Bytes::from_static(
+                b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12345,\"output_tokens\":678,\"total_tokens\":13023,\"input_tokens_details\":{\"cached_tokens\":9000}}}}\n\n"
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response()
     }
     let app2 = Router::new().route("/v1/responses", post(trailing_usage_handler));
     let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1223,7 +1237,16 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
         .await
         .unwrap();
     assert_eq!(res2.status(), 200);
-    let _ = res2.text().await.unwrap();
+    let body2 = res2.text().await.unwrap();
+    let failed_pos = body2
+        .find("event: response.failed")
+        .expect("必须下发 response.failed");
+    let before_failed = &body2[..failed_pos];
+    assert!(
+        before_failed.contains("\"input_tokens\":12345")
+            && before_failed.contains("\"output_tokens\":678"),
+        "即使尾帧 usage 在独立分块到达，错误帧之前注入的用量帧也必须携带真实用量：{body2}"
+    );
     let record2 = wait_for_record(&akhub2, 1).await;
     assert_eq!(
         record2.error_code.as_deref(),

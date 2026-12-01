@@ -5335,9 +5335,10 @@ fn non_text_payload_bytes(body: &serde_json::Value) -> usize {
     while let Some(node) = stack.pop() {
         match node {
             serde_json::Value::Object(map) => {
-                let is_base64_source = map.get("type").and_then(serde_json::Value::as_str)
-                    == Some("base64")
-                    || map.contains_key("media_type");
+                // 仅当明确声明 type:"base64" 时才把同对象的 data 视为二进制编码，
+                // 避免误扣 Anthropic `{"type":"text","media_type":"text/plain","data":"..."}` 纯文本文档。
+                let is_base64_source =
+                    map.get("type").and_then(serde_json::Value::as_str) == Some("base64");
                 for (key, value) in map {
                     if let Some(text) = value.as_str() {
                         if text.len() > NON_TEXT_BLOB_MIN_BYTES
@@ -6422,6 +6423,27 @@ mod tests {
             "扣除密文、base64 与 max_output_tokens 后输入估算应回归文本量，实际 {est}"
         );
         assert!(est >= 1, "非空请求保底至少 1 token");
+
+        // 对照：Anthropic 纯文本文档块（type:"text" + media_type:"text/plain"）不得被当成 base64 扣除。
+        let plain_doc = "T".repeat(30_000);
+        let text_doc_body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 8_192,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": plain_doc}
+                }]
+            }]
+        });
+        let text_doc_len = serde_json::to_vec(&text_doc_body).unwrap().len();
+        let text_doc_est =
+            estimate_input_tokens(Endpoint::Messages, text_doc_len, &text_doc_body, None);
+        assert!(
+            text_doc_est >= 10_000,
+            "type:text 纯文本文档的 data 必须计入输入估算，实际 {text_doc_est}"
+        );
     }
 
     /// 图片请求的 token 口径：只数文本字段，绝不把图片字节按 3 字节一个 token
