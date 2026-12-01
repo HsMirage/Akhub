@@ -1,0 +1,567 @@
+//! 阶段验收：跨分组同名账号配置联动同步。
+//!
+//! 修改某一已分配分组内的账号配置时，勾选 `sync_same_name` 后，其他已分配分组里
+//! 同名账号的核心配置（URL、Key 池、协议、倍率/校准/New API 配置、限额、自动同步
+//! 与隐藏原始模型开关，以及可选同步改名）在同一事务内原子同步；各分组的所属分组、
+//! 启停状态与默认人工优先级保持独立，不同名账号及未分配账号不受影响。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use akhub::app::{AppState, Settings};
+use serde_json::{Value, json};
+
+async fn spawn() -> (String, reqwest::Client, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::bootstrap(dir.path(), Settings::default())
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let router = akhub::server::router(Arc::clone(&state));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(dir.path().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    (format!("http://{addr}"), client, dir)
+}
+
+fn write(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+) -> reqwest::RequestBuilder {
+    client
+        .request(method, url)
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+}
+
+async fn setup_admin(base: &str, client: &reqwest::Client) {
+    let response = write(
+        client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/setup"),
+    )
+    .json(&json!({"username": "admin", "password": "correct horse battery"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+async fn create_group(base: &str, client: &reqwest::Client, name: &str) -> String {
+    let created: Value = write(
+        client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/groups"),
+    )
+    .json(&json!({"name": name, "multiplier_limit": "2"}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    created["group"]["id"].as_str().unwrap().to_string()
+}
+
+async fn create_account(base: &str, client: &reqwest::Client, payload: Value) -> Value {
+    let resp = write(
+        client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts"),
+    )
+    .json(&payload)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 201);
+    resp.json().await.unwrap()
+}
+
+async fn get_account(base: &str, client: &reqwest::Client, id: &str) -> Value {
+    let resp = client
+        .get(format!("{base}/admin/api/accounts/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.json().await.unwrap()
+}
+
+async fn reveal_key(
+    base: &str,
+    client: &reqwest::Client,
+    account_id: &str,
+    key_id: &str,
+) -> String {
+    let resp = write(
+        client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts/{account_id}/keys/{key_id}/reveal"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    body["api_key"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn sync_updates_same_name_peers_and_isolates_others() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "分组一").await;
+    let g2 = create_group(&base, &client, "分组二").await;
+    let g3 = create_group(&base, &client, "分组三").await;
+
+    let acc1 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "上游甲",
+            "base_url": "https://old.example.com",
+            "keys": [
+                {"api_key": "sk-shared-1", "label": "原标签1"},
+                {"api_key": "sk-shared-2", "label": "原标签2"}
+            ],
+            "preferred_protocol": "openai_chat",
+            "default_priority": 10,
+            "enabled": true,
+        }),
+    )
+    .await;
+    let acc2 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "上游甲",
+            "base_url": "https://old.example.com",
+            "keys": [
+                {"api_key": "sk-shared-1", "label": "组二标签1"},
+                {"api_key": "sk-shared-2", "label": "组二标签2"}
+            ],
+            "preferred_protocol": "openai_chat",
+            "default_priority": 5,
+            "enabled": false,
+        }),
+    )
+    .await;
+    let acc3 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g3,
+            "name": "上游乙",
+            "base_url": "https://other.example.com",
+            "keys": [{"api_key": "sk-other"}],
+            "preferred_protocol": "openai_chat",
+            "default_priority": 3,
+            "enabled": true,
+        }),
+    )
+    .await;
+    let acc_unassigned = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": null,
+            "name": "上游甲",
+            "base_url": "https://unassigned.example.com",
+            "keys": [{"api_key": "sk-unassigned"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+
+    let acc1_id = acc1["id"].as_str().unwrap();
+    let acc2_id = acc2["id"].as_str().unwrap();
+    let acc3_id = acc3["id"].as_str().unwrap();
+    let unassigned_id = acc_unassigned["id"].as_str().unwrap();
+
+    let acc1_key1_id = acc1["keys"][0]["id"].as_str().unwrap().to_string();
+    let acc2_key1_id = acc2["keys"][0]["id"].as_str().unwrap().to_string();
+
+    let resp = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "https://new.example.com",
+        "preferred_protocol": "openai_responses",
+        "adaptive_protocol": false,
+        "manual_multiplier": "0.8",
+        "calibration": "1.25",
+        "limits": {"rpm": 120, "tpm": 60000, "max_concurrency": 4},
+        "allow_private_network": true,
+        "auto_sync": true,
+        "hide_original": true,
+        "default_priority": 88,
+        "enabled": false,
+        "keys": [
+            {"id": acc1_key1_id, "label": "主Key", "limits": {"rpm": 60, "tpm": null, "max_concurrency": 2}, "enabled": true},
+            {"api_key": "sk-brand-new", "label": "新增Key", "enabled": true}
+        ],
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let updated: Value = resp.json().await.unwrap();
+
+    // 返回里应精确列出同步了分组二的同名账号，不包含不同名与未分配。
+    let synced = updated["synced_accounts"].as_array().unwrap();
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0]["id"], acc2_id);
+    assert_eq!(synced[0]["group_name"], "分组二");
+
+    // 分组二同名账号：核心配置全部同步，但所属分组、启停与优先级保持各自独立。
+    let after2 = get_account(&base, &client, acc2_id).await;
+    assert_eq!(after2["group_id"], g2);
+    assert_eq!(after2["name"], "上游甲");
+    assert_eq!(after2["base_url"], "https://new.example.com");
+    assert_eq!(after2["preferred_protocol"], "openai_responses");
+    assert_eq!(after2["adaptive_protocol"], false);
+    assert_eq!(after2["manual_multiplier"], "0.8");
+    assert_eq!(after2["calibration"], "1.25");
+    assert_eq!(after2["limits"]["rpm"], 120);
+    assert_eq!(after2["limits"]["tpm"], 60000);
+    assert_eq!(after2["limits"]["max_concurrency"], 4);
+    assert_eq!(after2["allow_private_network"], true);
+    assert_eq!(after2["auto_sync"], true);
+    assert_eq!(after2["hide_original"], true);
+    // 独立字段未被覆盖
+    assert_eq!(after2["default_priority"], 5);
+    assert_eq!(after2["enabled"], false);
+
+    // Key 池：保留原 key1 的 id、删除 key2、新增 key3（且明文可独立解密）。
+    let keys2 = after2["keys"].as_array().unwrap();
+    assert_eq!(keys2.len(), 2);
+    assert_eq!(keys2[0]["id"], acc2_key1_id);
+    assert_eq!(keys2[0]["label"], "主Key");
+    assert_eq!(keys2[0]["limits"]["rpm"], 60);
+    assert_eq!(
+        reveal_key(&base, &client, acc2_id, keys2[0]["id"].as_str().unwrap()).await,
+        "sk-shared-1"
+    );
+    assert_eq!(keys2[1]["label"], "新增Key");
+    assert_ne!(keys2[1]["id"], updated["keys"][1]["id"]);
+    assert_eq!(
+        reveal_key(&base, &client, acc2_id, keys2[1]["id"].as_str().unwrap()).await,
+        "sk-brand-new"
+    );
+
+    // 不同名账号不受影响。
+    let after3 = get_account(&base, &client, acc3_id).await;
+    assert_eq!(after3["base_url"], "https://other.example.com");
+    assert_eq!(after3["preferred_protocol"], "openai_chat");
+    assert_eq!(after3["keys"].as_array().unwrap().len(), 1);
+
+    // 未分配同名账号不受影响。
+    let after_unassigned = get_account(&base, &client, unassigned_id).await;
+    assert_eq!(
+        after_unassigned["base_url"],
+        "https://unassigned.example.com"
+    );
+    assert_eq!(after_unassigned["keys"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rename_sync_toggle_and_conflict_rollback() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "A组").await;
+    let g2 = create_group(&base, &client, "B组").await;
+
+    let acc1 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "站点A",
+            "base_url": "https://a.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let acc2 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "站点A",
+            "base_url": "https://a.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let _blocker = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "已占用名",
+            "base_url": "https://blocker.example.com",
+            "keys": [{"api_key": "sk-b"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+
+    let acc1_id = acc1["id"].as_str().unwrap();
+    let acc2_id = acc2["id"].as_str().unwrap();
+
+    // 1) 同步改名撞上 B 组已有账号：整体 409 回滚，A 组与 B 组均保持原状。
+    let conflict = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "name": "已占用名",
+        "base_url": "https://should-not-save.example.com",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(conflict.status(), 409);
+    let err: Value = conflict.json().await.unwrap();
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("B组"), "错误信息应包含冲突分组名: {msg}");
+    assert!(msg.contains("已占用名"), "错误信息应包含冲突账号名: {msg}");
+    assert_eq!(
+        get_account(&base, &client, acc1_id).await["base_url"],
+        "https://a.example.com"
+    );
+    assert_eq!(get_account(&base, &client, acc2_id).await["name"], "站点A");
+
+    // 2) 勾选同步改名为无冲突的新名：两个分组一起改名并同步配置。
+    let ok_rename = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "name": "站点A-新版",
+        "base_url": "https://v2.example.com",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(ok_rename.status(), 200);
+    assert_eq!(
+        get_account(&base, &client, acc1_id).await["name"],
+        "站点A-新版"
+    );
+    let after2 = get_account(&base, &client, acc2_id).await;
+    assert_eq!(after2["name"], "站点A-新版");
+    assert_eq!(after2["base_url"], "https://v2.example.com");
+
+    // 3) 不勾选同步改名：只改 A 组，B 组保持原名与原配置，之后再修改不再联动。
+    let detach = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "name": "站点A-独立",
+        "base_url": "https://solo.example.com",
+        "sync_same_name": false
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(detach.status(), 200);
+    let detach_body: Value = detach.json().await.unwrap();
+    assert!(detach_body.get("synced_accounts").is_none());
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["name"],
+        "站点A-新版"
+    );
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["base_url"],
+        "https://v2.example.com"
+    );
+
+    // 名字已经不同后，即便 sync_same_name=true 也不再影响 B 组。
+    let after_detach = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "base_url": "https://solo-2.example.com",
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(after_detach.status(), 200);
+    let body: Value = after_detach.json().await.unwrap();
+    assert!(body.get("synced_accounts").is_none());
+    assert_eq!(
+        get_account(&base, &client, acc2_id).await["base_url"],
+        "https://v2.example.com"
+    );
+}
+
+#[tokio::test]
+async fn sync_new_api_token_and_reconciles_peer_targets() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let g1 = create_group(&base, &client, "生产组").await;
+    let g2 = create_group(&base, &client, "灰度组").await;
+
+    let acc1 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g1,
+            "name": "公共站",
+            "base_url": "https://api.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let acc2 = create_account(
+        &base,
+        &client,
+        json!({
+            "group_id": g2,
+            "name": "公共站",
+            "base_url": "https://api.example.com",
+            "keys": [{"api_key": "sk-1"}],
+            "preferred_protocol": "openai_chat",
+        }),
+    )
+    .await;
+    let acc1_id = acc1["id"].as_str().unwrap();
+    let acc2_id = acc2["id"].as_str().unwrap();
+
+    // 给灰度组同名账号手动添加一个无别名的上游模型并停用它，确认此时无调度目标。
+    let added = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts/{acc2_id}/models"),
+    )
+    .json(&json!({"upstream_model": "gpt-4o"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(added.status(), 204);
+
+    let unselected = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts/{acc2_id}/models/apply"),
+    )
+    .json(&json!({
+        "changes": [{"upstream_model": "gpt-4o", "selected": false}],
+        "force": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unselected.status(), 200);
+
+    let targets_before: Value = client
+        .get(format!("{base}/admin/api/targets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        targets_before["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["account_id"] == acc2_id)
+            .count(),
+        0
+    );
+
+    // 在生产组开启 New API 自动倍率、模型自动同步与隐藏原始模型名，并同步到同名账号。
+    let resp = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{acc1_id}"),
+    )
+    .json(&json!({
+        "multiplier_mode": "new_api",
+        "new_api_token": "newapi-secret-token",
+        "new_api_user_id": "42",
+        "new_api_group": "vip",
+        "auto_sync": true,
+        "hide_original": true,
+        "sync_same_name": true
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let after2 = get_account(&base, &client, acc2_id).await;
+    assert_eq!(after2["multiplier_mode"], "new_api");
+    assert_eq!(after2["has_new_api_token"], true);
+    assert_eq!(after2["new_api_user_id"], "42");
+    assert_eq!(after2["new_api_group"], "vip");
+    assert_eq!(after2["auto_sync"], true);
+    assert_eq!(after2["hide_original"], true);
+
+    // 灰度组开启 auto_sync 后应在同一事务内完成目标调和，重新生成调度目标。
+    let targets_after: Value = client
+        .get(format!("{base}/admin/api/targets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        targets_after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["account_id"] == acc2_id)
+            .count(),
+        1
+    );
+
+    // 灰度组同步 hide_original=true 后，未设别名的 gpt-4o 对下游不可见。
+    let models2: Value = client
+        .get(format!("{base}/admin/api/accounts/{acc2_id}/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models2[0]["exposed_names"].as_array().unwrap().len(), 0);
+}

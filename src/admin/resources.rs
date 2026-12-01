@@ -871,6 +871,20 @@ pub struct AccountPatch {
     pub enabled: Option<bool>,
     pub auto_sync: Option<bool>,
     pub hide_original: Option<bool>,
+    /// 是否将本次配置修改同步到其他已分配分组的同名账号。
+    ///
+    /// 同步范围：名称（若本次改名）、URL、Key 池、协议、倍率/校准/New API 配置、
+    /// 限额、自动同步与隐藏原始模型开关；各分组的所属分组、启停状态与默认优先级保持独立。
+    #[serde(default)]
+    pub sync_same_name: bool,
+}
+
+#[derive(Serialize)]
+pub struct SyncedAccountDto {
+    pub id: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -918,6 +932,9 @@ pub struct AccountDto {
     pub health: AccountHealthDto,
     /// Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。
     pub keys: Vec<AccountKeyDto>,
+    /// 本次保存一并同步更新的其他分组同名账号；未触发同步时不输出。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_accounts: Vec<SyncedAccountDto>,
 }
 
 /// 一把 Key 的元数据。
@@ -1223,6 +1240,7 @@ fn account_dto_in_context(
         model_synced_at: account.model_synced_at,
         health,
         keys,
+        synced_accounts: Vec::new(),
     }
 }
 
@@ -1561,6 +1579,311 @@ pub async fn create_account(
     ))
 }
 
+#[derive(Clone, Copy)]
+struct SyncPatchFlags {
+    name: bool,
+    allow_private_network: bool,
+    base_url: bool,
+    preferred_protocol: bool,
+    adaptive_protocol: bool,
+    calibration: bool,
+    multiplier_mode: bool,
+    manual_multiplier: bool,
+    new_api_user_id: bool,
+    new_api_group: bool,
+    limits: bool,
+    auto_sync: bool,
+    hide_original: bool,
+}
+
+struct PlaintextKeySpec {
+    label: String,
+    secret: zeroize::Zeroizing<String>,
+    digest: String,
+    limits: Limits,
+    enabled: bool,
+}
+
+struct PreparedPeerSync {
+    account: Account,
+    group_name: String,
+    sealed_token: Option<Vec<u8>>,
+    keys: Option<Vec<crate::storage::store::AccountKeyWrite>>,
+    credentials_replaced: bool,
+}
+
+fn decode_key_writes(
+    state: &SharedState,
+    keys: &[crate::storage::store::AccountKeyWrite],
+) -> AdminResult<Vec<PlaintextKeySpec>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let plaintext = state
+            .cipher
+            .open(&key.sealed_key)
+            .map_err(AdminError::internal)?;
+        let secret = zeroize::Zeroizing::new(String::from_utf8_lossy(&plaintext).into_owned());
+        let digest = crate::security::credential_digest(&secret);
+        out.push(PlaintextKeySpec {
+            label: key.label.clone(),
+            secret,
+            digest,
+            limits: key.limits,
+            enabled: key.enabled,
+        });
+    }
+    Ok(out)
+}
+
+/// 为同名同步目标构建 Key 池写入列表：
+/// - 若目标账号已持有相同明文（按凭据摘要匹配）的 Key，复用其原有 `id` 与密文，
+///   仅更新标签/限额/启停，避免破坏该分组已有粘性绑定与熔断状态；
+/// - 新增或轮换的 Key 用新 nonce 独立密封，两条账号记录绝不共享密文（§20.4）。
+fn build_peer_key_writes(
+    state: &SharedState,
+    source_keys: &[PlaintextKeySpec],
+    peer_current_keys: &[crate::storage::store::AccountKeyRow],
+) -> AdminResult<(Vec<crate::storage::store::AccountKeyWrite>, bool)> {
+    let mut peer_digests = Vec::with_capacity(peer_current_keys.len());
+    for row in peer_current_keys {
+        let plaintext = state
+            .cipher
+            .open(&row.sealed_key)
+            .map_err(AdminError::internal)?;
+        let secret = String::from_utf8_lossy(&plaintext);
+        peer_digests.push(crate::security::credential_digest(&secret));
+    }
+    let mut used = vec![false; peer_current_keys.len()];
+    let mut writes = Vec::with_capacity(source_keys.len());
+
+    for src in source_keys {
+        if let Some((idx, existing)) = peer_current_keys
+            .iter()
+            .enumerate()
+            .find(|(idx, _)| !used[*idx] && peer_digests[*idx] == src.digest)
+        {
+            used[idx] = true;
+            writes.push(crate::storage::store::AccountKeyWrite {
+                id: existing.id.clone(),
+                label: src.label.clone(),
+                sealed_key: existing.sealed_key.clone(),
+                credential_digest: String::new(),
+                limits: src.limits,
+                enabled: src.enabled,
+            });
+        } else {
+            writes.push(crate::storage::store::AccountKeyWrite {
+                id: crate::storage::store::ids::account_key(),
+                label: src.label.clone(),
+                sealed_key: seal(state, &src.secret)?,
+                credential_digest: src.digest.clone(),
+                limits: src.limits,
+                enabled: src.enabled,
+            });
+        }
+    }
+
+    let credentials_replaced = writes.iter().any(|key| {
+        peer_current_keys
+            .iter()
+            .find(|row| row.id == key.id)
+            .is_none_or(|row| row.sealed_key != key.sealed_key)
+    });
+    Ok((writes, credentials_replaced))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_same_name_sync(
+    state: &SharedState,
+    source: &Account,
+    original_group_id: &str,
+    original_name: &str,
+    flags: SyncPatchFlags,
+    new_token: Option<&str>,
+    existing_source_token: Option<&[u8]>,
+    source_key_writes: Option<&[crate::storage::store::AccountKeyWrite]>,
+) -> AdminResult<Vec<PreparedPeerSync>> {
+    let all_accounts = state
+        .store
+        .list_accounts()
+        .await
+        .map_err(AdminError::internal)?;
+    let peers: Vec<Account> = all_accounts
+        .iter()
+        .filter(|other| {
+            other.id != source.id
+                && other.group_id.is_some()
+                && other.group_id.as_deref() != Some(original_group_id)
+                && other.name == original_name
+        })
+        .cloned()
+        .collect();
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let groups = state
+        .store
+        .list_groups()
+        .await
+        .map_err(AdminError::internal)?;
+    let group_names: HashMap<&str, &str> = groups
+        .iter()
+        .map(|group| (group.id.as_str(), group.name.as_str()))
+        .collect();
+
+    let source_plain_keys = source_key_writes
+        .map(|keys| decode_key_writes(state, keys))
+        .transpose()?;
+    let source_token_plain: Option<(zeroize::Zeroizing<Vec<u8>>, bool)> = match new_token {
+        Some(t) => Some((zeroize::Zeroizing::new(t.as_bytes().to_vec()), true)),
+        None => match existing_source_token {
+            Some(sealed) => {
+                let opened = state.cipher.open(sealed).map_err(AdminError::internal)?;
+                Some((opened, false))
+            }
+            None => None,
+        },
+    };
+
+    let mut prepared = Vec::with_capacity(peers.len());
+    for mut peer in peers {
+        let peer_group_id = peer
+            .group_id
+            .clone()
+            .expect("peer group_id was checked as Some");
+        let group_name = group_names
+            .get(peer_group_id.as_str())
+            .copied()
+            .unwrap_or(peer_group_id.as_str())
+            .to_string();
+
+        if flags.name {
+            peer.name = source.name.clone();
+        }
+        if flags.allow_private_network {
+            peer.allow_private_network = source.allow_private_network;
+        }
+        if flags.base_url {
+            peer.base_url = source.base_url.clone();
+        } else if flags.allow_private_network {
+            peer.base_url =
+                validate_base_url(&peer.base_url, peer.allow_private_network).map_err(|err| {
+                    AdminError::new(
+                        err.status,
+                        format!("同步到分组「{group_name}」同名账号失败：{}", err.message),
+                    )
+                })?;
+        }
+        if flags.preferred_protocol {
+            peer.preferred_protocol = source.preferred_protocol;
+        }
+        if flags.adaptive_protocol {
+            peer.adaptive_protocol = source.adaptive_protocol;
+        }
+        if flags.calibration {
+            peer.calibration = source.calibration;
+        }
+        if flags.multiplier_mode {
+            peer.multiplier_mode = source.multiplier_mode;
+        }
+        if flags.manual_multiplier {
+            peer.manual_multiplier = source.manual_multiplier;
+        }
+        if flags.new_api_user_id {
+            peer.new_api_user_id = source.new_api_user_id.clone();
+        }
+        if flags.new_api_group {
+            peer.new_api_group = source.new_api_group.clone();
+        }
+        if flags.limits {
+            peer.limits = source.limits;
+        }
+        if flags.auto_sync {
+            peer.auto_sync = source.auto_sync;
+        }
+        if flags.hide_original {
+            peer.hide_original = source.hide_original;
+        }
+
+        // 若同步改名，检查目标分组是否已存在同名账号（含本次同时迁入该分组的主账号）。
+        if peer.name != original_name {
+            let clash = all_accounts.iter().any(|other| {
+                other.id != peer.id
+                    && other.id != source.id
+                    && other.group_id.as_deref() == Some(peer_group_id.as_str())
+                    && other.name == peer.name
+            }) || (source.group_id.as_deref() == Some(peer_group_id.as_str())
+                && source.name == peer.name);
+            if clash {
+                return Err(AdminError::conflict(format!(
+                    "分组「{group_name}」里已经有叫「{}」的账号，无法同步改名；请更换名称或取消勾选同步同名账号",
+                    peer.name
+                )));
+            }
+        }
+
+        let peer_had_token = state
+            .store
+            .account_sealed_new_api_token(&peer.id)
+            .await
+            .map_err(AdminError::internal)?
+            .is_some();
+        let peer_sealed_token = match &source_token_plain {
+            Some((bytes, true)) => Some(state.cipher.seal(bytes).map_err(AdminError::internal)?),
+            Some((bytes, false))
+                if !peer_had_token && peer.multiplier_mode == MultiplierMode::NewApi =>
+            {
+                Some(state.cipher.seal(bytes).map_err(AdminError::internal)?)
+            }
+            _ => None,
+        };
+
+        let peer_site_available = state
+            .store
+            .new_api_site(&peer.base_url)
+            .await
+            .map_err(AdminError::internal)?
+            .is_some();
+        validate_multiplier_source(
+            peer.multiplier_mode,
+            (peer_sealed_token.is_some() || peer_had_token).then_some("已保存"),
+            peer.new_api_user_id.as_deref(),
+            peer_site_available,
+        )
+        .map_err(|err| {
+            AdminError::new(
+                err.status,
+                format!("同步到分组「{group_name}」同名账号失败：{}", err.message),
+            )
+        })?;
+
+        let (peer_keys, peer_credentials_replaced) = match &source_plain_keys {
+            Some(plain_keys) => {
+                let peer_current_keys = state
+                    .store
+                    .list_account_key_rows(&peer.id)
+                    .await
+                    .map_err(AdminError::internal)?;
+                let (writes, replaced) =
+                    build_peer_key_writes(state, plain_keys, &peer_current_keys)?;
+                (Some(writes), replaced)
+            }
+            None => (None, false),
+        };
+
+        prepared.push(PreparedPeerSync {
+            account: peer,
+            group_name,
+            sealed_token: peer_sealed_token,
+            keys: peer_keys,
+            credentials_replaced: peer_credentials_replaced,
+        });
+    }
+
+    Ok(prepared)
+}
+
 pub async fn update_account(
     State(state): State<SharedState>,
     admin: Admin,
@@ -1568,12 +1891,31 @@ pub async fn update_account(
     Json(patch): Json<AccountPatch>,
 ) -> AdminResult<Json<AccountDto>> {
     let mut account = find_account(&state, &id).await?;
-    let had_token = state
+    let original_name = account.name.clone();
+    let original_group_id = account.group_id.clone();
+    let sync_same_name = patch.sync_same_name;
+    let sync_flags = SyncPatchFlags {
+        name: patch.name.is_some(),
+        allow_private_network: patch.allow_private_network.is_some(),
+        base_url: patch.base_url.is_some(),
+        preferred_protocol: patch.preferred_protocol.is_some(),
+        adaptive_protocol: patch.adaptive_protocol.is_some(),
+        calibration: patch.calibration.is_some(),
+        multiplier_mode: patch.multiplier_mode.is_some(),
+        manual_multiplier: patch.manual_multiplier.is_some(),
+        new_api_user_id: patch.new_api_user_id.is_some(),
+        new_api_group: patch.new_api_group.is_some(),
+        limits: patch.limits.is_some(),
+        auto_sync: patch.auto_sync.is_some(),
+        hide_original: patch.hide_original.is_some(),
+    };
+
+    let existing_sealed_token = state
         .store
         .account_sealed_new_api_token(&id)
         .await
-        .map_err(AdminError::internal)?
-        .is_some();
+        .map_err(AdminError::internal)?;
+    let had_token = existing_sealed_token.is_some();
 
     if let Some(name) = patch.name {
         account.name = require_name(&name, "账号名称")?;
@@ -1707,8 +2049,25 @@ pub async fn update_account(
         })
     });
     let sealed_token = token.map(|t| seal(&state, t)).transpose()?;
-    // 改行、Key 池、默认勾选、目标调和在同一个事务里：分组是调度硬边界，中途
-    // 失败留下"账号搬了、目标没搬"的状态，这些目标就会被配置装配整批丢掉。
+
+    let peer_syncs = if sync_same_name && let Some(orig_group_id) = original_group_id.as_deref() {
+        prepare_same_name_sync(
+            &state,
+            &account,
+            orig_group_id,
+            &original_name,
+            sync_flags,
+            token,
+            existing_sealed_token.as_deref(),
+            key_writes.as_deref(),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    // 改行、Key 池、默认勾选、目标调和（含同名同步目标）在同一个事务里：分组是
+    // 调度硬边界，中途失败整体回滚，不会留下主账号改了、同名账号没改的中间态。
     // 调和本身就会把目标按对外名平移到新分组（§4.2.2）、在取消分配时撤下
     // （§4.2.3）、在关闭托管时收回选择集（§16.2）。
     state
@@ -1728,7 +2087,29 @@ pub async fn update_account(
             }
             discovery::reconcile_in_tx(tx, &account, account.auto_sync)
                 .await
-                .map_err(AdminError::internal)
+                .map_err(AdminError::internal)?;
+            for peer in &peer_syncs {
+                tx.update_account(&peer.account, peer.sealed_token.as_deref())
+                    .await
+                    .map_err(|e| {
+                        conflict_or_internal(
+                            e,
+                            &format!(
+                                "分组「{}」里已经有叫「{}」的账号，无法同步改名",
+                                peer.group_name, peer.account.name
+                            ),
+                        )
+                    })?;
+                if let Some(keys) = &peer.keys {
+                    tx.replace_account_keys(&peer.account.id, keys)
+                        .await
+                        .map_err(AdminError::internal)?;
+                }
+                discovery::reconcile_in_tx(tx, &peer.account, peer.account.auto_sync)
+                    .await
+                    .map_err(AdminError::internal)?;
+            }
+            Ok(())
         })
         .await?;
     if credentials_replaced {
@@ -1742,9 +2123,26 @@ pub async fn update_account(
     // 管理员会以为刚才的修改没生效。
     kick_multiplier_refresh(&state, &account);
 
-    Ok(Json(
-        account_dto(&state, &account, had_token || token.is_some()).await,
-    ))
+    let mut synced_accounts = Vec::with_capacity(peer_syncs.len());
+    for peer in &peer_syncs {
+        if peer.credentials_replaced {
+            state.runtime.health.clear_account_faults(&peer.account.id);
+        }
+        audit(&state, &admin, "sync_account", &peer.account.id).await;
+        kick_multiplier_refresh(&state, &peer.account);
+        if let Some(group_id) = peer.account.group_id.clone() {
+            synced_accounts.push(SyncedAccountDto {
+                id: peer.account.id.clone(),
+                group_id,
+                group_name: peer.group_name.clone(),
+                name: peer.account.name.clone(),
+            });
+        }
+    }
+
+    let mut dto = account_dto(&state, &account, had_token || token.is_some()).await;
+    dto.synced_accounts = synced_accounts;
+    Ok(Json(dto))
 }
 
 /// 立即刷新一个账号的自动倍率（§11.3 的账号级刷新按钮）。

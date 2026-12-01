@@ -237,6 +237,8 @@ export interface AccountInput {
   auto_sync?: boolean;
   /** 账号级隐藏原始模型；打开后没设置下游模型名的模型不对外暴露。 */
   hide_original?: boolean;
+  /** 是否把本次配置修改同步到其他已分配分组的同名账号。 */
+  sync_same_name?: boolean;
 }
 
 /**
