@@ -1229,7 +1229,8 @@ async fn forward_inner(
 
     // 第二步：逐层游走。层内先耗尽，再降层；层内全忙则在本层排队（§13.6）。
     for layer in &plan.layers {
-        if walk.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
+        let fallback_layer = layer.candidates.iter().all(|c| c.fallback_probe);
+        if !fallback_layer && walk.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
             break;
         }
         match walk.walk_layer(&layer.candidates, &sticky_key).await {
@@ -1341,7 +1342,9 @@ impl Walk<'_> {
     ) -> Result<Vec<&'a routing::Candidate>, Flow> {
         let mut busy: Vec<&'a routing::Candidate> = Vec::new();
         for candidate in candidates {
-            if self.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
+            if !candidate.fallback_probe
+                && self.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS
+            {
                 break;
             }
             // 这一轮还没有选定 Key，用"绑定/无绑定"这一维判断是否试过；
@@ -1696,6 +1699,9 @@ impl Walk<'_> {
             sticky,
             excluded,
             |key| {
+                if self.already_tried(candidate, Some(&key.credential_digest)) {
+                    return Ok(false);
+                }
                 let state = health.key(&crate::credential::credential_id(
                     &key.account_id,
                     &key.credential_digest,
@@ -1708,6 +1714,35 @@ impl Walk<'_> {
             },
             &mut score::random_unit,
         );
+        let choice = if matches!(choice, crate::credential::KeyChoice::Ready(None))
+            && candidate.fallback_probe
+        {
+            // 全员异常兜底试探：若账号下所有 Key 均处于 KeyInvalid / QuotaExhausted，
+            // 仍放行未在本轮试过且未满载的启用 Key，挨个试探直至成功或全部失败。
+            crate::credential::select_key(
+                keys,
+                pinned,
+                sticky,
+                excluded,
+                |key| {
+                    if self.already_tried(candidate, Some(&key.credential_digest)) {
+                        return Ok(false);
+                    }
+                    let state = health.key(&crate::credential::credential_id(
+                        &key.account_id,
+                        &key.credential_digest,
+                    ));
+                    match state.reconcile_and_check_budget_only(key.limits, now) {
+                        Ok(()) => Ok(true),
+                        Err(reason) if reason.is_queueable() => Err(()),
+                        Err(_) => Ok(false),
+                    }
+                },
+                &mut score::random_unit,
+            )
+        } else {
+            choice
+        };
         match choice {
             crate::credential::KeyChoice::Ready(Some(key)) => Picked::Ready(Arc::clone(key)),
             crate::credential::KeyChoice::Ready(None) => Picked::Unavailable(format!(
@@ -2885,7 +2920,13 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
+        let admission = if candidate.fallback_probe {
+            self.forward.state.runtime.health.try_admit_fallback_probe(
+                caller,
+                admission_limits(candidate, credential),
+                self.estimated_tokens,
+            )?
+        } else if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
             self.forward
                 .state
                 .runtime
@@ -2926,7 +2967,18 @@ impl Walk<'_> {
     ) -> Result<health::Admission, health::Unavailable> {
         let caller = admission_caller(candidate, credential);
         let shared = self.account_is_shared(&candidate.target.account.id);
-        let admission = if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
+        let admission = if candidate.fallback_probe {
+            self.forward
+                .state
+                .runtime
+                .health
+                .admit_with_permit_fallback_probe(
+                    caller,
+                    admission_limits(candidate, credential),
+                    self.estimated_tokens,
+                    permit,
+                )?
+        } else if let Some(pool_id) = candidate.emergency_probe_pool.as_deref() {
             self.forward
                 .state
                 .runtime
@@ -2955,11 +3007,19 @@ impl Walk<'_> {
         credential: Option<&Arc<crate::credential::Credential>>,
     ) -> Result<(), health::Unavailable> {
         let caller = admission_caller(candidate, credential);
-        self.forward
-            .state
-            .runtime
-            .health
-            .check(caller, admission_limits(candidate, credential))
+        if candidate.fallback_probe {
+            self.forward
+                .state
+                .runtime
+                .health
+                .check_budget_only(caller, admission_limits(candidate, credential))
+        } else {
+            self.forward
+                .state
+                .runtime
+                .health
+                .check(caller, admission_limits(candidate, credential))
+        }
     }
 
     fn note_unavailable(&mut self, candidate: &routing::Candidate, reason: health::Unavailable) {
