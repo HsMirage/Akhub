@@ -227,10 +227,7 @@ async fn a_model_whose_targets_are_all_cooling_waits_instead_of_failing() {
     assert_eq!(up.requests(), 1);
 }
 
-/// 等冷却不能超过请求自己的预算：预算不够时立刻按原来的失败返回（§13.6）。
-///
-/// 上面那条用例证明"等得起就等"；这条证明"等不起别手握"——否则冷却等待会把
-/// 请求拖过总超时，客户端最后拿到的是超时而不是可重试的 503。
+/// 全员冷却时即使冷却时长大于请求预算，也直接试探上游而非盲等或 0ms 拒绝。
 #[tokio::test]
 async fn a_cooling_wait_never_outlives_the_request_budget() {
     let up = FakeUpstream::spawn().await;
@@ -267,20 +264,15 @@ async fn a_cooling_wait_never_outlives_the_request_budget() {
     let response = chat(&akhub, small_body("s", "u")).await;
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "不能为消逝中的冷却干等到总超时：实际 {:?}",
+        "不能为冷却干等：实际 {:?}",
         started.elapsed()
     );
-    assert_eq!(response.status(), 503, "等不起时按原来的可重试错误返回");
-    let code = error_code(response).await;
-    assert_eq!(code, "no_eligible_target", "{code}");
-    assert_eq!(up.requests(), 0, "冷却是网关自己的判断，一次都不该打上游");
+    assert_eq!(response.status(), 200, "上游已恢复时兜底试探应直接成功");
+    assert_eq!(up.requests(), 1, "兜底试探应实际打一次上游验证");
 }
 
-/// 深冷却（退避已涨到几十秒）不该盲等：立刻回可重试的 503（§13.6）。
-///
-/// 这条钉的是"只报能等、不报等多久"的缺陷：冷却退避是指数的，一个已经冷却
-/// 几十秒的目标，"能等"会换来一段盲等——白占排队名额，还把本该立刻返回的
-/// 可重试 503 拖成客户端超时。
+/// 深冷却（例如 429 Retry-After 120s）下不再直接 0ms 拒回，而是实际试探上游；
+/// 若上游依然 429 则快速如实返回，不盲等排队。
 #[tokio::test]
 async fn a_long_cooldown_fails_fast_instead_of_burning_the_queue() {
     let up = FakeUpstream::spawn().await;
@@ -291,7 +283,7 @@ async fn a_long_cooldown_fails_fast_instead_of_burning_the_queue() {
     )
     .await;
 
-    // 上游一个 429 把目标打进 120 秒的冷却：远超等待上限，等不起。
+    // 上游一个 429 把目标打进 120 秒的冷却。
     up.fallback(Behavior::Status(429, Some(120)));
     assert_eq!(chat(&akhub, small_body("s", "u")).await.status(), 429);
     let cooldown = akhub
@@ -312,11 +304,14 @@ async fn a_long_cooldown_fails_fast_instead_of_burning_the_queue() {
     let waited = started.elapsed();
     assert!(
         waited < Duration::from_secs(5),
-        "等不起的冷却必须立刻失败，不能盲等到预算耗尽：实际 {waited:?}"
+        "长冷却下不能盲等到预算耗尽：实际 {waited:?}"
     );
-    assert_eq!(response.status(), 503);
-    assert_eq!(error_code(response).await, "no_eligible_target");
-    assert_eq!(up.requests(), before, "冷却是网关自己的判断，不该再打上游");
+    assert_eq!(
+        response.status(),
+        429,
+        "实际试探上游仍 429 时应快速返回真实状态"
+    );
+    assert_eq!(up.requests(), before + 1, "全员异常时必须实际试探一次上游");
 }
 
 #[tokio::test]
@@ -2230,4 +2225,418 @@ async fn the_recorded_config_version_is_the_one_the_request_started_with() {
         Some(entered as i64),
         "记录必须是入口时的版本 {entered}，不能是在途重载之后的 {after_reload}"
     );
+}
+
+/// 分组内全部账号均处于结构性 403 / 瞬时 503 冷却时，新请求进来不应直接拒回 503，
+/// 而应挨个尝试直到找到已经恢复正常的账号，并将其立刻治愈为健康状态。
+#[tokio::test]
+async fn all_unhealthy_accounts_are_swept_sequentially_until_one_recovers() {
+    let dead_403 = FakeUpstream::spawn().await;
+    dead_403.fallback(Behavior::Status(503, None));
+    let recovered_403 = FakeUpstream::spawn().await; // 默认 200（模拟站点已恢复）
+    let dead_503 = FakeUpstream::spawn().await;
+    dead_503.fallback(Behavior::Status(503, None));
+
+    let akhub = spawn_akhub().await;
+    let a = wire_target(
+        &akhub,
+        TargetSpec::new("mdkj-1", &dead_403.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let b = wire_target(
+        &akhub,
+        TargetSpec::new("mdkj-2", &recovered_403.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let c = wire_target(
+        &akhub,
+        TargetSpec::new("kedaya", &dead_503.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    // A、B 全部打入结构性 403 冷却，C 打入瞬时 503 冷却
+    for w in [&a, &b] {
+        for _ in 0..2 {
+            akhub
+                .state
+                .runtime
+                .health
+                .try_admit(
+                    Caller {
+                        account_id: &w.account_id,
+                        key_id: None,
+                        target_id: &w.target_id,
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(Outcome::StructuralFault, None);
+        }
+    }
+    for _ in 0..5 {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &c.account_id,
+                    key_id: None,
+                    target_id: &c.target_id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::Fault, None);
+    }
+
+    // 第一笔请求进来：不能直接 0ms 拒绝，必须挨个尝试并命中已恢复的 B 返回 200
+    let first = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(first.status(), 200, "全员冷却但 B 已恢复，应挨个尝试并成功");
+    assert_eq!(recovered_403.requests(), 1);
+    assert_eq!(
+        akhub.state.runtime.health.check(
+            Caller {
+                account_id: &b.account_id,
+                key_id: None,
+                target_id: &b.target_id,
+            },
+            Limits::default()
+        ),
+        Ok(()),
+        "B 试探成功后必须立刻治愈"
+    );
+
+    // 第二笔请求：B 已恢复健康，直接路由到 B，不再打仍处冷却的 A 和 C
+    let dead_a_before = dead_403.requests();
+    let dead_c_before = dead_503.requests();
+    let second = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(recovered_403.requests(), 2);
+    assert_eq!(dead_403.requests(), dead_a_before);
+    assert_eq!(dead_503.requests(), dead_c_before);
+}
+
+/// 分组内全部账号均处于冷却/Key 失效且上游确实仍全部失败时，必须把所有账号挨个试完才返回 503。
+#[tokio::test]
+async fn all_unhealthy_accounts_are_all_tried_before_returning_503() {
+    let u1 = FakeUpstream::spawn().await;
+    let u2 = FakeUpstream::spawn().await;
+    let u3 = FakeUpstream::spawn().await;
+    u1.fallback(Behavior::Status(503, None));
+    u2.fallback(Behavior::Status(503, None));
+    u3.fallback(Behavior::Status(401, None));
+
+    let akhub = spawn_akhub().await;
+    let t1 = wire_target(
+        &akhub,
+        TargetSpec::new("A1", &u1.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let t2 = wire_target(
+        &akhub,
+        TargetSpec::new("A2", &u2.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let t3 = wire_target(
+        &akhub,
+        TargetSpec::new("A3", &u3.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    // t1: 403 结构性冷却；t2: 503 瞬时冷却；t3: KeyInvalid 硬停
+    for _ in 0..2 {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &t1.account_id,
+                    key_id: None,
+                    target_id: &t1.target_id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::StructuralFault, None);
+    }
+    for _ in 0..5 {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &t2.account_id,
+                    key_id: None,
+                    target_id: &t2.target_id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::Fault, None);
+    }
+    let creds = akhub.state.runtime.credentials.current();
+    let t3_digest = creds.keys_of(&t3.account_id)[0].credential_digest.clone();
+    drop(creds);
+    for _ in 0..2 {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &t3.account_id,
+                    key_id: Some(t3_digest.as_str()),
+                    target_id: &t3.target_id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::KeyInvalid, None);
+    }
+
+    let response = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(response.status(), 503);
+    assert_eq!(u1.requests(), 1, "t1 必须被试探 1 次");
+    assert_eq!(u2.requests(), 1, "t2 必须被试探 1 次");
+    assert_eq!(u3.requests(), 1, "t3（KeyInvalid）也必须被试探 1 次");
+}
+
+/// 分组内有超过常规尝试上限（10 > 8）个账号且全部处于冷却时，兜底试探应持续遍历直到命中唯一恢复的账号。
+#[tokio::test]
+async fn fallback_sweep_tries_all_targets_beyond_normal_attempt_cap() {
+    let akhub = spawn_akhub().await;
+    let mut upstreams = Vec::new();
+    let mut wired = Vec::new();
+    for i in 0..10 {
+        let up = FakeUpstream::spawn().await;
+        if i < 9 {
+            up.fallback(Behavior::Status(503, None));
+        }
+        // 将前 9 个失败目标优先级设为高于第 10 个恢复目标，确保第 10 个固定排在最后尝试
+        let priority = if i < 9 { 60 } else { 50 };
+        let w = wire_target(
+            &akhub,
+            TargetSpec::new(&format!("T{i}"), &up.base_url, CHAT, MODEL, MODEL, priority),
+        )
+        .await;
+        for _ in 0..2 {
+            akhub
+                .state
+                .runtime
+                .health
+                .try_admit(
+                    Caller {
+                        account_id: &w.account_id,
+                        key_id: None,
+                        target_id: &w.target_id,
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(Outcome::StructuralFault, None);
+        }
+        upstreams.push(up);
+        wired.push(w);
+    }
+
+    let response = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(
+        response.status(),
+        200,
+        "10 个全冷却目标中仅有 1 个恢复时，兜底遍历不应在第 8 个被截断"
+    );
+    for up in &upstreams[..9] {
+        assert_eq!(up.requests(), 1, "前 9 个失败目标必须确定地先各被试探 1 次");
+    }
+    assert_eq!(
+        upstreams[9].requests(),
+        1,
+        "唯一恢复的第 10 个账号必须被命中"
+    );
+    let _ = wired;
+}
+
+/// 当目标 A 处于目标冷却且其 Key 正好达到并发上限时，不得因 Key 级 `ConcurrencyFull`
+/// 掩盖目标冷却而阻止同组其他冷却但已恢复的账号 B 进入兜底遍历。
+#[tokio::test]
+async fn cooling_target_with_busy_key_does_not_block_fallback_sweep_to_other_targets() {
+    let up_a = FakeUpstream::spawn().await;
+    up_a.fallback(Behavior::Status(503, None));
+    let up_b = FakeUpstream::spawn().await;
+
+    let akhub = spawn_akhub().await;
+    let a = wire_target(
+        &akhub,
+        TargetSpec::new("A", &up_a.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let b = wire_target(
+        &akhub,
+        TargetSpec::new("B", &up_b.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    // 给 A 的唯一 Key 设置并发上限 = 1 并重载配置
+    let one_slot = Limits {
+        max_concurrency: Some(1),
+        ..Limits::default()
+    };
+    let a_digest = akhub
+        .state
+        .runtime
+        .credentials
+        .current()
+        .keys_of(&a.account_id)[0]
+        .credential_digest
+        .clone();
+    let existing_keys = akhub
+        .state
+        .store
+        .list_account_key_rows(&a.account_id)
+        .await
+        .unwrap();
+    let updated_keys: Vec<akhub::storage::store::AccountKeyWrite> = existing_keys
+        .into_iter()
+        .map(|k| akhub::storage::store::AccountKeyWrite {
+            id: k.id,
+            label: k.label,
+            sealed_key: k.sealed_key,
+            credential_digest: a_digest.clone(),
+            limits: one_slot,
+            enabled: k.enabled,
+        })
+        .collect();
+    akhub
+        .state
+        .store
+        .replace_account_keys(&a.account_id, &updated_keys)
+        .await
+        .unwrap();
+    akhub.state.reload_config().await.unwrap();
+
+    // 把 A、B 都打入结构性 403 冷却
+    for w in [&a, &b] {
+        for _ in 0..2 {
+            akhub
+                .state
+                .runtime
+                .health
+                .try_admit(
+                    Caller {
+                        account_id: &w.account_id,
+                        key_id: None,
+                        target_id: &w.target_id,
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(Outcome::StructuralFault, None);
+        }
+    }
+
+    // 占住 A 的 Key 级唯一并发名额（使其 Key 处于 ConcurrencyFull）
+    let _held = akhub
+        .state
+        .runtime
+        .health
+        .try_admit_fallback_probe(
+            Caller {
+                account_id: &a.account_id,
+                key_id: Some(a_digest.as_str()),
+                target_id: &a.target_id,
+            },
+            akhub::health::AdmissionLimits {
+                key: one_slot,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+
+    // 即使 A 的 Key 并发满且目标 A 冷却，也不得把 A 归为“仅忙”从而阻止 B 进入兜底试探
+    let response = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(up_b.requests(), 1);
+}
+
+/// 兜底试探绝不触碰已停用或超倍率上限的账号。
+#[tokio::test]
+async fn fallback_sweep_never_touches_disabled_or_over_multiplier_accounts() {
+    let disabled_up = FakeUpstream::spawn().await;
+    let expensive_up = FakeUpstream::spawn().await;
+    let cooling_up = FakeUpstream::spawn().await;
+    cooling_up.fallback(Behavior::Status(503, None));
+
+    let akhub = spawn_akhub().await;
+    let disabled = wire_target(
+        &akhub,
+        TargetSpec::new("off", &disabled_up.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let _expensive = wire_target(
+        &akhub,
+        TargetSpec::new("exp", &expensive_up.base_url, CHAT, MODEL, MODEL, 50)
+            .multiplier(akhub::domain::MultiplierMode::Manual, "2.0"),
+    )
+    .await;
+    let cooling = wire_target(
+        &akhub,
+        TargetSpec::new("cool", &cooling_up.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    let account = akhub
+        .state
+        .store
+        .account(&disabled.account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    akhub
+        .state
+        .store
+        .update_account(
+            &akhub::domain::Account {
+                enabled: false,
+                ..account
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    akhub.state.reload_config().await.unwrap();
+
+    for _ in 0..2 {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &cooling.account_id,
+                    key_id: None,
+                    target_id: &cooling.target_id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::StructuralFault, None);
+    }
+
+    let response = chat(&akhub, small_body("s", "u")).await;
+    assert_eq!(response.status(), 503);
+    assert_eq!(disabled_up.requests(), 0, "已停用账号绝不可被兜底试探");
+    assert_eq!(expensive_up.requests(), 0, "超倍率账号绝不可被兜底试探");
+    assert_eq!(cooling_up.requests(), 1, "仅冷却账号应被实际试探 1 次");
 }

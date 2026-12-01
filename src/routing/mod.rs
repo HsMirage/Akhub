@@ -174,6 +174,10 @@ pub struct Candidate {
     pub catalog_discouraged: bool,
     /// 本候选是否属于"整池深度瞬时冷却"时放出的提前单飞紧急探活目标（携带逻辑模型池 ID）。
     pub emergency_probe_pool: Option<String>,
+    /// 本候选是否属于"分组全员异常兜底逐个试探"路径（所有正常候选均不可用时启用）。
+    pub fallback_probe: bool,
+    /// 兜底试探的健康档位（0 = 冷却中，1 = 额度耗尽，2 = Key 失效；正常候选固定为 0）。
+    pub fallback_rank: u8,
 }
 
 impl Candidate {
@@ -589,9 +593,16 @@ pub fn plan(
         });
     }
 
-    type EligibleEntry = (Arc<TargetView>, Multiplier, Vec<Choice>, Option<String>);
+    type EligibleEntry = (
+        Arc<TargetView>,
+        Multiplier,
+        Vec<Choice>,
+        Option<String>,
+        bool,
+        u8,
+    );
     let mut eligible: Vec<EligibleEntry> = Vec::new();
-    let mut cooling_fallbacks: Vec<(Arc<TargetView>, Duration)> = Vec::new();
+    let mut unhealthy_fallbacks: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, u8)> = Vec::new();
     let mut reasons: Vec<Ineligible> = Vec::new();
     let now_instant = tokio::time::Instant::now();
     // 最早能自己恢复的那个目标还要等多久（§13.6）。只认冷却：别的拦路者
@@ -600,7 +611,7 @@ pub fn plan(
     for target in &model.targets {
         match check_eligibility(group, target, context) {
             Ok((multiplier, choices)) => {
-                eligible.push((Arc::clone(target), multiplier, choices, None));
+                eligible.push((Arc::clone(target), multiplier, choices, None, false, 0));
             }
             Err(reason) => {
                 if matches!(
@@ -612,7 +623,6 @@ pub fn plan(
                     .cooldown_remaining(now_instant)
                 {
                     wait = Some(wait.map_or(remaining, |earliest| earliest.min(remaining)));
-                    cooling_fallbacks.push((Arc::clone(target), remaining));
                 }
                 // "忙"不是"坏"：暂时满载的目标仍然进入计划，由排队环节处理。
                 if reason.is_queueable()
@@ -634,52 +644,43 @@ pub fn plan(
                             context.now_unix,
                         )
                         .value;
-                    eligible.push((Arc::clone(target), multiplier, choices, None));
+                    eligible.push((Arc::clone(target), multiplier, choices, None, false, 0));
+                } else if let Some(rank) = fallback_health_rank(&reason)
+                    && has_enabled_key_for_fallback(context, target)
+                    && let Ok(choices) = endpoints::choices(
+                        &target.account,
+                        context.endpoint,
+                        context.translation,
+                        context.evidence,
+                        context.allow_degrade,
+                        context.now,
+                        &[],
+                    )
+                {
+                    // 动态健康异常（冷却/额度耗尽/Key 失效）且静态硬约束均满足：
+                    // 暂存为全员异常时的兜底候选。
+                    let multiplier = context
+                        .multipliers
+                        .effective(
+                            &target.account,
+                            group.group.multiplier_limit,
+                            context.now_unix,
+                        )
+                        .value;
+                    unhealthy_fallbacks.push((Arc::clone(target), multiplier, choices, rank));
                 }
                 reasons.push(reason);
             }
         }
     }
 
-    // 整池全员深度瞬时冷却（最早到期 > 30s，短排队无法等待）时，每 20s 放行 1 个
-    // 池级单飞探活候选（优先高优先级层、其次最早到期），上游恢复后可秒级自愈而不必干等 3~5 分钟。
-    if eligible.is_empty()
-        && wait.is_some_and(|w| w > health::ALL_COOLING_PROBE_MIN_REMAINING)
-        && !cooling_fallbacks.is_empty()
-        && context
-            .health
-            .can_emergency_probe_pool(&model.model.id, now_instant)
-    {
-        cooling_fallbacks
-            .sort_by_key(|(target, remaining)| (std::cmp::Reverse(target.priority), *remaining));
-        for (target, _) in cooling_fallbacks {
-            if !context
-                .health
-                .target(&target.target.id)
-                .can_emergency_probe(now_instant)
-            {
-                continue;
-            }
-            if let Ok(choices) = endpoints::choices(
-                &target.account,
-                context.endpoint,
-                context.translation,
-                context.evidence,
-                context.allow_degrade,
-                context.now,
-                &[],
-            ) {
-                let multiplier = context
-                    .multipliers
-                    .effective(
-                        &target.account,
-                        group.group.multiplier_limit,
-                        context.now_unix,
-                    )
-                    .value;
-                eligible.push((target, multiplier, choices, Some(model.model.id.clone())));
-                break;
-            }
+    // 分组全员异常兜底：当该模型没有任何健康（或仅忙）的目标可用时，不直接拒绝请求，
+    // 而是把所有仅因动态健康状态（冷却/额度耗尽/Key 失效）被拦下的目标全部放入计划，
+    // 按优先级层与健康档位挨个尝试，直到出现可用账号或全部失败。
+    // 停用、倍率未知/超限、能力不支持、无启用 Key 等硬约束仍然严格生效。
+    if eligible.is_empty() && !unhealthy_fallbacks.is_empty() {
+        for (target, multiplier, choices, rank) in unhealthy_fallbacks {
+            eligible.push((target, multiplier, choices, None, true, rank));
         }
     }
 
@@ -696,7 +697,7 @@ pub fn plan(
     // 倍率与延迟区分度，同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
     let scoring: Vec<score::Candidate> = eligible
         .iter()
-        .map(|(target, multiplier, _, _)| score::Candidate {
+        .map(|(target, multiplier, _, _, _, _)| score::Candidate {
             target_id: target.target.id.clone(),
             multiplier: *multiplier,
             multiplier_stale: context
@@ -734,7 +735,7 @@ pub fn plan(
     ];
     let mut layer_indices: std::collections::BTreeMap<i32, Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (idx, (target, _, _, _)) in eligible.iter().enumerate() {
+    for (idx, (target, _, _, _, _, _)) in eligible.iter().enumerate() {
         layer_indices.entry(target.priority).or_default().push(idx);
     }
     for indices in layer_indices.values() {
@@ -770,7 +771,20 @@ pub fn plan(
         .zip(scores)
         .zip(stats_list)
         .map(
-            |(((target, multiplier, endpoints, emergency_probe_pool), score), stats)| {
+            |(
+                (
+                    (
+                        target,
+                        multiplier,
+                        endpoints,
+                        emergency_probe_pool,
+                        fallback_probe,
+                        fallback_rank,
+                    ),
+                    score,
+                ),
+                stats,
+            )| {
                 let catalog_discouraged = catalog_discouraged(&target, &requested);
                 (
                     Candidate {
@@ -780,6 +794,8 @@ pub fn plan(
                         endpoints,
                         catalog_discouraged,
                         emergency_probe_pool,
+                        fallback_probe,
+                        fallback_rank,
                     },
                     stats,
                 )
@@ -802,6 +818,28 @@ pub fn plan(
         dearest,
         filtered,
     })
+}
+
+/// 动态健康故障在全员异常兜底中的优先级档位（小者优先）：
+/// 0 = 冷却中（瞬时 5xx / 403 / 429 等），1 = 额度耗尽，2 = Key 失效。
+/// 其余硬约束（停用、倍率未知/超限、能力不支持、无 Key）返回 `None`，绝不进入兜底。
+fn fallback_health_rank(reason: &Ineligible) -> Option<u8> {
+    match reason {
+        Ineligible::Unavailable(health::Unavailable::Cooling, _) => Some(0),
+        Ineligible::Unavailable(health::Unavailable::QuotaExhausted, _) => Some(1),
+        Ineligible::Unavailable(health::Unavailable::KeyInvalid, _) => Some(2),
+        _ => None,
+    }
+}
+
+/// 兜底试探前二次确认账号至少有一把启用中的凭据（若有钉住凭据则要求该凭据仍启用）。
+fn has_enabled_key_for_fallback(context: &Context<'_>, target: &TargetView) -> bool {
+    let keys = context.credentials.keys_of(&target.account.id);
+    let mut enabled = keys.iter().filter(|key| key.enabled);
+    match context.bound_credential.as_deref() {
+        Some(digest) => enabled.any(|key| key.credential_digest == digest),
+        None => enabled.next().is_some(),
+    }
 }
 
 /// 目录只参与层内排序，不因历史参数错误跳过候选目标（§16.6）。
@@ -847,14 +885,18 @@ fn into_layers(
             candidate.score = updated;
         }
 
-        // 按偏好档分成三段：目录无异议的无损目标、目录存疑的无损目标、需要降级的
-        // 目标（§14.8、§16.6）。档与档之间是硬顺序，档内才抽签。
-        let mut buckets: [Vec<Candidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        // 按偏好档与兜底健康档分成 9 段（3 偏好档 × 3 健康档）：
+        // 偏好档之间是硬顺序（无损 → 目录存疑 → 降级），同偏好档下兜底试探先试冷却中、
+        // 再试额度耗尽、最后试 Key 失效；档内才按评分与在途负载加权抽签。
+        let mut buckets: [Vec<Candidate>; 9] = std::array::from_fn(|_| Vec::new());
         for (candidate, _) in items {
-            buckets[candidate.preference() as usize].push(candidate);
+            let slot =
+                (candidate.preference() as usize) * 3 + (candidate.fallback_rank.min(2) as usize);
+            buckets[slot].push(candidate);
         }
         let ordered = buckets
             .into_iter()
+            .filter(|bucket| !bucket.is_empty())
             .flat_map(|bucket| shuffle(bucket, health, affinity, request_bytes, random))
             .collect();
         layers.push(Layer {
@@ -1720,34 +1762,173 @@ mod tests {
         assert_eq!(failure.code, ErrorCode::NoEligibleTarget);
     }
 
-    /// 全部目标都不合格时，**失败**也要带出过滤原因（§24.1）。
-    ///
-    /// 现场（2026-10-24，ccmax）：两个账号被上游 502 打进冷却，75 条 503 的
-    /// `attempts=0`，而 `filter_summary` / `filter_details` 全是 NULL——事后分不清
-    /// 是"全在冷却"还是"全部停用"。原因就来自这条路径：`plan()` 直接失败时没有
-    /// `Plan` 可读，而过滤原因只在成功路径上合并。
+    /// 全部目标都因硬约束不合格时，**失败**也要带出过滤原因（§24.1）。
     #[test]
     fn a_failed_plan_still_carries_the_filter_reasons() {
         let fixture = Fixture::new();
         let (view, _) = fixture.context();
         let translation = fixture.translation();
-        // 一个停用的账号 + 一个不在本次请求端点能力内的账号：两种原因混在一起。
+        // 一个停用的账号 + 一个倍率超限的账号：两种硬约束原因混在一起，都不会进入兜底试探。
         let group = group_with(
             "1",
             vec![
                 target("off", account("a1", "0.5", Protocol::OpenAiChat, false), 50),
-                target("ok", account("a2", "0.5", Protocol::OpenAiChat, true), 50),
+                target("over", account("a2", "2", Protocol::OpenAiChat, true), 50),
             ],
         );
-        // 让 a2 熔断，于是两个目标都不合格。
+
+        let failure = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::MultiplierExceeded);
+        let summary = failure.filter_summary().expect("失败也要有过滤摘要");
+        assert!(summary.contains("已停用×1"), "{summary}");
+        assert!(summary.contains("倍率超限×1"), "{summary}");
+        let details = failure.filter_details().expect("要有具体说明");
+        assert!(details.contains("已停用"), "{details}");
+        assert!(details.contains("倍率超限"), "{details}");
+    }
+
+    /// 全员动态健康异常时不再直接拒绝，而是按「冷却 → 额度耗尽 → Key 失效」全部收入兜底试探，
+    /// 同时完整保留过滤摘要并严守停用/倍率超限/倍率未知/无 Key 硬约束。
+    #[test]
+    fn all_unhealthy_targets_enter_fallback_sweep_preserving_filter_reasons() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let group = group_with(
+            "1",
+            vec![
+                target("off", account("a1", "0.5", Protocol::OpenAiChat, false), 50),
+                target("over", account("a2", "2", Protocol::OpenAiChat, true), 50),
+                target(
+                    "nokey",
+                    account("a_nokey", "0.5", Protocol::OpenAiChat, true),
+                    50,
+                ),
+                target("cool", account("a3", "0.5", Protocol::OpenAiChat, true), 50),
+                target(
+                    "quota",
+                    account("a4", "0.5", Protocol::OpenAiChat, true),
+                    50,
+                ),
+                target(
+                    "invalid",
+                    account("a5", "0.5", Protocol::OpenAiChat, true),
+                    50,
+                ),
+            ],
+        );
+        let d3 = fixture.credentials.keys_of("a3")[0]
+            .credential_digest
+            .clone();
+        let d4 = fixture.credentials.keys_of("a4")[0]
+            .credential_digest
+            .clone();
+        let d5 = fixture.credentials.keys_of("a5")[0]
+            .credential_digest
+            .clone();
+        // a3 -> 结构性 403 冷却
+        for _ in 0..2 {
+            fixture
+                .health
+                .try_admit(
+                    health::Caller {
+                        account_id: "a3",
+                        key_id: Some(d3.as_str()),
+                        target_id: "cool",
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(health::Outcome::StructuralFault, None);
+        }
+        // a4 -> 额度耗尽
+        fixture
+            .health
+            .try_admit(
+                health::Caller {
+                    account_id: "a4",
+                    key_id: Some(d4.as_str()),
+                    target_id: "quota",
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(health::Outcome::QuotaExhausted { retry_after: None }, None);
+        // a5 -> Key 失效
+        for _ in 0..2 {
+            fixture
+                .health
+                .try_admit(
+                    health::Caller {
+                        account_id: "a5",
+                        key_id: Some(d5.as_str()),
+                        target_id: "invalid",
+                    },
+                    Limits::default(),
+                    0,
+                )
+                .unwrap()
+                .settle(health::Outcome::KeyInvalid, None);
+        }
+
+        let built = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .expect("全员动态异常时应生成兜底试探计划，而非直接拒绝");
+
+        let ids: Vec<&str> = built
+            .layers
+            .iter()
+            .flat_map(|l| l.candidates.iter())
+            .map(|c| c.target.target.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["cool", "quota", "invalid"],
+            "兜底试探应严格跳过停用、超倍率与无 Key，并按 冷却 → 额度耗尽 → Key 失效 排列"
+        );
+        assert!(
+            built
+                .layers
+                .iter()
+                .flat_map(|l| l.candidates.iter())
+                .all(|c| c.fallback_probe),
+            "兜底候选必须全部标记 fallback_probe=true"
+        );
+        let summary = built.filter_summary();
+        assert!(summary.contains("已停用×1"), "{summary}");
+        assert!(summary.contains("倍率超限×1"), "{summary}");
+        assert!(summary.contains("没有可用的 Key×1"), "{summary}");
+        assert!(summary.contains("冷却中×1"), "{summary}");
+    }
+
+    /// 停用等静态硬约束失败绝不带冷却等待时间；而仅因动态冷却不可用的目标会进入兜底试探而非直接失败。
+    #[test]
+    fn only_cooling_failures_report_a_wait() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
         for _ in 0..5 {
             fixture
                 .health
                 .try_admit(
                     health::Caller {
-                        account_id: "a2",
+                        account_id: "a1",
                         key_id: None,
-                        target_id: "ok",
+                        target_id: "cooling",
                     },
                     Limits::default(),
                     0,
@@ -1756,52 +1937,7 @@ mod tests {
                 .settle(health::Outcome::Fault, None);
         }
 
-        let failure = plan(
-            &group,
-            "glm-4.6",
-            &context!(fixture, view, translation),
-            None,
-            &mut fixed(0.5),
-        )
-        .unwrap_err();
-        assert_eq!(failure.code, ErrorCode::NoEligibleTarget);
-        let summary = failure.filter_summary().expect("失败也要有过滤摘要");
-        assert!(summary.contains("已停用×1"), "{summary}");
-        assert!(summary.contains("冷却中"), "{summary}");
-        let details = failure.filter_details().expect("要有具体说明");
-        assert!(details.contains("已停用"), "{details}");
-        assert!(details.contains("冷却中"), "{details}");
-    }
-
-    /// 只有冷却值得等，而且必须报出**还要等多久**（§13.6）。
-    ///
-    /// 只报"能等"是不够的：冷却退避是指数的（5 秒起步、上限 300 秒）。一个
-    /// 已经冷却 200 秒的目标，"能等"会换来一段盲等——占住排队名额，然后把本该
-    /// 立刻返回的可重试 503 拖成客户端超时。
-    #[test]
-    fn only_cooling_failures_report_a_wait() {
-        let fixture = Fixture::new();
-        let (view, _) = fixture.context();
-        let translation = fixture.translation();
-        let cooling = |fixture: &Fixture| {
-            for _ in 0..5 {
-                fixture
-                    .health
-                    .try_admit(
-                        health::Caller {
-                            account_id: "a1",
-                            key_id: None,
-                            target_id: "cooling",
-                        },
-                        Limits::default(),
-                        0,
-                    )
-                    .unwrap()
-                    .settle(health::Outcome::Fault, None);
-            }
-        };
-
-        // 唯一的目标在冷却：等一等它就回来。
+        // 唯一的目标在冷却：直接进入兜底试探计划，不拒绝。
         let group = group_with(
             "1",
             vec![target(
@@ -1810,23 +1946,19 @@ mod tests {
                 50,
             )],
         );
-        cooling(&fixture);
-        let failure = plan(
+        let built = plan(
             &group,
             "glm-4.6",
             &context!(fixture, view, translation),
             None,
             &mut fixed(0.5),
         )
-        .unwrap_err();
-        assert_eq!(failure.code, ErrorCode::NoEligibleTarget);
-        let wait = failure.wait.expect("全部在冷却时必须给出恢复时间");
-        assert!(
-            !wait.is_zero() && wait <= std::time::Duration::from_secs(300),
-            "恢复时间必须落在冷却退避的范围内（上限 300 秒）：{wait:?}"
-        );
+        .expect("仅剩冷却目标时应进入兜底试探计划");
+        assert_eq!(built.layers.len(), 1);
+        assert!(built.layers[0].candidates[0].fallback_probe);
+        assert!(built.filter_summary().contains("冷却中×1"));
 
-        // 停用的账号不会自己好：同一份计划结论里必须标成不可等。
+        // 停用的账号不会自己好：仍然直接失败且不可等。
         let off = group_with(
             "1",
             vec![target(
