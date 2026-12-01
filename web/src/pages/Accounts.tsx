@@ -1,6 +1,6 @@
 /** 上游账号：凭据、连接、倍率来源与限制。 */
 import { Suspense, lazy, useDeferredValue, useEffect, useMemo, useState } from "react";
-import { api, type AccountInput } from "../lib/api";
+import { ApiError, api, type AccountInput } from "../lib/api";
 import type {
   Account,
   AccountHealth,
@@ -1013,16 +1013,73 @@ function AccountDrawer({
   });
   const [busy, setBusy] = useState(false);
   const [detecting, setDetecting] = useState(false);
+  /**
+   * 打开抽屉时冻结的同名账号预览快照（源账号原名 + 当时匹配到的其他分组同名账号）。
+   * 保存时把该快照一并提交给后端校验，避免后台刷新后静默同步到用户从未在预览里看过的分组；
+   * 若后端返回 409（sync_scope_changed），刷新预览后要求用户核对并再次点击保存。
+   */
+  const findPeersFor = (accounts: Account[], source: Account | null): Account[] => {
+    if (!source || source.group_id === null) return [];
+    return accounts.filter(
+      (other) =>
+        other.id !== source.id &&
+        other.group_id !== null &&
+        other.group_id !== source.group_id &&
+        other.name === source.name,
+    );
+  };
+  const [confirmedScope, setConfirmedScope] = useState<{
+    sourceName: string;
+    sourceGroupId: string | null;
+    peers: Account[];
+    accounts: Account[];
+  }>(() => ({
+    sourceName: account?.name ?? "",
+    sourceGroupId: account?.group_id ?? null,
+    peers: findPeersFor(data.accounts, account),
+    accounts: data.accounts,
+  }));
+  const [scopeChangedNotice, setScopeChangedNotice] = useState<string | null>(null);
+  const sameNamePeers = confirmedScope.peers;
+  const [syncSameName, setSyncSameName] = useState(true);
   /** 改分组待确认时暂存的提交内容（§4.2.2）。 */
   const [pendingMove, setPendingMove] = useState<AccountInput | null>(null);
   const groupName = (id: string | null) =>
     id === null ? "未分配" : (data.groups.find((group) => group.id === id)?.name ?? id);
+  const peerGroupNames = useMemo(
+    () => sameNamePeers.map((peer) => groupName(peer.group_id)).join("、"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sameNamePeers, data.groups],
+  );
+  const trimmedName = form.name.trim();
+  const isRenaming = Boolean(
+    editing && account && trimmedName && trimmedName !== confirmedScope.sourceName,
+  );
+  const renameConflictGroups = useMemo(() => {
+    if (!editing || !account || !syncSameName || !trimmedName || sameNamePeers.length === 0) {
+      return [];
+    }
+    return sameNamePeers
+      .filter((peer) => {
+        if (form.group_id && form.group_id === peer.group_id) return true;
+        if (!isRenaming) return false;
+        return confirmedScope.accounts.some(
+          (other) =>
+            other.id !== peer.id &&
+            other.id !== account.id &&
+            other.group_id === peer.group_id &&
+            other.name === trimmedName,
+        );
+      })
+      .map((peer) => groupName(peer.group_id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, account, syncSameName, trimmedName, isRenaming, form.group_id, sameNamePeers, confirmedScope.accounts, data.groups]);
   /**
    * 目标分组的上限低于账号当前有效倍率时，迁过去它不会被调度（§11.5 的红线），
    * 而这件事在账号列表上完全看不出来——提前说一句。
    */
   const moveEligibilityNotice = (() => {
-    if (!editing || !account || form.group_id === (account.group_id ?? "")) return null;
+    if (!editing || !account || form.group_id === (confirmedScope.sourceGroupId ?? "")) return null;
     if (form.group_id === "") return null;
     const target = data.groups.find((group) => group.id === form.group_id);
     if (!target) return null;
@@ -1112,7 +1169,8 @@ function AccountDrawer({
     !!priorityError ||
     Object.values(limitErrors).some(Boolean) ||
     needsNewApiToken ||
-    needsNewApiUser;
+    needsNewApiUser ||
+    renameConflictGroups.length > 0;
 
   /**
    * 识别倍率来源（§11.2）：让后台去问这个站到底认哪个接口，然后把结论写回账号。
@@ -1172,15 +1230,22 @@ function AccountDrawer({
   /** 真正落库。编辑态下 keys 是整体替换：带 id 的沿用原密文、带明文的轮换、没出现的删除。 */
   const save = async (payload: AccountInput, moving: boolean) => {
     setBusy(true);
+    setScopeChangedNotice(null);
     try {
       if (editing) {
-        await api.updateAccount(account.id, payload);
+        const updated = await api.updateAccount(account.id, payload);
+        const syncedGroups = updated.synced_accounts
+          ?.map((item) => item.group_name)
+          .join("、");
+        const baseMessage = moving
+          ? form.group_id === ""
+            ? "账号已取消分配，调度目标已全部撤下；模型目录与凭据保留"
+            : `账号已迁入「${groupName(form.group_id)}」，模型已按下游模型名一并迁移`
+          : "账号已更新";
         toast.success(
-          moving
-            ? form.group_id === ""
-              ? "账号已取消分配，调度目标已全部撤下；模型目录与凭据保留"
-              : `账号已迁入「${groupName(form.group_id)}」，模型已按下游模型名一并迁移`
-            : "账号已更新",
+          syncedGroups
+            ? `${baseMessage}，并已同步到「${syncedGroups}」的同名账号`
+            : baseMessage,
         );
         await onSaved();
       } else {
@@ -1189,7 +1254,68 @@ function AccountDrawer({
         await onSaved(created);
       }
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "保存失败");
+      if (
+        editing &&
+        cause instanceof ApiError &&
+        cause.status === 409 &&
+        cause.message.includes("sync_scope_changed")
+      ) {
+        // 直接发起一次在 409 之后开始的全新拉取，不复用可能在冲突前已发出的在途 refresh。
+        try {
+          const fresh = await api.accounts();
+          void onRefreshed();
+          const latestSource = fresh.data.find((item) => item.id === account.id);
+          if (!latestSource) {
+            toast.error("该账号已被其他会话删除");
+            return;
+          }
+          const latestPeers = findPeersFor(fresh.data, latestSource);
+          const prevSourceName = confirmedScope.sourceName;
+          const prevSourceGroupId = confirmedScope.sourceGroupId ?? "";
+          const serverRenamed = latestSource.name !== prevSourceName;
+          const nextGroupId = latestSource.group_id ?? "";
+
+          // 用函数式更新比对最新草稿与提交前基线，仅同步未编辑字段，避免覆盖刷新期间的新输入。
+          let nameWasEdited = false;
+          setForm((current) => {
+            const next = { ...current };
+            if (current.name === prevSourceName && serverRenamed) {
+              next.name = latestSource.name;
+            } else if (current.name !== prevSourceName) {
+              nameWasEdited = true;
+            }
+            if (current.group_id === prevSourceGroupId && nextGroupId !== prevSourceGroupId) {
+              next.group_id = nextGroupId;
+            }
+            return next;
+          });
+          setConfirmedScope({
+            sourceName: latestSource.name,
+            sourceGroupId: latestSource.group_id,
+            peers: latestPeers,
+            accounts: fresh.data,
+          });
+          const renameWarning =
+            serverRenamed && nameWasEdited
+              ? `注意：该账号在服务端已被改名为「${latestSource.name}」，请确认是否仍要改名为「${form.name.trim()}」。`
+              : serverRenamed
+                ? `该账号在服务端已改名为「${latestSource.name}」，表单名称已随之对齐。`
+                : "";
+          setScopeChangedNotice(
+            latestPeers.length > 0
+              ? `${renameWarning}其他会话已修改同名账号范围，上方受影响分组已刷新，请核对后再次点击「保存」。`
+              : `${renameWarning}同步范围已刷新：其他分组当前已无同名账号，再次点击「保存」将仅更新当前账号。`,
+          );
+          toast.error("同名账号同步范围已变化，已刷新预览，请核对后重新保存");
+        } catch {
+          setScopeChangedNotice(
+            "同名账号同步范围已变化，但拉取最新列表失败；请稍后重试保存以刷新预览。",
+          );
+          toast.error("同步范围已变化，但刷新预览失败，请稍后重试");
+        }
+      } else {
+        toast.error(cause instanceof Error ? cause.message : "保存失败");
+      }
     } finally {
       setBusy(false);
     }
@@ -1219,10 +1345,20 @@ function AccountDrawer({
       adaptive_protocol: form.adaptive_protocol,
     };
     if (form.new_api_token.trim()) payload.new_api_token = form.new_api_token.trim();
+    if (editing && sameNamePeers.length > 0 && syncSameName) {
+      payload.sync_same_name = true;
+      payload.sync_expected_name = confirmedScope.sourceName;
+      if (confirmedScope.sourceGroupId !== null) {
+        payload.sync_expected_group_id = confirmedScope.sourceGroupId;
+      }
+      payload.sync_expected_peers = sameNamePeers
+        .filter((peer): peer is Account & { group_id: string } => peer.group_id !== null)
+        .map((peer) => ({ id: peer.id, group_id: peer.group_id }));
+    }
     // 改分组会把整台账号的模型搬到另一个分组（§4.2.2）：旧分组可能因此少了
     // 这些模型，先让管理员看清后果再发。取消分配同样要确认一次——它意味着
     // 这个账号名下的全部调度目标被撤下（§4.2.3）。
-    if (editing && form.group_id !== (account.group_id ?? "")) {
+    if (editing && form.group_id !== (confirmedScope.sourceGroupId ?? "")) {
       setPendingMove(payload);
       return;
     }
@@ -1247,6 +1383,52 @@ function AccountDrawer({
       }
     >
       <div className="stack">
+        {editing && sameNamePeers.length > 0 && (
+          <div
+            className={`callout ${
+              renameConflictGroups.length > 0
+                ? "callout-danger"
+                : scopeChangedNotice
+                  ? "callout-warn"
+                  : "callout-info"
+            }`}
+          >
+            <Switch
+              checked={syncSameName}
+              onChange={(checked) => {
+                setSyncSameName(checked);
+                setScopeChangedNotice(null);
+              }}
+              label={
+                isRenaming
+                  ? `同步到其他分组的同名账号，并一并改名为「${trimmedName}」（共 ${sameNamePeers.length} 个）`
+                  : `同步到其他分组的同名账号（共 ${sameNamePeers.length} 个）`
+              }
+              hint={
+                syncSameName
+                  ? `受影响分组：${peerGroupNames}。将同步${isRenaming ? "名称、" : ""}URL、Key 池、协议、倍率/校准、限额与同步/隐藏开关；各分组的所属分组、启停与优先级保持独立。`
+                  : isRenaming
+                    ? `受影响分组：${peerGroupNames}。关闭后仅修改当前账号，改名后将不再与上述分组的原同名账号联动。`
+                    : `受影响分组：${peerGroupNames}。关闭后仅修改当前账号。`
+              }
+            />
+            {scopeChangedNotice && (
+              <p className="field-hint" style={{ margin: "8px 0 0" }}>
+                {scopeChangedNotice}
+              </p>
+            )}
+            {renameConflictGroups.length > 0 && (
+              <p className="field-error" style={{ margin: "8px 0 0" }}>
+                {isRenaming
+                  ? `分组「${renameConflictGroups.join("、")}」已存在名为「${trimmedName}」的账号，无法同步改名；请更换名称或关闭此同步开关。`
+                  : `目标分组「${renameConflictGroups.join("、")}」已存在同名账号，无法直接迁入；请更换目标分组，或先改名并关闭同步后再迁入。`}
+              </p>
+            )}
+          </div>
+        )}
+        {editing && sameNamePeers.length === 0 && scopeChangedNotice && (
+          <div className="callout callout-warn">{scopeChangedNotice}</div>
+        )}
         <FormSection title="基本信息">
         <Field
           label="所属分组"
@@ -1665,7 +1847,7 @@ function AccountDrawer({
         editing && account ? (
           form.group_id === "" ? (
             <>
-              保存后「{account.name}」会从「{groupName(account.group_id)}」变成
+              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」变成
               <strong>未分配</strong>：它名下的全部调度目标会被撤下，正在服务
               这些模型的下游 Key 会立刻取不到它们。
               <br />
@@ -1673,7 +1855,7 @@ function AccountDrawer({
             </>
           ) : (
             <>
-              保存后「{account.name}」会从「{groupName(account.group_id)}」迁到「
+              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」迁到「
               {groupName(form.group_id)}」。
               <br />
               模型目录按下游模型名一起迁过去：新分组里还没有的下游模型名会自动建好；

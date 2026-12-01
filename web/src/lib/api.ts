@@ -237,6 +237,14 @@ export interface AccountInput {
   auto_sync?: boolean;
   /** 账号级隐藏原始模型；打开后没设置下游模型名的模型不对外暴露。 */
   hide_original?: boolean;
+  /** 是否把本次配置修改同步到其他已分配分组的同名账号。 */
+  sync_same_name?: boolean;
+  /** 打开抽屉预览同步范围时看到的源账号原名，供后端校验同步范围未漂移。 */
+  sync_expected_name?: string;
+  /** 打开抽屉预览同步范围时看到的源账号原分组 ID，供后端校验同步范围未漂移。 */
+  sync_expected_group_id?: string;
+  /** 打开抽屉预览确认的同名账号列表（含各自原分组 ID），供后端校验同步集合未变化。 */
+  sync_expected_peers?: { id: string; group_id: string }[];
 }
 
 /**

@@ -122,6 +122,7 @@ const CHANGE_ACTION_LABELS: Record<string, string> = {
   regenerate_group_key: "重置分组 Key",
   create_account: "新建上游账号",
   update_account: "更新上游账号",
+  sync_account: "同步同名账号",
   delete_account: "删除上游账号",
   copy_account: "复制上游账号",
   move_account: "迁移账号分组",

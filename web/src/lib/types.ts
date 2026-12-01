@@ -116,6 +116,15 @@ export interface Account {
   health: AccountHealth;
   /** 账号内 Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。 */
   keys: AccountKey[];
+  /** 本次保存一并同步更新的其他分组同名账号。 */
+  synced_accounts?: SyncedAccount[];
+}
+
+export interface SyncedAccount {
+  id: string;
+  group_id: string;
+  group_name: string;
+  name: string;
 }
 
 /// 账号内的一把 Key。**默认不含明文**（§23.2）。
