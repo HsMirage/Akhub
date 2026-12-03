@@ -1907,6 +1907,9 @@ impl Walk<'_> {
                 // 把上游按凭据隔离的前缀缓存打碎（§4.2.1 的不变量 B）。
                 // 强会话键与项目级软亲和键分开写入：后者走 `bind_soft`，避免多条
                 // 并发会话在共享 `project_key` 上来回乒乓覆写并刷屏打印迁移日志。
+                // 软绑定必须记录上游成功时刻（而非请求刚到达时的 self.now_unix），
+                // 否则长思考请求成功时写入过期时间戳会击穿 60 秒活跃防抖窗口。
+                let soft_now = crate::storage::now_unix();
                 if let Some((key, origin)) = sticky_key {
                     if *origin == sticky::Origin::StablePrefix {
                         self.forward.state.runtime.sticky.bind_soft(
@@ -1915,7 +1918,7 @@ impl Walk<'_> {
                             &self.forward.logical_model,
                             &candidate.target.target.id,
                             digest.as_deref(),
-                            self.now_unix,
+                            soft_now,
                             self.forward.request_bytes,
                         );
                     } else {
@@ -1937,7 +1940,7 @@ impl Walk<'_> {
                         &self.forward.logical_model,
                         &candidate.target.target.id,
                         digest.as_deref(),
-                        self.now_unix,
+                        soft_now,
                         self.forward.request_bytes,
                     );
                 }

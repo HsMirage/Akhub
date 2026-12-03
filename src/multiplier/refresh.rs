@@ -247,7 +247,8 @@ fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
 /// 只负责"最后已知值是什么、从什么时候开始不新鲜"。
 pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) -> RoundStats {
     let mut stats = RoundStats::default();
-    // 有界并发 + 单站点串行：全局最多同时压 MAX_CONCURRENT_PROBES 个不同站点，
+    let round_started = Instant::now();
+    // 有界并发 + 单站点串行：本任务内全局最多同时压 MAX_CONCURRENT_PROBES 个不同站点，
     // 同一上游站点同一时刻最多 1 个倍率探针在途，避免多账号站点并发超时（§22）。
     for chunk in partition_host_disjoint_batches(accounts, MAX_CONCURRENT_PROBES) {
         let prev_errors: Vec<Option<String>> = chunk
@@ -262,7 +263,7 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
         let results = futures::future::join_all(
             chunk
                 .iter()
-                .map(|account| refresh_one(context, account, now_unix)),
+                .map(|account| refresh_one(context, account, now_unix, round_started)),
         )
         .await;
         for ((account, prev_error), result) in chunk.iter().zip(prev_errors).zip(results) {
@@ -294,18 +295,25 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
 }
 
 /// 刷新单个账号。失败时保留最后已知值并把它标记为过期。
+///
+/// 实际完成时刻按 `base_unix + round_started.elapsed()` 推进：多波次同站串行执行时，
+/// 靠后波次的账号仍能按自身完成时刻记录 `refreshed_at` / 首次 `stale_since`，
+/// 避免整轮耗时拉长导致高水位快照重启后被误判过期。
 async fn refresh_one(
     context: &Context,
     account: &Account,
-    now_unix: i64,
+    base_unix: i64,
+    round_started: Instant,
 ) -> Result<probe::Reading> {
-    match probe_account(context, account).await {
+    let probed = probe_account(context, account).await;
+    let finished_unix = base_unix.saturating_add(round_started.elapsed().as_secs() as i64);
+    match probed {
         Ok(reading) => {
             let entry = Entry {
                 upstream: reading.multiplier,
                 source: account.multiplier_mode,
                 observed_at: reading.observed_at,
-                refreshed_at: now_unix,
+                refreshed_at: finished_unix,
                 stale_since: None,
                 last_error: None,
                 peak: reading.peak.clone(),
@@ -314,7 +322,9 @@ async fn refresh_one(
             };
             persist(context, account, &entry, Status::Known).await;
             context.registry.put(&account.id, entry);
-            context.registry.record_outcome(&account.id, true, now_unix);
+            context
+                .registry
+                .record_outcome(&account.id, true, finished_unix);
             Ok(reading)
         }
         Err(error) => {
@@ -328,12 +338,12 @@ async fn refresh_one(
                 observed_at: previous.as_ref().and_then(|entry| entry.observed_at),
                 refreshed_at: previous
                     .as_ref()
-                    .map_or(now_unix, |entry| entry.refreshed_at),
+                    .map_or(finished_unix, |entry| entry.refreshed_at),
                 // 已经在过期中的账号不重置计时，否则宽限期会被反复续命。
                 stale_since: previous
                     .as_ref()
                     .and_then(|entry| entry.stale_since)
-                    .or(Some(now_unix)),
+                    .or(Some(finished_unix)),
                 last_error: Some(sanitize(&error)),
                 peak: previous.as_ref().and_then(|entry| entry.peak.clone()),
                 // 失败时保留上一次判定出的分组：它是"这个旧倍率取自哪一档"的
@@ -345,7 +355,7 @@ async fn refresh_one(
             context.registry.put(&account.id, entry);
             context
                 .registry
-                .record_outcome(&account.id, false, now_unix);
+                .record_outcome(&account.id, false, finished_unix);
             Err(error)
         }
     }
@@ -365,7 +375,13 @@ pub async fn refresh_account_now(
         upstream: state.upstream.clone(),
         registry: Arc::clone(&state.runtime.multipliers),
     };
-    refresh_one(&context, account, crate::storage::now_unix()).await
+    refresh_one(
+        &context,
+        account,
+        crate::storage::now_unix(),
+        Instant::now(),
+    )
+    .await
 }
 
 /// 按账号配置的来源发起探测。
