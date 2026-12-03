@@ -602,8 +602,8 @@ impl ConfigTx {
                 preferred_protocol, adaptive_protocol, default_priority, calibration,
                 multiplier_mode, manual_multiplier, new_api_user_id, new_api_group,
                 limit_rpm, limit_tpm, limit_concurrency, allow_private_network, enabled,
-                auto_sync, hide_original, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                is_backup, auto_sync, hide_original, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&account.id)
         .bind(account.group_id.as_deref())
@@ -622,6 +622,7 @@ impl ConfigTx {
         .bind(account.limits.max_concurrency)
         .bind(account.allow_private_network)
         .bind(account.enabled)
+        .bind(account.is_backup)
         .bind(account.auto_sync)
         .bind(account.hide_original)
         .bind(account.created_at.unix_timestamp())
@@ -651,7 +652,7 @@ impl ConfigTx {
                 preferred_protocol = ?, adaptive_protocol = ?, default_priority = ?,
                 calibration = ?, multiplier_mode = ?, manual_multiplier = ?, new_api_user_id = ?,
                 new_api_group = ?, limit_rpm = ?, limit_tpm = ?, limit_concurrency = ?,
-                allow_private_network = ?, enabled = ?, auto_sync = ?, hide_original = ?
+                allow_private_network = ?, enabled = ?, is_backup = ?, auto_sync = ?, hide_original = ?
              WHERE id = ?",
         )
         .bind(account.group_id.as_deref())
@@ -670,6 +671,7 @@ impl ConfigTx {
         .bind(account.limits.max_concurrency)
         .bind(account.allow_private_network)
         .bind(account.enabled)
+        .bind(account.is_backup)
         .bind(account.auto_sync)
         .bind(account.hide_original)
         .bind(&account.id)
@@ -1047,6 +1049,7 @@ fn row_to_account(row: &sqlx::sqlite::SqliteRow) -> Result<Account> {
         limits: row_to_limits(row)?,
         allow_private_network: row.try_get("allow_private_network")?,
         enabled: row.try_get("enabled")?,
+        is_backup: row.try_get("is_backup")?,
         auto_sync: row.try_get("auto_sync")?,
         hide_original: row.try_get("hide_original")?,
         model_synced_at: row.try_get("model_synced_at")?,

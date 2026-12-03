@@ -419,10 +419,12 @@ fn build(
         HashMap::new();
     for model in models {
         let mut targets = targets_by_model.remove(&model.id).unwrap_or_default();
-        // 严格阶梯要求先按优先级从高到低排序；同优先级即同层（§9.2）。
+        // 严格阶梯：正常账号永远排在备用账号之前；同角色内按优先级从高到低排序（§9.2）。
         targets.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            a.account
+                .is_backup
+                .cmp(&b.account.is_backup)
+                .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| a.target.id.cmp(&b.target.id))
         });
         let mut aliases = aliases_by_model.remove(&model.id).unwrap_or_default();
@@ -496,6 +498,7 @@ mod tests {
             limits: Limits::default(),
             allow_private_network: false,
             enabled: true,
+            is_backup: false,
             hide_original: false,
             auto_sync: false,
             model_synced_at: None,

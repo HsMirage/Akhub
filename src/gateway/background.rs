@@ -733,10 +733,16 @@ fn native_background_available(forward: &crate::gateway::passthrough::Forward) -
     if forward.chain.pinned.is_some() {
         return true;
     }
-    forward
-        .group
-        .find_model(&forward.logical_model)
-        .into_iter()
-        .flat_map(|model| model.targets.iter())
+    let Some(model) = forward.group.find_model(&forward.logical_model) else {
+        return false;
+    };
+    let has_normal = model
+        .targets
+        .iter()
+        .any(|target| !target.account.is_backup && target.account.enabled && target.target.enabled);
+    model
+        .targets
+        .iter()
+        .filter(|target| !has_normal || !target.account.is_backup)
         .any(|target| target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses)
 }

@@ -142,14 +142,16 @@ export function Card({
 export function Badge({
   tone = "neutral",
   dot,
+  title,
   children,
 }: {
   tone?: "neutral" | "success" | "warn" | "danger" | "info" | "accent";
   dot?: boolean;
+  title?: string;
   children: ReactNode;
 }) {
   return (
-    <span className={`badge badge-${tone}`}>
+    <span className={`badge badge-${tone}`} title={title}>
       {dot && <span className="dot" />}
       {children}
     </span>

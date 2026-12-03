@@ -54,7 +54,7 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "enabled" | "disabled" | "unhealthy";
+type AccountStatusFilter = "all" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy";
 
 /** 分组筛选的哨兵值：未分配账号不属于任何分组（§4.2.3），不能用一个真实 id 表示。 */
 const UNASSIGNED = "__unassigned__";
@@ -183,6 +183,8 @@ export function Accounts({
         }
         if (statusFilter === "enabled" && !account.enabled) return false;
         if (statusFilter === "disabled" && account.enabled) return false;
+        if (statusFilter === "normal" && account.is_backup) return false;
+        if (statusFilter === "backup" && !account.is_backup) return false;
         if (
           statusFilter === "unhealthy" &&
           !(
@@ -231,6 +233,27 @@ export function Accounts({
       toast.success(account.enabled ? "账号已停用" : "账号已启用");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "操作失败");
+    }
+  };
+
+  const toggleBackup = async (account: Account) => {
+    setBusyId(account.id);
+    try {
+      const updated = await api.updateAccount(account.id, { is_backup: !account.is_backup });
+      patch((current) => ({
+        ...current,
+        accounts: current.accounts.map((item) => (item.id === account.id ? updated : item)),
+      }));
+      refreshSoon();
+      toast.success(
+        updated.is_backup
+          ? `「${account.name}」已设为分组备用账号`
+          : `「${account.name}」已恢复为正常调度账号`,
+      );
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "操作失败");
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -431,6 +454,8 @@ export function Accounts({
                 <option value="all">全部状态</option>
                 <option value="enabled">已启用</option>
                 <option value="disabled">已停用</option>
+                <option value="normal">仅正常账号</option>
+                <option value="backup">仅备用账号</option>
                 <option value="unhealthy">仅异常 / 冷却 / 倍率异常</option>
               </select>
               <span className="toolbar-spacer" />
@@ -485,7 +510,17 @@ export function Accounts({
                         className={highlight === account.id ? "is-highlighted" : undefined}
                       >
                         <td>
-                          <div className="cell-strong">{account.name}</div>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <span className="cell-strong">{account.name}</span>
+                            {account.is_backup && (
+                              <Badge
+                                tone="info"
+                                title="分组备用账号：日常不参与调度，仅当同分组其他正常账号全部不可用时接管"
+                              >
+                                备用
+                              </Badge>
+                            )}
+                          </div>
                           <div className="text-faint" style={{ fontSize: 12 }}>
                             {PROTOCOL_LABELS[account.preferred_protocol]}
                           </div>
@@ -577,6 +612,14 @@ export function Accounts({
                                       },
                                     ]
                                   : []),
+                                {
+                                  label: account.is_backup ? "取消备用（恢复正常调度）" : "设为分组备用账号",
+                                  hint: account.is_backup
+                                    ? "恢复参与日常正常调度"
+                                    : "日常不参与调度，仅正常号全不可用时接管",
+                                  disabled: busyId === account.id,
+                                  onSelect: () => void toggleBackup(account),
+                                },
                                 {
                                   label: "测试连接",
                                   hint: "直接探测当前账号连通性与 Key 状态",
@@ -1007,6 +1050,7 @@ function AccountDrawer({
     tpm: account?.limits.tpm?.toString() ?? "",
     max_concurrency: account?.limits.max_concurrency?.toString() ?? "",
     allow_private_network: account?.allow_private_network ?? false,
+    is_backup: account?.is_backup ?? false,
     auto_sync: account?.auto_sync ?? false,
     hide_original: account?.hide_original ?? false,
     adaptive_protocol: account?.adaptive_protocol ?? true,
@@ -1340,6 +1384,7 @@ function AccountDrawer({
       new_api_group: form.new_api_group.trim(),
       limits,
       allow_private_network: form.allow_private_network,
+      is_backup: form.is_backup,
       auto_sync: form.auto_sync,
       hide_original: form.hide_original,
       adaptive_protocol: form.adaptive_protocol,
@@ -1406,7 +1451,7 @@ function AccountDrawer({
               }
               hint={
                 syncSameName
-                  ? `受影响分组：${peerGroupNames}。将同步${isRenaming ? "名称、" : ""}URL、Key 池、协议、倍率/校准、限额与同步/隐藏开关；各分组的所属分组、启停与优先级保持独立。`
+                  ? `受影响分组：${peerGroupNames}。将同步${isRenaming ? "名称、" : ""}URL、Key 池、协议、倍率/校准、限额与同步/隐藏开关；各分组的所属分组、启停、备用角色与优先级保持独立。`
                   : isRenaming
                     ? `受影响分组：${peerGroupNames}。关闭后仅修改当前账号，改名后将不再与上述分组的原同名账号联动。`
                     : `受影响分组：${peerGroupNames}。关闭后仅修改当前账号。`
@@ -1528,6 +1573,17 @@ function AccountDrawer({
             />
           )}
         </Field>
+
+        <Switch
+          checked={form.is_backup}
+          onChange={(value) => set("is_backup", value)}
+          label="设为分组备用账号"
+          hint={
+            form.is_backup
+              ? "日常不参与调度，仅当同分组其他正常账号全部无法使用时自动接管；正常账号恢复后立即切回并保持备用状态。有效倍率超过分组上限时仍禁止调用。"
+              : "关闭时作为正常账号参与调度；开启后退居分组备用，仅在正常账号全部不可用时兜底接管。"
+          }
+        />
 
         </FormSection>
 

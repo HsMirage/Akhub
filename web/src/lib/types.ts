@@ -106,6 +106,8 @@ export interface Account {
   limits: Limits;
   allow_private_network: boolean;
   enabled: boolean;
+  /** 分组备用账号：日常不参与调度，仅当同分组正常账号全部不可用时接管。 */
+  is_backup: boolean;
   /** 模型自动同步：全量托管上游模型，忽略选择集（§16.2）。 */
   auto_sync: boolean;
   /** 账号级"隐藏原始模型"：打开后只暴露设置了"下游模型名"的模型。 */
@@ -328,6 +330,8 @@ export interface DispatchTarget {
   cache_hit_rate: number | null;
   /** 实际生效的优先级：统一来自账号默认人工优先级。 */
   priority: number;
+  /** 所属账号是否为分组备用账号。 */
+  is_backup?: boolean;
   limits: Limits;
   /** 账号默认值与目标覆盖合并后的实际限制。 */
   effective_limits: Limits;
