@@ -205,10 +205,13 @@ impl Candidate {
     }
 }
 
-/// 一层候选：优先级数字相同的目标构成一层（§9.2）。
+/// 一层候选：同角色（正常 / 备用）且优先级数字相同的目标构成一层（§9.2）。
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub priority: i32,
+    /// 是否属于分组备用账号层：备用层严格排在所有正常层之后，
+    /// 日常不参与调度，仅当同分组正常候选全部不可用或尝试全部失败时才会启用。
+    pub is_backup: bool,
     /// 已按加权随机排好的尝试顺序。
     pub candidates: Vec<Candidate>,
 }
@@ -593,25 +596,27 @@ pub fn plan(
         });
     }
 
-    type EligibleEntry = (
-        Arc<TargetView>,
-        Multiplier,
-        Vec<Choice>,
-        Option<String>,
-        bool,
-        u8,
-    );
-    let mut eligible: Vec<EligibleEntry> = Vec::new();
-    let mut unhealthy_fallbacks: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, u8)> = Vec::new();
+    let mut normal_eligible: Vec<EligibleEntry> = Vec::new();
+    let mut backup_eligible: Vec<EligibleEntry> = Vec::new();
+    let mut normal_unhealthy_fallbacks: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, u8)> =
+        Vec::new();
+    let mut backup_unhealthy_fallbacks: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, u8)> =
+        Vec::new();
     let mut reasons: Vec<Ineligible> = Vec::new();
     let now_instant = tokio::time::Instant::now();
     // 最早能自己恢复的那个目标还要等多久（§13.6）。只认冷却：别的拦路者
     // 不会自己好，等多久都没用。
     let mut wait: Option<Duration> = None;
     for target in &model.targets {
+        let is_backup = target.account.is_backup;
         match check_eligibility(group, target, context) {
             Ok((multiplier, choices)) => {
-                eligible.push((Arc::clone(target), multiplier, choices, None, false, 0));
+                let entry = (Arc::clone(target), multiplier, choices, None, false, 0);
+                if is_backup {
+                    backup_eligible.push(entry);
+                } else {
+                    normal_eligible.push(entry);
+                }
             }
             Err(reason) => {
                 if matches!(
@@ -644,7 +649,12 @@ pub fn plan(
                             context.now_unix,
                         )
                         .value;
-                    eligible.push((Arc::clone(target), multiplier, choices, None, false, 0));
+                    let entry = (Arc::clone(target), multiplier, choices, None, false, 0);
+                    if is_backup {
+                        backup_eligible.push(entry);
+                    } else {
+                        normal_eligible.push(entry);
+                    }
                 } else if let Some(rank) = fallback_health_rank(&reason)
                     && has_enabled_key_for_fallback(context, target)
                     && let Ok(choices) = endpoints::choices(
@@ -658,7 +668,7 @@ pub fn plan(
                     )
                 {
                     // 动态健康异常（冷却/额度耗尽/Key 失效）且静态硬约束均满足：
-                    // 暂存为全员异常时的兜底候选。
+                    // 暂存为全员异常时的兜底候选。停用、倍率未知/超限等硬约束仍严格拦截。
                     let multiplier = context
                         .multipliers
                         .effective(
@@ -667,35 +677,116 @@ pub fn plan(
                             context.now_unix,
                         )
                         .value;
-                    unhealthy_fallbacks.push((Arc::clone(target), multiplier, choices, rank));
+                    let fb = (Arc::clone(target), multiplier, choices, rank);
+                    if is_backup {
+                        backup_unhealthy_fallbacks.push(fb);
+                    } else {
+                        normal_unhealthy_fallbacks.push(fb);
+                    }
                 }
                 reasons.push(reason);
             }
         }
     }
 
-    // 分组全员异常兜底：当该模型没有任何健康（或仅忙）的目标可用时，不直接拒绝请求，
-    // 而是把所有仅因动态健康状态（冷却/额度耗尽/Key 失效）被拦下的目标全部放入计划，
-    // 按优先级层与健康档位挨个尝试，直到出现可用账号或全部失败。
-    // 停用、倍率未知/超限、能力不支持、无启用 Key 等硬约束仍然严格生效。
-    if eligible.is_empty() && !unhealthy_fallbacks.is_empty() {
-        for (target, multiplier, choices, rank) in unhealthy_fallbacks {
-            eligible.push((target, multiplier, choices, None, true, rank));
-        }
-    }
+    // 分组备用账号与全员异常兜底规则：
+    // 1. 只要存在健康（或仅忙）的正常或备用目标，就走严格阶梯：正常层在前，备用层严格在后；
+    //    正常号全部不可用时直接切换至健康备用号，不把异常冷却的正常号塞到健康备用前面；
+    //    一旦任意正常号恢复（冷却到期半开 / 重新启用 / 倍率回落），正常层重新占据第 0 层，
+    //    请求自动切回正常号，备用号恢复待命。
+    // 2. 当正常号与备用号均无健康/忙目标时，启用全员异常兜底逐个试探：仍严格先试正常号、
+    //    再试备用号。停用、倍率未知/超限、能力不支持、无启用 Key 等硬约束始终严格生效。
+    let (normal_entries, backup_entries) =
+        if !normal_eligible.is_empty() || !backup_eligible.is_empty() {
+            (normal_eligible, backup_eligible)
+        } else {
+            let normal_fb = normal_unhealthy_fallbacks
+                .into_iter()
+                .map(|(target, multiplier, choices, rank)| {
+                    (target, multiplier, choices, None, true, rank)
+                })
+                .collect();
+            let backup_fb = backup_unhealthy_fallbacks
+                .into_iter()
+                .map(|(target, multiplier, choices, rank)| {
+                    (target, multiplier, choices, None, true, rank)
+                })
+                .collect();
+            (normal_fb, backup_fb)
+        };
 
     // 过滤原因在这里就合并好：`failure()` 的每一个分支都要带着它返回（§24.1）。
     // 早先只在成功路径上合并，于是"全部目标都不合格"这种最需要诊断的请求，
     // 记录里反而一个原因都没有。
     let filtered = merge_reasons(&reasons);
 
-    if eligible.is_empty() {
+    if normal_entries.is_empty() && backup_entries.is_empty() {
         return Err(failure(model_name, group, &reasons, wait, filtered));
     }
 
-    // 参照系按优先级层独立计算：避免低优先级备用层（如免费/极慢备线）压缩主力层的
-    // 倍率与延迟区分度，同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
-    let scoring: Vec<score::Candidate> = eligible
+    // 正常池与备用池完全隔离打分与建层：备用账号绝不进入正常账号的评分参照系，
+    // 也不影响正常请求的最便宜/最贵倍率反事实基准；正常层始终排在所有备用层之前。
+    let requested = context.translation.requested_capabilities();
+    let has_normal = !normal_entries.is_empty();
+    let (mut layers, normal_cheapest, normal_dearest) = build_pool_layers(
+        normal_entries,
+        false,
+        group,
+        context,
+        &requested,
+        if has_normal { affinity } else { None },
+        random,
+    );
+    let (backup_layers, backup_cheapest, backup_dearest) = build_pool_layers(
+        backup_entries,
+        true,
+        group,
+        context,
+        &requested,
+        if has_normal { None } else { affinity },
+        random,
+    );
+    layers.extend(backup_layers);
+
+    let (cheapest, dearest) = if has_normal {
+        (normal_cheapest, normal_dearest)
+    } else {
+        (backup_cheapest, backup_dearest)
+    };
+    Ok(Plan {
+        layers,
+        cheapest,
+        dearest,
+        filtered,
+    })
+}
+
+type EligibleEntry = (
+    Arc<TargetView>,
+    Multiplier,
+    Vec<Choice>,
+    Option<String>,
+    bool,
+    u8,
+);
+
+/// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率区间。
+fn build_pool_layers(
+    entries: Vec<EligibleEntry>,
+    is_backup: bool,
+    group: &GroupView,
+    context: &Context<'_>,
+    requested: &[&'static str],
+    affinity: Option<&str>,
+    random: &mut impl FnMut() -> f64,
+) -> (Vec<Layer>, Option<Multiplier>, Option<Multiplier>) {
+    if entries.is_empty() {
+        return (Vec::new(), None, None);
+    }
+
+    // 参照系按优先级层独立计算：避免低优先级备线压缩主力层的倍率与延迟区分度，
+    // 同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
+    let scoring: Vec<score::Candidate> = entries
         .iter()
         .map(|(target, multiplier, _, _, _, _)| score::Candidate {
             target_id: target.target.id.clone(),
@@ -735,14 +826,14 @@ pub fn plan(
     ];
     let mut layer_indices: std::collections::BTreeMap<i32, Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (idx, (target, _, _, _, _, _)) in eligible.iter().enumerate() {
+    for (idx, (target, _, _, _, _, _)) in entries.iter().enumerate() {
         layer_indices.entry(target.priority).or_default().push(idx);
     }
     for indices in layer_indices.values() {
         let layer_candidates: Vec<score::Candidate> =
             indices.iter().map(|&i| scoring[i].clone()).collect();
         // 多候选层按层内独立参照系打分，防止低优先级免费/慢速备线压缩主力层抽签区分度；
-        // 单候选层无层内竞争，沿用模型级参照系以保留跨层分数可比性。
+        // 单候选层无层内竞争，沿用本池（正常池或备用池）参照系以保留跨层分数可比性。
         let frame = if layer_candidates.len() >= 2 {
             &layer_candidates
         } else {
@@ -764,9 +855,7 @@ pub fn plan(
         }
     }
 
-    // 本次请求真正需要的能力（§14.2 的 requested_capabilities）。
-    let requested = context.translation.requested_capabilities();
-    let candidates: Vec<(Candidate, score::Stats)> = eligible
+    let candidates: Vec<(Candidate, score::Stats)> = entries
         .into_iter()
         .zip(scores)
         .zip(stats_list)
@@ -785,7 +874,7 @@ pub fn plan(
                 ),
                 stats,
             )| {
-                let catalog_discouraged = catalog_discouraged(&target, &requested);
+                let catalog_discouraged = catalog_discouraged(&target, requested);
                 (
                     Candidate {
                         target,
@@ -805,19 +894,16 @@ pub fn plan(
 
     let cheapest = candidates.iter().map(|(c, _)| c.multiplier).min();
     let dearest = candidates.iter().map(|(c, _)| c.multiplier).max();
-    Ok(Plan {
-        layers: into_layers(
-            candidates,
-            context.health,
-            affinity,
-            context.request_bytes,
-            context.now_unix,
-            random,
-        ),
-        cheapest,
-        dearest,
-        filtered,
-    })
+    let layers = into_layers(
+        candidates,
+        is_backup,
+        context.health,
+        affinity,
+        context.request_bytes,
+        context.now_unix,
+        random,
+    );
+    (layers, cheapest, dearest)
 }
 
 /// 动态健康故障在全员异常兜底中的优先级档位（小者优先）：
@@ -858,6 +944,7 @@ fn catalog_discouraged(target: &TargetView, requested: &[&'static str]) -> bool 
 /// 的目标根本轮不到。
 fn into_layers(
     mut candidates: Vec<(Candidate, score::Stats)>,
+    is_backup: bool,
     health: &health::Registry,
     affinity: Option<&str>,
     request_bytes: usize,
@@ -901,6 +988,7 @@ fn into_layers(
             .collect();
         layers.push(Layer {
             priority,
+            is_backup,
             candidates: ordered,
         });
     }
@@ -1256,6 +1344,7 @@ mod tests {
             limits: Limits::default(),
             allow_private_network: false,
             enabled,
+            is_backup: false,
             hide_original: false,
             auto_sync: false,
             model_synced_at: None,
@@ -2455,5 +2544,274 @@ mod tests {
             idle_share * 100.0
         );
         drop(admissions);
+    }
+
+    fn backup_account(
+        id: &str,
+        multiplier: &str,
+        protocol: Protocol,
+        enabled: bool,
+    ) -> Arc<Account> {
+        let mut acc = (*account(id, multiplier, protocol, enabled)).clone();
+        acc.is_backup = true;
+        Arc::new(acc)
+    }
+
+    #[test]
+    fn backup_account_never_enters_normal_layer_even_with_higher_priority_or_cheaper_multiplier() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        // 备用号优先级 100 且倍率 0.1，远优于正常号（优先级 0、倍率 0.8），
+        // 但正常号可用时，备用号绝不进入正常层，也不污染正常池的最便宜倍率基准。
+        let group = group_with(
+            "1.0",
+            vec![
+                target(
+                    "normal",
+                    account("a1", "0.8", Protocol::OpenAiChat, true),
+                    0,
+                ),
+                target(
+                    "backup",
+                    backup_account("a2", "0.1", Protocol::OpenAiChat, true),
+                    100,
+                ),
+            ],
+        );
+        let planned = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+
+        assert_eq!(planned.layers.len(), 2);
+        assert!(!planned.layers[0].is_backup);
+        assert_eq!(planned.layers[0].candidates.len(), 1);
+        assert_eq!(planned.layers[0].candidates[0].target.target.id, "normal");
+        assert!(planned.layers[1].is_backup);
+        assert_eq!(planned.layers[1].candidates.len(), 1);
+        assert_eq!(planned.layers[1].candidates[0].target.target.id, "backup");
+        assert_eq!(planned.cheapest, Some(Multiplier::parse("0.8").unwrap()));
+        assert_eq!(planned.dearest, Some(Multiplier::parse("0.8").unwrap()));
+    }
+
+    #[test]
+    fn backup_account_takes_over_when_all_normal_accounts_are_unavailable_and_reverts_on_recovery()
+    {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let group = group_with(
+            "1.0",
+            vec![
+                target(
+                    "normal",
+                    account("a1", "0.5", Protocol::OpenAiChat, true),
+                    50,
+                ),
+                target(
+                    "backup",
+                    backup_account("a2", "0.9", Protocol::OpenAiChat, true),
+                    100,
+                ),
+            ],
+        );
+
+        // 打满 5 次连续故障让正常号进入冷却。
+        for _ in 0..5 {
+            let adm = fixture
+                .health
+                .try_admit(
+                    health::Caller {
+                        account_id: "a1",
+                        key_id: None,
+                        target_id: "normal",
+                    },
+                    health::AdmissionLimits::default(),
+                    0,
+                )
+                .unwrap();
+            adm.settle(health::Outcome::Fault, None);
+        }
+
+        // 所有正常号均不可用：直接切换到健康备用号，不把冷却中的正常号塞在前面。
+        let during_outage = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        assert_eq!(during_outage.layers.len(), 1);
+        assert!(during_outage.layers[0].is_backup);
+        assert_eq!(
+            during_outage.layers[0].candidates[0].target.target.id,
+            "backup"
+        );
+        assert!(!during_outage.layers[0].candidates[0].fallback_probe);
+
+        // 正常号恢复后，立刻切回正常层，备用号恢复待命，且绑定在备用号上的粘性不再命中首层。
+        fixture.health.clear_target_faults("normal");
+        let after_recovery = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            Some("backup"),
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        assert_eq!(after_recovery.layers.len(), 2);
+        assert!(!after_recovery.layers[0].is_backup);
+        assert_eq!(
+            after_recovery.layers[0].candidates[0].target.target.id,
+            "normal"
+        );
+        assert!(
+            binding_target(&after_recovery, "backup", true).is_none(),
+            "正常号恢复后，备用号上的粘性绑定必须失效并切回正常号"
+        );
+    }
+
+    #[test]
+    fn backup_account_exceeding_group_multiplier_limit_is_still_refused() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+
+        // 正常号停用，备用号倍率 1.5 超过分组上限 1.0：仍绝对不允许调用。
+        let group = group_with(
+            "1.0",
+            vec![
+                target(
+                    "normal",
+                    account("a1", "0.5", Protocol::OpenAiChat, false),
+                    50,
+                ),
+                target(
+                    "backup",
+                    backup_account("a2", "1.5", Protocol::OpenAiChat, true),
+                    100,
+                ),
+            ],
+        );
+        let err = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::MultiplierExceeded);
+
+        // 正常号冷却中，备用号倍率 1.5 超限：只能走正常号兜底试探，绝不能放行超倍率备用号。
+        let group_cooling = group_with(
+            "1.0",
+            vec![
+                target(
+                    "normal",
+                    account("a1", "0.5", Protocol::OpenAiChat, true),
+                    50,
+                ),
+                target(
+                    "backup",
+                    backup_account("a2", "1.5", Protocol::OpenAiChat, true),
+                    100,
+                ),
+            ],
+        );
+        for _ in 0..5 {
+            let adm = fixture
+                .health
+                .try_admit(
+                    health::Caller {
+                        account_id: "a1",
+                        key_id: None,
+                        target_id: "normal",
+                    },
+                    health::AdmissionLimits::default(),
+                    0,
+                )
+                .unwrap();
+            adm.settle(health::Outcome::Fault, None);
+        }
+        let fallback_plan = plan(
+            &group_cooling,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        let ids: Vec<_> = fallback_plan
+            .attempts()
+            .into_iter()
+            .map(|c| c.target.target.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["normal"],
+            "倍率超限的备用号绝不能进入任何候选或兜底列表"
+        );
+    }
+
+    #[test]
+    fn when_both_normal_and_backup_are_unhealthy_fallback_tries_normal_before_backup() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let group = group_with(
+            "1.0",
+            vec![
+                target(
+                    "normal",
+                    account("a1", "0.5", Protocol::OpenAiChat, true),
+                    0,
+                ),
+                target(
+                    "backup",
+                    backup_account("a2", "0.5", Protocol::OpenAiChat, true),
+                    100,
+                ),
+            ],
+        );
+        for (acc, tgt) in [("a1", "normal"), ("a2", "backup")] {
+            for _ in 0..5 {
+                let adm = fixture
+                    .health
+                    .try_admit(
+                        health::Caller {
+                            account_id: acc,
+                            key_id: None,
+                            target_id: tgt,
+                        },
+                        health::AdmissionLimits::default(),
+                        0,
+                    )
+                    .unwrap();
+                adm.settle(health::Outcome::Fault, None);
+            }
+        }
+
+        let planned = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        assert_eq!(planned.layers.len(), 2);
+        assert!(!planned.layers[0].is_backup);
+        assert_eq!(planned.layers[0].candidates[0].target.target.id, "normal");
+        assert!(planned.layers[0].candidates[0].fallback_probe);
+        assert!(planned.layers[1].is_backup);
+        assert_eq!(planned.layers[1].candidates[0].target.target.id, "backup");
+        assert!(planned.layers[1].candidates[0].fallback_probe);
     }
 }

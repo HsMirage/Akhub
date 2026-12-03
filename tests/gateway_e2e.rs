@@ -158,6 +158,7 @@ async fn wire_target(
         // 假上游监听在 127.0.0.1，必须显式开启内网访问才能通过 SSRF 检查。
         allow_private_network: true,
         enabled: true,
+        is_backup: false,
         hide_original: false,
         auto_sync: false,
         model_synced_at: None,

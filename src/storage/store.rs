@@ -1325,6 +1325,7 @@ impl Store {
                         "limit_concurrency",
                         "allow_private_network",
                         "enabled",
+                        "is_backup",
                         "auto_sync",
                         "hide_original",
                         "created_at",
@@ -1557,8 +1558,8 @@ impl Store {
                     preferred_protocol, adaptive_protocol, default_priority, calibration,
                     multiplier_mode, manual_multiplier, new_api_user_id, new_api_group,
                     limit_rpm, limit_tpm, limit_concurrency, allow_private_network, enabled,
-                    auto_sync, hide_original, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    is_backup, auto_sync, hide_original, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(account, "id"))
             // 未分配账号在备份里是 null / 缺字段，不能写成空串——空串会被
@@ -1579,6 +1580,7 @@ impl Store {
             .bind(int_opt_field(account, "limit_concurrency"))
             .bind(bool_field(account, "allow_private_network"))
             .bind(bool_field(account, "enabled"))
+            .bind(bool_field(account, "is_backup"))
             .bind(bool_field(account, "auto_sync"))
             .bind(bool_field(account, "hide_original"))
             .bind(int_field(account, "created_at"))
@@ -2813,6 +2815,7 @@ mod tests {
             limits: Limits::default(),
             allow_private_network: false,
             enabled: true,
+            is_backup: false,
             hide_original: false,
             auto_sync: false,
             model_synced_at: None,

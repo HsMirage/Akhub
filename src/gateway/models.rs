@@ -176,6 +176,7 @@ mod tests {
             limits: crate::domain::Limits::default(),
             allow_private_network: false,
             enabled: true,
+            is_backup: false,
             hide_original: false,
             auto_sync: false,
             model_synced_at: None,

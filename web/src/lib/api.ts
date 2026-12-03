@@ -233,6 +233,8 @@ export interface AccountInput {
   limits?: Limits;
   allow_private_network?: boolean;
   enabled?: boolean;
+  /** 分组备用账号标记：开启后日常不参与调度，仅正常号全不可用时接管。 */
+  is_backup?: boolean;
   /** 开启后全量托管上游模型，忽略选择集（§16.2）。 */
   auto_sync?: boolean;
   /** 账号级隐藏原始模型；打开后没设置下游模型名的模型不对外暴露。 */

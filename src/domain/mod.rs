@@ -231,6 +231,9 @@ pub struct Account {
     pub limits: Limits,
     pub allow_private_network: bool,
     pub enabled: bool,
+    /// 分组备用账号标记：开启后日常不参与调度，仅当同分组其他正常账号全部不可用时
+    /// 才会切换接管；正常账号恢复后自动切回并恢复备用状态。倍率上限等硬约束照常生效。
+    pub is_backup: bool,
     /// 模型自动同步：打开后忽略选择集，全量托管上游模型（§16.2）。
     pub auto_sync: bool,
     /// 账号级隐藏原始模型开关（§16.4 修订）。

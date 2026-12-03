@@ -86,6 +86,17 @@ export function Groups({
     { kind: "delete" | "regenerate"; group: Group } | null
   >(null);
 
+  const backupAccountsByGroup = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const account of data.accounts) {
+      if (!account.is_backup || account.group_id === null) continue;
+      const list = map.get(account.group_id);
+      if (list) list.push(account.name);
+      else map.set(account.group_id, [account.name]);
+    }
+    return map;
+  }, [data.accounts]);
+
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return data.groups.filter((group) => {
@@ -182,9 +193,23 @@ export function Groups({
                       </td>
                     </tr>
                   ) : (
-                    filteredGroups.map((group) => (
+                    filteredGroups.map((group) => {
+                      const backupNames = backupAccountsByGroup.get(group.id) ?? [];
+                      return (
                       <tr key={group.id}>
-                        <td className="cell-strong">{group.name}</td>
+                        <td className="cell-strong">
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <span>{group.name}</span>
+                            {backupNames.length > 0 && (
+                              <Badge
+                                tone="info"
+                                title={`备用账号：${backupNames.join("、")}`}
+                              >
+                                {backupNames.length} 备用
+                              </Badge>
+                            )}
+                          </div>
+                        </td>
                         <td className="mono cell-dim">{group.key_prefix}…</td>
                         <td className="mono">{group.multiplier_limit}</td>
                         <td>
@@ -254,7 +279,8 @@ export function Groups({
                           </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>

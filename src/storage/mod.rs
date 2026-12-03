@@ -34,7 +34,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// v28：清理冗余索引 `idx_attempts_request` 与无效 4 列索引
 /// `idx_records_target_dimension`，新增 `idx_records_target_started`、
 /// 覆盖索引 `idx_records_started_summary` 与 `idx_records_account_model_started`。
-pub const SCHEMA_VERSION: i64 = 28;
+///
+/// v29：`upstream_accounts` 新增分组备用账号标记 `is_backup`。
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -167,6 +169,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 28 {
                 migrate_v27_to_v28(pool).await?;
+            }
+            if version < 29 {
+                migrate_v28_to_v29(pool).await?;
             }
         }
         Some(_) => {}
@@ -504,6 +509,33 @@ async fn migrate_v27_to_v28(pool: &SqlitePool) -> Result<()> {
     write_schema_version_of(&mut tx, 28).await?;
     tx.commit().await.context("提交 v28 迁移失败")?;
     tracing::info!("数据库结构已从 v27 升级到 v28");
+    Ok(())
+}
+
+/// v28 → v29：`upstream_accounts` 新增分组备用账号标记 `is_backup`。
+///
+/// 幂等检查列是否已存在，老库已有账号默认均为正常账号（`is_backup = 0`）。
+async fn migrate_v28_to_v29(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v29 迁移事务失败")?;
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('upstream_accounts')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 upstream_accounts 列清单失败")?;
+    if !existing.iter().any(|name| name == "is_backup") {
+        sqlx::query(
+            "ALTER TABLE upstream_accounts ADD COLUMN is_backup INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await
+        .context("v29 迁移新增 upstream_accounts.is_backup 失败")?;
+    }
+    write_schema_version_of(&mut tx, 29).await?;
+    tx.commit().await.context("提交 v29 迁移失败")?;
+    tracing::info!("数据库结构已从 v28 升级到 v29");
     Ok(())
 }
 

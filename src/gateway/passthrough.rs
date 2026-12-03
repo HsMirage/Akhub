@@ -579,11 +579,12 @@ fn sticky_busy_wait(
         .targets
         .iter()
         .find(|target| target.target.id == target_id)?;
-    if plan
-        .layers
-        .first()
-        .is_some_and(|layer| target.priority < layer.priority)
-    {
+    if plan.layers.first().is_some_and(|layer| {
+        // 备用账号永远低于任何正常账号，不论 default_priority 数值高低；
+        // 正常号恢复后必须立刻切回，绝不继续等待备用号。
+        (target.account.is_backup && !layer.is_backup)
+            || (target.account.is_backup == layer.is_backup && target.priority < layer.priority)
+    }) {
         return None;
     }
     let remaining = forward
@@ -1228,12 +1229,32 @@ async fn forward_inner(
     }
 
     // 第二步：逐层游走。层内先耗尽，再降层；层内全忙则在本层排队（§13.6）。
+    // 当正常目标总数不超过失控保护上限且已全部尝试失败时，仍为备用层保留独立的
+    // MAX_TARGET_ATTEMPTS 预算，避免 8 个正常目标全挂时卡死在备用层门外；
+    // 若正常目标数本身超过上限而被截断，说明尚有未试过的正常目标，绝不越过正常池切备用。
+    let normal_targets_in_plan: usize = plan
+        .layers
+        .iter()
+        .filter(|layer| !layer.is_backup)
+        .map(|layer| layer.candidates.len())
+        .sum();
     for layer in &plan.layers {
         let fallback_layer = layer.candidates.iter().all(|c| c.fallback_probe);
-        if !fallback_layer && walk.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS {
+        let attempt_cap = if layer.is_backup {
+            if !fallback_layer && normal_targets_in_plan > routing::MAX_TARGET_ATTEMPTS {
+                break;
+            }
+            normal_targets_in_plan.saturating_add(routing::MAX_TARGET_ATTEMPTS)
+        } else {
+            routing::MAX_TARGET_ATTEMPTS
+        };
+        if !fallback_layer && walk.distinct_attempted_targets() >= attempt_cap {
             break;
         }
-        match walk.walk_layer(&layer.candidates, &sticky_key).await {
+        match walk
+            .walk_layer(&layer.candidates, &sticky_key, attempt_cap)
+            .await
+        {
             Flow::Done(response) => return response,
             Flow::QueueFull => return walk.queue_full(),
             Flow::Exhausted => {
@@ -1289,6 +1310,7 @@ impl Walk<'_> {
         &mut self,
         candidates: &[routing::Candidate],
         sticky_key: &Option<(sticky::Key, sticky::Origin)>,
+        attempt_cap: usize,
     ) -> Flow {
         let (lossless, degraded): (Vec<_>, Vec<_>) = candidates
             .iter()
@@ -1296,7 +1318,7 @@ impl Walk<'_> {
 
         // 先完整耗尽无损候选。无损候选只是忙并不算失败，此时不能绕过它们
         // 直接使用降级候选，否则“降级只在故障切换时生效”会被并发高峰打破。
-        let busy = match self.try_candidates(lossless, sticky_key).await {
+        let busy = match self.try_candidates(lossless, sticky_key, attempt_cap).await {
             Ok(busy) => busy,
             Err(flow) => return flow,
         };
@@ -1314,7 +1336,7 @@ impl Walk<'_> {
         }
 
         // 只有无损候选都失败后，才尝试白名单降级候选。
-        let busy = match self.try_candidates(degraded, sticky_key).await {
+        let busy = match self.try_candidates(degraded, sticky_key, attempt_cap).await {
             Ok(busy) => busy,
             Err(flow) => return flow,
         };
@@ -1339,12 +1361,11 @@ impl Walk<'_> {
         &mut self,
         candidates: Vec<&'a routing::Candidate>,
         sticky_key: &Option<(sticky::Key, sticky::Origin)>,
+        attempt_cap: usize,
     ) -> Result<Vec<&'a routing::Candidate>, Flow> {
         let mut busy: Vec<&'a routing::Candidate> = Vec::new();
         for candidate in candidates {
-            if !candidate.fallback_probe
-                && self.distinct_attempted_targets() >= routing::MAX_TARGET_ATTEMPTS
-            {
+            if !candidate.fallback_probe && self.distinct_attempted_targets() >= attempt_cap {
                 break;
             }
             // 这一轮还没有选定 Key，用"绑定/无绑定"这一维判断是否试过；

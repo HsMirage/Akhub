@@ -43,7 +43,9 @@ import {
 interface ResolvedTarget {
   target: DispatchTarget;
   account: Account | undefined;
-  /** 同一模型内从高到低排出的层号（1 起）；数字相同为同层。 */
+  /** 所属账号是否为分组备用账号。 */
+  isBackup: boolean;
+  /** 同一角色（正常/备用）内从高到低排出的层号（1 起）；数字相同为同层。 */
   layer: number;
   /** 层内按**调度器同一把抽签权重**归一化后的预计流量占比（§9.5）。 */
   share: number;
@@ -151,11 +153,19 @@ export function Targets({
     return data.models
       .map((model) => {
         const raw = (targetsByModel.get(model.id) ?? [])
-          .map<Omit<ResolvedTarget, "layer" | "share">>((target) => ({
-            target,
-            account: accounts.get(target.account_id),
-          }))
+          .map<Omit<ResolvedTarget, "layer" | "share">>((target) => {
+            const account = accounts.get(target.account_id);
+            return {
+              target,
+              account,
+              isBackup: target.is_backup ?? account?.is_backup ?? false,
+            };
+          })
           .sort((left, right) => {
+            // 正常账号永远排在备用账号之前；同角色内按优先级降序、评分降序。
+            if (left.isBackup !== right.isBackup) {
+              return left.isBackup ? 1 : -1;
+            }
             if (right.target.priority !== left.target.priority) {
               return right.target.priority - left.target.priority;
             }
@@ -164,14 +174,20 @@ export function Targets({
             return rightScore - leftScore;
           });
 
-        // 同优先级构成一层；预计分配由后端按调度器同一公式算好（§9.5）。
-        const layerPriorities = [...new Set(raw.map((item) => item.target.priority))].sort(
-          (a, b) => b - a,
-        );
+        // 正常层与备用层各自按优先级分层；预计分配由后端按调度器同一公式算好（§9.5）。
+        const normalLayerPriorities = [
+          ...new Set(raw.filter((item) => !item.isBackup).map((item) => item.target.priority)),
+        ].sort((a, b) => b - a);
+        const backupLayerPriorities = [
+          ...new Set(raw.filter((item) => item.isBackup).map((item) => item.target.priority)),
+        ].sort((a, b) => b - a);
 
         const resolved: ResolvedTarget[] = raw.map((item) => ({
           ...item,
-          layer: layerPriorities.indexOf(item.target.priority) + 1,
+          layer:
+            (item.isBackup ? backupLayerPriorities : normalLayerPriorities).indexOf(
+              item.target.priority,
+            ) + 1,
           share: item.target.share,
         }));
         const aliases = [
@@ -501,21 +517,40 @@ const ModelBlock = memo(function ModelBlock({
   const { model, aliases, targets } = entry;
   const handleToggle = () => onToggle(model.id);
   const issueCount = targets.filter(({ target, account }) => targetHasIssue(target, account)).length;
-  const activeCount = targets.filter(
-    ({ target, account }) =>
-      target.enabled &&
-      account?.enabled !== false &&
-      target.status === "active" &&
-      target.pause_reason === null,
-  ).length;
-  const layers = [...new Set(targets.map((item) => item.layer))]
+  const isTargetActive = ({ target, account }: ResolvedTarget) =>
+    target.enabled &&
+    account?.enabled !== false &&
+    (target.status === "active" || target.status === "multiplier_stale") &&
+    target.pause_reason === null;
+  const activeCount = targets.filter(isTargetActive).length;
+  const normalTargets = targets.filter((item) => !item.isBackup);
+  const backupTargets = targets.filter((item) => item.isBackup);
+  const normalActiveCount = normalTargets.filter(isTargetActive).length;
+  const backupActiveCount = backupTargets.filter(isTargetActive).length;
+  const backupTakeover =
+    normalTargets.length > 0 && normalActiveCount === 0 && backupActiveCount > 0;
+  const backupActive = normalTargets.length === 0 || normalActiveCount === 0;
+
+  const normalLayers = [...new Set(normalTargets.map((item) => item.layer))]
     .sort((a, b) => a - b)
     .map((layer) => ({
+      key: `normal-${layer}`,
+      isBackup: false,
       layer,
-      priority: targets.find((item) => item.layer === layer)?.target.priority ?? 0,
-      targets: targets.filter((item) => item.layer === layer),
+      priority: normalTargets.find((item) => item.layer === layer)?.target.priority ?? 0,
+      targets: normalTargets.filter((item) => item.layer === layer),
     }));
-  const primaryLeader = layers[0]?.targets[0];
+  const backupLayers = [...new Set(backupTargets.map((item) => item.layer))]
+    .sort((a, b) => a - b)
+    .map((layer) => ({
+      key: `backup-${layer}`,
+      isBackup: true,
+      layer,
+      priority: backupTargets.find((item) => item.layer === layer)?.target.priority ?? 0,
+      targets: backupTargets.filter((item) => item.layer === layer),
+    }));
+  const layers = [...normalLayers, ...backupLayers];
+  const primaryLeader = (backupActive ? backupLayers[0] : normalLayers[0])?.targets[0];
   const busy = targets.reduce((sum, { target }) => sum + target.inflight, 0);
   const capped = targets.filter(
     ({ target }) => target.effective_limits.max_concurrency !== null,
@@ -556,10 +591,12 @@ const ModelBlock = memo(function ModelBlock({
           <Badge tone={model.listed ? "success" : "warn"}>
             {model.listed ? "已上架" : "未上架"}
           </Badge>
+          {backupTakeover && <Badge tone="warn">备用接管</Badge>}
           {issueCount > 0 && <Badge tone="warn">{issueCount} 个异常</Badge>}
           {!expanded && primaryLeader?.account && primaryLeader.share > 0 && (
             <span className="text-faint" style={{ fontSize: 12 }}>
-              主力 {primaryLeader.account.name} ({Math.round(primaryLeader.share * 100)}%)
+              {backupTakeover ? "备用接管" : "主力"} {primaryLeader.account.name} (
+              {Math.round(primaryLeader.share * 100)}%)
             </span>
           )}
         </div>
@@ -579,6 +616,12 @@ const ModelBlock = memo(function ModelBlock({
             <b>{activeCount}</b>
             <span>/{targets.length} 活跃</span>
           </span>
+          {backupTargets.length > 0 && (
+            <span className="routing-model-stat">
+              <b>{backupTargets.length}</b>
+              <span>备用</span>
+            </span>
+          )}
           <span className="routing-model-stat">
             <b>{layers.length}</b>
             <span>层</span>
@@ -601,15 +644,37 @@ const ModelBlock = memo(function ModelBlock({
 
       {expanded && (
       <div className="routing-layers">
-        {layers.map((layer, index) => (
-          <div className="routing-layer" key={layer.layer}>
-            <div className={`routing-layer-head${index === 0 ? " is-primary" : ""}`}>
-              <span className="routing-layer-index">第 {layer.layer} 层</span>
+        {layers.map((layer, index) => {
+          const isPrimaryNormal = !layer.isBackup && index === 0;
+          const isActiveBackup = layer.isBackup && backupActive;
+          const layerLabel = layer.isBackup
+            ? backupLayers.length > 1
+              ? `备用第 ${layer.layer} 层`
+              : "备用层"
+            : `第 ${layer.layer} 层`;
+          const headClass = layer.isBackup
+            ? isActiveBackup
+              ? "routing-layer-head is-backup-active"
+              : "routing-layer-head is-backup"
+            : `routing-layer-head${isPrimaryNormal ? " is-primary" : ""}`;
+          return (
+          <div className="routing-layer" key={layer.key}>
+            <div className={headClass}>
+              <span className="routing-layer-index">{layerLabel}</span>
               <span className="routing-layer-priority">账号优先级 {layer.priority}</span>
+              {layer.isBackup && backupTakeover && layer.layer === 1 && (
+                <Badge tone="warn">备用接管中</Badge>
+              )}
               <span className="routing-layer-note">
-                {index === 0
-                  ? "日常流量都走这一层；同层按 Scoring v2（Softmax + UCB + 实时并发削峰）分配"
-                  : "上一层全部不可用（停用 / 冷却 / 额度耗尽）时才会使用"}
+                {layer.isBackup
+                  ? backupTakeover
+                    ? "所有正常账号当前不可用，流量已切换至备用层；正常账号恢复后自动切回（倍率超限仍禁止调用）"
+                    : normalTargets.length === 0
+                      ? "当前模型仅有备用账号，有效倍率不超限时按 Scoring v2 分配"
+                      : "备用待命：日常不参与调度，仅当上方正常账号全部不可用时才会切换至此；正常账号恢复后自动切回（倍率超限仍禁止调用）"
+                  : isPrimaryNormal
+                    ? "日常流量都走这一层；同层按 Scoring v2（Softmax + UCB + 实时并发削峰）分配"
+                    : "上一层全部不可用（停用 / 冷却 / 额度耗尽）时才会使用"}
               </span>
             </div>
             <div className="table-wrap">
@@ -669,20 +734,27 @@ const ModelBlock = memo(function ModelBlock({
                     >
                       <td title={`${account?.name ?? "账号已删除"} / ${target.upstream_model}`}>
                         <div className="routing-account-cell">
-                          {account ? (
-                            <button
-                              type="button"
-                              className="link-button routing-account-name cell-truncate"
-                              title={`打开「${account.name}」的模型管理`}
-                              onClick={() =>
-                                navigate("accounts", { account: account.id, manage: "1" })
-                              }
-                            >
-                              {account.name}
-                            </button>
-                          ) : (
-                            <span className="routing-account-name">账号已删除</span>
-                          )}
+                          <div className="row" style={{ gap: 5, minWidth: 0 }}>
+                            {account ? (
+                              <button
+                                type="button"
+                                className="link-button routing-account-name cell-truncate"
+                                title={`打开「${account.name}」的模型管理`}
+                                onClick={() =>
+                                  navigate("accounts", { account: account.id, manage: "1" })
+                                }
+                              >
+                                {account.name}
+                              </button>
+                            ) : (
+                              <span className="routing-account-name">账号已删除</span>
+                            )}
+                            {layer.isBackup && (
+                              <Badge tone="info" title="分组备用账号">
+                                备用
+                              </Badge>
+                            )}
+                          </div>
                           <span
                             className="routing-upstream-model mono cell-truncate"
                             title={`上游模型名：${target.upstream_model}`}
@@ -843,21 +915,40 @@ const ModelBlock = memo(function ModelBlock({
                       <td
                         className="tabular"
                         title={
-                          hasDampingShift
-                            ? `实时分配 ${Math.round(share * 100)}%（阻尼前理论 ${Math.round(baseShare * 100)}%，并发阻尼 ×${damping.toFixed(2)}）`
-                            : undefined
+                          layer.isBackup && !backupActive
+                            ? share > 0
+                              ? `正常账号可用时待命不参与分配；接管后层内预计占 ${Math.round(share * 100)}%`
+                              : "正常账号可用时待命；当前目标不可用"
+                            : hasDampingShift
+                              ? `实时分配 ${Math.round(share * 100)}%（阻尼前理论 ${Math.round(baseShare * 100)}%，并发阻尼 ×${damping.toFixed(2)}）`
+                              : undefined
                         }
                       >
-                        <div className="share-cell">
-                          <span>{Math.round(share * 100)}%</span>
-                          <span className="share-bar" aria-hidden="true">
-                            <i style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
-                          </span>
-                        </div>
-                        {hasDampingShift && (
-                          <div className="text-faint" style={{ fontSize: 10, marginTop: 2 }}>
-                            原 {Math.round(baseShare * 100)}% · 削峰
+                        {layer.isBackup && !backupActive ? (
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span className="text-faint" style={{ fontSize: 12 }}>
+                              待命
+                            </span>
+                            {share > 0 && (
+                              <span className="text-faint" style={{ fontSize: 10 }}>
+                                接管 {Math.round(share * 100)}%
+                              </span>
+                            )}
                           </div>
+                        ) : (
+                          <>
+                            <div className="share-cell">
+                              <span>{Math.round(share * 100)}%</span>
+                              <span className="share-bar" aria-hidden="true">
+                                <i style={{ width: `${Math.max(0, Math.min(100, share * 100))}%` }} />
+                              </span>
+                            </div>
+                            {hasDampingShift && (
+                              <div className="text-faint" style={{ fontSize: 10, marginTop: 2 }}>
+                                原 {Math.round(baseShare * 100)}% · 削峰
+                              </div>
+                            )}
+                          </>
                         )}
                       </td>
                       <td style={{ textAlign: "right" }}>
@@ -898,7 +989,8 @@ const ModelBlock = memo(function ModelBlock({
               </table>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
       )}
     </section>

@@ -4137,6 +4137,16 @@ table.data tbody tr.is-highlighted {
   color: var(--accent);
 }
 
+.routing-layer-head.is-backup .routing-layer-index {
+  background: var(--info-soft, var(--surface-active));
+  color: var(--info, var(--text-muted));
+}
+
+.routing-layer-head.is-backup-active .routing-layer-index {
+  background: var(--warn-soft, var(--surface-active));
+  color: var(--warn, var(--text));
+}
+
 .routing-layer-priority {
   color: var(--text);
   font-size: 11.5px;

@@ -908,6 +908,8 @@ pub struct TargetSpec<'a> {
     pub adaptive: bool,
     /// New API 探针凭据：（访问令牌，用户 ID，分组名）。
     pub new_api: Option<(&'a str, &'a str, Option<&'a str>)>,
+    /// 是否设为分组备用账号。
+    pub is_backup: bool,
 }
 
 impl<'a> TargetSpec<'a> {
@@ -931,6 +933,7 @@ impl<'a> TargetSpec<'a> {
             manual_multiplier: "1",
             adaptive: true,
             new_api: None,
+            is_backup: false,
         }
     }
 
@@ -953,6 +956,11 @@ impl<'a> TargetSpec<'a> {
 
     pub fn new_api(mut self, token: &'a str, user_id: &'a str, group: Option<&'a str>) -> Self {
         self.new_api = Some((token, user_id, group));
+        self
+    }
+
+    pub fn backup(mut self) -> Self {
+        self.is_backup = true;
         self
     }
 }
@@ -1023,6 +1031,7 @@ pub async fn wire_target(akhub: &Akhub, spec: TargetSpec<'_>) -> Wired {
         // 假上游监听在 127.0.0.1，必须显式开启内网访问才能通过 SSRF 检查。
         allow_private_network: true,
         enabled: true,
+        is_backup: spec.is_backup,
         hide_original: false,
         auto_sync: false,
         model_synced_at: None,

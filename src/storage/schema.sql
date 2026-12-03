@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS upstream_accounts (
     limit_concurrency     INTEGER,
     allow_private_network INTEGER NOT NULL,
     enabled               INTEGER NOT NULL,
+    -- 分组备用账号标记：1 表示日常不参与调度，仅当同分组正常账号全部不可用时接管。
+    is_backup             INTEGER NOT NULL DEFAULT 0,
     -- 模型自动同步开关（§16.2）。打开后忽略选择集，全量托管上游模型。
     auto_sync             INTEGER NOT NULL DEFAULT 0,
     -- 账号级"隐藏原始模型"开关。打开后只暴露设置了"下游模型名"的模型；

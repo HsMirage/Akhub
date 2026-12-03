@@ -581,45 +581,105 @@ fn group_alerts(
 
     // 目标维度：全部分组内目标都不可用时，这个分组的模型列表会照常返回，
     // 但任何请求都会失败——这是最该提前说清楚的一种情况。
-    let total: usize = view.models.values().map(|m| m.targets.len()).sum();
+    // 逐模型判断是否进入备用接管，避免同组其他模型的正常目标掩盖某模型的备用接管；
+    // 管理员主动停用个别账号而其余正常账号活跃时，不制造误报告警。
+    let mut total = 0usize;
+    let mut total_usable = 0usize;
+    let mut enabled_total = 0usize;
+    let mut enabled_unusable = 0usize;
+    let mut normal_total = 0usize;
+    let mut normal_usable = 0usize;
+    let mut backup_takeover_models: Vec<String> = Vec::new();
+    let pool = state.runtime.credentials.current();
+    for (model_name, model) in &view.models {
+        let mut model_normal_total = 0usize;
+        let mut model_normal_usable = 0usize;
+        let mut model_backup_usable = 0usize;
+        for target in &model.targets {
+            total += 1;
+            let enabled = target.account.enabled && target.target.enabled;
+            let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
+            let multiplier_ok =
+                effective.status.is_usable() && effective.value <= group.multiplier_limit;
+            let account = state.runtime.health.account(&target.account.id);
+            let target_state = state.runtime.health.target(&target.target.id);
+            // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
+            // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
+            let health_active = pool
+                .keys_of(&target.account.id)
+                .iter()
+                .filter(|key| key.enabled)
+                .any(|key| {
+                    let key_state = state.runtime.health.key(&crate::credential::credential_id(
+                        &key.account_id,
+                        &key.credential_digest,
+                    ));
+                    matches!(
+                        target_state.status(&account, Some(&key_state)),
+                        crate::health::TargetStatus::Active
+                    )
+                });
+            let usable = enabled && multiplier_ok && health_active;
+            if usable {
+                total_usable += 1;
+            }
+            if enabled {
+                enabled_total += 1;
+                if !usable {
+                    enabled_unusable += 1;
+                }
+            }
+            if target.account.is_backup {
+                if usable {
+                    model_backup_usable += 1;
+                }
+            } else {
+                normal_total += 1;
+                model_normal_total += 1;
+                if usable {
+                    normal_usable += 1;
+                    model_normal_usable += 1;
+                }
+            }
+        }
+        if model.model.enabled
+            && (model.exposed || !model.aliases.is_empty())
+            && model_normal_total > 0
+            && model_normal_usable == 0
+            && model_backup_usable > 0
+        {
+            backup_takeover_models.push(model_name.clone());
+        }
+    }
+    backup_takeover_models.sort();
     if total > 0 {
-        let unusable = view
-            .models
-            .values()
-            .flat_map(|m| m.targets.iter())
-            .filter(|target| {
-                let account = state.runtime.health.account(&target.account.id);
-                let target_state = state.runtime.health.target(&target.target.id);
-                // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
-                // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
-                let pool = state.runtime.credentials.current();
-                let usable = pool
-                    .keys_of(&target.account.id)
-                    .iter()
-                    .filter(|key| key.enabled)
-                    .any(|key| {
-                        let key_state =
-                            state.runtime.health.key(&crate::credential::credential_id(
-                                &key.account_id,
-                                &key.credential_digest,
-                            ));
-                        matches!(
-                            target_state.status(&account, Some(&key_state)),
-                            crate::health::TargetStatus::Active
-                        )
-                    });
-                !usable
-            })
-            .count();
-        if unusable == total {
+        if total_usable == 0 {
             alerts.push(GroupAlertDto {
                 level: "danger",
                 text: format!("该分组 {total} 个调度目标当前全部不可用，新请求会直接失败"),
             });
-        } else if unusable > 0 {
+        } else if !backup_takeover_models.is_empty() {
             alerts.push(GroupAlertDto {
                 level: "warn",
-                text: format!("{unusable}/{total} 个调度目标当前不可用"),
+                text: if normal_usable == 0 {
+                    format!(
+                        "该分组 {normal_total} 个正常调度目标当前全部不可用，已切换至备用账号接管"
+                    )
+                } else {
+                    format!(
+                        "该分组模型 {} 的正常调度目标当前全部不可用，已切换至备用账号接管",
+                        backup_takeover_models.join("、")
+                    )
+                },
+            });
+        } else if enabled_unusable > 0 {
+            alerts.push(GroupAlertDto {
+                level: "warn",
+                text: if enabled_total == total {
+                    format!("{enabled_unusable}/{total} 个调度目标当前不可用")
+                } else {
+                    format!("{enabled_unusable}/{enabled_total} 个已启用调度目标当前不可用")
+                },
             });
         }
     }
@@ -840,6 +900,8 @@ pub struct AccountPayload {
     pub limits: Limits,
     pub allow_private_network: Option<bool>,
     pub enabled: Option<bool>,
+    /// 分组备用账号标记：默认 false（正常账号）。
+    pub is_backup: Option<bool>,
     /// 模型自动同步：全量托管上游模型，忽略选择集（§16.2）。
     pub auto_sync: Option<bool>,
     /// 账号级"隐藏原始模型"：打开后只暴露设置了"下游模型名"的模型。
@@ -869,12 +931,13 @@ pub struct AccountPatch {
     pub limits: Option<Limits>,
     pub allow_private_network: Option<bool>,
     pub enabled: Option<bool>,
+    pub is_backup: Option<bool>,
     pub auto_sync: Option<bool>,
     pub hide_original: Option<bool>,
     /// 是否将本次配置修改同步到其他已分配分组的同名账号。
     ///
     /// 同步范围：名称（若本次改名）、URL、Key 池、协议、倍率/校准/New API 配置、
-    /// 限额、自动同步与隐藏原始模型开关；各分组的所属分组、启停状态与默认优先级保持独立。
+    /// 限额、自动同步与隐藏原始模型开关；各分组的所属分组、启停状态、备用角色与默认优先级保持独立。
     #[serde(default)]
     pub sync_same_name: bool,
     /// 可选：前端预览同步范围时看到的源账号原名。传入后会在写事务内校验其未变化。
@@ -938,6 +1001,8 @@ pub struct AccountDto {
     pub limits: Limits,
     pub allow_private_network: bool,
     pub enabled: bool,
+    /// 是否为分组备用账号：日常不参与调度，仅当同分组正常账号全部不可用时接管。
+    pub is_backup: bool,
     /// 模型自动同步状态。打开时后台任务全量托管（§16.2）。
     pub auto_sync: bool,
     /// 账号级"隐藏原始模型"开关（§16.4 修订）。
@@ -1251,6 +1316,7 @@ fn account_dto_in_context(
         limits: account.limits,
         allow_private_network: account.allow_private_network,
         enabled: account.enabled,
+        is_backup: account.is_backup,
         auto_sync: account.auto_sync,
         hide_original: account.hide_original,
         model_synced_at: account.model_synced_at,
@@ -1568,6 +1634,7 @@ pub async fn create_account(
         limits: validate_limits(payload.limits)?,
         allow_private_network: allow_private,
         enabled: payload.enabled.unwrap_or(true),
+        is_backup: payload.is_backup.unwrap_or(false),
         auto_sync: payload.auto_sync.unwrap_or(false),
         hide_original: payload.hide_original.unwrap_or(false),
         model_synced_at: None,
@@ -2099,6 +2166,9 @@ pub async fn update_account(
     if let Some(enabled) = patch.enabled {
         account.enabled = enabled;
     }
+    if let Some(is_backup) = patch.is_backup {
+        account.is_backup = is_backup;
+    }
     if let Some(auto_sync) = patch.auto_sync {
         account.auto_sync = auto_sync;
     }
@@ -2326,7 +2396,7 @@ async fn detect_account_source(
     id: &str,
     revision: Revision,
 ) -> AdminResult<Json<Value>> {
-    let mut account = find_account(state, id).await?;
+    let account = find_account(state, id).await?;
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
         cipher: state.cipher.clone(),
@@ -2369,28 +2439,53 @@ async fn detect_account_source(
     })?;
 
     // 写回明确的来源。识别成功却只存在内存里，等于让管理员每重启一次再点一次。
-    account.multiplier_mode = detected.mode();
-    state
-        .write_config(revision, async |tx| -> AdminResult<()> {
-            tx.update_account(&account, None)
+    // 事务内重读最新账号再仅更新 multiplier_mode，避免在探测耗时期间并发修改
+    // is_backup / enabled 等字段（尤其在通配 revision 下）被旧快照静默覆写；
+    // 若探测依赖的上游地址或识别配置已发生并发变更，则拒绝应用旧探测结果。
+    let account_id = account.id.clone();
+    let probed_base_url = account.base_url.clone();
+    let probed_allow_private_network = account.allow_private_network;
+    let probed_new_api_user_id = account.new_api_user_id.clone();
+    let probed_new_api_group = account.new_api_group.clone();
+    let detected_mode = detected.mode();
+    let updated_account = state
+        .write_config(revision, async |tx| -> AdminResult<Account> {
+            let mut latest = tx
+                .account(&account_id)
                 .await
-                .map_err(AdminError::internal)
+                .map_err(AdminError::internal)?
+                .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+            if latest.base_url != probed_base_url
+                || latest.allow_private_network != probed_allow_private_network
+                || latest.new_api_user_id != probed_new_api_user_id
+                || latest.new_api_group != probed_new_api_group
+            {
+                return Err(AdminError::new(
+                    StatusCode::CONFLICT,
+                    "探测期间账号的上游地址或识别配置已变更，请重试识别",
+                ));
+            }
+            latest.multiplier_mode = detected_mode;
+            tx.update_account(&latest, None)
+                .await
+                .map_err(AdminError::internal)?;
+            Ok(latest)
         })
         .await?;
 
     // 来源变了就立刻探测一次：识别的用处是拿到倍率，而不是停在"知道它是什么站"。
     // 这次刷新失败不回滚来源——识别本身已经成功，倍率失败按 §11.4 的宽限期处理。
     let mut probe_error = None;
-    match crate::multiplier::refresh::refresh_account_now(state, &account).await {
+    match crate::multiplier::refresh::refresh_account_now(state, &updated_account).await {
         Ok(reading) => tracing::info!(
-            account = account.name,
-            mode = detected.mode().as_str(),
+            account = updated_account.name,
+            mode = detected_mode.as_str(),
             multiplier = %reading.multiplier,
             "识别到倍率来源并完成首次探测"
         ),
         Err(error) => {
             let text = crate::security::redact::text(&error.to_string());
-            tracing::warn!(account = account.name, %text, "识别成功但首次倍率探测失败");
+            tracing::warn!(account = updated_account.name, %text, "识别成功但首次倍率探测失败");
             probe_error = Some(text);
         }
     }
@@ -2913,6 +3008,8 @@ pub struct TargetDto {
     pub upstream_model: String,
     /// 实际生效的优先级：统一来自账号默认人工优先级（§9.2 修订）。
     pub priority: i32,
+    /// 所属账号是否为分组备用账号。
+    pub is_backup: bool,
     pub limits: Limits,
     /// 账号默认值与目标覆盖合并后的实际限制。
     pub effective_limits: Limits,
@@ -3065,6 +3162,7 @@ fn target_dto(
         account_id: target.account_id.clone(),
         upstream_model: target.upstream_model.clone(),
         priority,
+        is_backup: view.is_some_and(|view| view.account.is_backup),
         limits: target.limits,
         effective_limits,
         enabled: target.enabled,
@@ -3291,11 +3389,16 @@ fn target_display_stats_from_map(
 }
 
 /// 一个逻辑模型下全部目标的评分，顺序与 `model.targets` 一致（§9.4）。
+///
+/// 正常池与备用池各自独立选择评分维度与参照系，避免备用池的流量样本影响正常目标
+/// 选用的维度（流式/非流式）或延迟评分基准。
+#[allow(clippy::too_many_arguments)]
 fn model_scores(
     multipliers: &crate::multiplier::View,
     group: &GroupView,
     model: &LogicalModelView,
-    dimension: Dimension,
+    normal_dimension: Dimension,
+    backup_dimension: Dimension,
     target_stats: &[HashMap<Dimension, Stats>],
     pause_reasons: &[Option<String>],
     now: i64,
@@ -3305,7 +3408,7 @@ fn model_scores(
         round4(value * f64::from(weight) / f64::from(SchedulingWeights::TOTAL))
     };
 
-    let mut values: Vec<(String, Multiplier, bool, bool, i32, Stats)> =
+    let mut values: Vec<(String, Multiplier, bool, bool, bool, i32, Stats)> =
         Vec::with_capacity(model.targets.len());
     for ((target, stats_map), reason) in model
         .targets
@@ -3319,66 +3422,133 @@ fn model_scores(
             && target.target.enabled
             && effective.status.is_usable()
             && effective.value <= group.group.multiplier_limit;
+        let pool_dimension = if target.account.is_backup {
+            backup_dimension
+        } else {
+            normal_dimension
+        };
         // 与调度器同口径：本维度冷启动时借用同目标其它维度的折扣先验。
-        let stats = crate::routing::score::blend_dimension_stats(stats_map, dimension, now);
+        let stats = crate::routing::score::blend_dimension_stats(stats_map, pool_dimension, now);
         values.push((
             target.target.id.clone(),
             effective.value,
             effective.status == crate::multiplier::Status::Stale,
             schedulable,
+            target.account.is_backup,
             target.priority,
             stats,
         ));
     }
 
-    let candidate =
-        |value: &(String, Multiplier, bool, bool, i32, Stats)| crate::routing::score::Candidate {
+    let candidate = |value: &(String, Multiplier, bool, bool, bool, i32, Stats)| {
+        crate::routing::score::Candidate {
             target_id: value.0.clone(),
             multiplier: value.1,
             multiplier_stale: value.2,
-            stats: value.5,
-        };
+            stats: value.6,
+        }
+    };
     let candidates: Vec<_> = values.iter().map(candidate).collect();
-    let frame: Vec<_> = values
+    // 正常池与备用池严格分池建立参照系：与调度器 `routing::plan` 一致，
+    // 防止备用账号压缩正常账号的倍率/延迟评分区分度。
+    let normal_frame: Vec<_> = values
         .iter()
-        .filter(|value| value.3)
+        .filter(|value| value.3 && !value.4)
         .map(candidate)
         .collect();
-    let options = crate::routing::score::FrameOptions {
+    let backup_frame: Vec<_> = values
+        .iter()
+        .filter(|value| value.3 && value.4)
+        .map(candidate)
+        .collect();
+    let normal_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
-        streaming: Some(dimension.streaming),
+        streaming: Some(normal_dimension.streaming),
     };
-    let default_summary = crate::routing::score::frame_summary_with_options(&frame, options, now);
-    let mut scores =
-        crate::routing::score::score_all_with_options(&candidates, &frame, weights, options, now);
-    let mut summaries = vec![default_summary; candidates.len()];
-
-    // 按优先级层与调度器 `routing::plan` 严格对齐：多候选层（≥ 2 可调度）独立建参照系，
-    // 单候选层沿用模型级参照系；并逐层重算 Softmax 探索权重。
-    let mut by_layer: HashMap<i32, Vec<usize>> = HashMap::new();
-    for (index, value) in values.iter().enumerate() {
-        if value.3 {
-            by_layer.entry(value.4).or_default().push(index);
+    let backup_options = crate::routing::score::FrameOptions {
+        cheapest_in_group: None,
+        multiplier_limit: Some(group.group.multiplier_limit),
+        streaming: Some(backup_dimension.streaming),
+    };
+    let normal_summary =
+        crate::routing::score::frame_summary_with_options(&normal_frame, normal_options, now);
+    let backup_summary =
+        crate::routing::score::frame_summary_with_options(&backup_frame, backup_options, now);
+    let mut scores = vec![
+        crate::routing::score::Score {
+            multiplier: crate::routing::score::NEUTRAL,
+            reliability: crate::routing::score::NEUTRAL,
+            first_token: crate::routing::score::NEUTRAL,
+            throughput: crate::routing::score::NEUTRAL,
+            cache_hit: crate::routing::score::NEUTRAL,
+            total: crate::routing::score::NEUTRAL,
+            exploration: 0.0,
+            core_weight: 0.0,
+        };
+        candidates.len()
+    ];
+    let mut summaries = vec![normal_summary; candidates.len()];
+    for (is_backup, pool_frame, pool_options, pool_summary) in [
+        (false, &normal_frame, normal_options, normal_summary),
+        (true, &backup_frame, backup_options, backup_summary),
+    ] {
+        let pool_indices: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value.4 == is_backup)
+            .map(|(idx, _)| idx)
+            .collect();
+        if pool_indices.is_empty() {
+            continue;
+        }
+        let pool_candidates: Vec<_> = pool_indices
+            .iter()
+            .map(|&i| candidates[i].clone())
+            .collect();
+        let pool_scores = crate::routing::score::score_all_with_options(
+            &pool_candidates,
+            pool_frame,
+            weights,
+            pool_options,
+            now,
+        );
+        for (&index, sc) in pool_indices.iter().zip(pool_scores) {
+            scores[index] = sc;
+            summaries[index] = pool_summary;
         }
     }
-    for indices in by_layer.values() {
+
+    // 按（是否备用, 优先级）层与调度器 `routing::plan` 严格对齐：多候选层（≥ 2 可调度）独立建参照系，
+    // 单候选层沿用同角色池参照系；并逐层重算 Softmax 探索权重。
+    let mut by_layer: HashMap<(bool, i32), Vec<usize>> = HashMap::new();
+    for (index, value) in values.iter().enumerate() {
+        if value.3 {
+            by_layer.entry((value.4, value.5)).or_default().push(index);
+        }
+    }
+    for ((is_backup, _), indices) in by_layer {
         let layer_candidates: Vec<_> = indices.iter().map(|&i| candidates[i].clone()).collect();
+        let (pool_frame, pool_options) = if is_backup {
+            (&backup_frame, backup_options)
+        } else {
+            (&normal_frame, normal_options)
+        };
         let layer_frame: &[_] = if layer_candidates.len() >= 2 {
             &layer_candidates
         } else {
-            &frame
+            pool_frame
         };
         let layer_summary =
-            crate::routing::score::frame_summary_with_options(layer_frame, options, now);
+            crate::routing::score::frame_summary_with_options(layer_frame, pool_options, now);
         let mut layer_scores = crate::routing::score::score_all_with_options(
             &layer_candidates,
             layer_frame,
             weights,
-            options,
+            pool_options,
             now,
         );
-        let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].5).collect();
+        let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].6).collect();
         crate::routing::score::recompute_layer_exploration(&mut layer_scores, &layer_stats, now);
         for (&index, updated) in indices.iter().zip(layer_scores) {
             scores[index] = updated;
@@ -3404,7 +3574,7 @@ fn model_scores(
                     core_weight: 0.0,
                 });
             let summary = summaries[index];
-            let stats = value.5;
+            let stats = value.6;
             let latency_active = summary.latency_mode != "none";
             let active_weight = f64::from(weights.multiplier + weights.reliability)
                 + if latency_active {
@@ -3530,7 +3700,23 @@ fn target_rows<'a>(
                 .iter()
                 .map(|target| state.runtime.perf.stats_map(&target.target.id))
                 .collect();
-            let dimension = model_dimension_from_maps(&target_stats, now);
+            // 正常池与备用池各自独立选择代表维度，避免备用样本影响正常池的维度与延迟口径。
+            let normal_stats: Vec<HashMap<Dimension, Stats>> = model
+                .targets
+                .iter()
+                .zip(target_stats.iter())
+                .filter(|(target, _)| !target.account.is_backup)
+                .map(|(_, stats)| stats.clone())
+                .collect();
+            let backup_stats: Vec<HashMap<Dimension, Stats>> = model
+                .targets
+                .iter()
+                .zip(target_stats.iter())
+                .filter(|(target, _)| target.account.is_backup)
+                .map(|(_, stats)| stats.clone())
+                .collect();
+            let normal_dimension = model_dimension_from_maps(&normal_stats, now);
+            let backup_dimension = model_dimension_from_maps(&backup_stats, now);
             // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才参与参照系与分流量。
             let pause_reasons: Vec<Option<String>> = model
                 .targets
@@ -3541,7 +3727,8 @@ fn target_rows<'a>(
                 &multipliers,
                 group,
                 model,
-                dimension,
+                normal_dimension,
+                backup_dimension,
                 &target_stats,
                 &pause_reasons,
                 now,
@@ -3559,13 +3746,13 @@ fn target_rows<'a>(
                         .max(state.runtime.health.target(&target.target.id).inflight())
                 })
                 .collect();
-            let mut layer_min_inflight: HashMap<i32, u32> = HashMap::new();
+            let mut layer_min_inflight: HashMap<(bool, i32), u32> = HashMap::new();
             for ((target, reason), &inflight) in
                 model.targets.iter().zip(&pause_reasons).zip(&inflights)
             {
                 if reason.is_none() {
                     layer_min_inflight
-                        .entry(target.priority)
+                        .entry((target.account.is_backup, target.priority))
                         .and_modify(|m| *m = (*m).min(inflight))
                         .or_insert(inflight);
                 }
@@ -3581,7 +3768,7 @@ fn target_rows<'a>(
             {
                 if reason.is_none() {
                     let min_inf = layer_min_inflight
-                        .get(&target.priority)
+                        .get(&(target.account.is_backup, target.priority))
                         .copied()
                         .unwrap_or(0);
                     let max_conc = target
@@ -3600,13 +3787,17 @@ fn target_rows<'a>(
                     weights.push(0.0);
                 }
             }
-            let mut layer_totals: HashMap<i32, f64> = HashMap::new();
-            let mut layer_base_totals: HashMap<i32, f64> = HashMap::new();
+            let mut layer_totals: HashMap<(bool, i32), f64> = HashMap::new();
+            let mut layer_base_totals: HashMap<(bool, i32), f64> = HashMap::new();
             for ((target, &weight), &base_w) in
                 model.targets.iter().zip(&weights).zip(&base_weights)
             {
-                *layer_totals.entry(target.priority).or_default() += weight;
-                *layer_base_totals.entry(target.priority).or_default() += base_w;
+                *layer_totals
+                    .entry((target.account.is_backup, target.priority))
+                    .or_default() += weight;
+                *layer_base_totals
+                    .entry((target.account.is_backup, target.priority))
+                    .or_default() += base_w;
             }
             for (index, ((target, stats_map), reason)) in model
                 .targets
@@ -3615,10 +3806,16 @@ fn target_rows<'a>(
                 .zip(pause_reasons)
                 .enumerate()
             {
+                let pool_dimension = if target.account.is_backup {
+                    backup_dimension
+                } else {
+                    normal_dimension
+                };
                 let (stats_dimension, stats) =
-                    target_display_stats_from_map(stats_map, dimension, now);
-                let live_total = layer_totals[&target.priority];
-                let base_total = layer_base_totals[&target.priority];
+                    target_display_stats_from_map(stats_map, pool_dimension, now);
+                let layer_key = (target.account.is_backup, target.priority);
+                let live_total = layer_totals[&layer_key];
+                let base_total = layer_base_totals[&layer_key];
                 rows.insert(
                     target.target.id.as_str(),
                     TargetRow {
@@ -4016,6 +4213,7 @@ pub async fn copy_account(
         limits: account.limits,
         allow_private_network: account.allow_private_network,
         enabled: false,
+        is_backup: account.is_backup,
         auto_sync: account.auto_sync,
         hide_original: account.hide_original,
         model_synced_at: None,

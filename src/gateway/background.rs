@@ -727,16 +727,55 @@ pub async fn maybe_start_managed(
 
 /// 这次请求的目标里有没有上游原生支持 Responses 后台。
 ///
-/// 账号首选 Responses 协议时优先交由上游实际处理（计划 §29.1）。
-/// 历史请求的 404/405 不影响后续后台请求的协议选择。
+/// 直接复用 `routing::plan` 的静态门禁、动态健康与正常/备用分池顺序，
+/// 避免此处另写一套过滤口径导致与实际转发脱节（计划 §29.1）。
 fn native_background_available(forward: &crate::gateway::passthrough::Forward) -> bool {
     if forward.chain.pinned.is_some() {
         return true;
     }
-    forward
-        .group
-        .find_model(&forward.logical_model)
-        .into_iter()
-        .flat_map(|model| model.targets.iter())
-        .any(|target| target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses)
+    let multipliers = forward.state.runtime.multipliers.view();
+    let credentials = forward.state.runtime.credentials.current();
+    let translation = crate::protocol::translate::Translation::new(
+        forward.endpoint.protocol(),
+        forward.chain.body_for_translation(&forward.body),
+    );
+    let streaming = forward
+        .body
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let context = crate::routing::Context {
+        health: &forward.state.runtime.health,
+        perf: &forward.state.runtime.perf,
+        multipliers: &multipliers,
+        credentials: &credentials,
+        evidence: &forward.state.runtime.evidence,
+        translation: &translation,
+        endpoint: forward.endpoint,
+        allow_degrade: forward.group.group.allow_degrade,
+        protocol: forward.endpoint.protocol(),
+        streaming,
+        now_unix: forward.started_unix,
+        now: std::time::Instant::now(),
+        bound_credential: None,
+        request_bytes: forward.request_bytes,
+    };
+    let mut draw = || 0.5;
+    let Ok(plan) = crate::routing::plan(
+        &forward.group,
+        &forward.logical_model,
+        &context,
+        None,
+        &mut draw,
+    ) else {
+        return false;
+    };
+    let has_normal_layer = plan.layers.iter().any(|layer| !layer.is_backup);
+    plan.layers
+        .iter()
+        .filter(|layer| !has_normal_layer || !layer.is_backup)
+        .flat_map(|layer| layer.candidates.iter())
+        .any(|candidate| {
+            candidate.target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses
+        })
 }
