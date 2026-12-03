@@ -471,6 +471,67 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
         "正常目标全不可用且备用可用时应提示备用接管：{alerts:?}"
     );
 
+    // 同组内另一模型（gpt-other）仍有正常号可用时，不能掩盖 gpt-5 的备用接管告警。
+    let normal2: Value = admin_write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts"),
+    )
+    .json(&json!({
+        "group_id": g1_id,
+        "name": "normal-2",
+        "base_url": "https://normal-2.example.com",
+        "preferred_protocol": "openai_chat",
+        "manual_multiplier": "1.0",
+        "keys": [{"api_key": "sk-normal-2"}],
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let normal2_id = normal2["id"].as_str().unwrap().to_string();
+    state
+        .store
+        .upsert_account_model(
+            &normal2_id,
+            &akhub::storage::store::AccountModelRow {
+                upstream_model: "gpt-other".into(),
+                public_name: "gpt-other".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let normal2_acc = state.store.account(&normal2_id).await.unwrap().unwrap();
+    akhub::discovery::reconcile_account(&state, &normal2_acc, false)
+        .await
+        .unwrap();
+    state.reload_config().await.unwrap();
+
+    let g1_partial_view: Value = client
+        .get(format!("{base}/admin/api/groups/{g1_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let partial_alerts = g1_partial_view["alerts"].as_array().unwrap();
+    assert!(
+        partial_alerts.iter().any(|a| {
+            a["level"] == "warn"
+                && a["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(MODEL) && t.contains("已切换至备用账号接管"))
+        }),
+        "同组其他模型仍有正常号可用时，单模型备用接管仍应展示：{partial_alerts:?}"
+    );
+
     // 便携备份导出再导入新实例，验证 is_backup 字段完整保留。
     let bytes = akhub::security::backup::export_backup(&state.store, &state.cipher, "backup-pw")
         .await

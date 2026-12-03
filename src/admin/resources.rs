@@ -581,7 +581,7 @@ fn group_alerts(
 
     // 目标维度：全部分组内目标都不可用时，这个分组的模型列表会照常返回，
     // 但任何请求都会失败——这是最该提前说清楚的一种情况。
-    // 若仅正常目标全部不可用但仍有备用目标可用，则提示已切至备用接管；
+    // 逐模型判断是否进入备用接管，避免同组其他模型的正常目标掩盖某模型的备用接管；
     // 管理员主动停用个别账号而其余正常账号活跃时，不制造误报告警。
     let mut total = 0usize;
     let mut total_usable = 0usize;
@@ -589,65 +589,83 @@ fn group_alerts(
     let mut enabled_unusable = 0usize;
     let mut normal_total = 0usize;
     let mut normal_usable = 0usize;
-    let mut backup_usable = 0usize;
+    let mut backup_takeover_models: Vec<String> = Vec::new();
     let pool = state.runtime.credentials.current();
-    for target in view.models.values().flat_map(|m| m.targets.iter()) {
-        total += 1;
-        let enabled = target.account.enabled && target.target.enabled;
-        let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
-        let multiplier_ok =
-            effective.status.is_usable() && effective.value <= group.multiplier_limit;
-        let account = state.runtime.health.account(&target.account.id);
-        let target_state = state.runtime.health.target(&target.target.id);
-        // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
-        // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
-        let health_active = pool
-            .keys_of(&target.account.id)
-            .iter()
-            .filter(|key| key.enabled)
-            .any(|key| {
-                let key_state = state.runtime.health.key(&crate::credential::credential_id(
-                    &key.account_id,
-                    &key.credential_digest,
-                ));
-                matches!(
-                    target_state.status(&account, Some(&key_state)),
-                    crate::health::TargetStatus::Active
-                )
-            });
-        let usable = enabled && multiplier_ok && health_active;
-        if usable {
-            total_usable += 1;
-        }
-        if enabled {
-            enabled_total += 1;
-            if !usable {
-                enabled_unusable += 1;
-            }
-        }
-        if target.account.is_backup {
+    for (model_name, model) in &view.models {
+        let mut model_normal_total = 0usize;
+        let mut model_normal_usable = 0usize;
+        let mut model_backup_usable = 0usize;
+        for target in &model.targets {
+            total += 1;
+            let enabled = target.account.enabled && target.target.enabled;
+            let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
+            let multiplier_ok =
+                effective.status.is_usable() && effective.value <= group.multiplier_limit;
+            let account = state.runtime.health.account(&target.account.id);
+            let target_state = state.runtime.health.target(&target.target.id);
+            // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
+            // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
+            let health_active = pool
+                .keys_of(&target.account.id)
+                .iter()
+                .filter(|key| key.enabled)
+                .any(|key| {
+                    let key_state = state.runtime.health.key(&crate::credential::credential_id(
+                        &key.account_id,
+                        &key.credential_digest,
+                    ));
+                    matches!(
+                        target_state.status(&account, Some(&key_state)),
+                        crate::health::TargetStatus::Active
+                    )
+                });
+            let usable = enabled && multiplier_ok && health_active;
             if usable {
-                backup_usable += 1;
+                total_usable += 1;
             }
-        } else {
-            normal_total += 1;
-            if usable {
-                normal_usable += 1;
+            if enabled {
+                enabled_total += 1;
+                if !usable {
+                    enabled_unusable += 1;
+                }
             }
+            if target.account.is_backup {
+                if usable {
+                    model_backup_usable += 1;
+                }
+            } else {
+                normal_total += 1;
+                model_normal_total += 1;
+                if usable {
+                    normal_usable += 1;
+                    model_normal_usable += 1;
+                }
+            }
+        }
+        if model_normal_total > 0 && model_normal_usable == 0 && model_backup_usable > 0 {
+            backup_takeover_models.push(model_name.clone());
         }
     }
+    backup_takeover_models.sort();
     if total > 0 {
         if total_usable == 0 {
             alerts.push(GroupAlertDto {
                 level: "danger",
                 text: format!("该分组 {total} 个调度目标当前全部不可用，新请求会直接失败"),
             });
-        } else if normal_total > 0 && normal_usable == 0 && backup_usable > 0 {
+        } else if !backup_takeover_models.is_empty() {
             alerts.push(GroupAlertDto {
                 level: "warn",
-                text: format!(
-                    "该分组 {normal_total} 个正常调度目标当前全部不可用，已切换至备用账号接管"
-                ),
+                text: if normal_usable == 0 {
+                    format!(
+                        "该分组 {normal_total} 个正常调度目标当前全部不可用，已切换至备用账号接管"
+                    )
+                } else {
+                    format!(
+                        "该分组模型 {} 的正常调度目标当前全部不可用，已切换至备用账号接管",
+                        backup_takeover_models.join("、")
+                    )
+                },
             });
         } else if enabled_unusable > 0 {
             alerts.push(GroupAlertDto {
@@ -2373,7 +2391,7 @@ async fn detect_account_source(
     id: &str,
     revision: Revision,
 ) -> AdminResult<Json<Value>> {
-    let mut account = find_account(state, id).await?;
+    let account = find_account(state, id).await?;
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
         cipher: state.cipher.clone(),
@@ -2416,28 +2434,38 @@ async fn detect_account_source(
     })?;
 
     // 写回明确的来源。识别成功却只存在内存里，等于让管理员每重启一次再点一次。
-    account.multiplier_mode = detected.mode();
-    state
-        .write_config(revision, async |tx| -> AdminResult<()> {
-            tx.update_account(&account, None)
+    // 事务内重读最新账号再仅更新 multiplier_mode，避免在探测耗时期间并发修改
+    // is_backup / enabled 等字段（尤其在通配 revision 下）被旧快照静默覆写。
+    let account_id = account.id.clone();
+    let detected_mode = detected.mode();
+    let updated_account = state
+        .write_config(revision, async |tx| -> AdminResult<Account> {
+            let mut latest = tx
+                .account(&account_id)
                 .await
-                .map_err(AdminError::internal)
+                .map_err(AdminError::internal)?
+                .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+            latest.multiplier_mode = detected_mode;
+            tx.update_account(&latest, None)
+                .await
+                .map_err(AdminError::internal)?;
+            Ok(latest)
         })
         .await?;
 
     // 来源变了就立刻探测一次：识别的用处是拿到倍率，而不是停在"知道它是什么站"。
     // 这次刷新失败不回滚来源——识别本身已经成功，倍率失败按 §11.4 的宽限期处理。
     let mut probe_error = None;
-    match crate::multiplier::refresh::refresh_account_now(state, &account).await {
+    match crate::multiplier::refresh::refresh_account_now(state, &updated_account).await {
         Ok(reading) => tracing::info!(
-            account = account.name,
-            mode = detected.mode().as_str(),
+            account = updated_account.name,
+            mode = detected_mode.as_str(),
             multiplier = %reading.multiplier,
             "识别到倍率来源并完成首次探测"
         ),
         Err(error) => {
             let text = crate::security::redact::text(&error.to_string());
-            tracing::warn!(account = account.name, %text, "识别成功但首次倍率探测失败");
+            tracing::warn!(account = updated_account.name, %text, "识别成功但首次倍率探测失败");
             probe_error = Some(text);
         }
     }

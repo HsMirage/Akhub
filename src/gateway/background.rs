@@ -736,13 +736,76 @@ fn native_background_available(forward: &crate::gateway::passthrough::Forward) -
     let Some(model) = forward.group.find_model(&forward.logical_model) else {
         return false;
     };
-    let has_normal = model
+    let multipliers = forward.state.runtime.multipliers.view();
+    let pool = forward.state.runtime.credentials.current();
+    let limit = forward.group.group.multiplier_limit;
+    let now = forward.started_unix;
+    let is_usable = |target: &std::sync::Arc<crate::config::TargetView>| {
+        if !target.account.enabled || !target.target.enabled {
+            return false;
+        }
+        let effective = multipliers.effective(&target.account, limit, now);
+        if !effective.status.is_usable() || effective.value > limit {
+            return false;
+        }
+        let account_health = forward.state.runtime.health.account(&target.account.id);
+        let target_health = forward.state.runtime.health.target(&target.target.id);
+        pool.keys_of(&target.account.id)
+            .iter()
+            .filter(|key| key.enabled)
+            .any(|key| {
+                let key_health =
+                    forward
+                        .state
+                        .runtime
+                        .health
+                        .key(&crate::credential::credential_id(
+                            &key.account_id,
+                            &key.credential_digest,
+                        ));
+                matches!(
+                    target_health.status(&account_health, Some(&key_health)),
+                    crate::health::TargetStatus::Active
+                )
+            })
+    };
+    let is_native = |target: &&std::sync::Arc<crate::config::TargetView>| {
+        target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses
+    };
+
+    let usable_normal: Vec<_> = model
         .targets
         .iter()
-        .any(|target| !target.account.is_backup && target.account.enabled && target.target.enabled);
+        .filter(|target| !target.account.is_backup && is_usable(target))
+        .collect();
+    if !usable_normal.is_empty() {
+        return usable_normal.iter().any(is_native);
+    }
+
+    let usable_backup: Vec<_> = model
+        .targets
+        .iter()
+        .filter(|target| target.account.is_backup && is_usable(target))
+        .collect();
+    if !usable_backup.is_empty() {
+        return usable_backup.iter().any(is_native);
+    }
+
+    // 所有目标都处于冷却/暂不可用时，与兜底扫盘顺序保持一致：优先看已启用的正常目标，
+    // 没有已启用正常目标时再看已启用的备用目标。
+    let enabled_normal: Vec<_> = model
+        .targets
+        .iter()
+        .filter(|target| {
+            !target.account.is_backup && target.account.enabled && target.target.enabled
+        })
+        .collect();
+    if !enabled_normal.is_empty() {
+        return enabled_normal.iter().any(is_native);
+    }
     model
         .targets
         .iter()
-        .filter(|target| !has_normal || !target.account.is_backup)
+        .filter(|target| target.account.enabled && target.target.enabled)
         .any(|target| target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses)
 }
