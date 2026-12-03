@@ -5,6 +5,7 @@
 //! 维度失效，让分配给它的权重形同虚设。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -443,8 +444,16 @@ pub struct Dimension {
     pub streaming: bool,
 }
 
+/// 带修订号的性能统计条目：用于增量脏写快照，避免每分钟全量覆写未变动的目标。
+#[derive(Debug, Clone, Copy, Default)]
+struct TrackedStats {
+    stats: Stats,
+    rev: u64,
+    flushed_rev: u64,
+}
+
 /// 一个目标在各维度上的统计，按目标独立加锁。
-type TargetStats = Arc<Mutex<HashMap<Dimension, Stats>>>;
+type TargetStats = Arc<Mutex<HashMap<Dimension, TrackedStats>>>;
 
 /// 性能统计表的内存上限（§19.4）。
 ///
@@ -456,11 +465,18 @@ const MAX_TRACKED_TARGETS: usize = 5_000;
 #[derive(Default)]
 pub struct Registry {
     inner: RwLock<HashMap<String, TargetStats>>,
+    /// 全局单调修订号：即使目标被 `reset_target` 删除后立刻重建，新观测的修订号也
+    /// 严格大于旧写盘令牌，杜绝旧 `mark_flushed` 倒挂吞掉新数据。
+    next_rev: AtomicU64,
 }
 
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn alloc_rev(&self) -> u64 {
+        self.next_rev.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// 记录一次真实请求的采样。非流式维度绝不写入 `first_token`，避免与 `total_ms` 倒挂。
@@ -475,10 +491,9 @@ impl Registry {
         } else {
             *sample
         };
-        stats
-            .entry(dimension)
-            .or_default()
-            .observe(&normalized, now);
+        let tracked = stats.entry(dimension).or_default();
+        tracked.stats.observe(&normalized, now);
+        tracked.rev = self.alloc_rev();
     }
 
     /// 读取一个目标在某个维度上的当前统计。
@@ -490,7 +505,10 @@ impl Registry {
             return Stats::default();
         };
         let stats = crate::sync::lock(&entry);
-        stats.get(&dimension).copied().unwrap_or_default()
+        stats
+            .get(&dimension)
+            .map(|tracked| tracked.stats)
+            .unwrap_or_default()
     }
 
     /// 一次加锁取出单个目标在全部已有维度上的统计快照，供管理台批量展示复用。
@@ -499,7 +517,10 @@ impl Registry {
         let Some(entry) = entry else {
             return HashMap::new();
         };
-        crate::sync::lock(&entry).clone()
+        crate::sync::lock(&entry)
+            .iter()
+            .map(|(dim, tracked)| (*dim, tracked.stats))
+            .collect()
     }
 
     /// 读取用于评分的有效统计：本维度冷启动时按折扣系数借用同目标其他维度的先验。
@@ -533,37 +554,63 @@ impl Registry {
         Arc::clone(guard.entry(target_id.to_string()).or_default())
     }
 
-    /// 导出全部统计，供 60 秒快照任务落盘。
+    /// 导出全部统计（全量视图，供诊断或测试）。
     pub fn export(&self, now: i64) -> Vec<PerfSnapshotRow> {
         let guard = crate::sync::read(&self.inner);
         let mut rows = Vec::new();
         for (target_id, entry) in guard.iter() {
             let stats = crate::sync::lock(entry);
-            for (dimension, value) in stats.iter() {
-                rows.push(PerfSnapshotRow {
-                    target_id: target_id.clone(),
-                    protocol: dimension.protocol,
-                    streaming: dimension.streaming,
-                    samples: value.samples as i64,
-                    weight: value.weight,
-                    perf_weight: value.perf_weight,
-                    success_rate: value.success_rate,
-                    first_token_ms: value.first_token_ms,
-                    first_token_dev_ms: value.first_token_dev_ms,
-                    total_ms: value.total_ms,
-                    total_dev_ms: value.total_dev_ms,
-                    output_tps: value.output_tps,
-                    cache_hit: value.cache_hit,
-                    cache_samples: value.cache_samples as i64,
-                    last_sample_at: value.last_sample_at,
-                    last_success_at: value.last_success_at,
-                    rated_weight: value.rated_weight,
-                    last_rated_at: value.last_rated_at,
-                    updated_at: now,
-                });
+            for (dimension, tracked) in stats.iter() {
+                rows.push(perf_snapshot_row(
+                    target_id,
+                    *dimension,
+                    &tracked.stats,
+                    now,
+                ));
             }
         }
         rows
+    }
+
+    /// 仅导出自上次落盘以来发生变更的脏统计条目及其修订令牌，大幅压低 60 秒快照写盘放大。
+    ///
+    /// 调用方在写盘成功后调用 [`Self::mark_flushed`] 推进对应条目的 `flushed_rev`；
+    /// 写盘失败时不推进，下轮自动重试，且写盘期间并发产生的新观测不会被误清。
+    pub fn export_dirty(&self, now: i64) -> (Vec<PerfSnapshotRow>, Vec<(String, Dimension, u64)>) {
+        let guard = crate::sync::read(&self.inner);
+        let mut rows = Vec::new();
+        let mut tokens = Vec::new();
+        for (target_id, entry) in guard.iter() {
+            let stats = crate::sync::lock(entry);
+            for (dimension, tracked) in stats.iter() {
+                if tracked.rev > tracked.flushed_rev {
+                    rows.push(perf_snapshot_row(
+                        target_id,
+                        *dimension,
+                        &tracked.stats,
+                        now,
+                    ));
+                    tokens.push((target_id.clone(), *dimension, tracked.rev));
+                }
+            }
+        }
+        (rows, tokens)
+    }
+
+    /// 确认一批已导出的性能快照成功落盘。
+    pub fn mark_flushed(&self, tokens: &[(String, Dimension, u64)]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let guard = crate::sync::read(&self.inner);
+        for (target_id, dimension, rev) in tokens {
+            if let Some(entry) = guard.get(target_id) {
+                let mut stats = crate::sync::lock(entry);
+                if let Some(tracked) = stats.get_mut(dimension) {
+                    tracked.flushed_rev = tracked.flushed_rev.max(*rev);
+                }
+            }
+        }
     }
 
     /// 启动时从快照恢复，让评分不从零开始（§20.1）。
@@ -606,27 +653,31 @@ impl Registry {
                     protocol: row.protocol,
                     streaming: row.streaming,
                 },
-                Stats {
-                    samples: row.samples.max(0) as u64,
-                    weight,
-                    perf_weight,
-                    success_rate: row.success_rate,
-                    first_token_ms,
-                    first_token_dev_ms,
-                    total_ms: row.total_ms,
-                    total_dev_ms: row.total_dev_ms,
-                    // 清理历史快照中因上游虚报巨额 output_tokens 遗留的超物理上限 TPS。
-                    output_tps: if row.output_tps.is_finite() {
-                        row.output_tps.clamp(0.0, MAX_OBSERVABLE_TPS)
-                    } else {
-                        0.0
+                TrackedStats {
+                    stats: Stats {
+                        samples: row.samples.max(0) as u64,
+                        weight,
+                        perf_weight,
+                        success_rate: row.success_rate,
+                        first_token_ms,
+                        first_token_dev_ms,
+                        total_ms: row.total_ms,
+                        total_dev_ms: row.total_dev_ms,
+                        // 清理历史快照中因上游虚报巨额 output_tokens 遗留的超物理上限 TPS。
+                        output_tps: if row.output_tps.is_finite() {
+                            row.output_tps.clamp(0.0, MAX_OBSERVABLE_TPS)
+                        } else {
+                            0.0
+                        },
+                        cache_hit: row.cache_hit,
+                        cache_samples: row.cache_samples.max(0) as u64,
+                        last_sample_at: row.last_sample_at,
+                        last_success_at,
+                        rated_weight: row.rated_weight,
+                        last_rated_at: row.last_rated_at,
                     },
-                    cache_hit: row.cache_hit,
-                    cache_samples: row.cache_samples.max(0) as u64,
-                    last_sample_at: row.last_sample_at,
-                    last_success_at,
-                    rated_weight: row.rated_weight,
-                    last_rated_at: row.last_rated_at,
+                    rev: 0,
+                    flushed_rev: 0,
                 },
             );
         }
@@ -655,6 +706,35 @@ impl Registry {
         if let Ok(mut guard) = self.inner.write() {
             guard.retain(|id, _| live.contains(id.as_str()));
         }
+    }
+}
+
+fn perf_snapshot_row(
+    target_id: &str,
+    dimension: Dimension,
+    value: &Stats,
+    now: i64,
+) -> PerfSnapshotRow {
+    PerfSnapshotRow {
+        target_id: target_id.to_string(),
+        protocol: dimension.protocol,
+        streaming: dimension.streaming,
+        samples: value.samples as i64,
+        weight: value.weight,
+        perf_weight: value.perf_weight,
+        success_rate: value.success_rate,
+        first_token_ms: value.first_token_ms,
+        first_token_dev_ms: value.first_token_dev_ms,
+        total_ms: value.total_ms,
+        total_dev_ms: value.total_dev_ms,
+        output_tps: value.output_tps,
+        cache_hit: value.cache_hit,
+        cache_samples: value.cache_samples as i64,
+        last_sample_at: value.last_sample_at,
+        last_success_at: value.last_success_at,
+        rated_weight: value.rated_weight,
+        last_rated_at: value.last_rated_at,
+        updated_at: now,
     }
 }
 
@@ -3515,5 +3595,121 @@ mod tests {
             },
         );
         assert_eq!(stats.output_tps, MAX_OBSERVABLE_TPS);
+    }
+
+    #[test]
+    fn dirty_snapshot_export_skips_unchanged_and_retries_until_marked_flushed() {
+        let registry = Registry::new();
+        let dim = Dimension {
+            protocol: Protocol::OpenAiResponses,
+            streaming: true,
+        };
+        // 从库恢复的历史行不标脏，避免重启后首次快照全表覆写。
+        registry.restore(&[PerfSnapshotRow {
+            target_id: "restored".into(),
+            protocol: dim.protocol,
+            streaming: dim.streaming,
+            samples: 10,
+            weight: 10.0,
+            perf_weight: 10.0,
+            success_rate: 1.0,
+            first_token_ms: 800.0,
+            first_token_dev_ms: 50.0,
+            total_ms: 2_000.0,
+            total_dev_ms: 100.0,
+            output_tps: 40.0,
+            cache_hit: 0.5,
+            cache_samples: 5,
+            last_sample_at: NOW,
+            last_success_at: NOW,
+            rated_weight: Some(10.0),
+            last_rated_at: NOW,
+            updated_at: NOW,
+        }]);
+        let (rows, tokens) = registry.export_dirty(NOW);
+        assert!(rows.is_empty() && tokens.is_empty());
+
+        // 新增观测后只导出变动目标。
+        registry.observe(
+            "active",
+            dim,
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(500)),
+                total: Duration::from_millis(1_500),
+                output_tokens: Some(60),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 1,
+        );
+        let (rows, tokens) = registry.export_dirty(NOW + 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id, "active");
+
+        // 未调用 mark_flushed（如写盘失败）时，下次仍会重试导出。
+        let (retry_rows, _) = registry.export_dirty(NOW + 2);
+        assert_eq!(retry_rows.len(), 1);
+
+        // 写盘期间又有新观测：仅确认旧 token 时不能吞掉并发新写入。
+        registry.observe(
+            "active",
+            dim,
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(400)),
+                total: Duration::from_millis(1_200),
+                output_tokens: Some(80),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 3,
+        );
+        registry.mark_flushed(&tokens);
+        let (remaining, tokens2) = registry.export_dirty(NOW + 4);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].samples, 2);
+
+        registry.mark_flushed(&tokens2);
+        let (clean, _) = registry.export_dirty(NOW + 5);
+        assert!(clean.is_empty());
+
+        // 复审回归：删除重建后，旧写盘令牌到达不得把新条目的 flushed_rev 抬高吞掉新观测。
+        registry.observe(
+            "active",
+            dim,
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(300)),
+                total: Duration::from_millis(1_000),
+                output_tokens: Some(90),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 6,
+        );
+        let (_, old_tokens) = registry.export_dirty(NOW + 6);
+        registry.reset_target("active");
+        registry.observe(
+            "active",
+            dim,
+            &Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: Some(Duration::from_millis(250)),
+                total: Duration::from_millis(900),
+                output_tokens: Some(100),
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 7,
+        );
+        registry.mark_flushed(&old_tokens);
+        let (after_reset, _) = registry.export_dirty(NOW + 8);
+        assert_eq!(after_reset.len(), 1);
+        assert_eq!(after_reset[0].samples, 1);
     }
 }

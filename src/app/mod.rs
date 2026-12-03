@@ -543,6 +543,8 @@ pub struct AppState {
     /// 运行时可改的系统设置（后台保存后热生效）。
     pub settings: SettingsService,
     pub recorder: RequestRecorder,
+    /// Responses 状态链批量落盘写入端（避免每条响应独立开写事务抢锁）。
+    pub response_writer: crate::gateway::responses::StateWriter,
     pub runtime: Runtime,
     /// 倍率刷新任务的句柄，供后台的"立即刷新"按钮插队（§11.3）。
     pub refresh: tasks::RefreshHandle,
@@ -629,6 +631,7 @@ impl AppState {
             settings_service.clone(),
             Arc::clone(&runtime.live),
         );
+        let response_writer = crate::gateway::responses::StateWriter::spawn(store.clone());
 
         let state = Arc::new(AppState {
             cipher: keys.cipher,
@@ -640,6 +643,7 @@ impl AppState {
             sessions: SessionStore::new(),
             settings: settings_service,
             recorder,
+            response_writer,
             runtime,
             refresh: tasks::RefreshHandle::default(),
             data_dir: data_dir.to_path_buf(),

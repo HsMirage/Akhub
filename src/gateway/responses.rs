@@ -899,37 +899,334 @@ pub fn record_state(
     if durability == Durability::MemoryOnly {
         return;
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!("保存 Responses 状态时没有可用的异步运行时");
-        forget_pending(&slot.0, &slot.1);
-        return;
-    };
-    let state = state.clone();
-    handle.spawn(async move {
-        // 写之前已经被删（客户端先一步 DELETE）就不再写，免得把它复活。
-        if !is_pending(&slot, &record) {
-            return;
+    state.response_writer.enqueue(slot, record);
+}
+
+/// Responses 状态的异步攒批落盘通道容量。
+const STATE_WRITER_CAPACITY: usize = 4096;
+/// 单批最多合并写入的 Responses 状态条数。
+const STATE_WRITER_BATCH: usize = 64;
+/// 即使未满一批，也至少每隔这么久刷一次盘（兼顾合并度与可见延迟）。
+const STATE_WRITER_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// 瞬态落盘失败后的最大重试次数（含首次尝试）。
+const STATE_WRITER_MAX_ATTEMPTS: u8 = 4;
+/// 失败重入队的最大内存保留条目上限，避免数据库长期故障导致 `PENDING` 无界增长。
+const STATE_WRITER_MAX_RETRY_BACKLOG: usize = 512;
+/// 优雅关闭/显式 `flush` 遇到瞬态失败时的短退避间隔。
+const STATE_WRITER_FLUSH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+struct PendingWrite {
+    slot: (String, String),
+    record: Arc<ResponseStateRow>,
+    attempts: u8,
+}
+
+enum StateWriterMessage {
+    Persist(PendingWrite),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// 跟踪队列溢出回退任务在途数量的 RAII 守卫，确保任务正常结束或 panic 时都能唤醒 `flush()` 屏障。
+struct FallbackTracker {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl FallbackTracker {
+    fn new() -> Self {
+        Self {
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            done: Arc::new(tokio::sync::Notify::new()),
         }
-        if let Err(error) = state.store.upsert_response_state(&record).await {
-            tracing::warn!(%error, "保存 Responses 状态失败");
+    }
+
+    fn enter(&self) -> FallbackGuard {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        FallbackGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            done: Arc::clone(&self.done),
         }
-        let still_ours = {
-            let mut pending = crate::sync::lock(&PENDING);
-            match pending.get(&slot) {
-                Some(current) if Arc::ptr_eq(current, &record) => {
-                    pending.remove(&slot);
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            // 必须在读取计数前显式 enable() 注册到等待队列，防止 notify_waiters() 竞态丢失唤醒。
+            notified.as_mut().enable();
+            if self.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct FallbackGuard {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for FallbackGuard {
+    fn drop(&mut self) {
+        if self
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.done.notify_waiters();
+        }
+    }
+}
+
+/// Responses 状态批量落盘写入端（挂在 `AppState` 上，优雅关闭时统一刷完）。
+///
+/// 相比每条 Responses 请求各自 `tokio::spawn` 一次独立 `upsert_response_state` 事务，
+/// 攒批单事务写入可把高流量下的写锁争抢与 WAL 写放大压降一个数量级，同时借助
+/// `PENDING` 内存表保持热路径立即可见、批量失败逐条隔离/有界重试、删除竞态补删，
+/// 以及将通道溢出回退任务纳入 `flush()` 关闭屏障。
+#[derive(Clone)]
+pub struct StateWriter {
+    sender: tokio::sync::mpsc::Sender<StateWriterMessage>,
+    store: crate::storage::Store,
+    fallbacks: Arc<FallbackTracker>,
+}
+
+impl StateWriter {
+    pub fn spawn(store: crate::storage::Store) -> Self {
+        Self::spawn_with_capacity(store, STATE_WRITER_CAPACITY)
+    }
+
+    fn spawn_with_capacity(store: crate::storage::Store, capacity: usize) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity.max(1));
+        let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
+        // 待写缓冲由监督者外层持有：即使后台任务偶发 panic 重启，已出队但尚未落盘的条目也不会丢失。
+        let pending_batch = Arc::new(tokio::sync::Mutex::new(Vec::<PendingWrite>::with_capacity(
+            STATE_WRITER_BATCH,
+        )));
+        let bg_store = store.clone();
+        crate::app::supervisor::supervise("Responses 状态落盘", move || {
+            drain_states(
+                bg_store.clone(),
+                Arc::clone(&receiver),
+                Arc::clone(&pending_batch),
+            )
+        });
+        Self {
+            sender,
+            store,
+            fallbacks: Arc::new(FallbackTracker::new()),
+        }
+    }
+
+    /// 将已挂入 `PENDING` 的状态交由后台攒批落盘；通道满时回退单条异步落盘并纳入 `flush()` 屏障，
+    /// 既不阻塞热路径也不滞留 `PENDING` 内存条目。
+    pub fn enqueue(&self, slot: (String, String), record: Arc<ResponseStateRow>) {
+        let item = PendingWrite {
+            slot,
+            record,
+            attempts: 0,
+        };
+        if let Err(err) = self.sender.try_send(StateWriterMessage::Persist(item)) {
+            let StateWriterMessage::Persist(item) = err.into_inner() else {
+                return;
+            };
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                tracing::warn!("保存 Responses 状态时没有可用的异步运行时");
+                forget_pending(&item.slot.0, &item.slot.1);
+                return;
+            };
+            let store = self.store.clone();
+            let guard = self.fallbacks.enter();
+            handle.spawn(async move {
+                let _guard = guard;
+                let mut single = vec![item];
+                flush_state_batch_until_done(&store, &mut single).await;
+            });
+        }
+    }
+
+    /// 等待此前入队的状态（含通道溢出回退任务）全部落盘（优雅关闭时调用）。
+    pub async fn flush(&self) {
+        for _ in 0..2 {
+            let (done, wait) = tokio::sync::oneshot::channel();
+            if self
+                .sender
+                .send(StateWriterMessage::Flush(done))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if wait.await.is_ok() || self.sender.is_closed() {
+                break;
+            }
+        }
+        self.fallbacks.wait_idle().await;
+    }
+}
+
+async fn drain_states(
+    store: crate::storage::Store,
+    receiver: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<StateWriterMessage>>>,
+    pending_batch: Arc<tokio::sync::Mutex<Vec<PendingWrite>>>,
+) {
+    let mut receiver = receiver.lock().await;
+    let mut batch = pending_batch.lock().await;
+    let mut ticker = tokio::time::interval(STATE_WRITER_FLUSH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            received = receiver.recv() => match received {
+                Some(StateWriterMessage::Persist(item)) => {
+                    batch.push(item);
+                    if batch.len() >= STATE_WRITER_BATCH {
+                        flush_state_batch(&store, &mut batch).await;
+                    }
+                }
+                Some(StateWriterMessage::Flush(done)) => {
+                    flush_state_batch_until_done(&store, &mut batch).await;
+                    let _ = done.send(());
+                }
+                None => {
+                    flush_state_batch_until_done(&store, &mut batch).await;
+                    return;
+                }
+            },
+            _ = ticker.tick() => {
+                flush_state_batch(&store, &mut batch).await;
+            }
+        }
+    }
+}
+
+/// 优雅关闭或显式 `flush` 路径：对瞬态失败按短退避重试至落盘或达到上限，避免直接丢弃。
+async fn flush_state_batch_until_done(
+    store: &crate::storage::Store,
+    batch: &mut Vec<PendingWrite>,
+) {
+    while !batch.is_empty() {
+        let had_retry = flush_state_batch(store, batch).await;
+        if !batch.is_empty() && had_retry {
+            tokio::time::sleep(STATE_WRITER_FLUSH_RETRY_DELAY).await;
+        } else {
+            break;
+        }
+    }
+}
+
+/// 执行一轮批量落盘；返回 `true` 表示有条目落盘失败并重新保留等待后续重试。
+///
+/// 策略：
+/// 1. 异步写盘期间保留共享 `batch` 中的未完成记录，不提前 `drain(..)` 清空：若写盘期间
+///    意外 panic 被监督者重启，重启后的消费者仍可从 `pending_batch` 取回全部未完成记录；
+/// 2. 优先单事务批量 `upsert_response_states`；批量事务失败且条数 > 1 时，回退逐条写入
+///    以隔离单条异常，避免拖死整批 64 条状态；
+/// 3. 仅在写入成功或达到 [`STATE_WRITER_MAX_ATTEMPTS`] / [`STATE_WRITER_MAX_RETRY_BACKLOG`]
+///    上限后才从共享 `batch` 与 `PENDING` 移除，待重试条目继续留在 `PENDING` 保持对外可见。
+async fn flush_state_batch(store: &crate::storage::Store, batch: &mut Vec<PendingWrite>) -> bool {
+    if batch.is_empty() {
+        return false;
+    }
+    // 写之前已经被删（客户端先一步 DELETE）或被更新版本覆盖的条目不再落库，免得复活旧值。
+    batch.retain(|item| is_pending(&item.slot, &item.record));
+    if batch.is_empty() {
+        return false;
+    }
+
+    let mut outcomes = vec![false; batch.len()];
+    let refs: Vec<&ResponseStateRow> = batch.iter().map(|item| item.record.as_ref()).collect();
+    match store.upsert_response_states(&refs).await {
+        Ok(()) => outcomes.fill(true),
+        Err(batch_err) => {
+            if batch.len() == 1 {
+                tracing::warn!(%batch_err, "保存 Responses 状态失败，等待重试");
+            } else {
+                tracing::warn!(
+                    %batch_err,
+                    count = batch.len(),
+                    "批量保存 Responses 状态失败，回退逐条写入以隔离异常"
+                );
+                for (idx, item) in batch.iter().enumerate() {
+                    match store.upsert_response_state(&item.record).await {
+                        Ok(()) => outcomes[idx] = true,
+                        Err(item_err) => {
+                            tracing::warn!(
+                                %item_err,
+                                gateway_id = %item.record.gateway_id,
+                                "逐条保存 Responses 状态失败"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 写入阶段已结束，现在按逐条结果对共享批次与 PENDING 做统一收口。
+    let mut deleted_in_flight = Vec::new();
+    let mut retry_later = Vec::new();
+    let mut succeeded = Vec::new();
+    let mut exhausted = Vec::new();
+
+    for (mut item, ok) in batch.drain(..).zip(outcomes) {
+        if ok {
+            succeeded.push(item);
+        } else {
+            item.attempts = item.attempts.saturating_add(1);
+            if item.attempts < STATE_WRITER_MAX_ATTEMPTS
+                && retry_later.len() < STATE_WRITER_MAX_RETRY_BACKLOG
+                && is_pending(&item.slot, &item.record)
+            {
+                retry_later.push(item);
+            } else {
+                exhausted.push(item);
+            }
+        }
+    }
+    if !exhausted.is_empty() {
+        tracing::error!(
+            count = exhausted.len(),
+            "Responses 状态落盘重试已耗尽，放弃持久化并释放内存占位"
+        );
+    }
+
+    {
+        let mut pending = crate::sync::lock(&PENDING);
+        for item in &succeeded {
+            let still_ours = match pending.get(&item.slot) {
+                Some(current) if Arc::ptr_eq(current, &item.record) => {
+                    pending.remove(&item.slot);
                     true
                 }
                 Some(_) => true,
                 None => false,
+            };
+            if !still_ours {
+                deleted_in_flight.push(item.slot.clone());
             }
-        };
-        // 写入期间被删掉了：删除已经先跑完，这里补删，保证"删了就是删了"。
-        if !still_ours && let Err(error) = state.store.delete_response_state(&slot.1, &slot.0).await
-        {
+        }
+        for item in &exhausted {
+            if pending
+                .get(&item.slot)
+                .is_some_and(|current| Arc::ptr_eq(current, &item.record))
+            {
+                pending.remove(&item.slot);
+            }
+        }
+    }
+    // 写入期间被删掉了：删除已经先跑完，这里补删，保证"删了就是删了"。
+    for slot in deleted_in_flight {
+        if let Err(error) = store.delete_response_state(&slot.1, &slot.0).await {
             tracing::warn!(%error, "补删 Responses 状态失败");
         }
-    });
+    }
+
+    let has_retry = !retry_later.is_empty();
+    batch.extend(retry_later);
+    has_retry
 }
 
 /// 压缩后可重放正文的透明魔数前缀；无此前缀的旧库明文直接按原始 JSON 解析。
@@ -1254,5 +1551,170 @@ mod tests {
         let legacy_sealed = cipher.seal(raw).unwrap();
         let legacy_opened = open_response_body(&cipher, &legacy_sealed).unwrap();
         assert_eq!(legacy_opened, raw);
+    }
+
+    #[tokio::test]
+    async fn state_writer_batches_and_respects_in_flight_deletes() {
+        let store = crate::storage::Store::new(crate::storage::open_in_memory().await.unwrap());
+        let writer = StateWriter::spawn(store.clone());
+
+        let make = |id: &str| {
+            Arc::new(ResponseStateRow {
+                gateway_id: id.into(),
+                group_id: "g_batch".into(),
+                logical_model: "gpt-6".into(),
+                account_id: Some("acc_1".into()),
+                target_id: Some("tgt_1".into()),
+                key_id: None,
+                endpoint: Some("responses".into()),
+                upstream_id: Some(format!("up_{id}")),
+                sealed_body: None,
+                protocol: Some("openai_responses".into()),
+                created_at: 1_000,
+                expires_at: 9_999_999_999,
+            })
+        };
+
+        let kept = make("resp_akh_batch_keep");
+        let deleted = make("resp_akh_batch_del");
+        {
+            let mut pending = crate::sync::lock(&PENDING);
+            pending.insert(
+                ("g_batch".into(), kept.gateway_id.clone()),
+                Arc::clone(&kept),
+            );
+            pending.insert(
+                ("g_batch".into(), deleted.gateway_id.clone()),
+                Arc::clone(&deleted),
+            );
+        }
+        writer.enqueue(
+            ("g_batch".into(), kept.gateway_id.clone()),
+            Arc::clone(&kept),
+        );
+        writer.enqueue(
+            ("g_batch".into(), deleted.gateway_id.clone()),
+            Arc::clone(&deleted),
+        );
+        // 落盘前删除其中一条：批次落盘不得复活它。
+        forget_pending("g_batch", &deleted.gateway_id);
+
+        writer.flush().await;
+
+        assert!(
+            store
+                .response_state(&kept.gateway_id, "g_batch")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .response_state(&deleted.gateway_id, "g_batch")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(pending_state("g_batch", &kept.gateway_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn state_writer_flush_waits_for_overflow_fallback_tasks() {
+        let store = crate::storage::Store::new(crate::storage::open_in_memory().await.unwrap());
+        let writer = StateWriter::spawn_with_capacity(store.clone(), 1);
+
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let id = format!("resp_akh_overflow_{i}");
+            let row = Arc::new(ResponseStateRow {
+                gateway_id: id.clone(),
+                group_id: "g_overflow".into(),
+                logical_model: "gpt-6".into(),
+                account_id: Some("acc_1".into()),
+                target_id: Some("tgt_1".into()),
+                key_id: None,
+                endpoint: Some("responses".into()),
+                upstream_id: Some(format!("up_{i}")),
+                sealed_body: None,
+                protocol: Some("openai_responses".into()),
+                created_at: 1_000,
+                expires_at: 9_999_999_999,
+            });
+            crate::sync::lock(&PENDING).insert(("g_overflow".into(), id.clone()), Arc::clone(&row));
+            writer.enqueue(("g_overflow".into(), id.clone()), row);
+            ids.push(id);
+        }
+
+        writer.flush().await;
+
+        for id in &ids {
+            assert!(
+                store
+                    .response_state(id, "g_overflow")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "flush 返回后溢出回退写入的状态 {id} 必须已落盘"
+            );
+            assert!(pending_state("g_overflow", id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_state_batch_retains_pending_on_failure_and_commits_on_retry() {
+        let store = crate::storage::Store::new(crate::storage::open_in_memory().await.unwrap());
+        // 临时改名表制造一次落盘失败，验证失败条目不会从 PENDING 中静默丢失。
+        sqlx::query("ALTER TABLE response_states RENAME TO response_states_hidden")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let id = "resp_akh_retry_ok".to_string();
+        let row = Arc::new(ResponseStateRow {
+            gateway_id: id.clone(),
+            group_id: "g_retry".into(),
+            logical_model: "gpt-6".into(),
+            account_id: Some("acc_1".into()),
+            target_id: Some("tgt_1".into()),
+            key_id: None,
+            endpoint: Some("responses".into()),
+            upstream_id: Some("up_retry".into()),
+            sealed_body: None,
+            protocol: Some("openai_responses".into()),
+            created_at: 1_000,
+            expires_at: 9_999_999_999,
+        });
+        let slot = ("g_retry".to_string(), id.clone());
+        crate::sync::lock(&PENDING).insert(slot.clone(), Arc::clone(&row));
+
+        let mut batch = vec![PendingWrite {
+            slot,
+            record: row,
+            attempts: 0,
+        }];
+        let had_retry = flush_state_batch(&store, &mut batch).await;
+        assert!(had_retry, "写入失败必须返回需重试标志");
+        assert_eq!(batch.len(), 1, "失败条目必须保留在待重试队列中");
+        assert!(
+            pending_state("g_retry", &id).is_some(),
+            "重试期间条目必须仍留在 PENDING 对外可见"
+        );
+
+        // 恢复表后重试落盘，必须成功入库并清理 PENDING。
+        sqlx::query("ALTER TABLE response_states_hidden RENAME TO response_states")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let had_retry = flush_state_batch(&store, &mut batch).await;
+        assert!(!had_retry);
+        assert!(batch.is_empty());
+        assert!(pending_state("g_retry", &id).is_none());
+        assert!(
+            store
+                .response_state(&id, "g_retry")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

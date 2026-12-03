@@ -57,14 +57,20 @@ pub async fn open_pools(data_dir: &Path) -> Result<(SqlitePool, SqlitePool)> {
         .busy_timeout(std::time::Duration::from_secs(8))
         .foreign_keys(true)
         .pragma("journal_size_limit", (64 * 1024 * 1024).to_string())
-        // 生产库常在数百 MB 量级：64 MiB 页缓存 + 256 MiB mmap 减少大范围查询置换。
-        .pragma("cache_size", "-64000")
+        // 放宽自动 checkpoint 阈值至 4000 页（约 16 MiB，远低于 64 MiB WAL 上限），
+        // 让高频修改的热点索引页在 WAL 内充分合并后再刷回主库，大幅压降写放大。
+        .pragma("wal_autocheckpoint", "4000")
+        // SQLite 的 cache_size 按连接私有分配；已启用 256 MiB 共享 mmap 页缓存，
+        // 写连接配 16 MiB、只读连接配 8 MiB 并回收闲置连接，避免 8 条连接各自
+        // 独占 64 MiB 把常驻堆拉高到 500+ MiB。
+        .pragma("cache_size", "-16000")
         .pragma("temp_store", "MEMORY")
         .pragma("mmap_size", (256 * 1024 * 1024).to_string())
         .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Incremental);
 
     let writer = SqlitePoolOptions::new()
         .max_connections(2)
+        .idle_timeout(std::time::Duration::from_secs(120))
         .acquire_timeout(std::time::Duration::from_secs(8))
         .connect_lazy_with(writer_options);
 
@@ -76,12 +82,13 @@ pub async fn open_pools(data_dir: &Path) -> Result<(SqlitePool, SqlitePool)> {
         .busy_timeout(std::time::Duration::from_secs(5))
         .foreign_keys(true)
         .pragma("query_only", "ON")
-        .pragma("cache_size", "-64000")
+        .pragma("cache_size", "-8000")
         .pragma("temp_store", "MEMORY")
         .pragma("mmap_size", (256 * 1024 * 1024).to_string());
 
     let reader = SqlitePoolOptions::new()
         .max_connections(6)
+        .idle_timeout(std::time::Duration::from_secs(120))
         .acquire_timeout(std::time::Duration::from_secs(5))
         .connect_lazy_with(reader_options);
 

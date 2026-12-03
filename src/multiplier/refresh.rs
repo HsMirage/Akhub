@@ -4,7 +4,7 @@
 //! 摊开"，稳定偏移完全够用，还额外换来两个好处：同一个账号的刷新时刻是可
 //! 预测的，测试也不必和随机性搏斗。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,18 +63,21 @@ impl Scheduler {
     /// 快照未经确认，再等一个完整间隔就是拿旧值赌几分钟。并发仍受
     /// [`MAX_CONCURRENT_PROBES`] 约束，成功后的下一次按间隔加抖动摊开。
     pub fn due<'a>(&mut self, accounts: &'a [Account], now: Instant) -> Vec<&'a Account> {
-        let mut due = Vec::new();
+        let mut ready: Vec<(Instant, &'a Account)> = Vec::new();
         for account in accounts
             .iter()
             .filter(|a| a.enabled && a.multiplier_mode.is_automatic())
         {
             let at = *self.due.entry(account.id.clone()).or_insert(now);
             if at <= now {
-                due.push(account);
+                ready.push((at, account));
             }
         }
-        due.truncate(MAX_CONCURRENT_PROBES * 4);
-        due
+        // 按到期时刻升序 + 跨站点轮询交错选出本轮批次，防止单个大站点（数十个账号）
+        // 霸占前 16 个槽位导致其他站点饥饿，并最大化跨站点并行度。
+        ready.sort_by_key(|(at, _)| *at);
+        let ordered: Vec<&'a Account> = ready.into_iter().map(|(_, a)| a).collect();
+        interleave_by_site(&ordered, MAX_CONCURRENT_PROBES * 4)
     }
 
     /// 记录一次刷新结果并安排下一次。
@@ -147,14 +150,173 @@ pub struct Context {
     pub registry: Arc<Registry>,
 }
 
+/// 规范化上游站点标识（`scheme://host:port`），用于后台探测按站点限流与错峰。
+pub(crate) fn site_key(base_url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(base_url.trim())
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = host.to_ascii_lowercase();
+        return match parsed.port() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        };
+    }
+    base_url.trim().to_ascii_lowercase()
+}
+
+/// 按站点轮询交错选取至多 `limit` 个账号（保持每个站点内部的原有顺序）。
+fn interleave_by_site<'a>(accounts: &[&'a Account], limit: usize) -> Vec<&'a Account> {
+    if accounts.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut queues = group_by_site(accounts);
+    let mut out = Vec::with_capacity(accounts.len().min(limit));
+    while out.len() < limit {
+        let mut progressed = false;
+        for queue in &mut queues {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(account) = queue.pop_front() {
+                out.push(account);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+/// 将账号切分为若干并发波次：每波最多 `max_batch` 个，且**同一波内不含相同站点**，
+/// 同时通过轮转游标保证超过 `max_batch` 个站点时公平轮询，避免尾部站点饥饿。
+pub(crate) fn partition_host_disjoint_batches<'a>(
+    accounts: &[&'a Account],
+    max_batch: usize,
+) -> Vec<Vec<&'a Account>> {
+    let cap = max_batch.max(1);
+    let mut queues = group_by_site(accounts);
+    let n = queues.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let mut batch = Vec::with_capacity(cap.min(n));
+        let mut last_idx = cursor;
+        for offset in 0..n {
+            if batch.len() >= cap {
+                break;
+            }
+            let idx = (cursor + offset) % n;
+            if let Some(account) = queues[idx].pop_front() {
+                batch.push(account);
+                last_idx = idx;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        cursor = (last_idx + 1) % n;
+        batches.push(batch);
+    }
+    batches
+}
+
+fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
+    let mut index_by_site: HashMap<String, usize> = HashMap::new();
+    let mut queues: Vec<VecDeque<&'a Account>> = Vec::new();
+    for &account in accounts {
+        let key = site_key(&account.base_url);
+        let idx = *index_by_site.entry(key).or_insert_with(|| {
+            let idx = queues.len();
+            queues.push(VecDeque::new());
+            idx
+        });
+        queues[idx].push_back(account);
+    }
+    queues
+}
+
+/// 跨后台任务（倍率刷新 + 模型同步）共享的上游探测并发闸门。
+///
+/// 同时约束：
+/// - 全局在途后台上游请求总数 ≤ `max_global`（默认 [`MAX_CONCURRENT_PROBES`] = 4）；
+/// - 同一规范化站点（`scheme://host:port`）同一时刻在途请求数 ≤ 1。
+///
+/// 加锁顺序严格为「先单站点信号量，再全局信号量」，避免同一站点的排队任务占着全局名额
+/// 饿死其他站点，也杜绝循环等待死锁。
+pub(crate) struct ProbeGate {
+    global: Arc<tokio::sync::Semaphore>,
+    per_site: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+pub(crate) struct ProbePermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _site: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ProbeGate {
+    pub(crate) fn new(max_global: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(max_global.max(1))),
+            per_site: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) async fn acquire(&self, base_url: &str) -> ProbePermit {
+        let key = site_key(base_url);
+        let site_sem = {
+            let mut sites = crate::sync::lock(&self.per_site);
+            if sites.len() > 128 {
+                sites.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() == 0);
+            }
+            Arc::clone(
+                sites
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
+            )
+        };
+        let site_permit = site_sem
+            .acquire_owned()
+            .await
+            .expect("站点探测信号量不会被关闭");
+        let global_permit = Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .expect("全局探测信号量不会被关闭");
+        ProbePermit {
+            _global: global_permit,
+            _site: site_permit,
+        }
+    }
+}
+
 /// 刷新一批账号并把结果写入倍率表与数据库。
 ///
 /// 宽限期的判定发生在读取侧而不是这里：分组上限随时可能被管理员改动，这里
 /// 只负责"最后已知值是什么、从什么时候开始不新鲜"。
 pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) -> RoundStats {
+    let gate = ProbeGate::new(MAX_CONCURRENT_PROBES);
+    run_round_with_gate(context, accounts, now_unix, &gate).await
+}
+
+/// 使用跨任务共享的 [`ProbeGate`] 刷新一批账号，确保倍率刷新与模型同步合计仍严格遵守
+/// 「全局 ≤ MAX_CONCURRENT_PROBES、单站点 ≤ 1」。
+pub(crate) async fn run_round_with_gate(
+    context: &Context,
+    accounts: &[&Account],
+    now_unix: i64,
+    gate: &ProbeGate,
+) -> RoundStats {
     let mut stats = RoundStats::default();
-    // 有界并发：一轮里最多同时压 MAX_CONCURRENT_PROBES 个上游（§22）。
-    for chunk in accounts.chunks(MAX_CONCURRENT_PROBES) {
+    let round_started = Instant::now();
+    // 有界并发 + 单站点串行：跨站点最多 MAX_CONCURRENT_PROBES 并发，且通过共享 ProbeGate
+    // 与模型同步任务共同约束同一上游站点同一时刻最多 1 个后台请求在途（§22）。
+    for chunk in partition_host_disjoint_batches(accounts, MAX_CONCURRENT_PROBES) {
         let prev_errors: Vec<Option<String>> = chunk
             .iter()
             .map(|account| {
@@ -164,11 +326,10 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
                     .and_then(|entry| entry.last_error)
             })
             .collect();
-        let results = futures::future::join_all(
-            chunk
-                .iter()
-                .map(|account| refresh_one(context, account, now_unix)),
-        )
+        let results = futures::future::join_all(chunk.iter().map(|account| async move {
+            let _permit = gate.acquire(&account.base_url).await;
+            refresh_one(context, account, now_unix, round_started).await
+        }))
         .await;
         for ((account, prev_error), result) in chunk.iter().zip(prev_errors).zip(results) {
             stats.attempted += 1;
@@ -199,18 +360,25 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
 }
 
 /// 刷新单个账号。失败时保留最后已知值并把它标记为过期。
+///
+/// 实际完成时刻按 `base_unix + round_started.elapsed()` 推进：多波次同站串行执行时，
+/// 靠后波次的账号仍能按自身完成时刻记录 `refreshed_at` / 首次 `stale_since`，
+/// 避免整轮耗时拉长导致高水位快照重启后被误判过期。
 async fn refresh_one(
     context: &Context,
     account: &Account,
-    now_unix: i64,
+    base_unix: i64,
+    round_started: Instant,
 ) -> Result<probe::Reading> {
-    match probe_account(context, account).await {
+    let probed = probe_account(context, account).await;
+    let finished_unix = base_unix.saturating_add(round_started.elapsed().as_secs() as i64);
+    match probed {
         Ok(reading) => {
             let entry = Entry {
                 upstream: reading.multiplier,
                 source: account.multiplier_mode,
                 observed_at: reading.observed_at,
-                refreshed_at: now_unix,
+                refreshed_at: finished_unix,
                 stale_since: None,
                 last_error: None,
                 peak: reading.peak.clone(),
@@ -219,7 +387,9 @@ async fn refresh_one(
             };
             persist(context, account, &entry, Status::Known).await;
             context.registry.put(&account.id, entry);
-            context.registry.record_outcome(&account.id, true, now_unix);
+            context
+                .registry
+                .record_outcome(&account.id, true, finished_unix);
             Ok(reading)
         }
         Err(error) => {
@@ -233,12 +403,12 @@ async fn refresh_one(
                 observed_at: previous.as_ref().and_then(|entry| entry.observed_at),
                 refreshed_at: previous
                     .as_ref()
-                    .map_or(now_unix, |entry| entry.refreshed_at),
+                    .map_or(finished_unix, |entry| entry.refreshed_at),
                 // 已经在过期中的账号不重置计时，否则宽限期会被反复续命。
                 stale_since: previous
                     .as_ref()
                     .and_then(|entry| entry.stale_since)
-                    .or(Some(now_unix)),
+                    .or(Some(finished_unix)),
                 last_error: Some(sanitize(&error)),
                 peak: previous.as_ref().and_then(|entry| entry.peak.clone()),
                 // 失败时保留上一次判定出的分组：它是"这个旧倍率取自哪一档"的
@@ -250,7 +420,7 @@ async fn refresh_one(
             context.registry.put(&account.id, entry);
             context
                 .registry
-                .record_outcome(&account.id, false, now_unix);
+                .record_outcome(&account.id, false, finished_unix);
             Err(error)
         }
     }
@@ -270,7 +440,13 @@ pub async fn refresh_account_now(
         upstream: state.upstream.clone(),
         registry: Arc::clone(&state.runtime.multipliers),
     };
-    refresh_one(&context, account, crate::storage::now_unix()).await
+    refresh_one(
+        &context,
+        account,
+        crate::storage::now_unix(),
+        Instant::now(),
+    )
+    .await
 }
 
 /// 按账号配置的来源发起探测。
@@ -592,5 +768,152 @@ mod tests {
         let second_failure_at = 500;
         let carried = first.stale_since.or(Some(second_failure_at));
         assert_eq!(carried, Some(100));
+    }
+
+    #[test]
+    fn host_disjoint_batches_never_probe_same_site_concurrently() {
+        let make = |id: &str, url: &str| {
+            let mut acc = account(id, MultiplierMode::Sub2Api);
+            acc.base_url = url.into();
+            acc
+        };
+        let accounts = [
+            make("k1", "https://kedaya.ai"),
+            make("k2", "https://kedaya.ai/v1"),
+            make("k3", "https://KEDAYA.AI"),
+            make("m1", "https://vip.mdkj.lol"),
+            make("m2", "https://vip.mdkj.lol"),
+            make("s1", "https://supeai.top"),
+        ];
+        let refs: Vec<&Account> = accounts.iter().collect();
+        let batches = partition_host_disjoint_batches(&refs, 4);
+
+        // 3 个波次：[k1, m1, s1]、[k2, m2]、[k3]，单波内绝不重复出现同一站点。
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 3);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[2].len(), 1);
+        for batch in &batches {
+            let mut seen = HashSet::new();
+            for acc in batch {
+                assert!(
+                    seen.insert(site_key(&acc.base_url)),
+                    "同一并发波次不得出现相同站点：{:?}",
+                    batch.iter().map(|a| &a.id).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_interleaves_across_sites_so_large_site_cannot_starve_others() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let mut accounts = Vec::new();
+        for i in 0..20 {
+            let mut acc = account(&format!("k{i}"), MultiplierMode::Sub2Api);
+            acc.base_url = "https://kedaya.ai".into();
+            accounts.push(acc);
+        }
+        let mut other = account("other", MultiplierMode::Sub2Api);
+        other.base_url = "https://other.example".into();
+        accounts.push(other);
+
+        let due = scheduler.due(&accounts, Instant::now());
+        assert_eq!(due.len(), MAX_CONCURRENT_PROBES * 4);
+        assert!(
+            due.iter().any(|a| a.id == "other"),
+            "其他站点的到期账号必须被交错排入首轮，不得被大站点 20 个账号挤出"
+        );
+    }
+
+    #[test]
+    fn host_disjoint_batches_rotate_fairly_when_sites_exceed_max_batch() {
+        let make = |id: &str, url: &str| {
+            let mut acc = account(id, MultiplierMode::Sub2Api);
+            acc.base_url = url.into();
+            acc
+        };
+        let accounts = [
+            make("a1", "https://a.example"),
+            make("a2", "https://a.example"),
+            make("b1", "https://b.example"),
+            make("b2", "https://b.example"),
+            make("c1", "https://c.example"),
+            make("c2", "https://c.example"),
+            make("d1", "https://d.example"),
+            make("d2", "https://d.example"),
+            make("e1", "https://e.example"),
+            make("e2", "https://e.example"),
+        ];
+        let refs: Vec<&Account> = accounts.iter().collect();
+        let batches = partition_host_disjoint_batches(&refs, 4);
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            batches[1].first().map(|a| a.id.as_str()),
+            Some("e1"),
+            "第 5 个站点必须紧跟在第二波首位执行，不得等到前 4 个站点全部耗尽"
+        );
+        for batch in &batches {
+            let mut seen = HashSet::new();
+            for acc in batch {
+                assert!(seen.insert(site_key(&acc.base_url)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_gate_enforces_global_and_per_site_limits_across_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(ProbeGate::new(2));
+        let global_active = Arc::new(AtomicUsize::new(0));
+        let global_peak = Arc::new(AtomicUsize::new(0));
+        let site_a_active = Arc::new(AtomicUsize::new(0));
+        let site_a_peak = Arc::new(AtomicUsize::new(0));
+
+        let urls = [
+            "https://kedaya.ai/v1",
+            "https://KEDAYA.AI",
+            "https://kedaya.ai/models",
+            "https://vip.mdkj.lol",
+            "https://supeai.top",
+            "https://other.example",
+        ];
+        let mut handles = Vec::new();
+        for url in urls {
+            let gate = Arc::clone(&gate);
+            let global_active = Arc::clone(&global_active);
+            let global_peak = Arc::clone(&global_peak);
+            let site_a_active = Arc::clone(&site_a_active);
+            let site_a_peak = Arc::clone(&site_a_peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = gate.acquire(url).await;
+                let g = global_active.fetch_add(1, Ordering::SeqCst) + 1;
+                global_peak.fetch_max(g, Ordering::SeqCst);
+                let is_a = site_key(url) == "https://kedaya.ai";
+                if is_a {
+                    let s = site_a_active.fetch_add(1, Ordering::SeqCst) + 1;
+                    site_a_peak.fetch_max(s, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if is_a {
+                    site_a_active.fetch_sub(1, Ordering::SeqCst);
+                }
+                global_active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(
+            global_peak.load(Ordering::SeqCst) <= 2,
+            "全局并发不得超过闸门上限"
+        );
+        assert_eq!(
+            site_a_peak.load(Ordering::SeqCst),
+            1,
+            "同一规范化站点并发峰值必须严格为 1"
+        );
     }
 }

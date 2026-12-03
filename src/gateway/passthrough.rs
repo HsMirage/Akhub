@@ -1905,18 +1905,42 @@ impl Walk<'_> {
             Ok(success) => {
                 // 绑定记的是"目标 + Key"：只绑目标会在下次请求时重新抽签，
                 // 把上游按凭据隔离的前缀缓存打碎（§4.2.1 的不变量 B）。
-                for key in sticky_key
-                    .iter()
-                    .map(|(key, _)| key)
-                    .chain(self.project_key.iter())
-                {
-                    self.forward.state.runtime.sticky.bind(
-                        key.clone(),
+                // 强会话键与项目级软亲和键分开写入：后者走 `bind_soft`，避免多条
+                // 并发会话在共享 `project_key` 上来回乒乓覆写并刷屏打印迁移日志。
+                // 软绑定必须记录上游成功时刻（而非请求刚到达时的 self.now_unix），
+                // 否则长思考请求成功时写入过期时间戳会击穿 60 秒活跃防抖窗口。
+                let soft_now = crate::storage::now_unix();
+                if let Some((key, origin)) = sticky_key {
+                    if *origin == sticky::Origin::StablePrefix {
+                        self.forward.state.runtime.sticky.bind_soft(
+                            key.clone(),
+                            &self.forward.group.group.id,
+                            &self.forward.logical_model,
+                            &candidate.target.target.id,
+                            digest.as_deref(),
+                            soft_now,
+                            self.forward.request_bytes,
+                        );
+                    } else {
+                        self.forward.state.runtime.sticky.bind(
+                            key.clone(),
+                            &self.forward.group.group.id,
+                            &self.forward.logical_model,
+                            &candidate.target.target.id,
+                            digest.as_deref(),
+                            self.now_unix,
+                            self.forward.request_bytes,
+                        );
+                    }
+                }
+                if let Some(project_key) = self.project_key.as_ref() {
+                    self.forward.state.runtime.sticky.bind_soft(
+                        project_key.clone(),
                         &self.forward.group.group.id,
                         &self.forward.logical_model,
                         &candidate.target.target.id,
                         digest.as_deref(),
-                        self.now_unix,
+                        soft_now,
                         self.forward.request_bytes,
                     );
                 }
@@ -1996,6 +2020,7 @@ impl Walk<'_> {
                             drain_budget: self.forward.state.settings.get().client_gone_drain,
                             // 流中途失败时按本目标条件解绑，避免客户重试仍被钉死在刚挂的账号。
                             sticky_key: sticky_key.as_ref().map(|(key, _)| key.clone()),
+                            project_key: self.project_key.clone(),
                             // 异常结束（EOF / 客户端断开）时按上游口径补发计费终止帧。
                             billing: Some(settle::BillingContext {
                                 endpoint: self.forward.endpoint,

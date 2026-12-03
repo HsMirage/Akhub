@@ -116,6 +116,9 @@ pub struct StreamSettlement {
     /// 本次流式请求绑定的主粘性键：流中途因上游异常失败时自动解绑（仅当仍指向本目标），
     /// 避免用户立刻点击重试时再次被粘性钉死在刚刚中断的同一故障目标上。
     pub sticky_key: Option<crate::routing::sticky::Key>,
+    /// 本次流式请求关联的项目级软亲和键：流中途因上游异常失败时同步按目标条件解绑，
+    /// 防止 60 秒活跃防抖窗口阻止同项目其他会话切换到健康目标。
+    pub project_key: Option<crate::routing::sticky::Key>,
     pub billing: Option<BillingContext>,
 }
 
@@ -819,20 +822,29 @@ fn settle_one(
     if let Some(admission) = settlement.admission {
         admission.settle_with_diag(outcome, usage, diag_code, None);
     }
-    // 流中途失败时解绑对话级粘性（仅当仍指向本目标），让客户立即重试时能够切到其他健康目标。
-    if matches!(ending, Ending::Failed(_))
-        && let Some(key) = &settlement.sticky_key
-        && settlement
-            .state
-            .runtime
-            .sticky
-            .clear_if_target(key, &settlement.target_id)
-    {
-        tracing::info!(
-            target = %settlement.target_id,
-            error_code = ?ending.error_code(),
-            "流中途异常结束，已自动解除该对话粘性绑定以便重试切号"
-        );
+    // 流中途失败时解绑对话级粘性（仅当仍指向本目标），让客户立即重试时能够切到其他健康目标；
+    // 若同时关联项目级软亲和键且仍指向该故障目标，也一并解除，避免 60 秒防抖窗口阻挡健康目标接管。
+    if matches!(ending, Ending::Failed(_)) {
+        if let Some(key) = &settlement.sticky_key
+            && settlement
+                .state
+                .runtime
+                .sticky
+                .clear_if_target(key, &settlement.target_id)
+        {
+            tracing::info!(
+                target = %settlement.target_id,
+                error_code = ?ending.error_code(),
+                "流中途异常结束，已自动解除该对话粘性绑定以便重试切号"
+            );
+        }
+        if let Some(project_key) = &settlement.project_key {
+            settlement
+                .state
+                .runtime
+                .sticky
+                .clear_if_target(project_key, &settlement.target_id);
+        }
     }
 
     // 写完才断开的已在 `SettlementGuard::settle` 归为 Completed（§9.3 修订）；

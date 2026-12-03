@@ -6,6 +6,7 @@
 //! 在上下文最大、缓存最值钱的那一刻。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -351,18 +352,39 @@ const EVICT_BATCH: usize = MAX_BINDINGS / 10;
 #[derive(Default)]
 pub struct Bindings {
     inner: RwLock<HashMap<Key, Arc<BindingEntry>>>,
+    /// 全局单调修订号：即使条目被清除后立刻重建，新绑定的修订号也严格大于
+    /// 旧写盘令牌，杜绝并发 `mark_flushed` 倒挂吞掉新绑定。
+    next_rev: AtomicU64,
+}
+
+/// 软亲和键（项目级 `project_key` / `stable_prefix`）的活跃防抖窗口（秒）。
+///
+/// 同一项目下多条并发会话常分别稳定绑定在不同目标上；若每次请求成功都覆写共享的
+/// 项目软键，会让它在两个活跃目标间每秒乒乓改写并刷屏打印迁移日志。在原锚点最近
+/// 60 秒内仍有活跃续期时跳过跨目标覆写，原目标失活超过 60 秒或被清绑后自动平滑接管。
+const SOFT_MIGRATE_HOLD_SECS: i64 = 60;
+
+#[derive(Debug)]
+struct TrackedBinding {
+    binding: Binding,
+    rev: u64,
+    flushed_rev: u64,
 }
 
 #[derive(Debug)]
 struct BindingEntry {
     group_id: String,
     logical_model: String,
-    state: std::sync::Mutex<Binding>,
+    state: std::sync::Mutex<TrackedBinding>,
 }
 
 impl Bindings {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn alloc_rev(&self) -> u64 {
+        self.next_rev.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// 查询绑定，**不修改任何状态**。
@@ -385,13 +407,13 @@ impl Bindings {
             Arc::clone(guard.get(key)?)
         };
         let state = entry.state.lock().ok()?;
-        if now - state.last_used_at >= TTL.as_secs() as i64 {
+        if now - state.binding.last_used_at >= TTL.as_secs() as i64 {
             return None;
         }
-        Some(state.clone())
+        Some(state.binding.clone())
     }
 
-    /// 建立或改写绑定。
+    /// 建立或改写强会话粘性绑定。
     ///
     /// `credential_digest` 是这次真正使用的 Key 的摘要，`None` 表示这次
     /// 调用没有凭据语义。
@@ -407,30 +429,105 @@ impl Bindings {
         now: i64,
         context_bytes: usize,
     ) {
+        self.bind_inner(
+            key,
+            group_id,
+            logical_model,
+            target_id,
+            credential_digest,
+            now,
+            context_bytes,
+            false,
+        );
+    }
+
+    /// 建立或更新项目级软亲和绑定（`project_key` / `stable_prefix`）。
+    ///
+    /// 与强会话绑定有两点区别：
+    /// 1. 多个并发会话共享同一项目软键时，若原锚点在 [`SOFT_MIGRATE_HOLD_SECS`] 内刚被
+    ///    续期活跃使用，则跳过无意义的跨目标乒乓覆写；
+    /// 2. 目标切换只记 `DEBUG` 日志，不按 `INFO` 刷屏报告"粘性绑定迁移"。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_soft(
+        &self,
+        key: Key,
+        group_id: &str,
+        logical_model: &str,
+        target_id: &str,
+        credential_digest: Option<&str>,
+        now: i64,
+        context_bytes: usize,
+    ) {
+        self.bind_inner(
+            key,
+            group_id,
+            logical_model,
+            target_id,
+            credential_digest,
+            now,
+            context_bytes,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_inner(
+        &self,
+        key: Key,
+        group_id: &str,
+        logical_model: &str,
+        target_id: &str,
+        credential_digest: Option<&str>,
+        now: i64,
+        context_bytes: usize,
+        soft: bool,
+    ) {
         // 读锁快路径：热会话反复命中同一个 Key 时，只锁该条目内部的 Mutex 原地刷新，
         // 避免每次请求都争抢全局写锁阻塞所有并发 get/bind/export。
         if let Ok(guard) = self.inner.read()
             && let Some(entry) = guard.get(&key)
             && entry.group_id == group_id
             && entry.logical_model == logical_model
-            && let Ok(mut state) = entry.state.lock()
+            && let Ok(mut tracked) = entry.state.lock()
         {
+            let state = &mut tracked.binding;
+            if state.target_id != target_id
+                && soft
+                && now.saturating_sub(state.last_used_at) < SOFT_MIGRATE_HOLD_SECS
+            {
+                return;
+            }
             let migrated_at = if state.target_id == target_id {
                 state.migrated_at
             } else {
-                tracing::info!(
-                    target = target_id,
-                    from = state.target_id.as_str(),
-                    "粘性绑定迁移到另一个目标（§10.1 修订）"
-                );
+                if soft {
+                    tracing::debug!(
+                        target = target_id,
+                        from = state.target_id.as_str(),
+                        "项目软亲和锚点切换到新目标"
+                    );
+                } else {
+                    tracing::info!(
+                        target = target_id,
+                        from = state.target_id.as_str(),
+                        "粘性绑定迁移到另一个目标（§10.1 修订）"
+                    );
+                }
                 Some(now)
             };
+            let changed = state.target_id != target_id
+                || state.credential_digest.as_deref() != credential_digest
+                || state.last_used_at != now
+                || state.context_bytes != Some(context_bytes as i64);
             state.target_id = target_id.to_string();
             state.credential_digest = credential_digest.map(str::to_string);
             state.bound_at = now;
             state.last_used_at = now;
             state.migrated_at = migrated_at;
             state.context_bytes = Some(context_bytes as i64);
+            if changed {
+                tracked.rev = self.alloc_rev();
+            }
             return;
         }
 
@@ -439,38 +536,60 @@ impl Bindings {
             evict_oldest(&mut guard);
         }
         let previous = guard.get(&key).and_then(|entry| {
-            entry
-                .state
-                .lock()
-                .ok()
-                .map(|state| (state.target_id.clone(), state.migrated_at))
+            entry.state.lock().ok().map(|tracked| {
+                (
+                    tracked.binding.target_id.clone(),
+                    tracked.binding.migrated_at,
+                    tracked.binding.last_used_at,
+                )
+            })
         });
+        if let Some((prev_target, _, prev_used)) = &previous
+            && prev_target != target_id
+            && soft
+            && now.saturating_sub(*prev_used) < SOFT_MIGRATE_HOLD_SECS
+        {
+            return;
+        }
         let migrated_at = match &previous {
             None => None,
-            Some((previous, migrated_at)) if *previous == target_id => *migrated_at,
+            Some((previous, migrated_at, _)) if *previous == target_id => *migrated_at,
             Some(_) => Some(now),
         };
-        if let Some((previous, _)) = &previous
+        if let Some((previous, _, _)) = &previous
             && previous != target_id
         {
-            tracing::info!(
-                target = target_id,
-                from = previous.as_str(),
-                "粘性绑定迁移到另一个目标（§10.1 修订）"
-            );
+            if soft {
+                tracing::debug!(
+                    target = target_id,
+                    from = previous.as_str(),
+                    "项目软亲和锚点切换到新目标"
+                );
+            } else {
+                tracing::info!(
+                    target = target_id,
+                    from = previous.as_str(),
+                    "粘性绑定迁移到另一个目标（§10.1 修订）"
+                );
+            }
         }
+        let next_rev = self.alloc_rev();
         guard.insert(
             key,
             Arc::new(BindingEntry {
                 group_id: group_id.to_string(),
                 logical_model: logical_model.to_string(),
-                state: std::sync::Mutex::new(Binding {
-                    target_id: target_id.to_string(),
-                    credential_digest: credential_digest.map(str::to_string),
-                    bound_at: now,
-                    last_used_at: now,
-                    migrated_at,
-                    context_bytes: Some(context_bytes as i64),
+                state: std::sync::Mutex::new(TrackedBinding {
+                    binding: Binding {
+                        target_id: target_id.to_string(),
+                        credential_digest: credential_digest.map(str::to_string),
+                        bound_at: now,
+                        last_used_at: now,
+                        migrated_at,
+                        context_bytes: Some(context_bytes as i64),
+                    },
+                    rev: next_rev,
+                    flushed_rev: 0,
                 }),
             }),
         );
@@ -490,7 +609,7 @@ impl Bindings {
                 entry
                     .state
                     .lock()
-                    .map(|state| state.target_id == target_id)
+                    .map(|tracked| tracked.binding.target_id == target_id)
                     .unwrap_or(false)
             });
             if matches {
@@ -509,7 +628,7 @@ impl Bindings {
                 entry
                     .state
                     .lock()
-                    .map(|state| state.target_id != target_id)
+                    .map(|tracked| tracked.binding.target_id != target_id)
                     .unwrap_or(false)
             });
             before.saturating_sub(guard.len())
@@ -526,7 +645,7 @@ impl Bindings {
                 entry
                     .state
                     .lock()
-                    .map(|state| !target_ids.contains(state.target_id.as_str()))
+                    .map(|tracked| !target_ids.contains(tracked.binding.target_id.as_str()))
                     .unwrap_or(false)
             });
             before.saturating_sub(guard.len())
@@ -546,26 +665,48 @@ impl Bindings {
         }
     }
 
-    /// 导出全部绑定，供 60 秒快照任务落盘。
+    /// 导出全部绑定（全量视图，供诊断或测试）。
     pub fn export(&self) -> Vec<StickyBindingRow> {
         let guard = crate::sync::read(&self.inner);
         guard
             .iter()
             .filter_map(|(key, entry)| {
-                let state = entry.state.lock().ok()?;
-                Some(StickyBindingRow {
-                    sticky_key: key.0.clone(),
-                    group_id: entry.group_id.clone(),
-                    logical_model: entry.logical_model.clone(),
-                    target_id: state.target_id.clone(),
-                    credential_digest: state.credential_digest.clone(),
-                    bound_at: state.bound_at,
-                    last_used_at: state.last_used_at,
-                    migrated_at: state.migrated_at,
-                    context_bytes: state.context_bytes,
-                })
+                let tracked = entry.state.lock().ok()?;
+                Some(sticky_binding_row(key, entry, &tracked.binding))
             })
             .collect()
+    }
+
+    /// 仅导出自上次落盘以来发生变更的脏粘性绑定及其修订令牌，避免每 60 秒全量覆写。
+    pub fn export_dirty(&self) -> (Vec<StickyBindingRow>, Vec<(Key, u64)>) {
+        let guard = crate::sync::read(&self.inner);
+        let mut rows = Vec::new();
+        let mut tokens = Vec::new();
+        for (key, entry) in guard.iter() {
+            let Ok(tracked) = entry.state.lock() else {
+                continue;
+            };
+            if tracked.rev > tracked.flushed_rev {
+                rows.push(sticky_binding_row(key, entry, &tracked.binding));
+                tokens.push((key.clone(), tracked.rev));
+            }
+        }
+        (rows, tokens)
+    }
+
+    /// 确认一批已导出的粘性绑定成功落盘。
+    pub fn mark_flushed(&self, tokens: &[(Key, u64)]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let guard = crate::sync::read(&self.inner);
+        for (key, rev) in tokens {
+            if let Some(entry) = guard.get(key)
+                && let Ok(mut tracked) = entry.state.lock()
+            {
+                tracked.flushed_rev = tracked.flushed_rev.max(*rev);
+            }
+        }
     }
 
     /// 启动时从快照恢复，让前缀缓存不因重启而丢失（§20.1）。
@@ -577,13 +718,17 @@ impl Bindings {
                 Arc::new(BindingEntry {
                     group_id: row.group_id.clone(),
                     logical_model: row.logical_model.clone(),
-                    state: std::sync::Mutex::new(Binding {
-                        target_id: row.target_id.clone(),
-                        credential_digest: row.credential_digest.clone(),
-                        bound_at: row.bound_at,
-                        last_used_at: row.last_used_at,
-                        migrated_at: row.migrated_at,
-                        context_bytes: row.context_bytes,
+                    state: std::sync::Mutex::new(TrackedBinding {
+                        binding: Binding {
+                            target_id: row.target_id.clone(),
+                            credential_digest: row.credential_digest.clone(),
+                            bound_at: row.bound_at,
+                            last_used_at: row.last_used_at,
+                            migrated_at: row.migrated_at,
+                            context_bytes: row.context_bytes,
+                        },
+                        rev: 0,
+                        flushed_rev: 0,
                     }),
                 }),
             );
@@ -596,11 +741,11 @@ impl Bindings {
             live_targets.iter().map(String::as_str).collect();
         if let Ok(mut guard) = self.inner.write() {
             guard.retain(|_, entry| {
-                let Ok(state) = entry.state.lock() else {
+                let Ok(tracked) = entry.state.lock() else {
                     return false;
                 };
-                now - state.last_used_at < TTL.as_secs() as i64
-                    && live.contains(state.target_id.as_str())
+                now - tracked.binding.last_used_at < TTL.as_secs() as i64
+                    && live.contains(tracked.binding.target_id.as_str())
             });
         }
     }
@@ -635,6 +780,20 @@ const MAX_BUDGET: u64 = 90;
 /// 只在超过上限时调用。代价是一次 O(n log n) 排序，但按批淘汰之后它摊到上千次
 /// 绑定上，可以忽略。被淘汰的前缀下一次请求会重新抽签——只损失那一个前缀的
 /// 缓存，不会影响其他会话。
+fn sticky_binding_row(key: &Key, entry: &BindingEntry, state: &Binding) -> StickyBindingRow {
+    StickyBindingRow {
+        sticky_key: key.0.clone(),
+        group_id: entry.group_id.clone(),
+        logical_model: entry.logical_model.clone(),
+        target_id: state.target_id.clone(),
+        credential_digest: state.credential_digest.clone(),
+        bound_at: state.bound_at,
+        last_used_at: state.last_used_at,
+        migrated_at: state.migrated_at,
+        context_bytes: state.context_bytes,
+    }
+}
+
 fn evict_oldest(guard: &mut HashMap<Key, Arc<BindingEntry>>) {
     let mut ages: Vec<(i64, Key)> = guard
         .iter()
@@ -642,7 +801,7 @@ fn evict_oldest(guard: &mut HashMap<Key, Arc<BindingEntry>>) {
             let last = entry
                 .state
                 .lock()
-                .map(|state| state.last_used_at)
+                .map(|tracked| tracked.binding.last_used_at)
                 .unwrap_or_default();
             (last, key.clone())
         })
@@ -1291,5 +1450,84 @@ mod tests {
 
         assert!(table.clear_if_target(&key, "tgt_a"));
         assert!(table.get(&key, 101).is_none());
+    }
+
+    #[test]
+    fn bind_soft_debounces_concurrent_ping_pong_and_switches_after_hold_window() {
+        let table = Bindings::default();
+        let key = Key("proj_prefix".into());
+
+        // 首次绑定落在 tgt_a。
+        table.bind_soft(key.clone(), "grp", "model", "tgt_a", Some("k1"), 100, 2048);
+        assert_eq!(table.get(&key, 100).unwrap().target_id, "tgt_a");
+
+        // 60 秒内来自并发会话的 tgt_b 成功不得覆盖仍在活跃的软锚点。
+        table.bind_soft(key.clone(), "grp", "model", "tgt_b", Some("k2"), 130, 2048);
+        assert_eq!(table.get(&key, 130).unwrap().target_id, "tgt_a");
+
+        // 同目标续期推进 last_used_at，保持锚点稳定。
+        table.bind_soft(key.clone(), "grp", "model", "tgt_a", Some("k1"), 150, 2048);
+        table.bind_soft(key.clone(), "grp", "model", "tgt_b", Some("k2"), 200, 2048);
+        assert_eq!(table.get(&key, 200).unwrap().target_id, "tgt_a");
+
+        // 原目标失活超过 60 秒后，新目标平滑接管。
+        table.bind_soft(
+            key.clone(),
+            "grp",
+            "model",
+            "tgt_b",
+            Some("k2"),
+            150 + SOFT_MIGRATE_HOLD_SECS,
+            2048,
+        );
+        assert_eq!(
+            table
+                .get(&key, 150 + SOFT_MIGRATE_HOLD_SECS)
+                .unwrap()
+                .target_id,
+            "tgt_b"
+        );
+    }
+
+    #[test]
+    fn dirty_sticky_export_only_emits_changed_entries() {
+        let table = Bindings::default();
+        table.restore(&[StickyBindingRow {
+            sticky_key: "restored".into(),
+            group_id: "grp".into(),
+            logical_model: "m".into(),
+            target_id: "tgt_a".into(),
+            credential_digest: Some("k1".into()),
+            bound_at: 100,
+            last_used_at: 100,
+            migrated_at: None,
+            context_bytes: Some(512),
+        }]);
+        let (rows, tokens) = table.export_dirty();
+        assert!(rows.is_empty() && tokens.is_empty());
+
+        let key = Key("fresh".into());
+        table.bind(key.clone(), "grp", "m", "tgt_b", Some("k2"), 200, 1024);
+        let (rows, tokens) = table.export_dirty();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sticky_key, "fresh");
+
+        table.mark_flushed(&tokens);
+        assert!(table.export_dirty().0.is_empty());
+
+        // 同秒同参数重复 bind 不标脏；时间戳前进才重新标脏。
+        table.bind(key.clone(), "grp", "m", "tgt_b", Some("k2"), 200, 1024);
+        assert!(table.export_dirty().0.is_empty());
+        table.bind(key.clone(), "grp", "m", "tgt_b", Some("k2"), 205, 1024);
+        let (_, old_tokens) = table.export_dirty();
+        assert_eq!(old_tokens.len(), 1);
+
+        // 复审回归：清绑后立刻重建，旧写盘令牌到达不得吞掉新绑定。
+        table.clear(&key);
+        table.bind(key, "grp", "m", "tgt_c", Some("k3"), 210, 1024);
+        table.mark_flushed(&old_tokens);
+        let (after_clear, _) = table.export_dirty();
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].target_id, "tgt_c");
     }
 }
