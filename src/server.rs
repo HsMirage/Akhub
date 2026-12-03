@@ -218,13 +218,16 @@ pub async fn serve_with_shutdown(
 
     // 关闭前把最后一分钟的粘性与性能数据刷完，否则重启会白丢一分钟（§22）。
     crate::app::tasks::flush_snapshots(&state).await;
-    // 请求记录同理：通道里还没落盘的那一批不能随进程一起丢掉。限时，
-    // 数据库卡住时不让它把关闭拖到监督进程来 SIGKILL（§25.3）。
-    if tokio::time::timeout(RECORDER_FLUSH_TIMEOUT, state.recorder.flush())
-        .await
-        .is_err()
+    // 请求记录与 Responses 状态同理：通道里还没落盘的那一批不能随进程一起丢掉。
+    // 限时，数据库卡住时不让它把关闭拖到监督进程来 SIGKILL（§25.3）。
+    if tokio::time::timeout(RECORDER_FLUSH_TIMEOUT, async {
+        state.recorder.flush().await;
+        state.response_writer.flush().await;
+    })
+    .await
+    .is_err()
     {
-        tracing::warn!("关闭时刷写请求记录超时，剩余记录已放弃");
+        tracing::warn!("关闭时刷写请求记录或 Responses 状态超时，剩余记录已放弃");
     }
     result
 }

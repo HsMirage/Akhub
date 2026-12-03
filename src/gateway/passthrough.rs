@@ -1905,13 +1905,34 @@ impl Walk<'_> {
             Ok(success) => {
                 // 绑定记的是"目标 + Key"：只绑目标会在下次请求时重新抽签，
                 // 把上游按凭据隔离的前缀缓存打碎（§4.2.1 的不变量 B）。
-                for key in sticky_key
-                    .iter()
-                    .map(|(key, _)| key)
-                    .chain(self.project_key.iter())
-                {
-                    self.forward.state.runtime.sticky.bind(
-                        key.clone(),
+                // 强会话键与项目级软亲和键分开写入：后者走 `bind_soft`，避免多条
+                // 并发会话在共享 `project_key` 上来回乒乓覆写并刷屏打印迁移日志。
+                if let Some((key, origin)) = sticky_key {
+                    if *origin == sticky::Origin::StablePrefix {
+                        self.forward.state.runtime.sticky.bind_soft(
+                            key.clone(),
+                            &self.forward.group.group.id,
+                            &self.forward.logical_model,
+                            &candidate.target.target.id,
+                            digest.as_deref(),
+                            self.now_unix,
+                            self.forward.request_bytes,
+                        );
+                    } else {
+                        self.forward.state.runtime.sticky.bind(
+                            key.clone(),
+                            &self.forward.group.group.id,
+                            &self.forward.logical_model,
+                            &candidate.target.target.id,
+                            digest.as_deref(),
+                            self.now_unix,
+                            self.forward.request_bytes,
+                        );
+                    }
+                }
+                if let Some(project_key) = self.project_key.as_ref() {
+                    self.forward.state.runtime.sticky.bind_soft(
+                        project_key.clone(),
                         &self.forward.group.group.id,
                         &self.forward.logical_model,
                         &candidate.target.target.id,

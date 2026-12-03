@@ -374,6 +374,27 @@ impl Store {
     /// 映射（§15.2）：单条几十 MB 的正文足以让库与备份失控，而失去的只是
     /// "换账号重放"这一种能力，原生续接仍然可用。
     pub async fn upsert_response_state(&self, state: &ResponseStateRow) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::upsert_response_state_on(&mut conn, state).await
+    }
+
+    /// 在单次写事务中批量写入多条 Responses 状态链记录，显著压低高吞吐下的 WAL 写放大与写锁争抢。
+    pub async fn upsert_response_states(&self, states: &[&ResponseStateRow]) -> Result<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for state in states {
+            Self::upsert_response_state_on(&mut tx, state).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn upsert_response_state_on(
+        conn: &mut sqlx::SqliteConnection,
+        state: &ResponseStateRow,
+    ) -> Result<()> {
         let sealed_body = match &state.sealed_body {
             Some(body) if body.len() > MAX_RESPONSE_STATE_BODY => {
                 tracing::warn!(
@@ -404,7 +425,7 @@ impl Store {
         .bind(&state.protocol)
         .bind(state.created_at)
         .bind(state.expires_at)
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .context("写入 Responses 状态失败")?;
         Ok(())
@@ -420,7 +441,7 @@ impl Store {
             sqlx::query("SELECT * FROM response_states WHERE gateway_id = ? AND group_id = ?")
                 .bind(gateway_id)
                 .bind(group_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.reader)
                 .await?;
         row.map(Self::response_state_row).transpose()
     }
@@ -591,20 +612,80 @@ impl Store {
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for record in records {
-            sqlx::query(
-                "INSERT OR REPLACE INTO request_records (request_id, started_at, duration_ms,
-                    protocol, streaming, group_id, logical_model, target_id, account_id,
-                    upstream_model, request_bytes, upstream_status, http_status, error_code,
-                    endpoint, degraded,
-                    effective_multiplier, cheapest_multiplier, dearest_multiplier,
-                    attempts, queued_ms, sticky_hit, sticky_kept,
-                    first_token_ms, input_tokens, output_tokens, config_version,
-                    sticky_wait_ms, sticky_freshness, sticky_origin, output_tps, multiplier_source,
-                    quota_status, filter_summary, filter_details, selected_layer,
-                    cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                    key_id, key_label, effort_retries)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
+            // 绝大多数记录都是全新的 request_id：先走 INSERT OR IGNORE，只有撞主键覆写时才
+            // 替换主行并清理旧尝试明细，避免每条新请求白做一次 request_attempts DELETE 查找。
+            let inserted = Self::exec_request_record_insert(&mut tx, false, record).await?;
+            if inserted == 0 {
+                Self::exec_request_record_insert(&mut tx, true, record).await?;
+                sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
+                    .bind(&record.request_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for attempt in &record.attempts_detail {
+                sqlx::query(
+                    "INSERT INTO request_attempts (request_id, seq, target_id, account_id,
+                        upstream_model, endpoint, started_at, duration_ms, outcome,
+                        error_code, upstream_status, effort, counts_against_budget,
+                        key_id, key_label)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&record.request_id)
+                .bind(attempt.seq)
+                .bind(&attempt.target_id)
+                .bind(&attempt.account_id)
+                .bind(&attempt.upstream_model)
+                .bind(&attempt.endpoint)
+                .bind(attempt.started_at)
+                .bind(attempt.duration_ms)
+                .bind(&attempt.outcome)
+                .bind(&attempt.error_code)
+                .bind(attempt.upstream_status)
+                .bind(&attempt.effort)
+                .bind(attempt.counts_against_budget)
+                .bind(&attempt.key_id)
+                .bind(&attempt.key_label)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn exec_request_record_insert(
+        conn: &mut sqlx::SqliteConnection,
+        replace: bool,
+        record: &RequestRecord,
+    ) -> Result<u64> {
+        let sql = if replace {
+            "INSERT OR REPLACE INTO request_records (request_id, started_at, duration_ms,
+                protocol, streaming, group_id, logical_model, target_id, account_id,
+                upstream_model, request_bytes, upstream_status, http_status, error_code,
+                endpoint, degraded,
+                effective_multiplier, cheapest_multiplier, dearest_multiplier,
+                attempts, queued_ms, sticky_hit, sticky_kept,
+                first_token_ms, input_tokens, output_tokens, config_version,
+                sticky_wait_ms, sticky_freshness, sticky_origin, output_tps, multiplier_source,
+                quota_status, filter_summary, filter_details, selected_layer,
+                cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                key_id, key_label, effort_retries)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        } else {
+            "INSERT OR IGNORE INTO request_records (request_id, started_at, duration_ms,
+                protocol, streaming, group_id, logical_model, target_id, account_id,
+                upstream_model, request_bytes, upstream_status, http_status, error_code,
+                endpoint, degraded,
+                effective_multiplier, cheapest_multiplier, dearest_multiplier,
+                attempts, queued_ms, sticky_hit, sticky_kept,
+                first_token_ms, input_tokens, output_tokens, config_version,
+                sticky_wait_ms, sticky_freshness, sticky_origin, output_tps, multiplier_source,
+                quota_status, filter_summary, filter_details, selected_layer,
+                cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                key_id, key_label, effort_retries)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        };
+        let done = sqlx::query(sql)
             .bind(&record.request_id)
             .bind(record.started_at)
             .bind(record.duration_ms)
@@ -647,43 +728,9 @@ impl Store {
             .bind(&record.key_id)
             .bind(&record.key_label)
             .bind(record.effort_retries)
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
-
-            // 重写同一 request_id 时先清掉该条旧的尝试明细，防止新列表更短时遗留更大 seq 的脏行。
-            sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
-                .bind(&record.request_id)
-                .execute(&mut *tx)
-                .await?;
-            for attempt in &record.attempts_detail {
-                sqlx::query(
-                    "INSERT INTO request_attempts (request_id, seq, target_id, account_id,
-                        upstream_model, endpoint, started_at, duration_ms, outcome,
-                        error_code, upstream_status, effort, counts_against_budget,
-                        key_id, key_label)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&record.request_id)
-                .bind(attempt.seq)
-                .bind(&attempt.target_id)
-                .bind(&attempt.account_id)
-                .bind(&attempt.upstream_model)
-                .bind(&attempt.endpoint)
-                .bind(attempt.started_at)
-                .bind(attempt.duration_ms)
-                .bind(&attempt.outcome)
-                .bind(&attempt.error_code)
-                .bind(attempt.upstream_status)
-                .bind(&attempt.effort)
-                .bind(attempt.counts_against_budget)
-                .bind(&attempt.key_id)
-                .bind(&attempt.key_label)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(())
+        Ok(done.rows_affected())
     }
 
     /// 分页读取请求元数据，按开始时间倒序；尝试明细一并带出（§6.6）。
@@ -3273,5 +3320,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(maint.action, "optimize");
+    }
+
+    #[tokio::test]
+    async fn insert_request_records_handles_fresh_and_overwrite_attempts_cleanly() {
+        let store = Store::new(crate::storage::open_in_memory().await.unwrap());
+        let attempt = |seq: i64, outcome: &str| AttemptRecord {
+            seq,
+            target_id: Some("tgt_1".into()),
+            account_id: Some("acc_1".into()),
+            key_id: None,
+            key_label: None,
+            upstream_model: Some("gpt-6".into()),
+            endpoint: Some("responses".into()),
+            started_at: 1_000 + seq,
+            duration_ms: 100,
+            outcome: outcome.into(),
+            error_code: None,
+            upstream_status: Some(200),
+            effort: None,
+            counts_against_budget: true,
+        };
+        let mut first = crate::app::recorder::tests::record("req-overwrite");
+        first.attempts = 2;
+        first.attempts_detail = vec![attempt(1, "failed"), attempt(2, "ok")];
+        store.insert_request_records(&[first]).await.unwrap();
+
+        let rows = store.list_request_records(10, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].attempts_detail.len(), 2);
+
+        // 覆写同 request_id 且尝试列表变短：旧的 seq=2 必须被清除，不得遗留脏行。
+        let mut updated = crate::app::recorder::tests::record("req-overwrite");
+        updated.http_status = 503;
+        updated.attempts = 1;
+        updated.attempts_detail = vec![attempt(1, "failed")];
+        store.insert_request_records(&[updated]).await.unwrap();
+
+        let rows = store.list_request_records(10, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].http_status, 503);
+        assert_eq!(rows[0].attempts_detail.len(), 1);
+        assert_eq!(rows[0].attempts_detail[0].seq, 1);
     }
 }

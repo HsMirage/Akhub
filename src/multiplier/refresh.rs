@@ -4,7 +4,7 @@
 //! 摊开"，稳定偏移完全够用，还额外换来两个好处：同一个账号的刷新时刻是可
 //! 预测的，测试也不必和随机性搏斗。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,18 +63,21 @@ impl Scheduler {
     /// 快照未经确认，再等一个完整间隔就是拿旧值赌几分钟。并发仍受
     /// [`MAX_CONCURRENT_PROBES`] 约束，成功后的下一次按间隔加抖动摊开。
     pub fn due<'a>(&mut self, accounts: &'a [Account], now: Instant) -> Vec<&'a Account> {
-        let mut due = Vec::new();
+        let mut ready: Vec<(Instant, &'a Account)> = Vec::new();
         for account in accounts
             .iter()
             .filter(|a| a.enabled && a.multiplier_mode.is_automatic())
         {
             let at = *self.due.entry(account.id.clone()).or_insert(now);
             if at <= now {
-                due.push(account);
+                ready.push((at, account));
             }
         }
-        due.truncate(MAX_CONCURRENT_PROBES * 4);
-        due
+        // 按到期时刻升序 + 跨站点轮询交错选出本轮批次，防止单个大站点（数十个账号）
+        // 霸占前 16 个槽位导致其他站点饥饿，并最大化跨站点并行度。
+        ready.sort_by_key(|(at, _)| *at);
+        let ordered: Vec<&'a Account> = ready.into_iter().map(|(_, a)| a).collect();
+        interleave_by_site(&ordered, MAX_CONCURRENT_PROBES * 4)
     }
 
     /// 记录一次刷新结果并安排下一次。
@@ -147,14 +150,106 @@ pub struct Context {
     pub registry: Arc<Registry>,
 }
 
+/// 规范化上游站点标识（`scheme://host:port`），用于后台探测按站点限流与错峰。
+pub(crate) fn site_key(base_url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(base_url.trim())
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = host.to_ascii_lowercase();
+        return match parsed.port() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        };
+    }
+    base_url.trim().to_ascii_lowercase()
+}
+
+/// 按站点轮询交错选取至多 `limit` 个账号（保持每个站点内部的原有顺序）。
+fn interleave_by_site<'a>(accounts: &[&'a Account], limit: usize) -> Vec<&'a Account> {
+    if accounts.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut queues = group_by_site(accounts);
+    let mut out = Vec::with_capacity(accounts.len().min(limit));
+    while out.len() < limit {
+        let mut progressed = false;
+        for queue in &mut queues {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(account) = queue.pop_front() {
+                out.push(account);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+/// 将账号切分为若干并发波次：每波最多 `max_batch` 个，且**同一波内不含相同站点**，
+/// 同时通过轮转游标保证超过 `max_batch` 个站点时公平轮询，避免尾部站点饥饿。
+pub(crate) fn partition_host_disjoint_batches<'a>(
+    accounts: &[&'a Account],
+    max_batch: usize,
+) -> Vec<Vec<&'a Account>> {
+    let cap = max_batch.max(1);
+    let mut queues = group_by_site(accounts);
+    let n = queues.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let mut batch = Vec::with_capacity(cap.min(n));
+        let mut last_idx = cursor;
+        for offset in 0..n {
+            if batch.len() >= cap {
+                break;
+            }
+            let idx = (cursor + offset) % n;
+            if let Some(account) = queues[idx].pop_front() {
+                batch.push(account);
+                last_idx = idx;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        cursor = (last_idx + 1) % n;
+        batches.push(batch);
+    }
+    batches
+}
+
+fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
+    let mut index_by_site: HashMap<String, usize> = HashMap::new();
+    let mut queues: Vec<VecDeque<&'a Account>> = Vec::new();
+    for &account in accounts {
+        let key = site_key(&account.base_url);
+        let idx = *index_by_site.entry(key).or_insert_with(|| {
+            let idx = queues.len();
+            queues.push(VecDeque::new());
+            idx
+        });
+        queues[idx].push_back(account);
+    }
+    queues
+}
+
 /// 刷新一批账号并把结果写入倍率表与数据库。
 ///
 /// 宽限期的判定发生在读取侧而不是这里：分组上限随时可能被管理员改动，这里
 /// 只负责"最后已知值是什么、从什么时候开始不新鲜"。
 pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) -> RoundStats {
     let mut stats = RoundStats::default();
-    // 有界并发：一轮里最多同时压 MAX_CONCURRENT_PROBES 个上游（§22）。
-    for chunk in accounts.chunks(MAX_CONCURRENT_PROBES) {
+    // 有界并发 + 单站点串行：全局最多同时压 MAX_CONCURRENT_PROBES 个不同站点，
+    // 同一上游站点同一时刻最多 1 个倍率探针在途，避免多账号站点并发超时（§22）。
+    for chunk in partition_host_disjoint_batches(accounts, MAX_CONCURRENT_PROBES) {
         let prev_errors: Vec<Option<String>> = chunk
             .iter()
             .map(|account| {
@@ -592,5 +687,97 @@ mod tests {
         let second_failure_at = 500;
         let carried = first.stale_since.or(Some(second_failure_at));
         assert_eq!(carried, Some(100));
+    }
+
+    #[test]
+    fn host_disjoint_batches_never_probe_same_site_concurrently() {
+        let make = |id: &str, url: &str| {
+            let mut acc = account(id, MultiplierMode::Sub2Api);
+            acc.base_url = url.into();
+            acc
+        };
+        let accounts = [
+            make("k1", "https://kedaya.ai"),
+            make("k2", "https://kedaya.ai/v1"),
+            make("k3", "https://KEDAYA.AI"),
+            make("m1", "https://vip.mdkj.lol"),
+            make("m2", "https://vip.mdkj.lol"),
+            make("s1", "https://supeai.top"),
+        ];
+        let refs: Vec<&Account> = accounts.iter().collect();
+        let batches = partition_host_disjoint_batches(&refs, 4);
+
+        // 3 个波次：[k1, m1, s1]、[k2, m2]、[k3]，单波内绝不重复出现同一站点。
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 3);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[2].len(), 1);
+        for batch in &batches {
+            let mut seen = HashSet::new();
+            for acc in batch {
+                assert!(
+                    seen.insert(site_key(&acc.base_url)),
+                    "同一并发波次不得出现相同站点：{:?}",
+                    batch.iter().map(|a| &a.id).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_interleaves_across_sites_so_large_site_cannot_starve_others() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let mut accounts = Vec::new();
+        for i in 0..20 {
+            let mut acc = account(&format!("k{i}"), MultiplierMode::Sub2Api);
+            acc.base_url = "https://kedaya.ai".into();
+            accounts.push(acc);
+        }
+        let mut other = account("other", MultiplierMode::Sub2Api);
+        other.base_url = "https://other.example".into();
+        accounts.push(other);
+
+        let due = scheduler.due(&accounts, Instant::now());
+        assert_eq!(due.len(), MAX_CONCURRENT_PROBES * 4);
+        assert!(
+            due.iter().any(|a| a.id == "other"),
+            "其他站点的到期账号必须被交错排入首轮，不得被大站点 20 个账号挤出"
+        );
+    }
+
+    #[test]
+    fn host_disjoint_batches_rotate_fairly_when_sites_exceed_max_batch() {
+        let make = |id: &str, url: &str| {
+            let mut acc = account(id, MultiplierMode::Sub2Api);
+            acc.base_url = url.into();
+            acc
+        };
+        let accounts = [
+            make("a1", "https://a.example"),
+            make("a2", "https://a.example"),
+            make("b1", "https://b.example"),
+            make("b2", "https://b.example"),
+            make("c1", "https://c.example"),
+            make("c2", "https://c.example"),
+            make("d1", "https://d.example"),
+            make("d2", "https://d.example"),
+            make("e1", "https://e.example"),
+            make("e2", "https://e.example"),
+        ];
+        let refs: Vec<&Account> = accounts.iter().collect();
+        let batches = partition_host_disjoint_batches(&refs, 4);
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            batches[1].first().map(|a| a.id.as_str()),
+            Some("e1"),
+            "第 5 个站点必须紧跟在第二波首位执行，不得等到前 4 个站点全部耗尽"
+        );
+        for batch in &batches {
+            let mut seen = HashSet::new();
+            for acc in batch {
+                assert!(seen.insert(site_key(&acc.base_url)));
+            }
+        }
     }
 }

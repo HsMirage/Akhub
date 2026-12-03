@@ -93,18 +93,24 @@ async fn snapshots(state: Weak<AppState>) {
     }
 }
 
-/// 立即把快照写一次盘。关闭前也会调用一次，避免丢掉最后一分钟的数据。
+/// 立即把自上次落盘以来发生变更的脏快照写一次盘。关闭前也会调用一次，避免丢掉最后一分钟的数据。
 pub async fn flush_snapshots(state: &AppState) {
     let _guard = state.runtime.snapshot_lock.lock().await;
     let now = crate::storage::now_unix();
 
-    let bindings = state.runtime.sticky.export();
-    if let Err(error) = state.store.save_sticky_bindings(&bindings).await {
-        tracing::warn!(%error, "粘性绑定落盘失败");
+    let (bindings, sticky_tokens) = state.runtime.sticky.export_dirty();
+    if !bindings.is_empty() {
+        match state.store.save_sticky_bindings(&bindings).await {
+            Ok(()) => state.runtime.sticky.mark_flushed(&sticky_tokens),
+            Err(error) => tracing::warn!(%error, "粘性绑定落盘失败"),
+        }
     }
-    let perf = state.runtime.perf.export(now);
-    if let Err(error) = state.store.save_perf_snapshots(&perf).await {
-        tracing::warn!(%error, "性能快照落盘失败");
+    let (perf, perf_tokens) = state.runtime.perf.export_dirty(now);
+    if !perf.is_empty() {
+        match state.store.save_perf_snapshots(&perf).await {
+            Ok(()) => state.runtime.perf.mark_flushed(&perf_tokens),
+            Err(error) => tracing::warn!(%error, "性能快照落盘失败"),
+        }
     }
 }
 
@@ -228,7 +234,12 @@ async fn model_sync(state: Weak<AppState>) {
             }
         }
 
-        for chunk in due_accounts.chunks(MAX_CONCURRENT_MODEL_SYNCS) {
+        // 按站点拆成互斥波次：跨站点最多 MAX_CONCURRENT_MODEL_SYNCS 并发，
+        // 同一站点同一时刻最多 1 个 `/v1/models` 同步在途，避免同源站点被并发打超时。
+        let borrowed_due: Vec<&crate::domain::Account> = due_accounts.iter().collect();
+        for chunk in
+            refresh::partition_host_disjoint_batches(&borrowed_due, MAX_CONCURRENT_MODEL_SYNCS)
+        {
             let results = futures::future::join_all(
                 chunk
                     .iter()
