@@ -1120,49 +1120,44 @@ async fn flush_state_batch_until_done(
 /// 执行一轮批量落盘；返回 `true` 表示有条目落盘失败并重新保留等待后续重试。
 ///
 /// 策略：
-/// 1. 优先单事务批量 `upsert_response_states`；
-/// 2. 批量事务失败且条数 > 1 时，回退逐条写入以隔离单条异常，避免拖死整批 64 条状态；
-/// 3. 仍失败的条目在未超 [`STATE_WRITER_MAX_ATTEMPTS`] 与 [`STATE_WRITER_MAX_RETRY_BACKLOG`] 前
-///    保留在 `PENDING` 中等待下轮重试，绝不静默丢弃；达到上限后才告警清理，防止内存泄漏。
+/// 1. 异步写盘期间保留共享 `batch` 中的未完成记录，不提前 `drain(..)` 清空：若写盘期间
+///    意外 panic 被监督者重启，重启后的消费者仍可从 `pending_batch` 取回全部未完成记录；
+/// 2. 优先单事务批量 `upsert_response_states`；批量事务失败且条数 > 1 时，回退逐条写入
+///    以隔离单条异常，避免拖死整批 64 条状态；
+/// 3. 仅在写入成功或达到 [`STATE_WRITER_MAX_ATTEMPTS`] / [`STATE_WRITER_MAX_RETRY_BACKLOG`]
+///    上限后才从共享 `batch` 与 `PENDING` 移除，待重试条目继续留在 `PENDING` 保持对外可见。
 async fn flush_state_batch(store: &crate::storage::Store, batch: &mut Vec<PendingWrite>) -> bool {
     if batch.is_empty() {
         return false;
     }
     // 写之前已经被删（客户端先一步 DELETE）或被更新版本覆盖的条目不再落库，免得复活旧值。
-    let active: Vec<PendingWrite> = batch
-        .drain(..)
-        .filter(|item| is_pending(&item.slot, &item.record))
-        .collect();
-    if active.is_empty() {
+    batch.retain(|item| is_pending(&item.slot, &item.record));
+    if batch.is_empty() {
         return false;
     }
 
-    let mut succeeded = Vec::new();
-    let mut failed = Vec::new();
-
-    let refs: Vec<&ResponseStateRow> = active.iter().map(|item| item.record.as_ref()).collect();
+    let mut outcomes = vec![false; batch.len()];
+    let refs: Vec<&ResponseStateRow> = batch.iter().map(|item| item.record.as_ref()).collect();
     match store.upsert_response_states(&refs).await {
-        Ok(()) => succeeded = active,
+        Ok(()) => outcomes.fill(true),
         Err(batch_err) => {
-            if active.len() == 1 {
+            if batch.len() == 1 {
                 tracing::warn!(%batch_err, "保存 Responses 状态失败，等待重试");
-                failed = active;
             } else {
                 tracing::warn!(
                     %batch_err,
-                    count = active.len(),
+                    count = batch.len(),
                     "批量保存 Responses 状态失败，回退逐条写入以隔离异常"
                 );
-                for item in active {
+                for (idx, item) in batch.iter().enumerate() {
                     match store.upsert_response_state(&item.record).await {
-                        Ok(()) => succeeded.push(item),
+                        Ok(()) => outcomes[idx] = true,
                         Err(item_err) => {
                             tracing::warn!(
                                 %item_err,
                                 gateway_id = %item.record.gateway_id,
                                 "逐条保存 Responses 状态失败"
                             );
-                            failed.push(item);
                         }
                     }
                 }
@@ -1170,19 +1165,25 @@ async fn flush_state_batch(store: &crate::storage::Store, batch: &mut Vec<Pendin
         }
     }
 
-    // 仅清理已成功落盘或已达重试/积压上限被迫放弃的条目；待重试条目继续留在 PENDING 保持可见。
+    // 写入阶段已结束，现在按逐条结果对共享批次与 PENDING 做统一收口。
     let mut deleted_in_flight = Vec::new();
     let mut retry_later = Vec::new();
+    let mut succeeded = Vec::new();
     let mut exhausted = Vec::new();
-    for mut item in failed {
-        item.attempts = item.attempts.saturating_add(1);
-        if item.attempts < STATE_WRITER_MAX_ATTEMPTS
-            && retry_later.len() < STATE_WRITER_MAX_RETRY_BACKLOG
-            && is_pending(&item.slot, &item.record)
-        {
-            retry_later.push(item);
+
+    for (mut item, ok) in batch.drain(..).zip(outcomes) {
+        if ok {
+            succeeded.push(item);
         } else {
-            exhausted.push(item);
+            item.attempts = item.attempts.saturating_add(1);
+            if item.attempts < STATE_WRITER_MAX_ATTEMPTS
+                && retry_later.len() < STATE_WRITER_MAX_RETRY_BACKLOG
+                && is_pending(&item.slot, &item.record)
+            {
+                retry_later.push(item);
+            } else {
+                exhausted.push(item);
+            }
         }
     }
     if !exhausted.is_empty() {

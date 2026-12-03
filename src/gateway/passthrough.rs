@@ -2020,6 +2020,7 @@ impl Walk<'_> {
                             drain_budget: self.forward.state.settings.get().client_gone_drain,
                             // 流中途失败时按本目标条件解绑，避免客户重试仍被钉死在刚挂的账号。
                             sticky_key: sticky_key.as_ref().map(|(key, _)| key.clone()),
+                            project_key: self.project_key.clone(),
                             // 异常结束（EOF / 客户端断开）时按上游口径补发计费终止帧。
                             billing: Some(settle::BillingContext {
                                 endpoint: self.forward.endpoint,

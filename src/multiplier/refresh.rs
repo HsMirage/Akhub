@@ -241,15 +241,81 @@ fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
     queues
 }
 
+/// 跨后台任务（倍率刷新 + 模型同步）共享的上游探测并发闸门。
+///
+/// 同时约束：
+/// - 全局在途后台上游请求总数 ≤ `max_global`（默认 [`MAX_CONCURRENT_PROBES`] = 4）；
+/// - 同一规范化站点（`scheme://host:port`）同一时刻在途请求数 ≤ 1。
+///
+/// 加锁顺序严格为「先单站点信号量，再全局信号量」，避免同一站点的排队任务占着全局名额
+/// 饿死其他站点，也杜绝循环等待死锁。
+pub(crate) struct ProbeGate {
+    global: Arc<tokio::sync::Semaphore>,
+    per_site: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+pub(crate) struct ProbePermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _site: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ProbeGate {
+    pub(crate) fn new(max_global: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(max_global.max(1))),
+            per_site: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) async fn acquire(&self, base_url: &str) -> ProbePermit {
+        let key = site_key(base_url);
+        let site_sem = {
+            let mut sites = crate::sync::lock(&self.per_site);
+            if sites.len() > 128 {
+                sites.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() == 0);
+            }
+            Arc::clone(
+                sites
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
+            )
+        };
+        let site_permit = site_sem
+            .acquire_owned()
+            .await
+            .expect("站点探测信号量不会被关闭");
+        let global_permit = Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .expect("全局探测信号量不会被关闭");
+        ProbePermit {
+            _global: global_permit,
+            _site: site_permit,
+        }
+    }
+}
+
 /// 刷新一批账号并把结果写入倍率表与数据库。
 ///
 /// 宽限期的判定发生在读取侧而不是这里：分组上限随时可能被管理员改动，这里
 /// 只负责"最后已知值是什么、从什么时候开始不新鲜"。
 pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) -> RoundStats {
+    let gate = ProbeGate::new(MAX_CONCURRENT_PROBES);
+    run_round_with_gate(context, accounts, now_unix, &gate).await
+}
+
+/// 使用跨任务共享的 [`ProbeGate`] 刷新一批账号，确保倍率刷新与模型同步合计仍严格遵守
+/// 「全局 ≤ MAX_CONCURRENT_PROBES、单站点 ≤ 1」。
+pub(crate) async fn run_round_with_gate(
+    context: &Context,
+    accounts: &[&Account],
+    now_unix: i64,
+    gate: &ProbeGate,
+) -> RoundStats {
     let mut stats = RoundStats::default();
     let round_started = Instant::now();
-    // 有界并发 + 单站点串行：本任务内全局最多同时压 MAX_CONCURRENT_PROBES 个不同站点，
-    // 同一上游站点同一时刻最多 1 个倍率探针在途，避免多账号站点并发超时（§22）。
+    // 有界并发 + 单站点串行：跨站点最多 MAX_CONCURRENT_PROBES 并发，且通过共享 ProbeGate
+    // 与模型同步任务共同约束同一上游站点同一时刻最多 1 个后台请求在途（§22）。
     for chunk in partition_host_disjoint_batches(accounts, MAX_CONCURRENT_PROBES) {
         let prev_errors: Vec<Option<String>> = chunk
             .iter()
@@ -260,11 +326,10 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
                     .and_then(|entry| entry.last_error)
             })
             .collect();
-        let results = futures::future::join_all(
-            chunk
-                .iter()
-                .map(|account| refresh_one(context, account, now_unix, round_started)),
-        )
+        let results = futures::future::join_all(chunk.iter().map(|account| async move {
+            let _permit = gate.acquire(&account.base_url).await;
+            refresh_one(context, account, now_unix, round_started).await
+        }))
         .await;
         for ((account, prev_error), result) in chunk.iter().zip(prev_errors).zip(results) {
             stats.attempted += 1;
@@ -795,5 +860,60 @@ mod tests {
                 assert!(seen.insert(site_key(&acc.base_url)));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn probe_gate_enforces_global_and_per_site_limits_across_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(ProbeGate::new(2));
+        let global_active = Arc::new(AtomicUsize::new(0));
+        let global_peak = Arc::new(AtomicUsize::new(0));
+        let site_a_active = Arc::new(AtomicUsize::new(0));
+        let site_a_peak = Arc::new(AtomicUsize::new(0));
+
+        let urls = [
+            "https://kedaya.ai/v1",
+            "https://KEDAYA.AI",
+            "https://kedaya.ai/models",
+            "https://vip.mdkj.lol",
+            "https://supeai.top",
+            "https://other.example",
+        ];
+        let mut handles = Vec::new();
+        for url in urls {
+            let gate = Arc::clone(&gate);
+            let global_active = Arc::clone(&global_active);
+            let global_peak = Arc::clone(&global_peak);
+            let site_a_active = Arc::clone(&site_a_active);
+            let site_a_peak = Arc::clone(&site_a_peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = gate.acquire(url).await;
+                let g = global_active.fetch_add(1, Ordering::SeqCst) + 1;
+                global_peak.fetch_max(g, Ordering::SeqCst);
+                let is_a = site_key(url) == "https://kedaya.ai";
+                if is_a {
+                    let s = site_a_active.fetch_add(1, Ordering::SeqCst) + 1;
+                    site_a_peak.fetch_max(s, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if is_a {
+                    site_a_active.fetch_sub(1, Ordering::SeqCst);
+                }
+                global_active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(
+            global_peak.load(Ordering::SeqCst) <= 2,
+            "全局并发不得超过闸门上限"
+        );
+        assert_eq!(
+            site_a_peak.load(Ordering::SeqCst),
+            1,
+            "同一规范化站点并发峰值必须严格为 1"
+        );
     }
 }

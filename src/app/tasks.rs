@@ -62,6 +62,9 @@ impl RefreshHandle {
 /// 清理、快照或刷新从此停掉。
 pub fn spawn(state: &SharedState) {
     let weak = Arc::downgrade(state);
+    // 倍率刷新与模型自动同步共享同一把探测闸门：跨两项任务合计仍严格遵守
+    // 「全局 ≤ 4、同一上游站点同时 ≤ 1」，防止多账号站点同时被两类后台任务打超时。
+    let probe_gate = Arc::new(refresh::ProbeGate::new(refresh::MAX_CONCURRENT_PROBES));
     supervise("快照落盘", {
         let weak = weak.clone();
         move || snapshots(weak.clone())
@@ -69,11 +72,13 @@ pub fn spawn(state: &SharedState) {
     supervise("倍率刷新", {
         let weak = weak.clone();
         let handle = state.refresh.clone();
-        move || multiplier_refresh(weak.clone(), handle.clone())
+        let gate = Arc::clone(&probe_gate);
+        move || multiplier_refresh(weak.clone(), handle.clone(), Arc::clone(&gate))
     });
     supervise("模型同步", {
         let weak = weak.clone();
-        move || model_sync(weak.clone())
+        let gate = Arc::clone(&probe_gate);
+        move || model_sync(weak.clone(), Arc::clone(&gate))
     });
     supervise("过期清理", move || cleanup(weak.clone()));
 }
@@ -115,7 +120,11 @@ pub async fn flush_snapshots(state: &AppState) {
 }
 
 /// 自动倍率刷新与宽限期计时（§11.3）。
-async fn multiplier_refresh(state: Weak<AppState>, handle: RefreshHandle) {
+async fn multiplier_refresh(
+    state: Weak<AppState>,
+    handle: RefreshHandle,
+    probe_gate: Arc<refresh::ProbeGate>,
+) {
     let Some(first) = state.upgrade() else {
         return;
     };
@@ -165,7 +174,13 @@ async fn multiplier_refresh(state: Weak<AppState>, handle: RefreshHandle) {
             registry: Arc::clone(&state.runtime.multipliers),
         };
         let borrowed: Vec<&_> = due.iter().collect();
-        let stats = refresh::run_round(&context, &borrowed, crate::storage::now_unix()).await;
+        let stats = refresh::run_round_with_gate(
+            &context,
+            &borrowed,
+            crate::storage::now_unix(),
+            &probe_gate,
+        )
+        .await;
         tracing::debug!(
             attempted = stats.attempted,
             failed = stats.failed,
@@ -187,7 +202,7 @@ async fn multiplier_refresh(state: Weak<AppState>, handle: RefreshHandle) {
 /// 开了 `auto_sync` 的账号按各自的同步间隔全量托管上游模型，间隔带抖动，
 /// 避免所有账号在同一时刻打上游的模型列表接口。刚打开开关的账号在下一轮
 /// 检查（30 秒内）就会得到首次同步。失败只记日志，下个间隔再试。
-async fn model_sync(state: Weak<AppState>) {
+async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) {
     let mut ticker = tokio::time::interval(MODEL_SYNC_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 每个账号的下一次同步时刻；不在这里的账号表示从未同步过，立即执行。
@@ -234,17 +249,20 @@ async fn model_sync(state: Weak<AppState>) {
             }
         }
 
-        // 按站点拆成互斥波次：跨站点最多 MAX_CONCURRENT_MODEL_SYNCS 并发，
-        // 同一站点同一时刻最多 1 个 `/v1/models` 同步在途，避免同源站点被并发打超时。
+        // 按站点拆成互斥波次，并通过共享 probe_gate 与倍率刷新共同约束
+        // 「跨站点最多 MAX_CONCURRENT_MODEL_SYNCS 并发、同一站点同一时刻最多 1 个后台请求在途」。
         let borrowed_due: Vec<&crate::domain::Account> = due_accounts.iter().collect();
         for chunk in
             refresh::partition_host_disjoint_batches(&borrowed_due, MAX_CONCURRENT_MODEL_SYNCS)
         {
-            let results = futures::future::join_all(
-                chunk
-                    .iter()
-                    .map(|account| crate::discovery::sync_managed(&state, account)),
-            )
+            let results = futures::future::join_all(chunk.iter().map(|account| {
+                let state = Arc::clone(&state);
+                let gate = Arc::clone(&probe_gate);
+                async move {
+                    let _permit = gate.acquire(&account.base_url).await;
+                    crate::discovery::sync_managed(&state, account).await
+                }
+            }))
             .await;
             let done = Instant::now();
             let interval = state.settings.get().model_sync;
