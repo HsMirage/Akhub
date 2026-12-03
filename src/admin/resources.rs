@@ -642,7 +642,12 @@ fn group_alerts(
                 }
             }
         }
-        if model_normal_total > 0 && model_normal_usable == 0 && model_backup_usable > 0 {
+        if model.model.enabled
+            && (model.exposed || !model.aliases.is_empty())
+            && model_normal_total > 0
+            && model_normal_usable == 0
+            && model_backup_usable > 0
+        {
             backup_takeover_models.push(model_name.clone());
         }
     }
@@ -2435,8 +2440,13 @@ async fn detect_account_source(
 
     // 写回明确的来源。识别成功却只存在内存里，等于让管理员每重启一次再点一次。
     // 事务内重读最新账号再仅更新 multiplier_mode，避免在探测耗时期间并发修改
-    // is_backup / enabled 等字段（尤其在通配 revision 下）被旧快照静默覆写。
+    // is_backup / enabled 等字段（尤其在通配 revision 下）被旧快照静默覆写；
+    // 若探测依赖的上游地址或识别配置已发生并发变更，则拒绝应用旧探测结果。
     let account_id = account.id.clone();
+    let probed_base_url = account.base_url.clone();
+    let probed_allow_private_network = account.allow_private_network;
+    let probed_new_api_user_id = account.new_api_user_id.clone();
+    let probed_new_api_group = account.new_api_group.clone();
     let detected_mode = detected.mode();
     let updated_account = state
         .write_config(revision, async |tx| -> AdminResult<Account> {
@@ -2445,6 +2455,16 @@ async fn detect_account_source(
                 .await
                 .map_err(AdminError::internal)?
                 .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+            if latest.base_url != probed_base_url
+                || latest.allow_private_network != probed_allow_private_network
+                || latest.new_api_user_id != probed_new_api_user_id
+                || latest.new_api_group != probed_new_api_group
+            {
+                return Err(AdminError::new(
+                    StatusCode::CONFLICT,
+                    "探测期间账号的上游地址或识别配置已变更，请重试识别",
+                ));
+            }
             latest.multiplier_mode = detected_mode;
             tx.update_account(&latest, None)
                 .await
@@ -3369,11 +3389,16 @@ fn target_display_stats_from_map(
 }
 
 /// 一个逻辑模型下全部目标的评分，顺序与 `model.targets` 一致（§9.4）。
+///
+/// 正常池与备用池各自独立选择评分维度与参照系，避免备用池的流量样本影响正常目标
+/// 选用的维度（流式/非流式）或延迟评分基准。
+#[allow(clippy::too_many_arguments)]
 fn model_scores(
     multipliers: &crate::multiplier::View,
     group: &GroupView,
     model: &LogicalModelView,
-    dimension: Dimension,
+    normal_dimension: Dimension,
+    backup_dimension: Dimension,
     target_stats: &[HashMap<Dimension, Stats>],
     pause_reasons: &[Option<String>],
     now: i64,
@@ -3397,8 +3422,13 @@ fn model_scores(
             && target.target.enabled
             && effective.status.is_usable()
             && effective.value <= group.group.multiplier_limit;
+        let pool_dimension = if target.account.is_backup {
+            backup_dimension
+        } else {
+            normal_dimension
+        };
         // 与调度器同口径：本维度冷启动时借用同目标其它维度的折扣先验。
-        let stats = crate::routing::score::blend_dimension_stats(stats_map, dimension, now);
+        let stats = crate::routing::score::blend_dimension_stats(stats_map, pool_dimension, now);
         values.push((
             target.target.id.clone(),
             effective.value,
@@ -3431,15 +3461,20 @@ fn model_scores(
         .filter(|value| value.3 && value.4)
         .map(candidate)
         .collect();
-    let options = crate::routing::score::FrameOptions {
+    let normal_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
-        streaming: Some(dimension.streaming),
+        streaming: Some(normal_dimension.streaming),
+    };
+    let backup_options = crate::routing::score::FrameOptions {
+        cheapest_in_group: None,
+        multiplier_limit: Some(group.group.multiplier_limit),
+        streaming: Some(backup_dimension.streaming),
     };
     let normal_summary =
-        crate::routing::score::frame_summary_with_options(&normal_frame, options, now);
+        crate::routing::score::frame_summary_with_options(&normal_frame, normal_options, now);
     let backup_summary =
-        crate::routing::score::frame_summary_with_options(&backup_frame, options, now);
+        crate::routing::score::frame_summary_with_options(&backup_frame, backup_options, now);
     let mut scores = vec![
         crate::routing::score::Score {
             multiplier: crate::routing::score::NEUTRAL,
@@ -3454,9 +3489,9 @@ fn model_scores(
         candidates.len()
     ];
     let mut summaries = vec![normal_summary; candidates.len()];
-    for (is_backup, pool_frame, pool_summary) in [
-        (false, &normal_frame, normal_summary),
-        (true, &backup_frame, backup_summary),
+    for (is_backup, pool_frame, pool_options, pool_summary) in [
+        (false, &normal_frame, normal_options, normal_summary),
+        (true, &backup_frame, backup_options, backup_summary),
     ] {
         let pool_indices: Vec<usize> = values
             .iter()
@@ -3475,7 +3510,7 @@ fn model_scores(
             &pool_candidates,
             pool_frame,
             weights,
-            options,
+            pool_options,
             now,
         );
         for (&index, sc) in pool_indices.iter().zip(pool_scores) {
@@ -3494,10 +3529,10 @@ fn model_scores(
     }
     for ((is_backup, _), indices) in by_layer {
         let layer_candidates: Vec<_> = indices.iter().map(|&i| candidates[i].clone()).collect();
-        let pool_frame = if is_backup {
-            &backup_frame
+        let (pool_frame, pool_options) = if is_backup {
+            (&backup_frame, backup_options)
         } else {
-            &normal_frame
+            (&normal_frame, normal_options)
         };
         let layer_frame: &[_] = if layer_candidates.len() >= 2 {
             &layer_candidates
@@ -3505,12 +3540,12 @@ fn model_scores(
             pool_frame
         };
         let layer_summary =
-            crate::routing::score::frame_summary_with_options(layer_frame, options, now);
+            crate::routing::score::frame_summary_with_options(layer_frame, pool_options, now);
         let mut layer_scores = crate::routing::score::score_all_with_options(
             &layer_candidates,
             layer_frame,
             weights,
-            options,
+            pool_options,
             now,
         );
         let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].6).collect();
@@ -3665,7 +3700,23 @@ fn target_rows<'a>(
                 .iter()
                 .map(|target| state.runtime.perf.stats_map(&target.target.id))
                 .collect();
-            let dimension = model_dimension_from_maps(&target_stats, now);
+            // 正常池与备用池各自独立选择代表维度，避免备用样本影响正常池的维度与延迟口径。
+            let normal_stats: Vec<HashMap<Dimension, Stats>> = model
+                .targets
+                .iter()
+                .zip(target_stats.iter())
+                .filter(|(target, _)| !target.account.is_backup)
+                .map(|(_, stats)| stats.clone())
+                .collect();
+            let backup_stats: Vec<HashMap<Dimension, Stats>> = model
+                .targets
+                .iter()
+                .zip(target_stats.iter())
+                .filter(|(target, _)| target.account.is_backup)
+                .map(|(_, stats)| stats.clone())
+                .collect();
+            let normal_dimension = model_dimension_from_maps(&normal_stats, now);
+            let backup_dimension = model_dimension_from_maps(&backup_stats, now);
             // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才参与参照系与分流量。
             let pause_reasons: Vec<Option<String>> = model
                 .targets
@@ -3676,7 +3727,8 @@ fn target_rows<'a>(
                 &multipliers,
                 group,
                 model,
-                dimension,
+                normal_dimension,
+                backup_dimension,
                 &target_stats,
                 &pause_reasons,
                 now,
@@ -3754,8 +3806,13 @@ fn target_rows<'a>(
                 .zip(pause_reasons)
                 .enumerate()
             {
+                let pool_dimension = if target.account.is_backup {
+                    backup_dimension
+                } else {
+                    normal_dimension
+                };
                 let (stats_dimension, stats) =
-                    target_display_stats_from_map(stats_map, dimension, now);
+                    target_display_stats_from_map(stats_map, pool_dimension, now);
                 let layer_key = (target.account.is_backup, target.priority);
                 let live_total = layer_totals[&layer_key];
                 let base_total = layer_base_totals[&layer_key];

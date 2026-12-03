@@ -1026,7 +1026,7 @@ function AccountDrawer({
     }
   };
 
-  const [initialIsBackup] = useState(() => account?.is_backup ?? false);
+  const [isBackupTouched, setIsBackupTouched] = useState(false);
   const [form, setForm] = useState({
     // 只有一个分组时新账号默认放进去；多个分组时默认"未分配"，建好再决定流量
     // 归属。空串在提交时转成 null（§4.2.3）。
@@ -1389,9 +1389,10 @@ function AccountDrawer({
       hide_original: form.hide_original,
       adaptive_protocol: form.adaptive_protocol,
     };
-    // 编辑已有账号时，仅当用户在抽屉内确实改动了备用开关才提交 is_backup，
-    // 避免列表快捷切换备用角色与打开抽屉并发时，保存其他字段把新角色覆写回旧值。
-    if (!editing || form.is_backup !== initialIsBackup) {
+    // 编辑已有账号时，仅当用户在抽屉内操作过备用开关才提交 is_backup，
+    // 避免并发修改其他字段时把服务端最新的备用角色静默覆写回旧快照；
+    // 若用户显式切换（即使切回原值），也按其最后选择提交。
+    if (!editing || isBackupTouched) {
       payload.is_backup = form.is_backup;
     }
     if (form.new_api_token.trim()) payload.new_api_token = form.new_api_token.trim();
@@ -1581,7 +1582,10 @@ function AccountDrawer({
 
         <Switch
           checked={form.is_backup}
-          onChange={(value) => set("is_backup", value)}
+          onChange={(value) => {
+            setIsBackupTouched(true);
+            set("is_backup", value);
+          }}
           label="设为分组备用账号"
           hint={
             form.is_backup

@@ -727,85 +727,55 @@ pub async fn maybe_start_managed(
 
 /// 这次请求的目标里有没有上游原生支持 Responses 后台。
 ///
-/// 账号首选 Responses 协议时优先交由上游实际处理（计划 §29.1）。
-/// 历史请求的 404/405 不影响后续后台请求的协议选择。
+/// 直接复用 `routing::plan` 的静态门禁、动态健康与正常/备用分池顺序，
+/// 避免此处另写一套过滤口径导致与实际转发脱节（计划 §29.1）。
 fn native_background_available(forward: &crate::gateway::passthrough::Forward) -> bool {
     if forward.chain.pinned.is_some() {
         return true;
     }
-    let Some(model) = forward.group.find_model(&forward.logical_model) else {
+    let multipliers = forward.state.runtime.multipliers.view();
+    let credentials = forward.state.runtime.credentials.current();
+    let translation = crate::protocol::translate::Translation::new(
+        forward.endpoint.protocol(),
+        forward.chain.body_for_translation(&forward.body),
+    );
+    let streaming = forward
+        .body
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let context = crate::routing::Context {
+        health: &forward.state.runtime.health,
+        perf: &forward.state.runtime.perf,
+        multipliers: &multipliers,
+        credentials: &credentials,
+        evidence: &forward.state.runtime.evidence,
+        translation: &translation,
+        endpoint: forward.endpoint,
+        allow_degrade: forward.group.group.allow_degrade,
+        protocol: forward.endpoint.protocol(),
+        streaming,
+        now_unix: forward.started_unix,
+        now: std::time::Instant::now(),
+        bound_credential: None,
+        request_bytes: forward.request_bytes,
+    };
+    let mut draw = || 0.5;
+    let Ok(plan) = crate::routing::plan(
+        &forward.group,
+        &forward.logical_model,
+        &context,
+        None,
+        &mut draw,
+    ) else {
         return false;
     };
-    let multipliers = forward.state.runtime.multipliers.view();
-    let pool = forward.state.runtime.credentials.current();
-    let limit = forward.group.group.multiplier_limit;
-    let now = forward.started_unix;
-    let is_usable = |target: &std::sync::Arc<crate::config::TargetView>| {
-        if !target.account.enabled || !target.target.enabled {
-            return false;
-        }
-        let effective = multipliers.effective(&target.account, limit, now);
-        if !effective.status.is_usable() || effective.value > limit {
-            return false;
-        }
-        let account_health = forward.state.runtime.health.account(&target.account.id);
-        let target_health = forward.state.runtime.health.target(&target.target.id);
-        pool.keys_of(&target.account.id)
-            .iter()
-            .filter(|key| key.enabled)
-            .any(|key| {
-                let key_health =
-                    forward
-                        .state
-                        .runtime
-                        .health
-                        .key(&crate::credential::credential_id(
-                            &key.account_id,
-                            &key.credential_digest,
-                        ));
-                matches!(
-                    target_health.status(&account_health, Some(&key_health)),
-                    crate::health::TargetStatus::Active
-                )
-            })
-    };
-    let is_native = |target: &&std::sync::Arc<crate::config::TargetView>| {
-        target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses
-    };
-
-    let usable_normal: Vec<_> = model
-        .targets
+    let has_normal_layer = plan.layers.iter().any(|layer| !layer.is_backup);
+    plan.layers
         .iter()
-        .filter(|target| !target.account.is_backup && is_usable(target))
-        .collect();
-    if !usable_normal.is_empty() {
-        return usable_normal.iter().any(is_native);
-    }
-
-    let usable_backup: Vec<_> = model
-        .targets
-        .iter()
-        .filter(|target| target.account.is_backup && is_usable(target))
-        .collect();
-    if !usable_backup.is_empty() {
-        return usable_backup.iter().any(is_native);
-    }
-
-    // 所有目标都处于冷却/暂不可用时，与兜底扫盘顺序保持一致：优先看已启用的正常目标，
-    // 没有已启用正常目标时再看已启用的备用目标。
-    let enabled_normal: Vec<_> = model
-        .targets
-        .iter()
-        .filter(|target| {
-            !target.account.is_backup && target.account.enabled && target.target.enabled
+        .filter(|layer| !has_normal_layer || !layer.is_backup)
+        .flat_map(|layer| layer.candidates.iter())
+        .any(|candidate| {
+            candidate.target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses
         })
-        .collect();
-    if !enabled_normal.is_empty() {
-        return enabled_normal.iter().any(is_native);
-    }
-    model
-        .targets
-        .iter()
-        .filter(|target| target.account.enabled && target.target.enabled)
-        .any(|target| target.account.preferred_protocol == crate::domain::Protocol::OpenAiResponses)
 }

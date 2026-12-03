@@ -159,6 +159,13 @@ async fn backup_stays_idle_during_normal_traffic_takes_over_on_outage_and_revert
         "正常号冷却期间不应继续被打"
     );
     assert_eq!(hits(&backup_up), 4, "正常号全部不可用时应持续由备用号接管");
+    let bindings_on_backup = akhub.state.runtime.sticky.export();
+    assert!(
+        bindings_on_backup
+            .iter()
+            .any(|b| b.target_id == backup.target_id),
+        "恢复前会话 sess-1 必须确实已粘性绑定到备用目标：{bindings_on_backup:?}"
+    );
 
     // 4. 正常号恢复（上游返回 200 + 解除熔断）：即便带着同一会话粘性头，也立即切回正常号，
     //    随后备用号回到待命状态不再接收任何流量。
@@ -323,7 +330,7 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
         "base_url": "https://backup.example.com",
         "preferred_protocol": "openai_chat",
         "manual_multiplier": "0.5",
-        "is_backup": true,
+        "is_backup": false,
         "keys": [{"api_key": "sk-shared-1"}],
     }))
     .send()
@@ -332,7 +339,7 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
     .json()
     .await
     .unwrap();
-    assert_eq!(shared_g1["is_backup"], true);
+    assert_eq!(shared_g1["is_backup"], false);
     let shared_g1_id = shared_g1["id"].as_str().unwrap().to_string();
 
     let shared_g2: Value = admin_write(
@@ -358,7 +365,8 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
     assert_eq!(shared_g2["is_backup"], false);
     let shared_g2_id = shared_g2["id"].as_str().unwrap().to_string();
 
-    // 勾选 sync_same_name 修改 g1 的 shared-acc：URL 同步过去，但 g2 的 is_backup 保持独立（false）。
+    // 勾选 sync_same_name 将 g1 的 shared-acc 从正常(false)切换为备用(true)：
+    // URL 同步过去，源账号角色持久化为 true，且 g2 的 is_backup 保持独立（false）。
     let patched: Value = admin_write(
         &client,
         reqwest::Method::PATCH,
@@ -376,6 +384,16 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
     .await
     .unwrap();
     assert_eq!(patched["is_backup"], true);
+
+    let g1_after: Value = client
+        .get(format!("{base}/admin/api/accounts/{shared_g1_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g1_after["is_backup"], true, "PATCH 切换备用角色必须持久化");
 
     let g2_after: Value = client
         .get(format!("{base}/admin/api/accounts/{shared_g2_id}"))
