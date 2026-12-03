@@ -113,7 +113,7 @@ async fn backup_stays_idle_during_normal_traffic_takes_over_on_outage_and_revert
             .multiplier(MultiplierMode::Manual, "0.8"),
     )
     .await;
-    wire_target(
+    let backup = wire_target(
         &akhub,
         TargetSpec::new("backup", &backup_up.base_url, CHAT, MODEL, MODEL, 100)
             .multiplier(MultiplierMode::Manual, "0.2")
