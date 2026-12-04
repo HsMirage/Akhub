@@ -101,13 +101,15 @@ pub fn derive(
 ) -> Option<(Key, Origin)> {
     let scope = format!("{group_id}\u{1}{logical_model}");
 
-    // 1. Responses 状态链：这是最强的信号，上游资源本身就绑在一个账号上。
-    if let Some(value) = string_field(body, "conversation").or_else(|| {
-        body.get("previous_response_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .map(str::to_string)
-    }) {
+    // 1. 状态链与上游硬亲和资源：资源本身绑在原账号上
+    //    （Responses 的 conversation / previous_response_id，
+    //      Gemini 的 cachedContent / cached_content 与 Interactions 的 previous_interaction_id）。
+    if let Some(value) = string_field(body, "conversation")
+        .or_else(|| non_empty_str(body, "previous_response_id"))
+        .or_else(|| non_empty_str(body, "cachedContent"))
+        .or_else(|| non_empty_str(body, "cached_content"))
+        .or_else(|| non_empty_str(body, "previous_interaction_id"))
+    {
         return Some((
             key(&scope, "chain", value.as_bytes()),
             Origin::ResponseChain,
@@ -193,7 +195,7 @@ pub fn stable_prefix_key(
     })
 }
 
-/// 第一条非系统消息里的文本（Chat/Messages 的 `messages`、Responses 的 `input`）。
+/// 第一条非系统消息里的文本（Chat/Messages 的 `messages`、Responses 的 `input`、Gemini 的 `contents`）。
 ///
 /// 只取 `text`：`cache_control` 之类的标记会随轮次挪位置，进键就会每轮换键。
 fn first_turn_text(body: &serde_json::Value) -> String {
@@ -203,11 +205,20 @@ fn first_turn_text(body: &serde_json::Value) -> String {
         _ => body
             .get("messages")
             .and_then(serde_json::Value::as_array)
-            .and_then(|messages| messages.iter().find(|message| !is_system(message))),
+            .and_then(|messages| messages.iter().find(|message| !is_system(message)))
+            .or_else(|| {
+                body.get("contents")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|contents| contents.iter().find(|item| !is_system(item)))
+            }),
     };
     let mut out = String::new();
     if let Some(message) = first {
-        collect_text(message.get("content").unwrap_or(message), &mut out);
+        let target = message
+            .get("content")
+            .or_else(|| message.get("parts"))
+            .unwrap_or(message);
+        collect_text(target, &mut out);
     }
     out
 }
@@ -236,10 +247,11 @@ fn collect_text(value: &serde_json::Value, out: &mut String) {
 
 /// 取出参与稳定前缀哈希的部分：system prompt 与工具定义，外加分组与模型。
 ///
-/// 三个协议的字段名不同，但语义一致：
+/// 四个协议的字段名不同，但语义一致：
 /// * OpenAI Chat —— `messages` 里 role 为 `system` / `developer` 的条目。
 /// * Anthropic —— 顶层 `system`。
 /// * Responses —— 顶层 `instructions`。
+/// * Gemini —— 顶层 `systemInstruction` / `system_instruction` 与 `toolConfig`。
 fn stable_prefix(body: &serde_json::Value) -> Vec<u8> {
     let mut parts: Vec<String> = Vec::new();
 
@@ -248,6 +260,12 @@ fn stable_prefix(body: &serde_json::Value) -> Vec<u8> {
     }
     if let Some(instructions) = body.get("instructions") {
         parts.push(canonical(instructions));
+    }
+    if let Some(system_instruction) = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+    {
+        parts.push(canonical(system_instruction));
     }
     if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
         for message in messages {
@@ -262,6 +280,9 @@ fn stable_prefix(body: &serde_json::Value) -> Vec<u8> {
     }
     if let Some(tools) = body.get("tools") {
         parts.push(canonical(tools));
+    }
+    if let Some(tool_config) = body.get("toolConfig").or_else(|| body.get("tool_config")) {
+        parts.push(canonical(tool_config));
     }
 
     if parts.is_empty() {
@@ -296,6 +317,13 @@ fn strip_cache_control(value: &serde_json::Value) -> serde_json::Value {
         }
         other => other.clone(),
     }
+}
+
+fn non_empty_str(body: &serde_json::Value, field: &str) -> Option<String> {
+    body.get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
 }
 
 fn string_field(body: &serde_json::Value, field: &str) -> Option<String> {
@@ -1529,5 +1557,83 @@ mod tests {
         let (after_clear, _) = table.export_dirty();
         assert_eq!(after_clear.len(), 1);
         assert_eq!(after_clear[0].target_id, "tgt_c");
+    }
+
+    #[test]
+    fn gemini_sticky_routing_extracts_system_instruction_contents_and_hard_affinity() {
+        let digest = KeyDigest::for_tests([7u8; 32]);
+        let headers = HeaderMap::new();
+
+        // 1) Tier-1 hard affinity: cachedContent & previous_interaction_id
+        let cached_body = json!({
+            "cachedContent": "cachedContents/abc123",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let (k_cache, origin_cache) =
+            derive(&digest, "g1", "gemini-2.5-pro", &headers, &cached_body).unwrap();
+        assert_eq!(origin_cache, Origin::ResponseChain);
+        let cached_body_2 = json!({
+            "cachedContent": "cachedContents/abc123",
+            "contents": [{"role": "user", "parts": [{"text": "follow up"}]}]
+        });
+        let (k_cache_2, _) =
+            derive(&digest, "g1", "gemini-2.5-pro", &headers, &cached_body_2).unwrap();
+        assert_eq!(
+            k_cache, k_cache_2,
+            "相同 cachedContent 必须命同一个 Tier-1 粘性键"
+        );
+
+        let interaction_body = json!({
+            "previous_interaction_id": "inter_xyz",
+            "input": "continue"
+        });
+        let (_, origin_inter) =
+            derive(&digest, "g1", "gemini-2.5-pro", &headers, &interaction_body).unwrap();
+        assert_eq!(origin_inter, Origin::ResponseChain);
+
+        // 2) Tier-4 stable prefix + first turn text for Gemini contents/systemInstruction/toolConfig
+        let turn1 = json!({
+            "systemInstruction": {"parts": [{"text": "You are a coding assistant"}]},
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain Rust lifetimes"}]}
+            ]
+        });
+        let turn2 = json!({
+            "systemInstruction": {"parts": [{"text": "You are a coding assistant"}]},
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain Rust lifetimes"}]},
+                {"role": "model", "parts": [{"text": "Lifetimes ensure references stay valid."}]},
+                {"role": "user", "parts": [{"text": "Give an example"}]}
+            ]
+        });
+        let other_conv = json!({
+            "systemInstruction": {"parts": [{"text": "You are a coding assistant"}]},
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain Python asyncio"}]}
+            ]
+        });
+        let (k1, o1) = derive(&digest, "g1", "gemini-2.5-pro", &headers, &turn1).unwrap();
+        let (k2, o2) = derive(&digest, "g1", "gemini-2.5-pro", &headers, &turn2).unwrap();
+        let (k3, o3) = derive(&digest, "g1", "gemini-2.5-pro", &headers, &other_conv).unwrap();
+        assert_eq!(o1, Origin::Conversation);
+        assert_eq!(o2, Origin::Conversation);
+        assert_eq!(o3, Origin::Conversation);
+        assert_eq!(k1, k2, "同一 Gemini 对话多轮应保持相同会话粘性键");
+        assert_ne!(k1, k3, "不同首轮输入应区分不同会话粘性键");
+        assert_eq!(
+            stable_prefix_key(&digest, "g1", "gemini-2.5-pro", &turn1),
+            stable_prefix_key(&digest, "g1", "gemini-2.5-pro", &other_conv),
+            "同系统提示与 toolConfig 应共享项目软亲和键"
+        );
+
+        // snake_case system_instruction also works
+        let snake = json!({
+            "system_instruction": {"parts": [{"text": "snake sys"}]}
+        });
+        let (_, origin_snake) = derive(&digest, "g1", "gemini-2.5-pro", &headers, &snake).unwrap();
+        assert_eq!(origin_snake, Origin::StablePrefix);
     }
 }

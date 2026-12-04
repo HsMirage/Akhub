@@ -302,6 +302,7 @@ async fn proxy_lifecycle(
     target: &NativeTarget,
     action: Lifecycle,
     gateway_id: &str,
+    raw_query: Option<&str>,
 ) -> Result<Value, GatewayError> {
     let protocol = Protocol::OpenAiResponses;
     let internal = || {
@@ -327,6 +328,27 @@ async fn proxy_lifecycle(
                 segments.push("cancel");
             }
             Lifecycle::Retrieve | Lifecycle::Delete => {}
+        }
+    }
+    if action == Lifecycle::InputItems {
+        crate::upstream::append_whitelisted_query(&mut url, raw_query);
+        // `/v1/responses/{id}/input_items` 支持可重复的 `include` / `include[]` 参数
+        //（如 `reasoning.encrypted_content`），仅限定在 input_items 路径放行并继续剥离 `key`。
+        if let Some(raw) = raw_query.map(str::trim).filter(|q| !q.is_empty()) {
+            let raw = raw.strip_prefix('?').unwrap_or(raw);
+            if let Ok(parsed) = reqwest::Url::parse(&format!("http://akhub.invalid/?{raw}")) {
+                let includes: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| matches!(k.as_ref(), "include" | "include[]"))
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if !includes.is_empty() {
+                    let mut serializer = url.query_pairs_mut();
+                    for (k, v) in includes {
+                        serializer.append_pair(&k, &v);
+                    }
+                }
+            }
         }
     }
 
@@ -448,7 +470,7 @@ pub async fn retrieve(
     // 任务状态才是真的（§15.3）。上游不支持查询（404/405 或网络故障）时，
     // 只要本地保存了真实响应对象就回放它——那仍然是上游给出的事实。
     if let Some(target) = native_target(&state, &record).await {
-        match proxy_lifecycle(&state, &target, Lifecycle::Retrieve, &id).await {
+        match proxy_lifecycle(&state, &target, Lifecycle::Retrieve, &id, None).await {
             Ok(value) => return axum::Json(value).into_response(),
             Err(error) => {
                 if record.sealed_body.is_none() {
@@ -493,6 +515,7 @@ pub async fn retrieve(
 pub async fn input_items(
     State(state): State<crate::app::SharedState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(id): Path<String>,
 ) -> Response {
     let protocol = Protocol::OpenAiResponses;
@@ -511,7 +534,7 @@ pub async fn input_items(
         .with_protocol(protocol)
         .into_response();
     };
-    match proxy_lifecycle(&state, &target, Lifecycle::InputItems, &id).await {
+    match proxy_lifecycle(&state, &target, Lifecycle::InputItems, &id, uri.query()).await {
         Ok(value) => axum::Json(value).into_response(),
         Err(error) => error.into_response(),
     }
@@ -543,7 +566,7 @@ pub async fn destroy(
         Err(error) => return error.into_response(),
     };
     if let Some(target) = native_target(&state, &record).await
-        && let Err(error) = proxy_lifecycle(&state, &target, Lifecycle::Delete, &id).await
+        && let Err(error) = proxy_lifecycle(&state, &target, Lifecycle::Delete, &id, None).await
     {
         // 删除失败不影响本地清理，但必须留下可诊断的日志。
         tracing::warn!(
@@ -608,7 +631,7 @@ pub async fn cancel(
         .with_protocol(protocol)
         .into_response();
     };
-    match proxy_lifecycle(&state, &target, Lifecycle::Cancel, &id).await {
+    match proxy_lifecycle(&state, &target, Lifecycle::Cancel, &id, None).await {
         Ok(value) => axum::Json(value).into_response(),
         Err(error) => error.into_response(),
     }
@@ -653,6 +676,29 @@ fn replay_response(saved: &Value, gateway_id: &str) -> Value {
     })
 }
 
+/// 非 Responses 入口共用的动态路由元信息（查询串、Gemini URL 路径参数、资源归属钉住等）。
+#[derive(Debug, Clone, Default)]
+pub struct ForwardRouteMeta {
+    /// 原始请求查询串（已去前导 `?`）；透传前经 `upstream::append_whitelisted_query` 过滤并剥离 `key`。
+    pub raw_query: Option<String>,
+    /// Gemini 原生接口的版本前缀（`"v1beta"` 或 `"v1"`）。
+    pub gemini_version: Option<String>,
+    /// Gemini 原生模型操作名（如 `"generateContent"` / `"streamGenerateContent"`）。
+    pub gemini_action: Option<String>,
+    /// 资源归属钉住（例如 `POST /v1/batches` 通过 `input_file_id` 钉回上传文件的原账号与原 Key）。
+    pub resource_pin: Option<PinnedResource>,
+    /// 无模型入口或未传可选 `model`：在组内按端点协议挑选健康账号，不按逻辑模型查表。
+    pub model_less: bool,
+}
+
+/// 由已有上游资源反查得到的账号/目标/凭据钉住信息。
+#[derive(Debug, Clone)]
+pub struct PinnedResource {
+    pub account_id: String,
+    pub target_id: String,
+    pub key_digest: Option<String>,
+}
+
 /// 一次请求的状态链处理计划。
 ///
 /// 在 `handle()` 里**一次性**决定，之后整个请求生命周期都不再碰状态库：
@@ -670,6 +716,8 @@ pub struct ChainPlan {
     /// 可重放的合并请求体：非原生续链的候选（原账号失败或换账号）用它。
     /// 这是"无损切换需要保存可重放状态"的落点（§15.2）。
     pub merged: Option<Value>,
+    /// 动态端点路由元信息（Gemini 路径参数、查询串、资源钉住、无模型入口）。
+    pub meta: ForwardRouteMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -688,6 +736,7 @@ impl ChainPlan {
             reference: None,
             pinned: None,
             merged: None,
+            meta: ForwardRouteMeta::default(),
         }
     }
 

@@ -3294,11 +3294,11 @@ fn multiplier_pause_reason(
     }
 }
 
-/// 全部展示维度：三种下游协议 × 是否流式（§9.4）。
+/// 全部展示维度：四种下游协议 × 是否流式（§9.4）。
 ///
-/// 网关按"这次请求的协议 + 是否流式"分别记 EWMA，所以一个目标最多有六份
+/// 网关按"这次请求的协议 + 是否流式"分别记 EWMA，所以一个目标最多有八份
 /// 互不相干的样本。展示时必须挑一份，挑错了就会出现"明明有数据却显示 —"。
-const DISPLAY_DIMENSIONS: [Dimension; 6] = [
+const DISPLAY_DIMENSIONS: [Dimension; 8] = [
     Dimension {
         protocol: Protocol::OpenAiChat,
         streaming: true,
@@ -3321,22 +3321,30 @@ const DISPLAY_DIMENSIONS: [Dimension; 6] = [
     },
     Dimension {
         protocol: Protocol::AnthropicMessages,
+        streaming: false,
+    },
+    Dimension {
+        protocol: Protocol::Gemini,
+        streaming: true,
+    },
+    Dimension {
+        protocol: Protocol::Gemini,
         streaming: false,
     },
 ];
 
 /// 综合评分用的统计维度：取这个逻辑模型下样本最多的"协议 + 是否流式"组合。
 ///
-/// 跨协议之后一个目标可能同时服务三种下游协议，评分时整个模型统一用同一维，
+/// 跨协议之后一个目标可能同时服务多种下游协议，评分时整个模型统一用同一维，
 /// 否则归一化参照系不一致，分数就不可比了（§9.4）。
 ///
 /// 它只依赖逻辑模型，与具体目标无关，所以按模型算一次即可——原先按目标逐行
-/// 计算时，500 个目标的列表要把同样的 6 次统计查表重复上百遍。
+/// 计算时，500 个目标的列表要把同样的 8 次统计查表重复上百遍。
 ///
 /// 注意它只管评分：首字 / 速度这两列是原始测量值，走 `target_display_stats`
 /// 逐目标挑维度，否则模型里只有跑到这一维的账号才看得见数字。
 fn model_dimension_from_maps(target_stats: &[HashMap<Dimension, Stats>], now: i64) -> Dimension {
-    // 复用单次加锁取出的各目标维度快照，先算出 6 个维度的有效样本总和再取最大，
+    // 复用单次加锁取出的各目标维度快照，先算出 8 个维度的有效样本总和再取最大，
     // 彻底消除对 perf 注册表的重复加锁。
     DISPLAY_DIMENSIONS
         .into_iter()
@@ -4336,15 +4344,9 @@ pub async fn test_account(
         return Err(AdminError::bad_request("账号没有已保存的 API Key"));
     }
 
-    let endpoint = crate::upstream::Endpoint::native(account.preferred_protocol);
-    let url = crate::upstream::build_url(&account.base_url, endpoint)
-        .map_err(|error| AdminError::bad_request(format!("Base URL 无法构造端点：{error}")))?;
-    // 三个协议的最小合法请求体恰好同形：一句话加 max_tokens。
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 8,
-    });
+    let (endpoint, url, body) =
+        build_test_request(&account.base_url, account.preferred_protocol, &model)
+            .map_err(|error| AdminError::bad_request(format!("Base URL 无法构造端点：{error}")))?;
 
     let mut results = Vec::with_capacity(keys.len());
     for (index, row) in keys.iter().enumerate() {
@@ -4358,7 +4360,7 @@ pub async fn test_account(
         } else {
             row.label.clone()
         };
-        let attempt = test_one_key(&state, &account, &url, &model, &body, &api_key).await;
+        let attempt = test_one_key(&state, &account, endpoint, &url, &model, &body, &api_key).await;
         // §12.3："手动测试成功后恢复"。测试走的是独立路径，本来不写健康状态；
         // 但"这一把确实通了"正是解除硬停最可信的依据——不在这里放行，面板会
         // 一直显示一个已经不存在的故障（"Key 失效，可测试明明通过"）。
@@ -4408,16 +4410,56 @@ pub async fn test_account(
     Ok(Json(result))
 }
 
+/// 按账号首选协议构造最小连通性测试请求的端点、URL 与正文。
+fn build_test_request(
+    base_url: &str,
+    protocol: Protocol,
+    model: &str,
+) -> Result<(crate::upstream::Endpoint, reqwest::Url, Value), crate::upstream::UpstreamError> {
+    let endpoint = crate::upstream::Endpoint::native(protocol);
+    let url = match protocol {
+        Protocol::Gemini => {
+            crate::upstream::build_gemini_url(base_url, "v1beta", model, "generateContent", None)?
+        }
+        Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::AnthropicMessages => {
+            crate::upstream::build_url(base_url, endpoint)?
+        }
+    };
+    let body = match protocol {
+        Protocol::Gemini => serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": 8},
+        }),
+        Protocol::OpenAiResponses => serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "max_output_tokens": 16,
+        }),
+        Protocol::OpenAiChat | Protocol::AnthropicMessages => serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 8,
+        }),
+    };
+    Ok((endpoint, url, body))
+}
+
 /// 用一把 Key 发一次测试请求。返回 (是否成功, 状态码, 延迟毫秒, 可读说明)。
 async fn test_one_key(
     state: &SharedState,
     account: &Account,
+    endpoint: crate::upstream::Endpoint,
     url: &reqwest::Url,
     model: &str,
     body: &serde_json::Value,
     api_key: &str,
 ) -> (bool, u16, i64, String) {
-    let headers = match crate::upstream::headers_for_protocol(account.preferred_protocol, api_key) {
+    let headers = match crate::upstream::build_headers_with_content_type(
+        endpoint,
+        api_key,
+        &axum::http::HeaderMap::new(),
+        axum::http::HeaderValue::from_static("application/json"),
+    ) {
         Ok(headers) => headers,
         Err(error) => return (false, 0, 0, format!("请求头构造失败：{error}")),
     };
@@ -5696,5 +5738,70 @@ mod tests {
             validate_base_url("https://api.anthropic.com/", false).unwrap(),
             "https://api.anthropic.com"
         );
+    }
+
+    #[test]
+    fn display_dimensions_cover_all_protocols_and_streaming_modes() {
+        for &protocol in Protocol::all() {
+            for streaming in [true, false] {
+                assert!(
+                    DISPLAY_DIMENSIONS.contains(&Dimension {
+                        protocol,
+                        streaming,
+                    }),
+                    "缺少展示维度: ({protocol:?}, streaming={streaming})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_test_request_matches_each_protocol_contract() {
+        let (ep, url, body) = build_test_request(
+            "https://generativelanguage.googleapis.com",
+            Protocol::Gemini,
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        assert_eq!(ep, crate::upstream::Endpoint::GeminiGenerateContent);
+        assert_eq!(
+            url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "hi");
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 8);
+        assert!(body.get("model").is_none());
+
+        let (ep, url, body) = build_test_request(
+            "https://api.openai.com",
+            Protocol::OpenAiResponses,
+            "gpt-5.2",
+        )
+        .unwrap();
+        assert_eq!(ep, crate::upstream::Endpoint::Responses);
+        assert_eq!(url.as_str(), "https://api.openai.com/v1/responses");
+        assert_eq!(body["model"], "gpt-5.2");
+        assert_eq!(body["input"], "hi");
+        assert_eq!(body["max_output_tokens"], 16);
+        assert!(body.get("messages").is_none());
+
+        let (ep, url, body) =
+            build_test_request("https://api.openai.com/v1", Protocol::OpenAiChat, "gpt-4o")
+                .unwrap();
+        assert_eq!(ep, crate::upstream::Endpoint::ChatCompletions);
+        assert_eq!(url.as_str(), "https://api.openai.com/v1/chat/completions");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        assert_eq!(body["max_tokens"], 8);
+
+        let (ep, url, body) = build_test_request(
+            "https://api.anthropic.com",
+            Protocol::AnthropicMessages,
+            "claude-sonnet-4-5",
+        )
+        .unwrap();
+        assert_eq!(ep, crate::upstream::Endpoint::Messages);
+        assert_eq!(url.as_str(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        assert_eq!(body["max_tokens"], 8);
     }
 }

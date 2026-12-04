@@ -23,6 +23,16 @@ const CODES: Record<string, ErrorCodeInfo> = {
     hint: "请求的模型名在该分组内没有对应的模型。检查拼写，或到「上游账号 → 模型管理」确认该模型已启用、下游模型名填写正确。",
     retryable: false,
   },
+  route_not_found: {
+    label: "接口路径不存在",
+    hint: "请求的 API 路径不在 Akhub 支持的路由范围内。请核对端点路径与版本前缀（如 /v1 或 /v1beta）。",
+    retryable: false,
+  },
+  resource_not_found: {
+    label: "上游资源不存在",
+    hint: "任务、视频、文件、批处理或操作 ID 查不到、已过期，或不属于当前分组。请确认使用的是下单返回的资源 ID，且未超过定位记录保留期。",
+    retryable: false,
+  },
   no_eligible_target: {
     label: "没有可用目标",
     hint: "该模型的所有上游目标都不可用（停用、冷却、额度耗尽或账号异常）。到「调度视图」查看暂停原因，或到账号的「模型管理」启用备用账号。",

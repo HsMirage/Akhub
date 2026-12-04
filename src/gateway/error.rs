@@ -147,6 +147,11 @@ fn is_error_frame(raw: &[u8]) -> bool {
         || payload.as_ref().is_some_and(|p| {
             p.get("type").and_then(|v| v.as_str()) == Some("error")
                 || p.get("error").is_some_and(|e| !e.is_null())
+                || p.as_array().is_some_and(|arr| {
+                    arr.first()
+                        .and_then(|item| item.get("error"))
+                        .is_some_and(|e| !e.is_null())
+                })
         })
     {
         return true;
@@ -208,15 +213,21 @@ fn private_error_frame(
         frame = with_cyber_code(&frame);
     }
     if let Some(usage) = safe_usage {
-        frame = with_safe_usage(&frame, usage);
+        frame = with_safe_usage(&frame, protocol, usage);
     }
     frame
 }
 
 /// 判断清洗后的 `usage` 对象里是否已经分别包含输入用量与输出用量。
 fn usage_completeness(usage: &serde_json::Value) -> (bool, bool) {
-    let has_in = usage.get("input_tokens").is_some() || usage.get("prompt_tokens").is_some();
-    let has_out = usage.get("output_tokens").is_some() || usage.get("completion_tokens").is_some();
+    let has_in = usage.get("input_tokens").is_some()
+        || usage.get("prompt_tokens").is_some()
+        || usage.get("promptTokenCount").is_some();
+    // Gemini `thoughtsTokenCount` 仅代表思考用量，不能单独代表完整输出用量
+    // （候选正文 `candidatesTokenCount` 可能在下一帧到达）。
+    let has_out = usage.get("output_tokens").is_some()
+        || usage.get("completion_tokens").is_some()
+        || usage.get("candidatesTokenCount").is_some();
     (has_in, has_out)
 }
 
@@ -234,12 +245,22 @@ fn raw_frame_usage_flags(raw: &[u8]) -> (bool, bool) {
 ///
 /// 逐个对候选调用 `sanitize_usage`，避免 `response.usage: null` 或空对象阻断回退到顶层 `usage`。
 fn extract_safe_usage(payload: &serde_json::Value) -> Option<serde_json::Value> {
-    ["/response/usage", "/message/usage", "/usage"]
-        .into_iter()
-        .find_map(|path| payload.pointer(path).and_then(sanitize_usage))
+    let root = payload
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(payload);
+    [
+        "/response/usage",
+        "/message/usage",
+        "/usage",
+        "/usageMetadata",
+    ]
+    .into_iter()
+    .find_map(|path| root.pointer(path).and_then(sanitize_usage))
 }
 
-/// 清洗 `usage` 对象：仅保留各协议标准 Token 整数字段及显式白名单的 `*_tokens_details` 整数字段。
+/// 清洗 `usage` 对象：仅保留各协议标准 Token 整数字段及显式白名单的 `*_tokens_details` 整数字段
+/// 与 Gemini `usageMetadata` 标准字段（含白名单枚举模态的 `*TokensDetails` 数组）。
 fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
     const INPUT_DETAIL_KEYS: &[&str] = &[
         "cached_tokens",
@@ -250,8 +271,18 @@ fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
     const OUTPUT_DETAIL_KEYS: &[&str] = &[
         "reasoning_tokens",
         "audio_tokens",
+        "text_tokens",
+        "image_tokens",
         "accepted_prediction_tokens",
         "rejected_prediction_tokens",
+    ];
+    const GEMINI_MODALITIES: &[&str] = &[
+        "TEXT",
+        "IMAGE",
+        "AUDIO",
+        "VIDEO",
+        "DOCUMENT",
+        "MODALITY_UNSPECIFIED",
     ];
     let obj = raw.as_object()?;
     let mut clean = serde_json::Map::new();
@@ -263,6 +294,12 @@ fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
         "output_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+        "totalTokenCount",
     ] {
         if let Some(n) = obj.get(key).and_then(serde_json::Value::as_u64) {
             clean.insert(key.into(), json!(n));
@@ -286,17 +323,59 @@ fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
             }
         }
     }
+    for array_key in [
+        "promptTokensDetails",
+        "candidatesTokensDetails",
+        "cacheTokensDetails",
+    ] {
+        if let Some(items) = obj.get(array_key).and_then(serde_json::Value::as_array) {
+            let mut clean_items = Vec::new();
+            for item in items {
+                let Some(item_obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(token_count) = item_obj
+                    .get("tokenCount")
+                    .and_then(serde_json::Value::as_u64)
+                else {
+                    continue;
+                };
+                let mut entry = serde_json::Map::new();
+                if let Some(modality) = item_obj
+                    .get("modality")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|m| GEMINI_MODALITIES.contains(m))
+                {
+                    entry.insert("modality".into(), json!(modality));
+                }
+                entry.insert("tokenCount".into(), json!(token_count));
+                clean_items.push(serde_json::Value::Object(entry));
+            }
+            if !clean_items.is_empty() {
+                clean.insert(array_key.into(), serde_json::Value::Array(clean_items));
+            }
+        }
+    }
     (!clean.is_empty()).then_some(serde_json::Value::Object(clean))
 }
 
 /// 把已清洗的纯数值 `usage` 附加到网关构造的错误帧顶层，供外层结算吸收真实用量。
-fn with_safe_usage(frame: &axum::body::Bytes, usage: serde_json::Value) -> axum::body::Bytes {
+fn with_safe_usage(
+    frame: &axum::body::Bytes,
+    protocol: Protocol,
+    usage: serde_json::Value,
+) -> axum::body::Bytes {
     let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(frame));
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&parsed.data) else {
         return frame.clone();
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("usage".into(), usage);
+        let field = if protocol == Protocol::Gemini {
+            "usageMetadata"
+        } else {
+            "usage"
+        };
+        obj.insert(field.into(), usage);
         return crate::protocol::sse::format_frame(parsed.event.as_deref(), &value.to_string());
     }
     frame.clone()
@@ -332,6 +411,10 @@ fn trailing_safe_usage_frame(
                 "response": {"object": "response", "status": "in_progress", "output": [], "usage": usage}
             })
             .to_string(),
+        ),
+        Protocol::Gemini => crate::protocol::sse::format_frame(
+            None,
+            &json!({"candidates": [], "usageMetadata": usage}).to_string(),
         ),
     };
     Some((frame, has_in, has_out))
@@ -400,6 +483,10 @@ pub(crate) fn sanitize_failure(value: &mut serde_json::Value, redactor: &ErrorRe
 pub enum ErrorCode {
     AuthInvalid,
     ModelNotFound,
+    /// 请求的路径不存在。
+    RouteNotFound,
+    /// 异步资源/任务/文件/批次不存在、已过期，或不属于当前分组。
+    ResourceNotFound,
     /// 异步生图任务不存在、已过期，或不属于当前分组（§14.9）。
     ImageTaskNotFound,
     NoEligibleTarget,
@@ -470,6 +557,8 @@ impl ErrorCode {
     pub const ALL: &'static [Self] = &[
         Self::AuthInvalid,
         Self::ModelNotFound,
+        Self::RouteNotFound,
+        Self::ResourceNotFound,
         Self::ImageTaskNotFound,
         Self::NoEligibleTarget,
         Self::MultiplierUnknown,
@@ -510,6 +599,8 @@ impl ErrorCode {
         match self {
             Self::AuthInvalid => "auth_invalid",
             Self::ModelNotFound => "model_not_found",
+            Self::RouteNotFound => "route_not_found",
+            Self::ResourceNotFound => "resource_not_found",
             Self::ImageTaskNotFound => "image_task_not_found",
             Self::NoEligibleTarget => "no_eligible_target",
             Self::MultiplierUnknown => "multiplier_unknown",
@@ -541,9 +632,11 @@ impl ErrorCode {
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::MultiplierUnknown | Self::MultiplierExceeded => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::UNAUTHORIZED,
-            Self::ModelNotFound | Self::ResponseStateExpired | Self::ImageTaskNotFound => {
-                StatusCode::NOT_FOUND
-            }
+            Self::ModelNotFound
+            | Self::RouteNotFound
+            | Self::ResourceNotFound
+            | Self::ResponseStateExpired
+            | Self::ImageTaskNotFound => StatusCode::NOT_FOUND,
             Self::UnsupportedParameter => StatusCode::BAD_REQUEST,
             Self::ContentFiltered | Self::SessionUnroutable => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -588,6 +681,22 @@ impl ErrorCode {
     /// 流内错误帧用的 Anthropic `error.type`（§18.2）。
     pub fn anthropic_type_for_stream(self) -> &'static str {
         self.anthropic_type()
+    }
+
+    /// Gemini REST / Google RPC 错误状态名。
+    pub fn gemini_status(self) -> &'static str {
+        match self.status() {
+            StatusCode::UNAUTHORIZED => "UNAUTHENTICATED",
+            StatusCode::FORBIDDEN => "PERMISSION_DENIED",
+            StatusCode::NOT_FOUND => "NOT_FOUND",
+            StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNPROCESSABLE_ENTITY => "INVALID_ARGUMENT",
+            StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
+            StatusCode::GATEWAY_TIMEOUT => "DEADLINE_EXCEEDED",
+            StatusCode::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+            _ => "INTERNAL",
+        }
     }
 
     /// Anthropic 错误对象的 `error.type` 字段。
@@ -677,6 +786,15 @@ impl GatewayError {
                 },
                 "request_id": self.request_id,
             }),
+            Protocol::Gemini => json!({
+                "error": {
+                    "code": self.code.status().as_u16(),
+                    "message": message,
+                    "status": self.code.gemini_status(),
+                    "akhub_error_code": self.code.as_str(),
+                    "request_id": self.request_id,
+                }
+            }),
         }
     }
 
@@ -686,7 +804,7 @@ impl GatewayError {
             Protocol::AnthropicMessages => {
                 format!("event: error\ndata: {}\n\n", self.body())
             }
-            Protocol::OpenAiChat | Protocol::OpenAiResponses => {
+            Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::Gemini => {
                 format!("data: {}\n\n", self.body())
             }
         }
@@ -941,6 +1059,8 @@ mod tests {
             let registered: &[ErrorCode] = match *code {
                 ErrorCode::AuthInvalid
                 | ErrorCode::ModelNotFound
+                | ErrorCode::RouteNotFound
+                | ErrorCode::ResourceNotFound
                 | ErrorCode::ImageTaskNotFound
                 | ErrorCode::NoEligibleTarget
                 | ErrorCode::MultiplierUnknown
@@ -1084,5 +1204,76 @@ mod tests {
 
         let openai = GatewayError::new(ErrorCode::UpstreamProtocolError, "上游中断").sse_event();
         assert!(openai.starts_with("data: "));
+
+        let gemini = GatewayError::new(ErrorCode::ResourceNotFound, "资源不存在")
+            .with_protocol(Protocol::Gemini)
+            .with_request_id("req_g1");
+        let gbody = gemini.body();
+        assert_eq!(gbody["error"]["code"], 404);
+        assert_eq!(gbody["error"]["status"], "NOT_FOUND");
+        assert_eq!(gbody["error"]["akhub_error_code"], "resource_not_found");
+        let gsse = gemini.sse_event();
+        assert!(gsse.starts_with("data: "));
+        assert!(!gsse.contains("event: error"));
+
+        assert_eq!(ErrorCode::RouteNotFound.as_str(), "route_not_found");
+        assert_eq!(ErrorCode::RouteNotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ErrorCode::RouteNotFound.gemini_status(), "NOT_FOUND");
+        assert_eq!(ErrorCode::ResourceNotFound.as_str(), "resource_not_found");
+        assert_eq!(ErrorCode::ResourceNotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(ErrorCode::ResourceNotFound.gemini_status(), "NOT_FOUND");
+        assert_eq!(
+            ErrorCode::ImageTaskNotFound.as_str(),
+            "image_task_not_found"
+        );
+    }
+
+    #[test]
+    fn sanitize_usage_preserves_image_output_details_and_gemini_usage_metadata() {
+        let img = sanitize_usage(&json!({
+            "input_tokens": 50,
+            "output_tokens": 1050,
+            "output_tokens_details": {
+                "image_tokens": 1000,
+                "text_tokens": 50,
+                "secret_vendor": 99
+            }
+        }))
+        .unwrap();
+        assert_eq!(img["output_tokens_details"]["image_tokens"], 1000);
+        assert_eq!(img["output_tokens_details"]["text_tokens"], 50);
+        assert!(img["output_tokens_details"].get("secret_vendor").is_none());
+
+        let gem = sanitize_usage(&json!({
+            "promptTokenCount": 120,
+            "candidatesTokenCount": 80,
+            "thoughtsTokenCount": 40,
+            "cachedContentTokenCount": 60,
+            "toolUsePromptTokenCount": 15,
+            "totalTokenCount": 255,
+            "promptTokensDetails": [
+                {"modality": "TEXT", "tokenCount": 100, "vendor": "secret"},
+                {"modality": "IMAGE", "tokenCount": 20},
+                {"modality": "SECRET_MODALITY", "tokenCount": 5}
+            ],
+            "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 80}],
+            "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 60}],
+            "debug": "private-channel"
+        }))
+        .unwrap();
+        assert_eq!(gem["promptTokenCount"], 120);
+        assert_eq!(gem["candidatesTokenCount"], 80);
+        assert_eq!(gem["thoughtsTokenCount"], 40);
+        assert_eq!(gem["cachedContentTokenCount"], 60);
+        assert_eq!(gem["toolUsePromptTokenCount"], 15);
+        assert_eq!(gem["totalTokenCount"], 255);
+        assert_eq!(gem["promptTokensDetails"][0]["modality"], "TEXT");
+        assert_eq!(gem["promptTokensDetails"][0]["tokenCount"], 100);
+        assert!(gem["promptTokensDetails"][0].get("vendor").is_none());
+        assert!(gem["promptTokensDetails"][2].get("modality").is_none());
+        assert_eq!(gem["candidatesTokensDetails"][0]["modality"], "IMAGE");
+        assert_eq!(gem["cacheTokensDetails"][0]["tokenCount"], 60);
+        assert!(!gem.to_string().contains("private-channel"));
+        assert!(!gem.to_string().contains("SECRET_MODALITY"));
     }
 }

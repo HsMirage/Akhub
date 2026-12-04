@@ -241,6 +241,7 @@ impl Sniffer {
             Protocol::AnthropicMessages => anthropic(event.as_deref(), payload.as_ref()),
             Protocol::OpenAiChat => openai_chat(payload.as_ref()),
             Protocol::OpenAiResponses => openai_responses(event.as_deref(), payload.as_ref()),
+            Protocol::Gemini => gemini_verdict(payload.as_ref()),
         }
     }
 }
@@ -285,7 +286,14 @@ fn error_message(event: Option<&str>, payload: Option<&serde_json::Value>) -> Op
             .and_then(serde_json::Value::as_str)
             == Some("error");
     let error = payload
-        .and_then(|value| value.get("error"))
+        .and_then(|value| {
+            value.get("error").or_else(|| {
+                value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("error"))
+            })
+        })
         .filter(|error| !error.is_null());
     if is_error_event || error.is_some() {
         let message = error
@@ -425,32 +433,160 @@ where
 
 /// 从非流式响应体里取出输出 Token 数，用于 TPM 归还与输出速度统计。
 ///
-/// 三个协议的字段名不同，但都在 `usage` 下：OpenAI 用 `completion_tokens` 或
-/// `output_tokens`，Anthropic 用 `output_tokens`。
+/// 兼容 OpenAI（`completion_tokens` / `output_tokens`）、Anthropic（`output_tokens`）、
+/// Gemini（`usageMetadata`）与 Rerank（`meta.tokens`）。
 pub fn output_tokens(body: &serde_json::Value) -> Option<u64> {
-    let usage = body.get("usage")?;
-    ["completion_tokens", "output_tokens"]
-        .iter()
-        .find_map(|field| usage.get(*field).and_then(serde_json::Value::as_u64))
+    usage_breakdown(body).output
+}
+
+/// 从音频转录响应中提取持续秒数（`usage.seconds`，如 `whisper-1` 的 duration 用量）。
+pub fn audio_usage_seconds(body: &serde_json::Value) -> Option<f64> {
+    let val = body.get("usage")?.get("seconds")?;
+    val.as_f64().filter(|secs| secs.is_finite() && *secs >= 0.0)
+}
+
+fn seconds_as_u64(val: &serde_json::Value) -> Option<u64> {
+    val.as_u64().or_else(|| {
+        val.as_f64()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| s.ceil() as u64)
+    })
+}
+
+/// Gemini 原始用量的分字段累积器：跨帧合并后再统一计算 `input` 与 `output`，
+/// 避免后一帧只补 `toolUsePromptTokenCount` 或 `thoughtsTokenCount` 时覆盖先前计入的
+/// `promptTokenCount` / `candidatesTokenCount`。
+#[derive(Debug, Clone, Copy, Default)]
+struct GeminiRawUsage {
+    prompt: Option<u64>,
+    tool_use_prompt: Option<u64>,
+    candidates: Option<u64>,
+    thoughts: Option<u64>,
+    cache_read: Option<u64>,
+    total: Option<u64>,
+}
+
+impl GeminiRawUsage {
+    fn merge_from(&mut self, meta: &serde_json::Value) {
+        let field = |name: &str| meta.get(name).and_then(serde_json::Value::as_u64);
+        let mut component_updated = false;
+        if let Some(v) = field("promptTokenCount") {
+            self.prompt = Some(v);
+            component_updated = true;
+        }
+        if let Some(v) = field("toolUsePromptTokenCount") {
+            self.tool_use_prompt = Some(v);
+            component_updated = true;
+        }
+        if let Some(v) = field("candidatesTokenCount") {
+            self.candidates = Some(v);
+            component_updated = true;
+        }
+        if let Some(v) = field("thoughtsTokenCount") {
+            self.thoughts = Some(v);
+            component_updated = true;
+        }
+        if let Some(v) = field("cachedContentTokenCount") {
+            self.cache_read = Some(v);
+        }
+        if let Some(v) = field("totalTokenCount") {
+            self.total = Some(v);
+        } else if component_updated {
+            // 后续帧更新了分项计数但未携带新总量时，清掉滞留的旧 total，由合并后的分项重新汇总。
+            self.total = None;
+        }
+    }
+
+    fn to_breakdown(self) -> (UsageBreakdown, Option<u64>) {
+        let input = match (self.prompt, self.tool_use_prompt) {
+            (Some(p), Some(t)) => Some(p.saturating_add(t)),
+            (Some(p), None) => Some(p),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+        let already_merged = match (input, self.candidates, self.thoughts, self.total) {
+            (Some(i), Some(c), Some(t), Some(tot)) if t > 0 && c >= t => {
+                i.saturating_add(c) == tot && i.saturating_add(c).saturating_add(t) > tot
+            }
+            _ => false,
+        };
+        let output = match (self.candidates, self.thoughts) {
+            (Some(c), Some(_)) if already_merged => Some(c),
+            (Some(c), Some(t)) => Some(c.saturating_add(t)),
+            (Some(c), None) => Some(c),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+        (
+            UsageBreakdown {
+                input,
+                output,
+                cache_read: self.cache_read,
+                cache_write: None,
+                reasoning: self.thoughts,
+            },
+            self.total,
+        )
+    }
+}
+
+/// 解析 Gemini `usageMetadata`（流式与非流式共用同一口径）。
+///
+/// - `input = promptTokenCount + toolUsePromptTokenCount.unwrap_or(0)`（`promptTokenCount` 已含 `cachedContentTokenCount`）；
+/// - `reasoning = thoughtsTokenCount`；
+/// - `output = candidatesTokenCount + thoughtsTokenCount`（按 Gemini 规范两者互不含；
+///   若上游代理已把思考并入 `candidatesTokenCount` 且 `input + candidates == totalTokenCount`，则不重复相加）；
+/// - `cache_read = cachedContentTokenCount`；
+/// - 返回 `(UsageBreakdown, Option<totalTokenCount>)`。
+fn parse_gemini_usage_metadata(meta: &serde_json::Value) -> (UsageBreakdown, Option<u64>) {
+    let mut raw = GeminiRawUsage::default();
+    raw.merge_from(meta);
+    raw.to_breakdown()
 }
 
 /// TPM 结算使用完整 usage，而性能统计仍只使用输出 Token。
 pub fn usage_tokens(body: &serde_json::Value) -> Option<u64> {
-    let usage = body.get("usage")?;
-    let input = ["prompt_tokens", "input_tokens"]
-        .iter()
-        .find_map(|field| usage.get(*field).and_then(serde_json::Value::as_u64));
-    let output = ["completion_tokens", "output_tokens"]
-        .iter()
-        .find_map(|field| usage.get(*field).and_then(serde_json::Value::as_u64));
-    usage
-        .get("total_tokens")
+    if let Some(meta) = body.get("usageMetadata").filter(|meta| !meta.is_null()) {
+        let (breakdown, total) = parse_gemini_usage_metadata(meta);
+        return total.or_else(|| {
+            breakdown
+                .input
+                .zip(breakdown.output)
+                .map(|(i, o)| i.saturating_add(o))
+        });
+    }
+    if let Some(usage) = body.get("usage") {
+        if let Some(total) = usage
+            .get("total_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            return Some(total);
+        }
+        let breakdown = usage_breakdown(body);
+        if let Some(sum) = breakdown
+            .input
+            .zip(breakdown.output)
+            .map(|(i, o)| i.saturating_add(o))
+        {
+            return Some(sum);
+        }
+        if let Some(secs) = usage.get("seconds").and_then(seconds_as_u64) {
+            return Some(secs);
+        }
+        return None;
+    }
+    if body.pointer("/meta/tokens").is_some() || body.pointer("/meta/billed_units").is_some() {
+        let breakdown = usage_breakdown(body);
+        return match (breakdown.input, breakdown.output) {
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+            (Some(i), None) => Some(i),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        };
+    }
+    body.get("input_tokens")
+        .or_else(|| body.get("totalTokens"))
         .and_then(serde_json::Value::as_u64)
-        .or_else(|| {
-            input
-                .zip(output)
-                .map(|(input, output)| input.saturating_add(output))
-        })
 }
 
 /// 非流式响应里的（输入 Token、输出 Token），用于请求记录与成本页（§6.6、§6.8）。
@@ -492,6 +628,30 @@ pub fn first_response_id(chunk: &[u8]) -> Option<String> {
     None
 }
 
+/// 从单个 SSE 帧提取 Gemini `interaction.created`（或 `interaction.*`）事件中的 `interaction.id`。
+pub fn extract_gemini_interaction_id(frame: &crate::protocol::sse::Frame) -> Option<String> {
+    if frame.is_done_marker() || frame.data.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&frame.data).ok()?;
+    let kind = frame
+        .event
+        .as_deref()
+        .or_else(|| value.get("event_type").and_then(serde_json::Value::as_str))
+        .or_else(|| value.get("type").and_then(serde_json::Value::as_str));
+    if kind.is_some_and(|e| e.starts_with("interaction."))
+        && let Some(id) = value
+            .pointer("/interaction/id")
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    None
+}
+
 /// 这一帧是不是该协议的"回答写完了"终止信号（§9.3 修订）。
 ///
 /// 三个协议的终止形状不同，但都只在真正收尾时出现：
@@ -503,16 +663,24 @@ pub fn first_response_id(chunk: &[u8]) -> Option<String> {
 /// [`StreamAccounting::answer_completed`]）。
 fn answers_stop_signal(protocol: Protocol, kind: Option<&str>, value: &serde_json::Value) -> bool {
     match protocol {
-        Protocol::OpenAiChat => value
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice
-                        .get("finish_reason")
-                        .is_some_and(|reason| !reason.is_null())
+        Protocol::OpenAiChat => {
+            matches!(
+                kind,
+                Some("image_generation.completed" | "image_edit.completed")
+            ) || matches!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some("image_generation.completed" | "image_edit.completed")
+            ) || value
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|choices| {
+                    choices.iter().any(|choice| {
+                        choice
+                            .get("finish_reason")
+                            .is_some_and(|reason| !reason.is_null())
+                    })
                 })
-            }),
+        }
         Protocol::AnthropicMessages => {
             kind == Some("message_stop")
                 || value
@@ -524,7 +692,91 @@ fn answers_stop_signal(protocol: Protocol, kind: Option<&str>, value: &serde_jso
             kind,
             Some("response.completed" | "response.incomplete" | "response.failed")
         ),
+        Protocol::Gemini => {
+            matches!(kind, Some("interaction.completed" | "interaction.complete"))
+                || matches!(
+                    value.get("event_type").and_then(serde_json::Value::as_str),
+                    Some("interaction.completed" | "interaction.complete")
+                )
+                || value
+                    .get("candidates")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            candidate
+                                .get("finishReason")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|reason| !reason.is_empty())
+                        })
+                    })
+                || value
+                    .pointer("/promptFeedback/blockReason")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|reason| !reason.is_empty())
+        }
     }
+}
+
+fn gemini_verdict(payload: Option<&serde_json::Value>) -> Verdict {
+    let Some(value) = payload else {
+        return Verdict::Pending;
+    };
+    if value
+        .pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|reason| !reason.is_empty())
+    {
+        return Verdict::Semantic;
+    }
+    let event_type = value
+        .get("event_type")
+        .or_else(|| value.get("type"))
+        .and_then(serde_json::Value::as_str);
+    if matches!(
+        event_type,
+        Some("interaction.completed" | "interaction.complete" | "content.delta")
+    ) || (event_type == Some("interaction.created")
+        && value.pointer("/interaction/id").is_some())
+    {
+        return Verdict::Semantic;
+    }
+    let has_content = value
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|candidates| {
+            candidates.iter().any(|candidate| {
+                candidate
+                    .get("finishReason")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|reason| !reason.is_empty())
+                    || candidate
+                        .pointer("/content/parts")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|parts| parts.iter().any(gemini_part_is_semantic))
+            })
+        });
+    if has_content {
+        Verdict::Semantic
+    } else {
+        Verdict::Pending
+    }
+}
+
+fn gemini_part_is_semantic(part: &serde_json::Value) -> bool {
+    part.get("text")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|text| !text.is_empty())
+        || part.get("functionCall").is_some_and(|v| !is_blank(v))
+        || part.get("function_call").is_some_and(|v| !is_blank(v))
+        || part.get("inlineData").is_some_and(|v| !is_blank(v))
+        || part.get("inline_data").is_some_and(|v| !is_blank(v))
+        || part.get("executableCode").is_some_and(|v| !is_blank(v))
+        || part
+            .get("codeExecutionResult")
+            .is_some_and(|v| !is_blank(v))
+        || part
+            .get("thought")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(|s| !s.is_empty()))
 }
 
 /// 流式响应的完成态与用量收集器（§26.3）。
@@ -538,6 +790,7 @@ pub struct StreamAccounting {
     reader: crate::protocol::sse::FrameReader,
     error: Option<String>,
     usage: UsageBreakdown,
+    gemini_raw: GeminiRawUsage,
     total_tokens: Option<u64>,
     finished: Option<serde_json::Value>,
     /// 上游有没有发出"这一轮回答写完了"的终止信号（§9.3 修订）。
@@ -561,52 +814,94 @@ pub struct UsageBreakdown {
 }
 
 /// 从上游响应体里读出 Token 细分（§11.6）。
+///
+/// 除对话协议的 `usage` 外，同时兼容：
+/// - Gemini 原生 `usageMetadata` 与 `:countTokens` 顶层 `totalTokens`；
+/// - `/v1/messages/count_tokens`、`/v1/responses/input_tokens` 顶层 `input_tokens`；
+/// - Rerank `meta.tokens.input_tokens` / `meta.billed_units` / `usage.total_tokens`；
+/// - Audio `usage.seconds` / `usage.input_tokens` / `usage.output_tokens`。
 pub fn usage_breakdown(body: &serde_json::Value) -> UsageBreakdown {
-    let Some(usage) = body.get("usage") else {
-        return UsageBreakdown::default();
-    };
-    let field = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
-    // 缓存与思考的字段名按协议各不相同：
-    // - Anthropic：cache_read_input_tokens / cache_creation_input_tokens；
-    // - Chat：prompt_tokens_details.cached_tokens / completion_tokens_details.reasoning_tokens；
-    // - Responses：input_tokens_details.cached_tokens / output_tokens_details.reasoning_tokens。
-    //
-    // **两种 OpenAI 形状都必须认。** 只认 Chat 的形状会让整个 Responses 协议族的
-    // 缓存读写与思考 Token 在记录里恒为空——现场 2264 条 Responses 请求里只有 50 条
-    // 有缓存读、思考 Token 是 0 条，而同期 Chat 的缓存读上报率是 61.9%（§11.6）。
-    let cache_read =
-        field("cache_read_input_tokens").or_else(|| crate::protocol::cache_read_tokens(usage));
-    let cache_write = field("cache_creation_input_tokens");
-    // `input` 一律是**全部**输入 Token（含缓存读写），与 `Usage::input` 的
-    // 定义一致（见 protocol::canonical）。
-    //
-    // 麻烦在于字段名重名而语义相反：**OpenAI Responses 和 Anthropic 都用
-    // `input_tokens`**，但 Responses 的已含缓存、Anthropic 的不含
-    // （Chat 则用 `prompt_tokens`，同样已含）。所以不能按字段名判断，
-    // 要看协议自己的标记：缓存读写放在**顶层** `cache_*_input_tokens` 的
-    // 只有 Anthropic，OpenAI 两种协议都藏在 details 子对象里。
-    //
-    // 漏了这一步，Anthropic 非流式的分母会偏小、命中率被 clamp 成 1.0，
-    // 而流式侧的 `absorb_anthropic_usage` 是加了的——两条路径给出两个答案。
-    let anthropic_shape = field("cache_read_input_tokens").is_some()
-        || field("cache_creation_input_tokens").is_some();
-    let input = match field("prompt_tokens") {
-        Some(prompt) => Some(prompt),
-        None => field("input_tokens").map(|input| {
-            if anthropic_shape {
-                input.saturating_add(cache_read.unwrap_or(0) + cache_write.unwrap_or(0))
-            } else {
-                input
-            }
-        }),
-    };
-    UsageBreakdown {
-        input,
-        output: field("completion_tokens").or_else(|| field("output_tokens")),
-        cache_read,
-        cache_write,
-        reasoning: crate::protocol::reasoning_tokens(usage),
+    if let Some(meta) = body.get("usageMetadata").filter(|meta| !meta.is_null()) {
+        return parse_gemini_usage_metadata(meta).0;
     }
+    if let Some(usage) = body.get("usage") {
+        let field = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
+        // 缓存与思考的字段名按协议各不相同：
+        // - Anthropic：cache_read_input_tokens / cache_creation_input_tokens；
+        // - Chat：prompt_tokens_details.cached_tokens / completion_tokens_details.reasoning_tokens；
+        // - Responses：input_tokens_details.cached_tokens / output_tokens_details.reasoning_tokens。
+        //
+        // **两种 OpenAI 形状都必须认。** 只认 Chat 的形状会让整个 Responses 协议族的
+        // 缓存读写与思考 Token 在记录里恒为空——现场 2264 条 Responses 请求里只有 50 条
+        // 有缓存读、思考 Token 是 0 条，而同期 Chat 的缓存读上报率是 61.9%（§11.6）。
+        let cache_read =
+            field("cache_read_input_tokens").or_else(|| crate::protocol::cache_read_tokens(usage));
+        let cache_write = field("cache_creation_input_tokens");
+        let anthropic_shape = field("cache_read_input_tokens").is_some()
+            || field("cache_creation_input_tokens").is_some();
+        let mut input = match field("prompt_tokens") {
+            Some(prompt) => Some(prompt),
+            None => field("input_tokens").map(|input| {
+                if anthropic_shape {
+                    input.saturating_add(cache_read.unwrap_or(0) + cache_write.unwrap_or(0))
+                } else {
+                    input
+                }
+            }),
+        };
+        let output = field("completion_tokens").or_else(|| field("output_tokens"));
+        if input.is_none() && output.is_none() {
+            // Rerank (`usage.total_tokens`) 或 Audio duration (`usage.seconds`)。
+            input = field("total_tokens").or_else(|| usage.get("seconds").and_then(seconds_as_u64));
+        }
+        return UsageBreakdown {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning: crate::protocol::reasoning_tokens(usage),
+        };
+    }
+    if let Some(tokens) = body.pointer("/meta/tokens") {
+        let field = |name: &str| tokens.get(name).and_then(serde_json::Value::as_u64);
+        let input = field("input_tokens").or_else(|| field("prompt_tokens"));
+        let output = field("output_tokens").or_else(|| field("completion_tokens"));
+        if input.is_some() || output.is_some() {
+            return UsageBreakdown {
+                input,
+                output,
+                ..UsageBreakdown::default()
+            };
+        }
+    }
+    if let Some(billed) = body.pointer("/meta/billed_units") {
+        let field = |name: &str| billed.get(name).and_then(serde_json::Value::as_u64);
+        let input = field("input_tokens").or_else(|| field("search_units"));
+        let output = field("output_tokens");
+        if input.is_some() || output.is_some() {
+            return UsageBreakdown {
+                input,
+                output,
+                ..UsageBreakdown::default()
+            };
+        }
+    }
+    if let Some(input) = body.get("input_tokens").and_then(serde_json::Value::as_u64) {
+        return UsageBreakdown {
+            input: Some(input),
+            ..UsageBreakdown::default()
+        };
+    }
+    if let Some(total) = body.get("totalTokens").and_then(serde_json::Value::as_u64) {
+        return UsageBreakdown {
+            input: Some(total),
+            cache_read: body
+                .get("cachedContentTokenCount")
+                .and_then(serde_json::Value::as_u64),
+            ..UsageBreakdown::default()
+        };
+    }
+    UsageBreakdown::default()
 }
 
 /// 这一次请求的缓存命中率：缓存读 Token ÷ 全部输入 Token（0-1）。
@@ -646,15 +941,31 @@ pub fn billing_usage(usage: UsageBreakdown, input_estimate: u64) -> UsageBreakdo
 
 impl StreamAccounting {
     pub fn new(protocol: Protocol) -> Self {
+        Self::with_max_frame_bytes(protocol, crate::protocol::sse::MAX_FRAME_BYTES)
+    }
+
+    /// 构造带自定义单帧上限的流式记账器（媒体流与 Gemini 流使用 [`crate::protocol::sse::MEDIA_MAX_FRAME_BYTES`]）。
+    pub fn with_max_frame_bytes(protocol: Protocol, max_frame_bytes: usize) -> Self {
         Self {
             protocol,
-            reader: crate::protocol::sse::FrameReader::new(),
+            reader: crate::protocol::sse::FrameReader::with_max_frame_bytes(max_frame_bytes),
             error: None,
             usage: UsageBreakdown::default(),
+            gemini_raw: GeminiRawUsage::default(),
             total_tokens: None,
             finished: None,
             stop_signalled: false,
         }
+    }
+
+    /// 按端点是否为媒体流（图片/视频）或 Gemini 协议选择合适的单帧上限。
+    pub fn for_endpoint(protocol: Protocol, is_media: bool) -> Self {
+        let limit = if is_media || protocol == Protocol::Gemini {
+            crate::protocol::sse::MEDIA_MAX_FRAME_BYTES
+        } else {
+            crate::protocol::sse::MAX_FRAME_BYTES
+        };
+        Self::with_max_frame_bytes(protocol, limit)
     }
 
     /// 喂入一块**下游**字节；必须在同一块交给客户端之前调用。
@@ -741,14 +1052,25 @@ impl StreamAccounting {
         // message_stop 帧都不带 usage，漏掉它们就判定不了"上游写完了没有"
         // （§9.3 修订）。这里只做廉价的字节探测，解析失败仍然直接忽略。
         let interesting = event.is_some_and(|name| {
-            name.starts_with("response.") || name == "error" || name == "message_stop"
+            name.starts_with("response.")
+                || name.starts_with("interaction.")
+                || name == "error"
+                || name == "message_stop"
+                || name == "image_generation.completed"
+                || name == "image_edit.completed"
         }) || has(raw, b"usage")
+            || has(raw, b"usageMetadata")
             || has(raw, b"\"error\"")
             || has(raw, b"finish_reason")
+            || has(raw, b"finishReason")
+            || has(raw, b"promptFeedback")
             || has(raw, b"stop_reason")
             || has(raw, b"response.completed")
             || has(raw, b"response.incomplete")
-            || has(raw, b"response.failed");
+            || has(raw, b"response.failed")
+            || has(raw, b"interaction.complete")
+            || has(raw, b"image_generation.completed")
+            || has(raw, b"image_edit.completed");
         if !interesting {
             return;
         }
@@ -756,7 +1078,15 @@ impl StreamAccounting {
             return;
         };
         let kind = event.or_else(|| value.get("type").and_then(serde_json::Value::as_str));
-        let non_null_error = value.get("error").filter(|error| !error.is_null());
+        let non_null_error = value
+            .get("error")
+            .or_else(|| {
+                value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("error"))
+            })
+            .filter(|error| !error.is_null());
         let is_top_level_error = kind == Some("error") || non_null_error.is_some();
         if is_top_level_error {
             let message = non_null_error
@@ -813,7 +1143,25 @@ impl StreamAccounting {
                     self.absorb_usage(usage);
                 }
             }
+            Protocol::Gemini => {
+                let root = value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .unwrap_or(&value);
+                if let Some(meta) = root.get("usageMetadata").filter(|meta| !meta.is_null()) {
+                    self.absorb_gemini_usage_metadata(meta);
+                }
+            }
         }
+    }
+
+    /// 吸收一帧 Gemini `usageMetadata`：先按字段合并原始计数，再统一汇总输入与输出，
+    /// 供 SSE 路径与非 SSE JSON 数组流路径共享同一口径。
+    pub fn absorb_gemini_usage_metadata(&mut self, meta: &serde_json::Value) {
+        self.gemini_raw.merge_from(meta);
+        let (parsed, total) = self.gemini_raw.to_breakdown();
+        self.usage = parsed;
+        self.total_tokens = total;
     }
 
     /// OpenAI 形状的 usage（Chat 收尾块与 Responses 共用字段名）。
@@ -1631,5 +1979,212 @@ mod tests {
         assert_eq!(resp.input_tokens(), Some(500));
         assert_eq!(resp.output_tokens(), Some(12));
         assert_eq!(resp.usage_breakdown().cache_read, Some(300));
+    }
+
+    #[test]
+    fn streaming_image_completion_and_4mib_frame_mark_answer_completed() {
+        let b64 = "B".repeat(4 * 1024 * 1024);
+        let gen_frame = format!(
+            "event: image_generation.completed\ndata: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{b64}\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":1056,\"total_tokens\":1096}}}}\n\n"
+        );
+        let mut img_gen = StreamAccounting::for_endpoint(Protocol::OpenAiChat, true);
+        for chunk in gen_frame.as_bytes().chunks(512 * 1024) {
+            img_gen.push(chunk);
+        }
+        img_gen.finish();
+        assert_eq!(img_gen.error(), None, "4 MiB 生图帧不应触发帧溢出");
+        assert!(
+            img_gen.answer_completed(),
+            "image_generation.completed 必须标记完成"
+        );
+        assert_eq!(img_gen.input_tokens(), Some(40));
+        assert_eq!(img_gen.output_tokens(), Some(1056));
+        assert_eq!(img_gen.usage_tokens(), Some(1096));
+
+        // image_edit.completed 无 usage 时也必须标记 answer_completed。
+        let mut edit = StreamAccounting::for_endpoint(Protocol::OpenAiChat, true);
+        feed_all(
+            &mut edit,
+            &[
+                "event: image_edit.completed\ndata: {\"type\":\"image_edit.completed\",\"b64_json\":\"QUJD\"}\n\n",
+            ],
+        );
+        assert_eq!(edit.error(), None);
+        assert!(
+            edit.answer_completed(),
+            "image_edit.completed 无 usage 也必须标记完成"
+        );
+    }
+
+    #[test]
+    fn gemini_sniffer_and_usage_metadata_accounting() {
+        // Empty / keepalive / empty text parts => Pending
+        assert_eq!(
+            feed(
+                Protocol::Gemini,
+                &[
+                    ": keep-alive\n\n",
+                    "data: {\"candidates\":[]}\n\n",
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]}}]}\n\n",
+                ]
+            ),
+            Verdict::Pending
+        );
+
+        // Text, functionCall, inlineData, inline_data, thought, finishReason, promptFeedback.blockReason => Semantic
+        for frame in [
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\"AAAA\"}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+            "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+        ] {
+            assert_eq!(
+                feed(Protocol::Gemini, &[frame]),
+                Verdict::Semantic,
+                "应识别为语义帧：{frame}"
+            );
+        }
+
+        // Object and array-wrapped errors => Error
+        assert_eq!(
+            feed(
+                Protocol::Gemini,
+                &[
+                    "data: {\"error\":{\"code\":429,\"message\":\"quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
+                ]
+            ),
+            Verdict::Error("quota exceeded".into())
+        );
+        assert_eq!(
+            feed(
+                Protocol::Gemini,
+                &[
+                    "data: [{\"error\":{\"code\":503,\"message\":\"overloaded\",\"status\":\"UNAVAILABLE\"}}]\n\n"
+                ]
+            ),
+            Verdict::Error("overloaded".into())
+        );
+
+        // StreamAccounting: full usageMetadata + finishReason + toolUsePromptTokenCount
+        let mut acc = StreamAccounting::for_endpoint(Protocol::Gemini, false);
+        feed_all(
+            &mut acc,
+            &[
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":200,\"toolUsePromptTokenCount\":30,\"cachedContentTokenCount\":120,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":40,\"totalTokenCount\":320}}\n\n",
+            ],
+        );
+        assert_eq!(acc.error(), None);
+        assert!(acc.answer_completed());
+        assert_eq!(acc.input_tokens(), Some(230));
+        assert_eq!(acc.output_tokens(), Some(90));
+        assert_eq!(acc.usage_breakdown().reasoning, Some(40));
+        assert_eq!(acc.usage_breakdown().cache_read, Some(120));
+        assert_eq!(acc.usage_tokens(), Some(320));
+
+        // promptFeedback.blockReason also counts as stop signal
+        let mut blocked = StreamAccounting::new(Protocol::Gemini);
+        feed_all(
+            &mut blocked,
+            &[
+                "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10}}\n\n",
+            ],
+        );
+        assert!(blocked.answer_completed());
+        assert_eq!(blocked.input_tokens(), Some(10));
+
+        // Upstream proxy that already merged thoughts into candidatesTokenCount does not double-count
+        let merged = usage_breakdown(&serde_json::json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 50,
+                "thoughtsTokenCount": 20,
+                "totalTokenCount": 150
+            }
+        }));
+        assert_eq!(merged.input, Some(100));
+        assert_eq!(merged.output, Some(50));
+        assert_eq!(merged.reasoning, Some(20));
+    }
+
+    #[test]
+    fn non_chat_json_usage_extraction_covers_count_tokens_rerank_and_audio() {
+        // 1) Anthropic /v1/messages/count_tokens & OpenAI /v1/responses/input_tokens
+        let count = serde_json::json!({"input_tokens": 42});
+        assert_eq!(usage_breakdown(&count).input, Some(42));
+        assert_eq!(usage_tokens(&count), Some(42));
+
+        // 2) Gemini :countTokens
+        let gcount = serde_json::json!({"totalTokens": 77, "cachedContentTokenCount": 20});
+        assert_eq!(usage_breakdown(&gcount).input, Some(77));
+        assert_eq!(usage_breakdown(&gcount).cache_read, Some(20));
+        assert_eq!(usage_tokens(&gcount), Some(77));
+
+        // 3) Rerank meta.tokens.input_tokens
+        let rerank_tokens = serde_json::json!({
+            "results": [],
+            "meta": {"tokens": {"input_tokens": 256, "output_tokens": 0}}
+        });
+        assert_eq!(usage_breakdown(&rerank_tokens).input, Some(256));
+        assert_eq!(usage_tokens(&rerank_tokens), Some(256));
+
+        // 4) Rerank meta.billed_units
+        let rerank_billed = serde_json::json!({
+            "results": [],
+            "meta": {"billed_units": {"search_units": 3}}
+        });
+        assert_eq!(usage_breakdown(&rerank_billed).input, Some(3));
+        assert_eq!(usage_tokens(&rerank_billed), Some(3));
+
+        // 5) Rerank usage.total_tokens
+        let rerank_usage = serde_json::json!({
+            "results": [],
+            "usage": {"total_tokens": 512}
+        });
+        assert_eq!(usage_breakdown(&rerank_usage).input, Some(512));
+        assert_eq!(usage_tokens(&rerank_usage), Some(512));
+
+        // 6) Audio token usage (gpt-4o-transcribe)
+        let audio_tokens = serde_json::json!({
+            "text": "hello",
+            "usage": {"type": "tokens", "input_tokens": 120, "output_tokens": 15, "total_tokens": 135}
+        });
+        assert_eq!(usage_breakdown(&audio_tokens).input, Some(120));
+        assert_eq!(usage_breakdown(&audio_tokens).output, Some(15));
+        assert_eq!(usage_tokens(&audio_tokens), Some(135));
+
+        // 7) Audio duration usage (whisper-1 usage.seconds)
+        let audio_secs = serde_json::json!({
+            "text": "hello",
+            "usage": {"type": "duration", "seconds": 12.4}
+        });
+        assert_eq!(audio_usage_seconds(&audio_secs), Some(12.4));
+        assert_eq!(usage_breakdown(&audio_secs).input, Some(13));
+        assert_eq!(usage_breakdown(&audio_secs).output, None);
+        assert_eq!(usage_tokens(&audio_secs), Some(13));
+
+        // 8) usageMetadata: null 不得屏蔽同响应中的 usage 字段
+        let null_meta = serde_json::json!({
+            "usageMetadata": null,
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+        });
+        assert_eq!(usage_breakdown(&null_meta).input, Some(12));
+        assert_eq!(usage_breakdown(&null_meta).output, Some(8));
+        assert_eq!(usage_tokens(&null_meta), Some(20));
+
+        // 9) Gemini 跨帧分字段合并原始计数后再计算输入与输出
+        let mut acc = StreamAccounting::new(Protocol::Gemini);
+        acc.push(
+            b"data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50}}\n\n",
+        );
+        acc.push(b"data: {\"usageMetadata\":{\"toolUsePromptTokenCount\":10,\"thoughtsTokenCount\":20,\"totalTokenCount\":180}}\n\n");
+        acc.finish();
+        assert_eq!(acc.input_tokens(), Some(110));
+        assert_eq!(acc.output_tokens(), Some(70));
+        assert_eq!(acc.usage_breakdown().reasoning, Some(20));
+        assert_eq!(acc.usage_tokens(), Some(180));
     }
 }

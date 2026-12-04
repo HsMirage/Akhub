@@ -47,6 +47,27 @@ const FORWARDED_RESPONSE_HEADERS: &[&str] = &[
     "anthropic-ratelimit-tokens-remaining",
 ];
 
+/// 二进制 / 原始流式直通响应额外保留的实体与范围响应头。
+const RAW_FORWARDED_RESPONSE_HEADERS: &[&str] = &[
+    "content-type",
+    "content-length",
+    "content-disposition",
+    "accept-ranges",
+    "content-range",
+    "etag",
+    "last-modified",
+    "cache-control",
+    "retry-after",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-tokens-remaining",
+];
+
 /// 没有 tokenizer 时的保守 Token 估算：按字节数除以这个系数。
 ///
 /// 英文大约 4 字节一个 token，中文 UTF-8 下大约 1.5。取 3 是偏保守的中间值：
@@ -143,9 +164,15 @@ fn auth_proves_key_invalid(status: StatusCode, body: &[u8]) -> bool {
         // 空体的 403 什么都没证明。放行换目标，不做失效判定。
         return false;
     }
-    const STRONG_HINTS: [&str; 11] = [
+    // 地区限制（Gemini `USER_LOCATION_NOT_SUPPORTED`）属于目标区域限制，绝不能误杀健康 Key。
+    if text.contains("user_location_not_supported") || text.contains("location is not supported") {
+        return false;
+    }
+    const STRONG_HINTS: [&str; 13] = [
         "invalid api key",
         "invalid_api_key",
+        "api_key_invalid",
+        "api key not valid",
         "invalid key",
         "invalid token",
         "api key is invalid",
@@ -191,13 +218,11 @@ fn credential_outcome(
     }
 }
 
-/// 需要原样发送的请求正文。`content_type` 保留客户端提供的 multipart
-/// boundary，不能被统一 JSON 头覆盖。
-#[derive(Debug, Clone)]
-pub struct RawBody {
-    pub bytes: Vec<u8>,
-    pub content_type: HeaderValue,
-}
+/// 需要原样（或流式改写 `model` 字段后）发送的 multipart 请求正文。
+///
+/// 复用 [`crate::gateway::multipart::MultipartBody`]：小体驻留内存，大体自动落临时文件，
+/// 跨重试目标可重复构造流式 `reqwest::Body` 且不破坏二进制文件 part。
+pub type RawBody = crate::gateway::multipart::MultipartBody;
 
 /// 一次转发请求的全部输入。
 ///
@@ -253,6 +278,9 @@ enum AttemptFailure {
         /// 明确确认的结构性目标故障（如 400 缺模型 `model_not_found` / `no available channel`），
         /// 需要走 2 次触发的 60s..3600s 长退避，而不影响其他普通 400。
         structural: bool,
+        /// 响应正文明确证明当前 API Key 失效（如 Gemini 返回 HTTP 400 `API_KEY_INVALID` /
+        /// `UNAUTHENTICATED`），应直接触发账号内换 Key 与 `KeyInvalid` 健康判定。
+        key_invalid: bool,
     },
     /// 明确属于下游请求本身的问题，切换到别的目标也是同样结果。
     /// 装箱是因为 `Response` 比其余变体大一个数量级，而这是**失败**分支：
@@ -262,8 +290,11 @@ enum AttemptFailure {
     /// 请求记录靠它区分"上游拒绝"与"网关拒绝"，否则失败记录里这一列恒为空
     /// （2026-10-15 生产库：821 条 400 全部没有上游状态码）。
     Terminal(Box<Response>, Option<StatusCode>),
-    /// 已接单的异步图片任务失败：不得换号或再次下单，但必须记为失败。
-    AcceptedJob(GatewayError),
+    /// 已接单或已发出的不可重放计费任务失败：不得换号或再次下单，但必须记为失败。
+    AcceptedJob {
+        error: GatewayError,
+        upstream_status: Option<StatusCode>,
+    },
     /// 上游拒绝了自适应思考的档位，但形状是对的（§14.6）。
     ///
     /// 这是**同一个目标**上的一次廉价失败：上游没有开始生成，而我们知道该改成
@@ -350,6 +381,7 @@ impl AttemptFailure {
             retry_after: None,
             upstream_body: None,
             structural: false,
+            key_invalid: false,
         }
     }
 
@@ -361,6 +393,7 @@ impl AttemptFailure {
                 retry_after,
                 upstream_body,
                 structural,
+                key_invalid,
                 ..
             } => Self::Switchable {
                 code,
@@ -369,6 +402,7 @@ impl AttemptFailure {
                 upstream_status: Some(status),
                 retry_after,
                 structural,
+                key_invalid,
             },
             terminal => terminal,
         }
@@ -508,6 +542,9 @@ struct Walk<'a> {
     /// 保住 Key 才是保住缓存。目标会不会变由层内抽签决定——某个账号变慢时，
     /// 评分把它的权重压下去，流量才真的走得掉。
     soft_affinity: Option<String>,
+    /// 资源强钉（`input_file_id` / `cachedContent`）绑定的原凭据摘要：
+    /// 重试时严格禁止切换到同账号的其他 Key。
+    pinned_key_digest: Option<String>,
     /// 这次请求命中的绑定指向哪个目标（§24.1）。
     ///
     /// 用来回答"绑定目标有没有真的被用上"——与 `soft_affinity`（偏的是 Key）
@@ -550,8 +587,11 @@ type AttemptedKey = (String, Option<String>);
 struct Prepared {
     endpoint: Endpoint,
     body: serde_json::Value,
-    /// 原始请求体经过当前目标模型名替换后的字节；存在时不做 JSON 发射。
-    raw: Option<Vec<u8>>,
+    /// multipart 请求体的模型改写指令：
+    /// - `None`：走普通 JSON 序列化路径；
+    /// - `Some(Some(model))`：流式改写 multipart 内全部非文件 `model` 字段；
+    /// - `Some(None)`：原样流式发送 multipart 正文（无 `model` part 或模型无关接口）。
+    multipart_model: Option<Option<String>>,
     degraded: Vec<String>,
 }
 
@@ -658,19 +698,32 @@ pub async fn forward(forward: Forward) -> Response {
 /// 意义，也会让 `Send` 推断形成环（`forward` → 托管 → spawn(`execute`) →
 /// `forward` → …）。类型上把这条回路切断，编译器才能证明 future 是 `Send`。
 pub async fn forward_no_managed(forward: Forward) -> Response {
-    let streaming = forward
-        .body
-        .get("stream")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let spec = forward.endpoint.spec();
+    let streaming = spec.is_streaming_by_action
+        || forward
+            .body
+            .get("stream")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        || forward
+            .raw
+            .as_ref()
+            .is_some_and(|raw| raw.summary.streaming);
     let now_unix = crate::storage::now_unix();
     let multipliers = forward.state.runtime.multipliers.view();
     let settings = forward.state.settings.get();
     let protocol = forward.endpoint.protocol();
     let request_id = forward.request_id.clone();
-    // 早提交只在"下游要流式、端点真的产流"时成立：非流式没有合法的保活形式，
-    // 辅助端点（计数、状态链、图片）也根本不回 SSE。
-    let early = streaming && Endpoint::INFERENCE.contains(&forward.endpoint);
+    // Gemini `streamGenerateContent` 未带 `alt=sse` 时返回分块 JSON 数组而非 SSE，
+    // 绝不可套用 SSE 早提交注释帧，否则会直接破坏 JSON 数组结构。
+    let is_gemini_non_sse_stream = forward.endpoint == Endpoint::GeminiStreamGenerateContent
+        && !query_is_alt_sse(forward.chain.meta.raw_query.as_deref());
+    // 早提交只在"下游要流式、端点真的产 SSE 流"时成立：非流式、非 SSE 流以及
+    // 辅助端点（计数、状态链、图片/视频/音频）不适用 SSE 保活。
+    let early = streaming
+        && !is_gemini_non_sse_stream
+        && (Endpoint::INFERENCE.contains(&forward.endpoint)
+            || forward.endpoint == Endpoint::GeminiStreamGenerateContent);
 
     // 状态链带可重放正文时，资格过滤与转换都按**合并体**算：引用不在里面，
     // 跨协议目标因此保持合格（§15.2）。合并体不存在时按原始请求体。
@@ -790,7 +843,7 @@ async fn early_error_frame(
 fn sse_error_frame(protocol: Protocol, payload: &str) -> axum::body::Bytes {
     let event = match protocol {
         Protocol::AnthropicMessages | Protocol::OpenAiResponses => Some("error"),
-        Protocol::OpenAiChat => None,
+        Protocol::OpenAiChat | Protocol::Gemini => None,
     };
     crate::protocol::sse::format_frame(event, payload)
 }
@@ -873,6 +926,12 @@ async fn forward_inner(
         attempt_log: Vec::new(),
         // 软亲和偏好哪把 Key 由绑定决定，填充在下面（弱身份才有）。
         soft_affinity: None,
+        pinned_key_digest: forward
+            .chain
+            .meta
+            .resource_pin
+            .as_ref()
+            .and_then(|pin| pin.key_digest.clone()),
         // 绑定指向哪个目标同样在下面填充，用于判断"到底粘住了没有"（§24.1）。
         bound_target_id: None,
         project_key: None,
@@ -880,15 +939,55 @@ async fn forward_inner(
         recorded: std::sync::atomic::AtomicBool::new(false),
     };
 
+    // 资源强钉（如 `POST /v1/batches` 通过 `input_file_id` 定位到原文件上传账号与原凭据）：
+    // 绝不漂移到其它账号，避免将资源 ID 泄漏给无关上游。
+    if let Some(pin) = forward.chain.meta.resource_pin.clone() {
+        let candidate = match resolve_pinned_resource_candidate(&forward, &context, &pin) {
+            Ok(candidate) => candidate,
+            Err((code, message)) => return walk.fail(code, message),
+        };
+        walk.telemetry.selected_layer = Some(i64::from(candidate.target.priority));
+        walk.telemetry.multiplier_source = Some(candidate.target.account.multiplier_mode.as_str());
+        let budget = walk
+            .queue_deadline
+            .saturating_duration_since(Instant::now());
+        return match walk
+            .wait_and_run(
+                &[&candidate],
+                budget,
+                &None,
+                true,
+                pin.key_digest.as_deref(),
+                None,
+            )
+            .await
+        {
+            Flow::Done(response) => response,
+            Flow::QueueFull => walk.queue_full(),
+            Flow::Exhausted => walk.fail(ErrorCode::QueueTimeout, "等待原资源账号可用超时".into()),
+            Flow::Continue => {
+                let (code, message) = walk.last.clone().unwrap_or((
+                    ErrorCode::UpstreamExhausted,
+                    "资源所属账号当前不可用".into(),
+                ));
+                walk.fail(code, message)
+            }
+        };
+    }
+
     // 粘性键必须在**抽签之前**推导出来：弱身份（稳定前缀）的绑定要作为抽签的
     // 权重倾斜参与，而不是事后短路（§10.1 修订）。
-    let sticky_key = sticky::derive(
-        &forward.state.key_digest,
-        &forward.group.group.id,
-        &forward.logical_model,
-        &forward.downstream_headers,
-        &forward.body,
-    );
+    let sticky_key = if forward.chain.meta.model_less {
+        None
+    } else {
+        sticky::derive(
+            &forward.state.key_digest,
+            &forward.group.group.id,
+            &forward.logical_model,
+            &forward.downstream_headers,
+            &forward.body,
+        )
+    };
     // 绑定是"软"还是"硬"，取决于粘性键的来源：
     //
     // * **强身份**（1/2/3 级：响应链、显式会话头、prompt_cache_key）：客户端
@@ -976,47 +1075,54 @@ async fn forward_inner(
         .map(|binding| sticky::wait_budget(forward.request_bytes, now_unix - binding.last_used_at))
         .unwrap_or_default();
     let sticky_busy_started = Instant::now();
-    let plan = loop {
-        let plan = loop {
-            match routing::plan(
-                &forward.group,
-                &forward.logical_model,
-                &context,
-                // 只有弱绑定才做权重倾斜；硬绑定走下面的第一步，不经过抽签。
-                soft.then(|| existing.as_ref().map(|binding| binding.target_id.as_str()))
-                    .flatten(),
-                &mut score::random_unit,
-            ) {
-                Ok(plan) => break plan,
-                Err(failure) => {
-                    // 这里没有 `Plan` 可读，但"为什么一个目标都不合格"恰恰是这次请求
-                    // 唯一有价值的诊断：不写下去，库里就只剩一句"没有可用的调度目标"，
-                    // 与"网关挂了"在事后看起来一模一样（§24.1）。
-                    walk.telemetry.filter_summary = failure.filter_summary();
-                    walk.telemetry.filter_details = failure.filter_details();
-                    let Some(wait) = failure.wait else {
-                        return walk.fail(failure.code, failure.message);
-                    };
-                    if !walk.await_recovery(wait, &mut recovery_ticket).await {
-                        return walk.fail(failure.code, failure.message);
+    let plan = if forward.chain.meta.model_less {
+        match plan_model_less(&forward, &context) {
+            Ok(plan) => plan,
+            Err((code, message)) => return walk.fail(code, message),
+        }
+    } else {
+        loop {
+            let plan = loop {
+                match routing::plan(
+                    &forward.group,
+                    &forward.logical_model,
+                    &context,
+                    // 只有弱绑定才做权重倾斜；硬绑定走下面的第一步，不经过抽签。
+                    soft.then(|| existing.as_ref().map(|binding| binding.target_id.as_str()))
+                        .flatten(),
+                    &mut score::random_unit,
+                ) {
+                    Ok(plan) => break plan,
+                    Err(failure) => {
+                        // 这里没有 `Plan` 可读，但"为什么一个目标都不合格"恰恰是这次请求
+                        // 唯一有价值的诊断：不写下去，库里就只剩一句"没有可用的调度目标"，
+                        // 与"网关挂了"在事后看起来一模一样（§24.1）。
+                        walk.telemetry.filter_summary = failure.filter_summary();
+                        walk.telemetry.filter_details = failure.filter_details();
+                        let Some(wait) = failure.wait else {
+                            return walk.fail(failure.code, failure.message);
+                        };
+                        if !walk.await_recovery(wait, &mut recovery_ticket).await {
+                            return walk.fail(failure.code, failure.message);
+                        }
                     }
                 }
+            };
+            let busy_wait = existing.as_ref().filter(|_| !soft).and_then(|binding| {
+                sticky_busy_wait(
+                    &forward,
+                    &plan,
+                    &binding.target_id,
+                    sticky_busy_budget,
+                    sticky_busy_started,
+                )
+            });
+            let Some(wait) = busy_wait else {
+                break plan;
+            };
+            if !walk.await_sticky_busy(wait, &mut recovery_ticket).await {
+                break plan;
             }
-        };
-        let busy_wait = existing.as_ref().filter(|_| !soft).and_then(|binding| {
-            sticky_busy_wait(
-                &forward,
-                &plan,
-                &binding.target_id,
-                sticky_busy_budget,
-                sticky_busy_started,
-            )
-        });
-        let Some(wait) = busy_wait else {
-            break plan;
-        };
-        if !walk.await_sticky_busy(wait, &mut recovery_ticket).await {
-            break plan;
         }
     };
     // 计划成立，排队的名额立刻还回去：接下来的游走有自己的准入与排队路径。
@@ -1699,6 +1805,13 @@ impl Walk<'_> {
         let account = &candidate.target.account;
         let pool = self.forward.state.runtime.credentials.current();
         let keys = pool.keys_of(&account.id);
+        // 资源强钉的 Key 在排队等待期间若被移除或停用，绝不静默回退到同账号的其他 Key。
+        if self.pinned_key_digest.is_some()
+            && let Some(pin_digest) = pinned
+            && !keys.iter().any(|k| k.credential_digest == pin_digest)
+        {
+            return Picked::Unavailable(format!("账号「{}」的资源绑定凭据已不可用", account.name));
+        }
         let health = &self.forward.state.runtime.health;
         // 账号与目标两级的额度先校到配置值：这里只做资格判断、不校准的话，会
         // 拿着一个"1<<20 个名额"的信号量把"已满"看成"有空位"，排队与限流就全
@@ -1844,8 +1957,8 @@ impl Walk<'_> {
                             .unwrap_or(health::Outcome::KeyInvalid),
                         None,
                     );
-                    if switches >= MAX_KEY_SWITCHES_PER_TARGET {
-                        // 换 Key 次数用尽：当作这个目标不可用，交给上层换目标。
+                    if switches >= MAX_KEY_SWITCHES_PER_TARGET || self.pinned_key_digest.is_some() {
+                        // 换 Key 次数用尽或请求强钉原凭据（资源关联）：不切换其他 Key。
                         return Flow::Continue;
                     }
                     switches += 1;
@@ -1965,7 +2078,55 @@ impl Walk<'_> {
                         self.forward.request_bytes,
                     );
                 }
-                if self.streaming {
+                if success.raw_streamed {
+                    // 二进制 / 原始流式直通（音频 TTS、SRT/VTT/纯文本转写、非 SSE Gemini 数组流、
+                    // 二进制图像）：零 SSE 切帧、零 JSON 解析，但同样挂入统一健康/准入/超时结算。
+                    self.telemetry.upstream_status = Some(success.status);
+                    self.note_attempt(candidate, started, "ok", None, false);
+                    let record = self.record_for(
+                        Some(candidate),
+                        success.status,
+                        None,
+                        Some(success.status),
+                    );
+                    self.recorded
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    Attempted::Done(Flow::Done(settle::settle_raw_stream(
+                        success.response,
+                        settle::StreamSettlement {
+                            state: self.forward.state.clone(),
+                            protocol: self.forward.endpoint.protocol(),
+                            idle_timeout: Some(
+                                self.forward.state.settings.get().stream_idle_timeout,
+                            ),
+                            target_id: candidate.target.target.id.clone(),
+                            dimension,
+                            started,
+                            request_started: self.forward.started_at,
+                            first_token: success.first_token,
+                            first_content: None,
+                            first_byte: success.first_byte.or(success.first_token),
+                            record,
+                            admission: Some(admission),
+                            responses: None,
+                            upstream_activity: None,
+                            degraded: translate::degradation_sink(),
+                            drain_budget: Duration::ZERO,
+                            sticky_key: None,
+                            project_key: None,
+                            billing: (self.forward.endpoint
+                                == Endpoint::GeminiStreamGenerateContent)
+                                .then(|| settle::BillingContext {
+                                    endpoint: self.forward.endpoint,
+                                    request_bytes: self.forward.request_bytes,
+                                    body: std::sync::Arc::clone(&self.forward.body),
+                                    raw: self.forward.raw.clone(),
+                                    responses_id: None,
+                                }),
+                            pending_resource: None,
+                        },
+                    )))
+                } else if self.streaming {
                     // 流式：TPM 回补、性能 EWMA、熔断结果、请求记录与 Responses
                     // 状态链全都等流真正结束再结算（§26.3）。提交时记的那份
                     // 只是"首字延迟"，用它冒充总耗时会系统性高估吞吐。
@@ -2003,11 +2164,10 @@ impl Walk<'_> {
                             entry_protocol: self.forward.endpoint.protocol(),
                             retention_days: self.forward.state.settings.get().response_state_days,
                         });
-                    // 只有 Chat 的 usage 是「客户端可选」的：网关照例向上游索取
+                    // 只有 Chat Completions 的 usage 是「客户端可选」的：网关照例向上游索取
                     // （见 prepare 的 ensure_upstream_usage），客户端没要就不能白给。
-                    // Responses / Messages 的用量天然带在正常事件里，不存在额外帧。
-                    let strip = self.forward.endpoint.protocol() == Protocol::OpenAiChat
-                        && !self.forward.endpoint.is_image()
+                    // Responses / Messages / Gemini / 非 Chat 端点不存在这条额外帧。
+                    let strip = self.forward.endpoint.spec().allows_stream_options_usage
                         && !forward_body_requests_usage(&self.forward.body);
                     // 流式请求的落盘与 client_gone 结算正式移交 `settle_stream`，
                     // 解除 Walk 的 Drop 补记以免重复写记录。
@@ -2018,7 +2178,7 @@ impl Walk<'_> {
                         settle::StreamSettlement {
                             state: self.forward.state.clone(),
                             protocol: self.forward.endpoint.protocol(),
-                            idle_timeout: (!self.forward.endpoint.is_image())
+                            idle_timeout: (!self.forward.endpoint.spec().is_image)
                                 .then(|| self.forward.state.settings.get().stream_idle_timeout),
                             target_id: candidate.target.target.id.clone(),
                             dimension,
@@ -2050,6 +2210,24 @@ impl Walk<'_> {
                                 raw: self.forward.raw.clone(),
                                 responses_id,
                             }),
+                            pending_resource: (self.forward.endpoint
+                                == Endpoint::GeminiInteractions)
+                                .then(|| settle::PendingStreamResource {
+                                    state: self.forward.state.clone(),
+                                    group_id: self.forward.group.group.id.clone(),
+                                    kind: upstream::ResourceKind::GeminiInteraction,
+                                    account_id: candidate.target.account.id.clone(),
+                                    target_id: candidate.target.target.id.clone(),
+                                    key_digest: credential
+                                        .as_ref()
+                                        .map(|key| key.credential_digest.clone())
+                                        .unwrap_or_default(),
+                                    logical_model: self.forward.logical_model.clone(),
+                                    upstream_model: candidate.target.target.upstream_model.clone(),
+                                    protocol: self.forward.endpoint.protocol(),
+                                    endpoint: self.forward.endpoint,
+                                    request_id: self.forward.request_id.clone(),
+                                }),
                         },
                         strip,
                     )))
@@ -2086,9 +2264,18 @@ impl Walk<'_> {
                     )))
                 }
             }
-            Err(AttemptFailure::AcceptedJob(error)) => {
-                tracing::warn!(request_id = self.forward.request_id, account = candidate.target.account.name,
-                    detail = %error.message, "已接单的图片任务未交付，不重新下单");
+            Err(AttemptFailure::AcceptedJob {
+                error,
+                upstream_status,
+            }) => {
+                tracing::warn!(
+                    request_id = self.forward.request_id,
+                    account = candidate.target.account.name,
+                    endpoint = self.forward.endpoint.as_str(),
+                    upstream_status = upstream_status.map(|status| status.as_u16()),
+                    detail = %error.message,
+                    "不可重放计费请求未确认交付，不重新下单"
+                );
                 let code = error.code;
                 admission.settle(
                     if code == ErrorCode::UpstreamTimeout {
@@ -2098,13 +2285,13 @@ impl Walk<'_> {
                     },
                     None,
                 );
-                self.telemetry.upstream_status = Some(StatusCode::ACCEPTED);
+                self.telemetry.upstream_status = upstream_status;
                 self.note_attempt(candidate, started, "failed", Some(code), true);
                 Attempted::Done(Flow::Done(self.finish(
                     Some(candidate),
                     code.status(),
                     Some(code),
-                    Some(StatusCode::ACCEPTED),
+                    upstream_status,
                     error.into_response(),
                 )))
             }
@@ -2343,6 +2530,7 @@ impl Walk<'_> {
                 retry_after,
                 upstream_body,
                 structural,
+                key_invalid,
             }) => {
                 let key: &str = credential.as_ref().map(|c| c.secret.as_ref()).unwrap_or("");
                 let redactor = crate::security::redact::ErrorRedactor::new(
@@ -2367,7 +2555,11 @@ impl Walk<'_> {
                 // 401 与 403 分开看（§12.3）。判据只作用于这两个状态码：402/429
                 // 根本不是"凭据不对"的信号，拿它们去查正文会把已经判定的额度耗尽
                 // 与限流降级成普通故障，而它们的 `Retry-After` 正等着被消费。
-                if let Some(status) = upstream_status
+                if key_invalid {
+                    outcome = health::Outcome::KeyInvalid;
+                } else if !structural
+                    && !matches!(outcome, health::Outcome::RateLimited { .. })
+                    && let Some(status) = upstream_status
                     && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
                 {
                     outcome = credential_outcome(
@@ -2590,6 +2782,7 @@ impl Walk<'_> {
                                 retry_after: None,
                                 upstream_body: Some(body),
                                 structural: false,
+                                key_invalid: false,
                             });
                         }
                         let detail = upstream_error_message(&body)
@@ -2608,6 +2801,7 @@ impl Walk<'_> {
                             retry_after: None,
                             upstream_body: Some(body),
                             structural: false,
+                            key_invalid: false,
                         });
                         plan = self.endpoint_plan(candidate, &rejected).unwrap_or_default();
                     }
@@ -2696,38 +2890,43 @@ impl Walk<'_> {
         let downstream = self.forward.endpoint.protocol();
         let chain = &self.forward.chain;
 
-        // multipart 请求没有可用的 JSON 转换路径：只替换当前目标的 model
-        // part，其余 boundary、文件头与文件字节全部保持不动。
+        // multipart 请求没有可用的 JSON 转换路径：只在存在非文件 `model` part 且需要
+        // 映射模型时流式替换对应区间，其余 boundary、文件头与文件字节全部零修改透传。
         if let Some(raw) = self.forward.raw.as_ref() {
-            let rewritten =
-                rewrite_multipart_model(&raw.bytes, &candidate.target.target.upstream_model)
-                    .map_err(|error| {
-                        let message = match error {
-                            MultipartFieldError::Missing => "multipart 请求体缺少 model 字段",
-                            MultipartFieldError::UnsafeReplacement => {
-                                "上游模型名包含 multipart 不安全字符"
-                            }
-                        };
-                        tracing::warn!(
-                            request_id = self.forward.request_id,
-                            model = candidate.target.target.upstream_model,
-                            detail = message,
-                            "multipart 请求体无法改写上游模型名"
-                        );
-                        AttemptFailure::Terminal(
-                            Box::new(
-                                GatewayError::new(ErrorCode::UnsupportedParameter, message)
-                                    .with_protocol(self.forward.endpoint.protocol())
-                                    .with_request_id(self.forward.request_id.as_str())
-                                    .into_response(),
-                            ),
-                            None,
-                        )
-                    })?;
+            let multipart_model = if !raw.summary.model_value_spans.is_empty()
+                && !self.forward.chain.meta.model_less
+            {
+                let upstream_model = &candidate.target.target.upstream_model;
+                if let Err(error) =
+                    crate::gateway::multipart::validate_model_replacement(upstream_model)
+                {
+                    tracing::warn!(
+                        request_id = self.forward.request_id,
+                        model = upstream_model,
+                        detail = %error,
+                        "multipart 请求体无法改写上游模型名"
+                    );
+                    return Err(AttemptFailure::Terminal(
+                        Box::new(
+                            GatewayError::new(
+                                ErrorCode::UnsupportedParameter,
+                                "上游模型名包含 multipart 不安全字符",
+                            )
+                            .with_protocol(self.forward.endpoint.protocol())
+                            .with_request_id(self.forward.request_id.as_str())
+                            .into_response(),
+                        ),
+                        None,
+                    ));
+                }
+                Some(Some(upstream_model.clone()))
+            } else {
+                Some(None)
+            };
             return Ok(Prepared {
                 endpoint: choice.endpoint,
                 body: (*self.forward.body).clone(),
-                raw: Some(rewritten),
+                multipart_model,
                 degraded: Vec::new(),
             });
         }
@@ -2792,7 +2991,16 @@ impl Walk<'_> {
                 degraded.push(capability);
             }
         }
-        rewrite_model(body, &candidate.target.target.upstream_model);
+        let spec = choice.endpoint.spec();
+        rewrite_body_model_for_endpoint(
+            choice.endpoint,
+            spec,
+            body,
+            &self.forward.group,
+            &self.forward.logical_model,
+            &candidate.target.target.upstream_model,
+            self.forward.chain.meta.model_less,
+        );
         // 逻辑模型名常常只是一个别名，发射时按它猜出来的思考契约可能与真正要
         // 发出去的上游模型不一致。这里按上游模型名再对齐一次：新模型不接受
         // 手工预算形状，老模型也不认识 adaptive（§14.6）。
@@ -2814,23 +3022,17 @@ impl Walk<'_> {
                 }
             }
         }
-        // 同协议快路径不经过 `emit_request`，所以"向上游索取 usage"这件事
-        // 必须在这里再补一次。网关自己需要 usage：输出速度评分（默认权重 15）
-        // 与 TPM 归还都依赖它，而下游客户端多数不会主动写 stream_options
-        // （§9.3、§17.2）。多要到的收尾块由响应侧的过滤器决定要不要给客户端。
-        // 图片端点不参与：OpenAI 的图片接口没有 `stream_options`，硬塞进去
-        // 只会让严格的上游 400；它也没有 Chat 那种"收尾 usage 块"。
-        if self.streaming
-            && target_protocol == Protocol::OpenAiChat
-            && !self.forward.endpoint.is_image()
-        {
+        // 只有 Chat Completions 支持 `stream_options.include_usage`：同协议快路径
+        // 不经过 `emit_request`，所以在这里补一次；所有非 Chat 端点（图片、视频、
+        // 音频、Completions、Gemini、Anthropic 等）绝不注入该字段。
+        if self.streaming && spec.allows_stream_options_usage {
             ensure_upstream_usage(body);
         }
         Ok(Prepared {
             endpoint: choice.endpoint,
             // `body` 是这次尝试独占的一份（`make_mut` 已确保），直接交出所有权。
             body: std::mem::take(body),
-            raw: None,
+            multipart_model: None,
             degraded,
         })
     }
@@ -3385,6 +3587,8 @@ struct Success {
     /// 或反过来），所以它由提交阶段决定，不能再用请求级标志冒充（§9.3 的口径
     /// 一致性：结算、评分维度与请求记录都要说同一种话）。
     streamed: bool,
+    /// 这次响应是否走原始/二进制/非 SSE 流式直通（由 `settle_raw_stream` 结算）。
+    raw_streamed: bool,
     response: Response,
     /// 首个**语义**事件的距离，用于评分（§9.3）。
     first_token: Option<Duration>,
@@ -3440,6 +3644,9 @@ fn classify_outcome(
         return health::Outcome::StructuralFault;
     }
     match upstream {
+        // 明确的结构化限流（如 Gemini 在 403/503 中返回 RESOURCE_EXHAUSTED）必须优先按限流冷却，
+        // 避免被通用 403 凭据分支误判成 KeyInvalid。
+        Some(_) if code == ErrorCode::RateLimited => health::Outcome::RateLimited { retry_after },
         Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => health::Outcome::KeyInvalid,
         Some(StatusCode::PAYMENT_REQUIRED) => health::Outcome::QuotaExhausted { retry_after },
         Some(StatusCode::TOO_MANY_REQUESTS) => health::Outcome::RateLimited { retry_after },
@@ -3491,18 +3698,46 @@ async fn attempt(
     streaming: bool,
     timeout: Duration,
 ) -> Result<Success, AttemptFailure> {
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
+    // 记录上游已返回的 HTTP 状态码（如 202 Accepted 后进入 `complete_job` 轮询），
+    // 确保外层 `attempt` 先到期取消轮询时，请求记录仍保留真实的 202 而不是 None。
+    let observed_status = std::sync::atomic::AtomicU16::new(0);
     // 只限制提交前的等待。不能把总超时绑在 reqwest 的响应体上：
     // 长思考即使一直有数据，也会在十分钟整被它掐断。
     tokio::time::timeout(
         timeout,
-        attempt_inner(forward, target, credential, prepared, streaming, timeout),
+        attempt_inner(
+            forward,
+            target,
+            credential,
+            prepared,
+            streaming,
+            timeout,
+            &observed_status,
+        ),
     )
     .await
     .unwrap_or_else(|_| {
-        Err(AttemptFailure::switchable(
-            ErrorCode::UpstreamTimeout,
-            "上游超时：未在请求期限内开始响应或完成普通请求".into(),
-        ))
+        if guard_paid {
+            let saved = observed_status.load(std::sync::atomic::Ordering::Relaxed);
+            let upstream_status = (saved != 0)
+                .then(|| StatusCode::from_u16(saved).ok())
+                .flatten();
+            Err(AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    ErrorCode::UpstreamTimeout,
+                    "上游已发出不可重放的计费生成请求但等待超时，为避免重复扣费不再自动重试",
+                )
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status,
+            })
+        } else {
+            Err(AttemptFailure::switchable(
+                ErrorCode::UpstreamTimeout,
+                "上游超时：未在请求期限内开始响应或完成普通请求".into(),
+            ))
+        }
     })
 }
 
@@ -3513,8 +3748,11 @@ async fn attempt_inner(
     prepared: &Prepared,
     streaming: bool,
     timeout: Duration,
+    observed_status: &std::sync::atomic::AtomicU16,
 ) -> Result<Success, AttemptFailure> {
     let account = &target.account;
+    let spec = prepared.endpoint.spec();
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
     if timeout.is_zero() {
         return Err(AttemptFailure::switchable(
             ErrorCode::UpstreamTimeout,
@@ -3522,7 +3760,38 @@ async fn attempt_inner(
         ));
     }
 
-    let url = upstream::build_url(&account.base_url, prepared.endpoint).map_err(|error| {
+    let raw_query = forward.chain.meta.raw_query.as_deref();
+    let url = if spec.model_source == upstream::ModelSource::UrlPath {
+        let version = forward
+            .chain
+            .meta
+            .gemini_version
+            .as_deref()
+            .unwrap_or("v1beta");
+        let action = forward
+            .chain
+            .meta
+            .gemini_action
+            .as_deref()
+            .unwrap_or("generateContent");
+        upstream::build_gemini_url(
+            &account.base_url,
+            version,
+            &target.target.upstream_model,
+            action,
+            raw_query,
+        )
+    } else if raw_query.is_some() {
+        upstream::build_dynamic_url(
+            &account.base_url,
+            prepared.endpoint.path(),
+            std::iter::empty(),
+            raw_query,
+        )
+    } else {
+        upstream::build_url(&account.base_url, prepared.endpoint)
+    }
+    .map_err(|error| {
         AttemptFailure::switchable(
             ErrorCode::InternalError,
             format!("账号「{}」的 Base URL 无法构造端点：{error}", account.name),
@@ -3542,7 +3811,7 @@ async fn attempt_inner(
     // 请求头按**上游端点**的协议构造，与下游用哪个协议进来无关（§14.7）。
     // 原始 multipart 路径必须保留客户端的 Content-Type（尤其是 boundary），
     // 不能让普通 JSON 头覆盖它。
-    let headers = if let Some(raw) = forward.raw.as_ref() {
+    let mut headers = if let Some(raw) = forward.raw.as_ref() {
         upstream::build_headers_with_content_type(
             prepared.endpoint,
             &api_key,
@@ -3559,8 +3828,19 @@ async fn attempt_inner(
         )
     })?;
 
-    let payload = match (forward.raw.as_ref(), prepared.raw.as_ref()) {
-        (Some(_), Some(raw)) => raw.clone(),
+    let payload: reqwest::Body = match (forward.raw.as_ref(), prepared.multipart_model.as_ref()) {
+        (Some(raw), Some(rewritten)) => {
+            let content_len = raw.content_length(rewritten.as_deref());
+            if let Ok(value) = HeaderValue::from_str(&content_len.to_string()) {
+                headers.insert(reqwest::header::CONTENT_LENGTH, value);
+            }
+            raw.to_reqwest_body(rewritten.as_deref()).map_err(|error| {
+                AttemptFailure::switchable(
+                    ErrorCode::InternalError,
+                    format!("构造 multipart 流式请求体失败：{error}"),
+                )
+            })?
+        }
         (Some(_), None) => {
             return Err(AttemptFailure::switchable(
                 ErrorCode::InternalError,
@@ -3573,12 +3853,14 @@ async fn attempt_inner(
                 "原始请求体状态不一致".into(),
             ));
         }
-        (None, None) => serde_json::to_vec(&prepared.body).map_err(|error| {
-            AttemptFailure::switchable(
-                ErrorCode::InternalError,
-                format!("序列化上游请求体失败：{error}"),
-            )
-        })?,
+        (None, None) => {
+            reqwest::Body::from(serde_json::to_vec(&prepared.body).map_err(|error| {
+                AttemptFailure::switchable(
+                    ErrorCode::InternalError,
+                    format!("序列化上游请求体失败：{error}"),
+                )
+            })?)
+        }
     };
 
     // 从发出上游请求到**收到响应头**的等待。它必须单独计时：上游"先回 200、
@@ -3592,9 +3874,14 @@ async fn attempt_inner(
         .post(url)
         .headers(headers)
         .body(payload);
-    // 图片任务和普通响应仍有总时长边界；推理流提交后的生命期由
-    // settle_stream 的空闲超时负责，不能继承这次尝试的剩余总预算。
-    let request = if streaming && !prepared.endpoint.is_image() {
+    // 图片任务和普通 JSON 响应仍有总时长边界；推理流与二进制/原始直通流在
+    // 拿到响应头后交给 settle_stream / settle_raw_stream 的空闲超时守护。
+    let open_ended_stream = (streaming && !spec.is_image)
+        || matches!(
+            spec.response_mode,
+            upstream::ResponseMode::BinaryStream | upstream::ResponseMode::RawPassthrough
+        );
+    let request = if open_ended_stream {
         request
     } else {
         request.timeout(timeout)
@@ -3604,6 +3891,27 @@ async fn attempt_inner(
     let response = match response {
         Ok(response) => response,
         Err(error) => {
+            // 不可重放计费接口（无 Idempotency-Key）只要不是建连前失败（DNS/TCP/TLS/SSRF
+            // 或本地构造错误），请求字节可能已送达上游并扣费，绝不可自动换号二次下单。
+            if guard_paid && !error.is_connect() && !error.is_builder() {
+                return Err(AttemptFailure::AcceptedJob {
+                    error: GatewayError::new(
+                        if error.is_timeout() {
+                            ErrorCode::UpstreamTimeout
+                        } else {
+                            ErrorCode::UpstreamExhausted
+                        },
+                        format!(
+                            "账号「{}」的计费创建请求已发出但未确认结果（{}），为避免重复扣费不再重试",
+                            account.name,
+                            safe_reason(&error)
+                        ),
+                    )
+                    .with_protocol(forward.endpoint.protocol())
+                    .with_request_id(forward.request_id.as_str()),
+                    upstream_status: None,
+                });
+            }
             // 连接失败、TLS 失败与超时都属于廉价失败，允许换目标（§13.1）。
             // 连不上是"坏"，连上了但慢是"慢"：前者计入熔断，后者只降评分
             // （§12.1）。连接阶段的超时归入前者。
@@ -3624,6 +3932,7 @@ async fn attempt_inner(
     };
 
     let status = response.status();
+    observed_status.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
     if !status.is_success() {
         // 只为本次请求尝试其他端点，保留原始响应供失败诊断。
         if endpoints::may_try_other_endpoint(account, prepared.endpoint, status.as_u16()) {
@@ -3641,10 +3950,7 @@ async fn attempt_inner(
         return classify_upstream_error(forward, target, prepared, response, status, &api_key)
             .await;
     }
-    if status == StatusCode::ACCEPTED
-        && prepared.endpoint.is_image()
-        && !forward.endpoint.submits_image_task()
-    {
+    if status == StatusCode::ACCEPTED && spec.is_image && !forward.endpoint.submits_image_task() {
         let parsed = crate::gateway::images::complete_job(
             &forward.state,
             target,
@@ -3654,12 +3960,16 @@ async fn attempt_inner(
             forward.request_id.as_str(),
         )
         .await
-        .map_err(AttemptFailure::AcceptedJob)?;
+        .map_err(|error| AttemptFailure::AcceptedJob {
+            error,
+            upstream_status: Some(StatusCode::ACCEPTED),
+        })?;
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         return Ok(Success {
             status: StatusCode::OK,
             streamed: false,
+            raw_streamed: false,
             response: build_response(
                 forward,
                 StatusCode::OK,
@@ -3681,21 +3991,44 @@ async fn attempt_inner(
     }
     // 响应头之前已经等掉的时间，之后所有"首字延迟"都必须从这一刻起算。
     let headers_wait = sent_at.elapsed();
-    // 图片端点以**上游实际返回的形状**为准（§14.9）：这类端点没有跨协议转换，
-    // 上游给什么就该转发什么。
-    //
-    // 两个方向都会真实发生，而且都不是"损坏响应"：
-    // - 客户端要流式、上游却按普通 JSON 回（New API 这类中转的图片接口就不认
-    //   stream）：整段缓冲后按 JSON 解析必然失败，而上游其实已经生成过图片了，
-    //   可切换的失败还会换号再生成一次，白花一次钱。
-    // - 请求没声明流式、上游回了 SSE：按 JSON 解析同样失败。
-    //
-    // 判据只看上游的内容类型；推理端点保持原样——它们有跨协议转换与严格的流式
-    // 语义，请求要流式却拿到普通 JSON 属于真正的协议违约（§13.2）。
-    let streamed = if prepared.endpoint.is_image() {
-        upstream_streams(&response)
-    } else {
-        streaming
+    let is_non_sse_gemini =
+        prepared.endpoint == Endpoint::GeminiStreamGenerateContent && !query_is_alt_sse(raw_query);
+    let is_sse = upstream_streams(&response);
+    let has_content_type = response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_TYPE);
+    let is_json = is_json_content_type(&response);
+
+    // 二进制音频/视频流、未带 alt=sse 的 Gemini JSON 数组流、显式非 JSON/非 SSE 的
+    // RawPassthrough（如 text/plain、SRT、VTT）或二进制图片响应，全部走零缓冲原始流直通。
+    let raw_stream = spec.response_mode == upstream::ResponseMode::BinaryStream
+        || is_non_sse_gemini
+        || (spec.response_mode == upstream::ResponseMode::RawPassthrough
+            && has_content_type
+            && !is_json
+            && !is_sse)
+        || (spec.is_image && has_content_type && !is_json && !is_sse);
+    if raw_stream {
+        return Ok(commit_raw_stream(
+            forward,
+            prepared,
+            response,
+            status,
+            headers_wait,
+        ));
+    }
+
+    // 图片与部分多模态原生端点以**上游实际返回的形状**为准（§14.9）；
+    // 推理端点与 Gemini `?alt=sse` 流保持请求侧声明的严格流式语义。
+    let streamed = match spec.response_mode {
+        upstream::ResponseMode::SseOrJson
+            if spec.is_image || (spec.is_gemini && !spec.is_streaming_by_action) =>
+        {
+            is_sse
+        }
+        upstream::ResponseMode::RawPassthrough => is_sse,
+        upstream::ResponseMode::BinaryStream => false,
+        _ => streaming,
     };
     // 异步生图任务要记住"是哪把 Key 接的单"：上游的任务按凭据隔离，
     // 轮询换一把 Key 去问，它只会当作没这个任务（§4.2.1 的不变量 A）。
@@ -3723,6 +4056,38 @@ async fn attempt_inner(
             Some(credential),
         )
         .await
+    }
+}
+
+/// 原始 / 二进制 / 非 SSE 流式响应直通：零整包缓冲、保留实体与范围响应头，
+/// 交由 [`settle::settle_raw_stream`] 管理空闲超时与最终结算。
+fn commit_raw_stream(
+    forward: &Forward,
+    prepared: &Prepared,
+    response: reqwest::Response,
+    status: StatusCode,
+    headers_wait: Duration,
+) -> Success {
+    let headers = response.headers().clone();
+    let stream = response
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+    let body = Body::from_stream(stream);
+    Success {
+        status,
+        streamed: false,
+        raw_streamed: true,
+        response: build_raw_response(forward, status, &headers, prepared, body),
+        first_token: Some(headers_wait),
+        first_byte: Some(headers_wait),
+        first_content: None,
+        output_tokens: None,
+        usage_tokens: None,
+        usage_parts: (None, None),
+        usage_detail: None,
+        stream_state: None,
+        upstream_activity: None,
+        degraded: None,
     }
 }
 
@@ -3761,7 +4126,9 @@ async fn commit_stream(
     let upstream_protocol = prepared.endpoint.protocol();
     let headers = response.headers().clone();
     let settings = forward.state.settings.get();
-    let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint);
+    let external_keepalive = Endpoint::INFERENCE.contains(&forward.endpoint)
+        || (forward.endpoint == Endpoint::GeminiStreamGenerateContent
+            && query_is_alt_sse(forward.chain.meta.raw_query.as_deref()));
     // 只有当剩余总预算大于 `first_content_grace` 时，外层 `early_stream_response`
     // 才会先于总超时发心跳保活；此时把内层首字前可切换窗口延展到“距离 attempt 总超时
     // 留出安全交接余量”，兼顾：
@@ -3874,6 +4241,7 @@ async fn commit_stream(
         return Ok(Success {
             status,
             streamed: true,
+            raw_streamed: false,
             response: build_response(
                 forward,
                 status,
@@ -3965,6 +4333,7 @@ async fn commit_stream(
                     return Ok(Success {
                         status,
                         streamed: true,
+                        raw_streamed: false,
                         response: build_response(forward, status, &headers, prepared, body),
                         first_token: None,
                         first_byte: Some(headers_wait + started.elapsed()),
@@ -4029,6 +4398,7 @@ async fn commit_stream(
                             return Ok(Success {
                                 status,
                                 streamed: true,
+                                raw_streamed: false,
                                 response: build_response(forward, status, &headers, prepared, body),
                                 first_token: first_token_of(started.elapsed()),
                                 first_byte: Some(headers_wait + started.elapsed()),
@@ -4099,42 +4469,74 @@ async fn commit_stream(
         };
         let chunk = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）。
+            // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）；
+            // 但不可重放计费创建（如流式生图）已收到 2xx 后断流不可自动换号重试，避免重复扣费。
             Ok(Ok(None)) => {
-                return Err(AttemptFailure::switchable(
-                    ErrorCode::UpstreamProtocolError,
-                    format!(
-                        "账号「{}」的流式响应在产生内容前就结束",
-                        target.account.name
-                    ),
-                )
-                .with_status(status));
+                let message = format!(
+                    "账号「{}」的流式响应在产生内容前就结束",
+                    target.account.name
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            ErrorCode::UpstreamProtocolError,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(
+                    AttemptFailure::switchable(ErrorCode::UpstreamProtocolError, message)
+                        .with_status(status),
+                );
             }
             Ok(Err(error)) => {
-                return Err(AttemptFailure::switchable(
-                    if error.is_timeout() {
-                        ErrorCode::UpstreamTimeout
-                    } else {
-                        ErrorCode::UpstreamExhausted
-                    },
-                    format!(
-                        "账号「{}」的流式响应中断：{}",
-                        target.account.name,
-                        safe_reason(&error)
-                    ),
-                )
-                .with_status(status));
+                let code = if error.is_timeout() {
+                    ErrorCode::UpstreamTimeout
+                } else {
+                    ErrorCode::UpstreamExhausted
+                };
+                let message = format!(
+                    "账号「{}」的流式响应中断：{}",
+                    target.account.name,
+                    safe_reason(&error)
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            code,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(AttemptFailure::switchable(code, message).with_status(status));
             }
-            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选。
+            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选（不可重放计费创建除外）。
             Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
-                return Err(AttemptFailure::switchable(
-                    ErrorCode::UpstreamTimeout,
-                    format!(
-                        "账号「{}」的流式响应在首个语义内容前空闲超时",
-                        target.account.name
-                    ),
-                )
-                .with_status(status));
+                let message = format!(
+                    "账号「{}」的流式响应在首个语义内容前空闲超时",
+                    target.account.name
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            ErrorCode::UpstreamTimeout,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(
+                    AttemptFailure::switchable(ErrorCode::UpstreamTimeout, message)
+                        .with_status(status),
+                );
             }
             // 宽限期用完还没等到语义事件：已经不能再换目标，但也绝不能继续
             // 零字节——那正是 524/522 的直接来源。
@@ -4174,6 +4576,7 @@ async fn commit_stream(
                 return Ok(Success {
                     status,
                     streamed: true,
+                    raw_streamed: false,
                     response: build_response(forward, status, &headers, prepared, body),
                     // 首个语义事件此刻还没到：不用心跳的时间冒充首字，
                     // 由响应体在真的看到语义内容时记时（§6.6）。
@@ -4209,6 +4612,7 @@ async fn commit_stream(
                 return Ok(Success {
                     status,
                     streamed: true,
+                    raw_streamed: false,
                     response: build_response(forward, status, &headers, prepared, body),
                     first_token: first_token_of(started.elapsed()),
                     first_byte: Some(headers_wait + started.elapsed()),
@@ -4313,26 +4717,81 @@ async fn commit_body(
     credential: Option<&Arc<crate::credential::Credential>>,
 ) -> Result<Success, AttemptFailure> {
     let key_digest = credential.map(|credential| credential.credential_digest.as_str());
+    let spec = prepared.endpoint.spec();
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
     let headers = response.headers().clone();
     let bytes = read_upstream_body(response, MAX_UPSTREAM_BODY_BYTES)
         .await
         .map_err(|reason| {
-            AttemptFailure::switchable(
-                ErrorCode::UpstreamExhausted,
-                format!("账号「{}」的响应读取失败：{reason}", target.account.name),
-            )
-            .with_status(status)
+            if guard_paid {
+                AttemptFailure::AcceptedJob {
+                    error: GatewayError::new(
+                        ErrorCode::UpstreamExhausted,
+                        format!(
+                            "账号「{}」的计费创建响应读取中断（{reason}），为避免重复扣费不再重试",
+                            target.account.name
+                        ),
+                    )
+                    .with_protocol(forward.endpoint.protocol())
+                    .with_request_id(forward.request_id.as_str()),
+                    upstream_status: Some(status),
+                }
+            } else {
+                AttemptFailure::switchable(
+                    ErrorCode::UpstreamExhausted,
+                    format!("账号「{}」的响应读取失败：{reason}", target.account.name),
+                )
+                .with_status(status)
+            }
         })?;
 
     let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-        AttemptFailure::switchable(
-            ErrorCode::UpstreamProtocolError,
-            format!("账号「{}」返回了无法解析的响应体", target.account.name),
-        )
-        .with_status(status)
+        if guard_paid {
+            AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    ErrorCode::UpstreamProtocolError,
+                    format!(
+                        "账号「{}」的计费创建请求已返回 {} 但响应体无法解析，为避免重复扣费不再重试",
+                        target.account.name,
+                        status.as_u16()
+                    ),
+                )
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status: Some(status),
+            }
+        } else {
+            AttemptFailure::switchable(
+                ErrorCode::UpstreamProtocolError,
+                format!("账号「{}」返回了无法解析的响应体", target.account.name),
+            )
+            .with_status(status)
+        }
     })?;
 
-    if parsed.get("error").is_some_and(|error| !error.is_null()) {
+    let error_root = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&parsed);
+    if error_root
+        .get("error")
+        .is_some_and(|error| !error.is_null())
+    {
+        if guard_paid {
+            return Err(AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    ErrorCode::UpstreamProtocolError,
+                    format!(
+                        "账号「{}」的计费创建接口返回 {} 且正文包含错误对象，为避免重复扣费不再重试",
+                        target.account.name,
+                        status.as_u16()
+                    ),
+                )
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status: Some(status),
+            });
+        }
         return Err(AttemptFailure::switchable(
             ErrorCode::UpstreamProtocolError,
             "供应商返回了错误对象".into(),
@@ -4342,11 +4801,13 @@ async fn commit_body(
 
     // Responses 的非流式失败对象：HTTP 200 + `status: "failed"` 是上游表达
     // "这次回答失败"的另一种形状（§13.2 修订）。字节还没发给下游，可以换号；
-    // 当成成功透传则下游会收到一份 200 的失败响应，与流式那条是同一种事故。
-    if matches!(
-        parsed.get("status").and_then(serde_json::Value::as_str),
-        Some("failed" | "error")
-    ) {
+    // 不可重放计费创建接口（视频/图片）除外，避免二次下单扣费。
+    if !spec.non_idempotent_paid_create
+        && matches!(
+            parsed.get("status").and_then(serde_json::Value::as_str),
+            Some("failed" | "error")
+        )
+    {
         let message =
             upstream_error_message(&bytes).unwrap_or_else(|| "上游返回了失败响应".to_string());
         return Err(AttemptFailure::switchable(
@@ -4356,10 +4817,14 @@ async fn commit_body(
         .with_status(status));
     }
 
-    // 异步生图下单成功：把上游任务 ID 记到接单账号与**那一把 Key** 上，
-    // 客户端轮询才找得到人（§14.9、§4.2.1 的不变量 A）。
+    // 异步生图下单成功：兼容旧 `image_tasks` 表供 `/v1/images/tasks/{id}` 查询。
     if forward.endpoint.submits_image_task() {
         remember_image_task(forward, target, key_digest, &parsed).await;
+    }
+    // 统一有状态资源定位登记（视频/Ark/MiniMax/Files/Batches/Anthropic Batches/
+    // Gemini Operations/Files/CachedContents/Interactions/ImageTask）。
+    if let Some(kind) = forward.endpoint.spec().records_resource {
+        remember_upstream_resource(forward, target, key_digest, kind, &parsed).await;
     }
 
     let downstream = forward.endpoint.protocol();
@@ -4431,6 +4896,7 @@ async fn commit_body(
     Ok(Success {
         status,
         streamed: false,
+        raw_streamed: false,
         response: build_response(forward, status, &headers, prepared, body),
         // 非流式没有"首字事件"，用户等到**完整响应体**才算拿到内容。这一项
         // 必须进样本，否则只要某个模型的样本落在"非流式"维度上，首字维
@@ -4584,6 +5050,33 @@ async fn classify_upstream_error(
         });
 
     if is_switchable_status(status) {
+        if is_non_idempotent_paid_create(forward, prepared.endpoint)
+            && matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            )
+        {
+            return Err(AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    if matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                    ) {
+                        ErrorCode::UpstreamTimeout
+                    } else {
+                        ErrorCode::UpstreamExhausted
+                    },
+                    format!(
+                        "账号「{}」在计费创建接口返回 {}，上游可能已接单，为避免重复扣费不再重试",
+                        target.account.name,
+                        status.as_u16()
+                    ),
+                )
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status: Some(status),
+            });
+        }
         let code = match status {
             StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
             StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorCode::UpstreamTimeout,
@@ -4597,6 +5090,13 @@ async fn classify_upstream_error(
                 tracing::warn!(%reason, "读取上游错误响应体失败，按空体处理");
                 axum::body::Bytes::new()
             });
+        // Gemini 结构化 gRPC 状态优先归类（例如 403 `USER_LOCATION_NOT_SUPPORTED` 必须按目标区域
+        // 结构性故障切换而不是判死 Key；`RESOURCE_EXHAUSTED` / `UNAVAILABLE` 正确映射错误码）。
+        if let Some(failure) =
+            classify_gemini_error(target, status, &body, retry_after.map(Duration::from_secs))
+        {
+            return Err(failure);
+        }
         // 403 也可能是内容审核（现场：`Request was blocked by upstream content
         // filtering`）。它必须先于下面的凭据判定：按 403 处理会把一个**没有**坏
         // 的账号判成 Key 失效/故障，冷却之后照样拒（§12.3、§13.3）。
@@ -4658,6 +5158,7 @@ async fn classify_upstream_error(
             retry_after: retry_after.map(Duration::from_secs),
             upstream_body: Some(body.to_vec()),
             structural: false,
+            key_invalid: false,
         });
     }
 
@@ -4669,6 +5170,13 @@ async fn classify_upstream_error(
             tracing::warn!(%reason, "读取上游错误响应体失败，按空体处理");
             axum::body::Bytes::new()
         });
+    // Gemini 将无效 API Key 报成 HTTP 400 + `details[].reason == "API_KEY_INVALID"`
+    // （或 `error.status == "UNAUTHENTICATED"`），必须在这里先截获并触发账号内换 Key！
+    if let Some(failure) =
+        classify_gemini_error(target, status, &bytes, retry_after.map(Duration::from_secs))
+    {
+        return Err(failure);
+    }
     let message =
         upstream_error_message(&bytes).unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
     // 形状已经发对了却还是收到"requires adaptive thinking"，被拒的是**档位**：
@@ -4763,6 +5271,7 @@ async fn classify_upstream_error(
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
             structural: false,
+            key_invalid: false,
         });
     }
     // 渠道自己没有这个模型（现场 2026-11-21，可达鸭-cursor：`unknown provider for
@@ -4789,6 +5298,7 @@ async fn classify_upstream_error(
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
             structural: true,
+            key_invalid: false,
         });
     }
     // 会话被上游钉在别的渠道上（§13.3）：换账号可能就过，且不是账号故障。
@@ -4918,12 +5428,18 @@ async fn classify_upstream_error(
 }
 
 /// 从上游错误体里取出可以安全转达的文本。绝不返回完整 URL、Key 或堆栈。
+///
+/// 兼容 Gemini 非 SSE 流式端点返回的数组包裹错误体 `[{"error":{"message":...}}]`。
 pub(crate) fn upstream_error_message(bytes: &[u8]) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let message = parsed
+    let root = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&parsed);
+    let message = root
         .get("error")
         .and_then(|error| error.get("message"))
-        .or_else(|| parsed.get("message"))
+        .or_else(|| root.get("message"))
         .and_then(serde_json::Value::as_str)?;
     Some(
         crate::security::redact::text(message)
@@ -5070,7 +5586,7 @@ fn strip_foreign_replay_state(body: &mut serde_json::Value, protocol: Protocol) 
             });
             items.len() != before
         }
-        Protocol::OpenAiChat => false,
+        Protocol::OpenAiChat | Protocol::Gemini => false,
     }
 }
 
@@ -5089,6 +5605,10 @@ fn is_content_filtered(status: StatusCode, message: &str) -> bool {
         "safety system",
         "blocked by upstream",
         "responsible ai",
+        "prohibited_content",
+        "harm_category_",
+        "blockreason",
+        "block_reason",
         // 国内中转站大多直接用中文回这句：同一个判据。
         "内容审核",
         "敏感词",
@@ -5296,8 +5816,30 @@ fn build_response(
     body: Body,
 ) -> Response {
     let mut builder = Response::builder().status(status);
-    copy_response_headers(headers, &mut builder);
+    copy_response_headers(headers, &mut builder, FORWARDED_RESPONSE_HEADERS);
     // 发生降级时显式标记，绝不修改响应体去掩盖它（§14.7、§14.8）。
+    if !prepared.degraded.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&degrade::header_value(&prepared.degraded))
+    {
+        builder
+            .headers_mut()
+            .map(|headers| headers.insert("x-akhub-degraded", value));
+    }
+    builder
+        .header("x-akhub-request-id", forward.request_id.as_str())
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+fn build_raw_response(
+    forward: &Forward,
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    prepared: &Prepared,
+    body: Body,
+) -> Response {
+    let mut builder = Response::builder().status(status);
+    copy_response_headers(headers, &mut builder, RAW_FORWARDED_RESPONSE_HEADERS);
     if !prepared.degraded.is_empty()
         && let Ok(value) = HeaderValue::from_str(&degrade::header_value(&prepared.degraded))
     {
@@ -5353,8 +5895,9 @@ fn first_token_of(elapsed: Duration) -> Option<Duration> {
 fn copy_response_headers(
     from: &reqwest::header::HeaderMap,
     to: &mut axum::http::response::Builder,
+    allowlist: &[&str],
 ) {
-    for name in FORWARDED_RESPONSE_HEADERS {
+    for name in allowlist {
         if let Some(value) = from.get(*name)
             && let (Ok(name), Ok(value)) = (
                 HeaderName::try_from(*name),
@@ -5363,6 +5906,530 @@ fn copy_response_headers(
         {
             to.headers_mut().map(|headers| headers.insert(name, value));
         }
+    }
+}
+
+/// 查询串里是否显式请求了 `alt=sse`（Gemini SSE 流式模式）。
+fn query_is_alt_sse(raw_query: Option<&str>) -> bool {
+    let Some(query) = raw_query else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        key.eq_ignore_ascii_case("alt") && value.eq_ignore_ascii_case("sse")
+    })
+}
+
+/// 上游响应头的 `Content-Type` 是否为 JSON（含 `+json` 变体）。
+fn is_json_content_type(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let mime = value.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("application/json")
+                || mime.to_ascii_lowercase().ends_with("+json")
+        })
+}
+
+/// 是否为不可重放的计费创建请求（无上游实际接收的 `Idempotency-Key` 的图片/视频/Gemini 计费创建类 POST）。
+///
+/// 仅 OpenAI 协议族转发 `idempotency-key` 请求头；Gemini 原生端点不会将该头转发给上游，
+/// 因此 `GeminiPredict` / `GeminiPredictLongRunning` 即使客户端带了该头也必须禁止自动换号重试。
+fn is_non_idempotent_paid_create(forward: &Forward, endpoint: Endpoint) -> bool {
+    let forwards_idempotency_key = matches!(
+        endpoint.protocol(),
+        Protocol::OpenAiChat | Protocol::OpenAiResponses
+    );
+    endpoint.spec().non_idempotent_paid_create
+        && !(forwards_idempotency_key && forward.downstream_headers.contains_key("idempotency-key"))
+}
+
+/// 按端点的 `ModelSource` 规格安全改写 JSON 请求体中的模型字段。
+fn rewrite_body_model_for_endpoint(
+    endpoint: Endpoint,
+    spec: upstream::EndpointSpec,
+    body: &mut serde_json::Value,
+    group: &GroupView,
+    logical_model: &str,
+    upstream_model: &str,
+    model_less: bool,
+) {
+    if model_less {
+        return;
+    }
+    match spec.model_source {
+        upstream::ModelSource::None => {}
+        upstream::ModelSource::UrlPath => {
+            // Gemini URL 路径模型端点绝不随意注入顶层 `model` 字段。
+            let normalized = upstream_model
+                .trim()
+                .strip_prefix("models/")
+                .unwrap_or(upstream_model.trim());
+            let full_name = format!("models/{normalized}");
+            match endpoint {
+                Endpoint::GeminiBatchEmbedContents => {
+                    if let Some(requests) = body
+                        .get_mut("requests")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for item in requests {
+                            if let Some(obj) = item.as_object_mut()
+                                && obj.contains_key("model")
+                            {
+                                obj.insert(
+                                    "model".into(),
+                                    serde_json::Value::String(full_name.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+                Endpoint::GeminiEmbedContent => {
+                    if let Some(obj) = body.as_object_mut()
+                        && obj.contains_key("model")
+                    {
+                        obj.insert("model".into(), serde_json::Value::String(full_name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        upstream::ModelSource::Optional => {
+            if let Some(obj) = body.as_object_mut()
+                && obj.contains_key("model")
+            {
+                let value = if endpoint == Endpoint::GeminiCachedContents {
+                    let normalized = upstream_model
+                        .trim()
+                        .strip_prefix("models/")
+                        .unwrap_or(upstream_model.trim());
+                    format!("models/{normalized}")
+                } else {
+                    upstream_model.to_string()
+                };
+                obj.insert("model".into(), serde_json::Value::String(value));
+            }
+        }
+        upstream::ModelSource::BatchItems => {
+            // Anthropic Message Batches：`requests[*].params.model` 映射到对应上游模型名。
+            if let Some(requests) = body
+                .get_mut("requests")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for item in requests {
+                    if let Some(params) = item
+                        .get_mut("params")
+                        .and_then(serde_json::Value::as_object_mut)
+                        && let Some(item_model) = params
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    {
+                        let trimmed = item_model.trim();
+                        let matches_logical = trimmed == logical_model
+                            || group
+                                .find_model(trimmed)
+                                .is_some_and(|m| m.model.name == logical_model);
+                        if matches_logical {
+                            params.insert(
+                                "model".into(),
+                                serde_json::Value::String(upstream_model.trim().to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        upstream::ModelSource::JsonField | upstream::ModelSource::MultipartOrJson => {
+            rewrite_model(body, upstream_model);
+        }
+    }
+}
+
+fn neutral_score() -> score::Score {
+    score::Score {
+        multiplier: score::NEUTRAL,
+        reliability: score::NEUTRAL,
+        first_token: score::NEUTRAL,
+        throughput: score::NEUTRAL,
+        cache_hit: score::CACHE_NEUTRAL,
+        total: score::NEUTRAL,
+        exploration: 0.0,
+        core_weight: 1.0,
+    }
+}
+
+/// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 关联原账号）构造单候选。
+fn resolve_pinned_resource_candidate(
+    forward: &Forward,
+    context: &routing::Context<'_>,
+    pin: &responses::PinnedResource,
+) -> Result<routing::Candidate, (ErrorCode, String)> {
+    let Some(target_ref) = forward
+        .group
+        .resolve_resource_target(&pin.target_id, &pin.account_id)
+    else {
+        return Err((
+            ErrorCode::ResourceNotFound,
+            "关联资源不存在或所属账号已不可用".to_string(),
+        ));
+    };
+    let target = Arc::new(TargetView {
+        target: target_ref.target.clone(),
+        account: Arc::clone(&target_ref.account),
+        priority: target_ref.priority,
+    });
+    let scoped = context.with_bound_credential(pin.key_digest.clone());
+    let eligibility = if pin.key_digest.is_some() {
+        routing::check_eligibility(&forward.group, &target, &scoped)
+    } else {
+        routing::check_eligibility(&forward.group, &target, context)
+    };
+    let (multiplier, endpoints) = eligibility.map_err(|reason| {
+        let code = match reason {
+            routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+            routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
+            routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
+            routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
+                ErrorCode::RateLimited
+            }
+            _ => ErrorCode::NoEligibleTarget,
+        };
+        (
+            code,
+            format!("资源所属账号「{}」当前不可用", target.account.name),
+        )
+    })?;
+    Ok(routing::Candidate {
+        target,
+        multiplier,
+        score: neutral_score(),
+        endpoints,
+        catalog_discouraged: false,
+        emergency_probe_pool: None,
+        fallback_probe: false,
+        fallback_rank: 0,
+    })
+}
+
+/// 为模型无关入口（如 `POST /v1/files`、`POST /v1beta/files`、省略 model 的 `images/variations` /
+/// `batches` / `realtime`）按账号去重构造严格分层计划，层内优先选原生支持该协议的账号。
+fn plan_model_less(
+    forward: &Forward,
+    context: &routing::Context<'_>,
+) -> Result<routing::Plan, (ErrorCode, String)> {
+    use std::collections::HashMap;
+
+    // 先做资格检查再按账号去重（check_eligibility 只读无副作用），
+    // 避免同一账号上某个正在冷却的目标把该账号另一个健康目标提前挤掉。
+    let mut best_per_account: HashMap<String, routing::Candidate> = HashMap::new();
+    let mut last_error: Option<(ErrorCode, String)> = None;
+    for model in forward.group.models.values() {
+        for target in &model.targets {
+            if !target.account.enabled || !target.target.enabled {
+                continue;
+            }
+            match routing::check_eligibility(&forward.group, target, context) {
+                Ok((multiplier, endpoints)) => {
+                    let replace = match best_per_account.get(&target.account.id) {
+                        None => true,
+                        Some(existing) => target.priority > existing.target.priority,
+                    };
+                    if replace {
+                        best_per_account.insert(
+                            target.account.id.clone(),
+                            routing::Candidate {
+                                target: Arc::clone(target),
+                                multiplier,
+                                score: neutral_score(),
+                                endpoints,
+                                catalog_discouraged: false,
+                                emergency_probe_pool: None,
+                                fallback_probe: false,
+                                fallback_rank: 0,
+                            },
+                        );
+                    }
+                }
+                Err(reason) => {
+                    let code = match reason {
+                        routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+                        routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
+                        routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
+                        routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
+                            ErrorCode::RateLimited
+                        }
+                        _ => ErrorCode::NoEligibleTarget,
+                    };
+                    last_error = Some((
+                        code,
+                        format!("当前分组没有可用于 /{} 的上游账号", forward.endpoint.path()),
+                    ));
+                }
+            }
+        }
+    }
+    let eligible: Vec<routing::Candidate> = best_per_account.into_values().collect();
+
+    if eligible.is_empty() {
+        return Err(last_error.unwrap_or_else(|| {
+            (
+                ErrorCode::NoEligibleTarget,
+                format!("当前分组没有可用于 /{} 的上游账号", forward.endpoint.path()),
+            )
+        }));
+    }
+
+    // 按 (is_backup ASC, priority DESC) 严格分层，层内优先选首选协议原生提供该端点的账号。
+    let mut grouped: std::collections::BTreeMap<
+        (bool, std::cmp::Reverse<i32>),
+        Vec<routing::Candidate>,
+    > = std::collections::BTreeMap::new();
+    for candidate in eligible {
+        let key = (
+            candidate.target.account.is_backup,
+            std::cmp::Reverse(candidate.target.priority),
+        );
+        grouped.entry(key).or_default().push(candidate);
+    }
+    let mut layers = Vec::with_capacity(grouped.len());
+    for ((is_backup, std::cmp::Reverse(priority)), mut candidates) in grouped {
+        candidates.sort_by_key(|c| {
+            (
+                !endpoints::serves_natively(c.target.account.preferred_protocol, forward.endpoint),
+                c.target.account.id.clone(),
+            )
+        });
+        layers.push(routing::Layer {
+            priority,
+            is_backup,
+            candidates,
+        });
+    }
+    let cheapest = layers
+        .iter()
+        .flat_map(|l| l.candidates.iter())
+        .map(|c| c.multiplier)
+        .min();
+    let dearest = layers
+        .iter()
+        .flat_map(|l| l.candidates.iter())
+        .map(|c| c.multiplier)
+        .max();
+    Ok(routing::Plan {
+        layers,
+        cheapest,
+        dearest,
+        filtered: Vec::new(),
+    })
+}
+
+/// 从上游 JSON 响应体提取需要登记到 `upstream_resources` 的资源 ID。
+fn extract_resource_id(kind: upstream::ResourceKind, body: &serde_json::Value) -> Option<String> {
+    let pick = |val: Option<&serde_json::Value>| -> Option<String> {
+        val.and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match kind {
+        upstream::ResourceKind::GeminiOperation => {
+            pick(body.get("name")).or_else(|| pick(body.get("id")))
+        }
+        upstream::ResourceKind::GeminiFile => pick(body.get("name"))
+            .or_else(|| pick(body.pointer("/file/name")))
+            .or_else(|| pick(body.get("id"))),
+        upstream::ResourceKind::GeminiCachedContent => {
+            pick(body.get("name")).or_else(|| pick(body.get("id")))
+        }
+        upstream::ResourceKind::GeminiInteraction => {
+            pick(body.get("id")).or_else(|| pick(body.get("name")))
+        }
+        upstream::ResourceKind::MinimaxVideoTask => {
+            pick(body.get("task_id")).or_else(|| pick(body.get("id")))
+        }
+        upstream::ResourceKind::MinimaxFile => {
+            pick(body.get("file_id")).or_else(|| pick(body.get("id")))
+        }
+        upstream::ResourceKind::ImageTask
+        | upstream::ResourceKind::Video
+        | upstream::ResourceKind::ArkVideoTask
+        | upstream::ResourceKind::File
+        | upstream::ResourceKind::Batch
+        | upstream::ResourceKind::AnthropicBatch => pick(body.get("id"))
+            .or_else(|| pick(body.get("task_id")))
+            .or_else(|| pick(body.get("request_id"))),
+    }
+}
+
+/// 将成功创建的有状态/异步资源登记到统一 `upstream_resources` 定位表。
+///
+/// 写库失败仅记警告日志，绝不把已经成功创建的资源返回改成失败。
+async fn remember_upstream_resource(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    key_digest: Option<&str>,
+    kind: upstream::ResourceKind,
+    body: &serde_json::Value,
+) {
+    let Some(resource_id) = extract_resource_id(kind, body) else {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            kind = kind.as_str(),
+            "有状态资源创建响应缺少资源 ID，后续查询将无法定位"
+        );
+        return;
+    };
+    let now = crate::storage::now_unix();
+    let row = crate::storage::store::UpstreamResourceRow {
+        group_id: forward.group.group.id.clone(),
+        kind: kind.as_str().to_string(),
+        resource_id,
+        account_id: target.account.id.clone(),
+        target_id: target.target.id.clone(),
+        key_digest: key_digest.unwrap_or_default().to_string(),
+        logical_model: forward.logical_model.clone(),
+        upstream_model: target.target.upstream_model.clone(),
+        protocol: forward.endpoint.protocol().as_str().to_string(),
+        endpoint: forward.endpoint.as_str().to_string(),
+        meta_json: None,
+        created_at: now,
+        expires_at: now.saturating_add(kind.default_ttl_secs()),
+    };
+    if let Err(error) = forward.state.store.upsert_upstream_resource(&row).await {
+        tracing::warn!(
+            %error,
+            request_id = forward.request_id,
+            kind = kind.as_str(),
+            "写入上游资源定位记录失败"
+        );
+    }
+}
+
+/// 解析并归类 Gemini 结构化错误体（含数组包裹形态 `[{"error": ...}]` 与 gRPC status/details）。
+///
+/// 特别处理：
+/// - HTTP 400 `API_KEY_INVALID` / `UNAUTHENTICATED` -> `Switchable { key_invalid: true }`，触发换 Key；
+/// - `USER_LOCATION_NOT_SUPPORTED` -> `Switchable { structural: true, key_invalid: false }`，换区不杀 Key；
+/// - `RESOURCE_EXHAUSTED` / `DEADLINE_EXCEEDED` / `UNAVAILABLE` / `INTERNAL` -> 对应可切换错误码。
+fn classify_gemini_error(
+    target: &Arc<TargetView>,
+    status: StatusCode,
+    bytes: &[u8],
+    retry_after: Option<Duration>,
+) -> Option<AttemptFailure> {
+    let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let root = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&parsed);
+    let error = root.get("error")?;
+    let grpc_status = error.get("status").and_then(serde_json::Value::as_str);
+    let raw_message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let lower_message = raw_message.to_ascii_lowercase();
+    let has_reason = |needle: &str| {
+        error
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|details| {
+                details.iter().any(|detail| {
+                    detail
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|reason| reason.eq_ignore_ascii_case(needle))
+                })
+            })
+    };
+
+    if has_reason("API_KEY_INVALID")
+        || grpc_status == Some("UNAUTHENTICATED")
+        || (status == StatusCode::BAD_REQUEST
+            && (lower_message.contains("api key not valid")
+                || lower_message.contains("api_key_invalid")))
+    {
+        return Some(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：Gemini API Key 无效",
+                target.account.name,
+                status.as_u16()
+            ),
+            upstream_status: Some(status),
+            retry_after: None,
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: true,
+        });
+    }
+
+    if has_reason("USER_LOCATION_NOT_SUPPORTED")
+        || lower_message.contains("user_location_not_supported")
+        || lower_message.contains("user location is not supported")
+    {
+        return Some(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：目标区域不支持当前请求",
+                target.account.name,
+                status.as_u16()
+            ),
+            upstream_status: Some(status),
+            retry_after: None,
+            upstream_body: Some(bytes.to_vec()),
+            structural: true,
+            key_invalid: false,
+        });
+    }
+
+    match grpc_status {
+        Some("RESOURCE_EXHAUSTED") => Some(AttemptFailure::Switchable {
+            code: ErrorCode::RateLimited,
+            message: format!(
+                "账号「{}」返回 {}：上游配额或限流耗尽",
+                target.account.name,
+                status.as_u16()
+            ),
+            upstream_status: Some(status),
+            retry_after,
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+        }),
+        Some("DEADLINE_EXCEEDED") => Some(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamTimeout,
+            message: format!(
+                "账号「{}」返回 {}：上游处理超时",
+                target.account.name,
+                status.as_u16()
+            ),
+            upstream_status: Some(status),
+            retry_after,
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+        }),
+        Some("UNAVAILABLE" | "INTERNAL") => Some(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：上游服务暂不可用",
+                target.account.name,
+                status.as_u16()
+            ),
+            upstream_status: Some(status),
+            retry_after,
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+        }),
+        _ => None,
     }
 }
 
@@ -5393,15 +6460,19 @@ pub(crate) fn estimate_tokens(
     body: &serde_json::Value,
     raw: Option<&RawBody>,
 ) -> u64 {
-    let input = if endpoint.is_image() {
+    let input = if endpoint.spec().non_text_token_estimation {
         image_text_bytes(body, raw).div_ceil(BYTES_PER_TOKEN) as u64
     } else {
-        (request_bytes / BYTES_PER_TOKEN) as u64
+        let excluded = non_text_payload_bytes(body);
+        let effective = request_bytes.saturating_sub(excluded);
+        (effective / BYTES_PER_TOKEN) as u64
     };
     let output = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
         .or_else(|| body.get("max_output_tokens"))
+        .or_else(|| body.pointer("/generationConfig/maxOutputTokens"))
+        .or_else(|| body.pointer("/generation_config/max_output_tokens"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
     input.saturating_add(output)
@@ -5420,7 +6491,7 @@ pub(crate) fn estimate_input_tokens(
     body: &serde_json::Value,
     raw: Option<&RawBody>,
 ) -> u64 {
-    if endpoint.is_image() {
+    if endpoint.spec().non_text_token_estimation {
         return image_text_bytes(body, raw).div_ceil(BYTES_PER_TOKEN) as u64;
     }
     if request_bytes == 0 {
@@ -5441,15 +6512,21 @@ fn non_text_payload_bytes(body: &serde_json::Value) -> usize {
     while let Some(node) = stack.pop() {
         match node {
             serde_json::Value::Object(map) => {
-                // 仅当明确声明 type:"base64" 时才把同对象的 data 视为二进制编码，
+                // 仅当明确声明 type:"base64" 或 Gemini `inlineData`/`inline_data` 携带
+                // `mimeType`/`mime_type`（且非纯文本类型）时，才把同对象的 `data` 视为二进制编码，
                 // 避免误扣 Anthropic `{"type":"text","media_type":"text/plain","data":"..."}` 纯文本文档。
                 let is_base64_source =
                     map.get("type").and_then(serde_json::Value::as_str) == Some("base64");
+                let is_gemini_inline_media = map
+                    .get("mimeType")
+                    .or_else(|| map.get("mime_type"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|mime| !mime.to_ascii_lowercase().starts_with("text/"));
                 for (key, value) in map {
                     if let Some(text) = value.as_str() {
                         if text.len() > NON_TEXT_BLOB_MIN_BYTES
                             && (key == "encrypted_content"
-                                || (is_base64_source && key == "data")
+                                || ((is_base64_source || is_gemini_inline_media) && key == "data")
                                 || (text.starts_with("data:") && text.contains(";base64,")))
                         {
                             total = total.saturating_add(text.len());
@@ -5484,10 +6561,10 @@ fn non_text_payload_bytes(body: &serde_json::Value) -> usize {
 /// 提示词不会写到 4 KiB 以上；宁可少算一次提示词，也不能把图片本体当成 token。
 const MAX_TOKEN_TEXT_BYTES: usize = 4 * 1024;
 
-/// 图片请求里的文本字节数：内联 data URL 与超长字符串都按图片本体处理。
+/// 非文本类端点（图片/视频/音频/文件）里的文本字节数：内联 data URL 与超长字符串不计入 Token。
 fn image_text_bytes(body: &serde_json::Value, raw: Option<&RawBody>) -> usize {
     if let Some(raw) = raw {
-        return multipart_text_bytes(&raw.bytes);
+        return raw.summary.non_file_text_bytes;
     }
     let Some(object) = body.as_object() else {
         return 0;
@@ -6554,8 +7631,9 @@ mod tests {
 
     /// 图片请求的 token 口径：只数文本字段，绝不把图片字节按 3 字节一个 token
     /// 折算——那会把一次图生图记成上百万 token，带 TPM 的分组直接全灭。
-    #[test]
-    fn image_token_estimates_ignore_image_bytes() {
+    #[tokio::test]
+    async fn image_token_estimates_ignore_image_bytes() {
+        let dir = tempfile::tempdir().unwrap();
         let boundary = "b";
         let mut raw = Vec::new();
         raw.extend_from_slice(
@@ -6577,10 +7655,15 @@ mod tests {
             multipart_text_bytes(&raw) < 1024,
             "图片字节被算成了文本字段"
         );
-        let raw_body = RawBody {
-            bytes: raw.clone(),
-            content_type: HeaderValue::from_static("multipart/form-data; boundary=b"),
-        };
+        let raw_body = crate::gateway::multipart::read_multipart_body(
+            Body::from(raw.clone()),
+            Some("multipart/form-data; boundary=b"),
+            16 * 1024 * 1024,
+            Protocol::OpenAiChat,
+            dir.path(),
+        )
+        .await
+        .unwrap();
         let image = estimate_tokens(
             Endpoint::ImagesEdits,
             raw.len(),
@@ -6809,6 +7892,45 @@ Content-Type: application/octet-stream\r\n\
         assert_eq!(
             rewrite_multipart_model(body, "bad\r\nvalue"),
             Err(MultipartFieldError::UnsafeReplacement)
+        );
+    }
+
+    #[test]
+    fn gemini_error_unwrapping_and_inline_data_token_exclusion_work() {
+        // 数组包裹的 Gemini 错误体应能正确提取 message。
+        let array_err = br#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#;
+        assert!(
+            upstream_error_message(array_err)
+                .unwrap()
+                .contains("API key not valid")
+        );
+
+        // `USER_LOCATION_NOT_SUPPORTED` 绝不误杀健康 Key。
+        let geo_err = br#"{"error":{"code":403,"message":"User location is not supported for the API use.","status":"PERMISSION_DENIED"}}"#;
+        assert!(!auth_proves_key_invalid(StatusCode::FORBIDDEN, geo_err));
+
+        // `query_is_alt_sse` 精确识别 alt=sse 且忽略其它参数。
+        assert!(query_is_alt_sse(Some("alt=sse")));
+        assert!(query_is_alt_sse(Some("key=abc&ALT=SSE")));
+        assert!(!query_is_alt_sse(Some("alt=json")));
+        assert!(!query_is_alt_sse(None));
+
+        // Gemini inlineData base64 媒体扣除与 generationConfig.maxOutputTokens 累加。
+        let gemini_body = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "describe this image"},
+                    {"inlineData": {"mimeType": "image/png", "data": "A".repeat(120_000)}}
+                ]
+            }],
+            "generationConfig": {"maxOutputTokens": 2048}
+        });
+        let raw_len = serde_json::to_vec(&gemini_body).unwrap().len();
+        let est = estimate_tokens(Endpoint::GeminiGenerateContent, raw_len, &gemini_body, None);
+        assert!(
+            (2048..2500).contains(&est),
+            "Gemini inlineData 媒体字节应被扣除且 maxOutputTokens 应计入，实际 {est}"
         );
     }
 }

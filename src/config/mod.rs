@@ -88,6 +88,38 @@ impl GroupView {
                 .find(|model| model.aliases.iter().any(|alias| alias == name))
         })
     }
+
+    /// 严格在本分组内解析异步资源定位指向的目标（只允许启用中的账号）。
+    ///
+    /// 优先精确匹配 `target_id`，找不到时退回本分组内同 `account_id` 的目标
+    /// （优先选启用中的目标）。绝不跨分组查找，避免已移出或停用的账号被继续直连。
+    pub fn resolve_resource_target(
+        &self,
+        target_id: &str,
+        account_id: &str,
+    ) -> Option<&TargetView> {
+        let mut by_account_enabled: Option<&TargetView> = None;
+        let mut by_account_any: Option<&TargetView> = None;
+        for model in self.models.values() {
+            for target in &model.targets {
+                if !target.account.enabled {
+                    continue;
+                }
+                if !target_id.is_empty() && target.target.id == target_id {
+                    return Some(target.as_ref());
+                }
+                if target.account.id == account_id {
+                    if target.target.enabled && by_account_enabled.is_none() {
+                        by_account_enabled = Some(target.as_ref());
+                    }
+                    if by_account_any.is_none() {
+                        by_account_any = Some(target.as_ref());
+                    }
+                }
+            }
+        }
+        by_account_enabled.or(by_account_any)
+    }
 }
 
 /// 一份完整、不可变的运行时配置。

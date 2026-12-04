@@ -36,7 +36,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// 覆盖索引 `idx_records_started_summary` 与 `idx_records_account_model_started`。
 ///
 /// v29：`upstream_accounts` 新增分组备用账号标记 `is_backup`。
-pub const SCHEMA_VERSION: i64 = 29;
+///
+/// v30：新增统一异步资源定位表 `upstream_resources` 与 `image_tasks` 组合查询索引。
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -172,6 +174,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 29 {
                 migrate_v28_to_v29(pool).await?;
+            }
+            if version < 30 {
+                migrate_v29_to_v30(pool).await?;
             }
         }
         Some(_) => {}
@@ -536,6 +541,59 @@ async fn migrate_v28_to_v29(pool: &SqlitePool) -> Result<()> {
     write_schema_version_of(&mut tx, 29).await?;
     tx.commit().await.context("提交 v29 迁移失败")?;
     tracing::info!("数据库结构已从 v28 升级到 v29");
+    Ok(())
+}
+
+/// v29 → v30：新增统一异步资源亲和定位表 `upstream_resources` 及 `image_tasks` 组合索引。
+async fn migrate_v29_to_v30(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v30 迁移事务失败")?;
+    for (stmt, what) in [
+        (
+            "CREATE TABLE IF NOT EXISTS upstream_resources (
+                group_id       TEXT NOT NULL,
+                kind           TEXT NOT NULL,
+                resource_id    TEXT NOT NULL,
+                account_id     TEXT NOT NULL,
+                target_id      TEXT NOT NULL,
+                key_digest     TEXT NOT NULL,
+                logical_model  TEXT NOT NULL DEFAULT '',
+                upstream_model TEXT NOT NULL DEFAULT '',
+                protocol       TEXT NOT NULL DEFAULT 'openai_chat',
+                endpoint       TEXT NOT NULL DEFAULT '',
+                meta_json      TEXT,
+                created_at     INTEGER NOT NULL,
+                expires_at     INTEGER NOT NULL,
+                PRIMARY KEY (group_id, kind, resource_id)
+            )",
+            "创建 upstream_resources 表",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_upstream_resources_expires
+                ON upstream_resources(expires_at)",
+            "创建 upstream_resources 过期索引",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_upstream_resources_group_kind_created
+                ON upstream_resources(group_id, kind, created_at DESC)",
+            "创建 upstream_resources 分组类别倒序索引",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS idx_image_tasks_group_task
+                ON image_tasks(group_id, task_id, created_at DESC)",
+            "创建 image_tasks 分组任务索引",
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("v30 迁移{what}失败"))?;
+    }
+    write_schema_version_of(&mut tx, 30).await?;
+    tx.commit().await.context("提交 v30 迁移失败")?;
+    tracing::info!("数据库结构已从 v29 升级到 v30");
     Ok(())
 }
 

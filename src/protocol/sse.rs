@@ -24,7 +24,7 @@ impl Frame {
     }
 }
 
-/// 单个 SSE 帧允许的最大字节数（§19.4）。
+/// 单个 SSE 帧允许的默认最大字节数（§19.4）。
 ///
 /// 正常的帧是几百字节到几十 KB；一个请求的完整响应对象（Responses 的
 /// `response.completed`）可能上百 KB，2 MB 给了很宽的余量。
@@ -34,20 +34,49 @@ impl Frame {
 /// 路径（§19.4 要求所有缓冲都有上限）。
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
+/// 默认单帧上限别名（2 MiB）。
+pub const DEFAULT_MAX_FRAME_BYTES: usize = MAX_FRAME_BYTES;
+
+/// 媒体流（流式生图 2K/4K `b64_json`、Gemini Nano Banana `inlineData`）的单帧上限（64 MiB）。
+pub const MEDIA_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// 逐块喂入字节，切出完整的帧。TCP 不保证帧边界，半帧会留在缓冲里等下一块。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrameReader {
     buffer: Vec<u8>,
     /// 已经扫描过的位置：没有它，每次喂入都要把整个尾巴重扫一遍，慢速滴水
     /// 式的输入会退化成 O(n²)（§19.4）。
     scanned: usize,
+    /// 允许的单帧最大字节数（默认 [`MAX_FRAME_BYTES`]，媒体/Gemini 流可用 [`MEDIA_MAX_FRAME_BYTES`]）。
+    max_frame_bytes: usize,
     /// 缓冲越过上限时记下的原因。一旦置位就不再收字节。
     overflow: Option<String>,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::with_max_frame_bytes(MAX_FRAME_BYTES)
+    }
 }
 
 impl FrameReader {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 构造带自定义单帧字节上限的 SSE 帧读取器。
+    pub fn with_max_frame_bytes(limit: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            scanned: 0,
+            max_frame_bytes: limit.max(1),
+            overflow: None,
+        }
+    }
+
+    /// 当前单帧字节上限。
+    pub fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 
     /// 喂入一块字节，返回其中已经完整的帧。
@@ -62,6 +91,15 @@ impl FrameReader {
         let mut from = self.scanned;
         while let Some(end) = find_frame_end(&self.buffer, from) {
             let raw = &self.buffer[consumed..end];
+            if raw.len() > self.max_frame_bytes {
+                self.overflow = Some(format!(
+                    "上游单帧超过 {} 字节（已拒收），疑似上游异常或非 SSE 响应",
+                    self.max_frame_bytes
+                ));
+                self.buffer = Vec::new();
+                self.scanned = 0;
+                return frames;
+            }
             let frame = parse_frame(&String::from_utf8_lossy(raw));
             consumed = end;
             from = end;
@@ -73,11 +111,11 @@ impl FrameReader {
         // 扫过的部分下次不必重扫；留 3 字节是为了不漏掉横跨两次输入的分隔符
         // （空行分隔的最后一个字节可能刚到）。
         self.scanned = self.buffer.len().saturating_sub(3);
-        if self.buffer.len() > MAX_FRAME_BYTES {
+        if self.buffer.len() > self.max_frame_bytes {
             // 不静默丢弃：把原因记下来交给调用方，由它按 §18.2 在流内报错。
             self.overflow = Some(format!(
                 "上游单帧超过 {} 字节仍未结束（缓冲已丢弃），疑似上游异常或非 SSE 响应",
-                MAX_FRAME_BYTES
+                self.max_frame_bytes
             ));
             self.buffer = Vec::new();
             self.scanned = 0;
@@ -250,5 +288,36 @@ mod tests {
             assert_eq!(frames.len(), 1, "在第 {split} 字节切开时漏帧了");
             assert_eq!(frames[0].data, "a");
         }
+    }
+
+    #[test]
+    fn media_max_frame_bytes_accepts_4mib_sse_frame_while_default_rejects_incomplete_overflow() {
+        let payload = "A".repeat(4 * 1024 * 1024);
+        let raw = format!(
+            "event: image_generation.completed\ndata: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{payload}\"}}\n\n"
+        );
+        // 默认 2 MiB 读取器在跨块到达 4 MiB 帧时触顶报错。
+        let mut default_reader = FrameReader::new();
+        for chunk in raw.as_bytes().chunks(512 * 1024) {
+            default_reader.push(chunk);
+        }
+        assert!(
+            default_reader.overflow().is_some(),
+            "默认 2 MiB 应拒绝 4 MiB 帧"
+        );
+
+        // 64 MiB 媒体读取器可完整解析 4 MiB 图片帧。
+        let mut media_reader = FrameReader::with_max_frame_bytes(MEDIA_MAX_FRAME_BYTES);
+        let mut frames = Vec::new();
+        for chunk in raw.as_bytes().chunks(512 * 1024) {
+            frames.extend(media_reader.push(chunk));
+        }
+        assert!(media_reader.overflow().is_none());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].event.as_deref(),
+            Some("image_generation.completed")
+        );
+        assert!(frames[0].data.len() > 4 * 1024 * 1024);
     }
 }

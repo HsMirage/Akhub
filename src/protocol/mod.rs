@@ -35,6 +35,7 @@ pub fn parse_request(protocol: Protocol, body: &Value) -> Result<Request, Unsupp
         Protocol::OpenAiChat => openai_chat::parse_request(body),
         Protocol::OpenAiResponses => openai_responses::parse_request(body),
         Protocol::AnthropicMessages => anthropic::parse_request(body),
+        Protocol::Gemini => Err(Unsupported::new("Gemini 暂不支持跨协议请求转换")),
     }
 }
 
@@ -44,6 +45,7 @@ pub fn emit_request(protocol: Protocol, request: &Request) -> Result<Emitted, Un
         Protocol::OpenAiChat => openai_chat::emit_request(request),
         Protocol::OpenAiResponses => openai_responses::emit_request(request),
         Protocol::AnthropicMessages => anthropic::emit_request(request),
+        Protocol::Gemini => Err(Unsupported::new("Gemini 暂不支持跨协议请求转换")),
     }
 }
 
@@ -98,6 +100,7 @@ pub fn parse_response(protocol: Protocol, body: &Value) -> Result<Response, Unsu
         Protocol::OpenAiChat => openai_chat::parse_response(body),
         Protocol::OpenAiResponses => openai_responses::parse_response(body),
         Protocol::AnthropicMessages => anthropic::parse_response(body),
+        Protocol::Gemini => Err(Unsupported::new("Gemini 暂不支持跨协议响应转换")),
     }
 }
 
@@ -107,6 +110,7 @@ pub fn emit_response(protocol: Protocol, response: &Response) -> Result<Value, U
         Protocol::OpenAiChat => openai_chat::emit_response(response),
         Protocol::OpenAiResponses => openai_responses::emit_response(response),
         Protocol::AnthropicMessages => anthropic::emit_response(response),
+        Protocol::Gemini => Err(Unsupported::new("Gemini 暂不支持跨协议响应转换")),
     }
 }
 
@@ -187,6 +191,7 @@ enum Inner {
     Chat(openai_chat::StreamParser),
     Responses,
     Anthropic,
+    Gemini,
 }
 
 impl StreamParser {
@@ -196,6 +201,7 @@ impl StreamParser {
                 Protocol::OpenAiChat => Inner::Chat(openai_chat::StreamParser::new()),
                 Protocol::OpenAiResponses => Inner::Responses,
                 Protocol::AnthropicMessages => Inner::Anthropic,
+                Protocol::Gemini => Inner::Gemini,
             },
             finished: false,
             done: false,
@@ -244,6 +250,7 @@ impl StreamParser {
                 }
                 anthropic::parse_event(frame.event.as_deref(), &data)
             }
+            Inner::Gemini => Vec::new(),
         };
         self.guard(events)
     }
@@ -328,6 +335,7 @@ pub enum StreamEmitter {
     Chat(openai_chat::StreamEmitter),
     Responses(openai_responses::StreamEmitter),
     Anthropic(anthropic::StreamEmitter),
+    Gemini,
 }
 
 impl StreamEmitter {
@@ -338,6 +346,7 @@ impl StreamEmitter {
                 Self::Responses(openai_responses::StreamEmitter::new(responses_id))
             }
             Protocol::AnthropicMessages => Self::Anthropic(anthropic::StreamEmitter::new()),
+            Protocol::Gemini => Self::Gemini,
         }
     }
 
@@ -359,6 +368,7 @@ impl StreamEmitter {
                 .into_iter()
                 .map(|(name, data)| sse::format_frame(Some(&name), &data.to_string()))
                 .collect(),
+            Self::Gemini => Vec::new(),
         }
     }
 
@@ -397,8 +407,35 @@ impl StreamEmitter {
             Self::Chat(_) => Protocol::OpenAiChat,
             Self::Responses(_) => Protocol::OpenAiResponses,
             Self::Anthropic(_) => Protocol::AnthropicMessages,
+            Self::Gemini => Protocol::Gemini,
         }
     }
+}
+
+/// 把 canonical `Usage` 编码成 Gemini `usageMetadata` JSON。
+///
+/// Gemini 规范中 `candidatesTokenCount` 不含 `thoughtsTokenCount`，而 canonical
+/// `Usage::output` 含思考 token（与 OpenAI 同口径），这里做差值还原避免重复计费。
+/// 保留未知字段：仅当输出用量已知时写入 `candidatesTokenCount` 与 `totalTokenCount`，
+/// 不把未知输出伪造成 0。
+fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
+    let mut meta = serde_json::Map::new();
+    if let Some(prompt) = usage.input {
+        meta.insert("promptTokenCount".into(), serde_json::json!(prompt));
+    }
+    let thoughts = usage.reasoning.unwrap_or(0);
+    if thoughts > 0 {
+        meta.insert("thoughtsTokenCount".into(), serde_json::json!(thoughts));
+    }
+    if let Some(total_out) = usage.output {
+        let candidates = total_out.saturating_sub(thoughts);
+        meta.insert("candidatesTokenCount".into(), serde_json::json!(candidates));
+        if let Some(prompt) = usage.input {
+            let total = prompt.saturating_add(candidates).saturating_add(thoughts);
+            meta.insert("totalTokenCount".into(), serde_json::json!(total));
+        }
+    }
+    Value::Object(meta)
 }
 
 /// 流异常结束（EOF / 客户端断开）时补发的协议终止帧，携带结算用量。
@@ -407,7 +444,8 @@ impl StreamEmitter {
 /// `HandleFinalResponse`），下游据此记账。akhub 此前只发一个错误事件就断流，
 /// 下游（sub2api）拿不到终止帧与用量，整条调用被丢弃或按 95% 缓存读估算。这里
 /// 用与正常收尾相同的发射器补出终止帧：Chat 的 `finish_reason` + usage + `[DONE]`、
-/// Anthropic 的 `message_delta` + `message_stop`、Responses 的 `response.completed`。
+/// Anthropic 的 `message_delta` + `message_stop`、Responses 的 `response.completed`、
+/// Gemini 的 `candidates[0].finishReason = "STOP"` + `usageMetadata`。
 /// 用量为空时不补帧——没有可计费的量，补一帧 0 用量反而是伪造。
 pub fn terminal_usage_frames(
     protocol: Protocol,
@@ -416,6 +454,15 @@ pub fn terminal_usage_frames(
 ) -> Vec<axum::body::Bytes> {
     if usage.is_empty() {
         return Vec::new();
+    }
+    if protocol == Protocol::Gemini {
+        // Gemini 超时或提前 EOF 不能合成 `finishReason: "STOP"`（STOP 仅表示模型正常结束）；
+        // 先发出仅含用量的帧，由结算器紧随其后补发对应的 Gemini 错误帧。
+        let value = serde_json::json!({
+            "candidates": [],
+            "usageMetadata": gemini_usage_metadata(&usage),
+        });
+        return vec![sse::format_frame(None, &value.to_string())];
     }
     let mut emitter = StreamEmitter::new(protocol, true, responses_id);
     let mut frames = emitter.push(&Event::Usage(usage));
@@ -494,6 +541,13 @@ pub fn usage_only_frame(
                 &value.to_string(),
             ))
         }
+        Protocol::Gemini => {
+            let value = serde_json::json!({
+                "candidates": [],
+                "usageMetadata": gemini_usage_metadata(&usage),
+            });
+            Some(sse::format_frame(None, &value.to_string()))
+        }
     }
 }
 
@@ -511,7 +565,14 @@ pub fn frame_error(frame: &sse::Frame) -> Option<String> {
             == Some("error");
     let error = payload
         .as_ref()
-        .and_then(|value| value.get("error"))
+        .and_then(|value| {
+            value.get("error").or_else(|| {
+                value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("error"))
+            })
+        })
         .filter(|error| !error.is_null());
     if !is_error_event && error.is_none() {
         return None;
@@ -573,6 +634,18 @@ fn encode_stream_error(
             let (name, data) = anthropic::error_event(code, message, request_id);
             sse::format_frame(Some(&name), &data.to_string())
         }
+        Protocol::Gemini => {
+            let value = serde_json::json!({
+                "error": {
+                    "code": code.status().as_u16(),
+                    "message": message,
+                    "status": code.gemini_status(),
+                    "akhub_error_code": code.as_str(),
+                    "request_id": request_id,
+                }
+            });
+            sse::format_frame(None, &value.to_string())
+        }
     }
 }
 
@@ -581,6 +654,7 @@ fn sampling_key(field: &str, target: Protocol) -> Option<&'static str> {
     match (field, target) {
         // 三个协议共有的参数在各自模块里直接处理，这里只管协议独有的。
         ("top_k", Protocol::AnthropicMessages) => Some("top_k"),
+        ("top_k", Protocol::Gemini) => Some("topK"),
         ("frequency_penalty", Protocol::OpenAiChat) => Some("frequency_penalty"),
         ("presence_penalty", Protocol::OpenAiChat) => Some("presence_penalty"),
         ("seed", Protocol::OpenAiChat) => Some("seed"),
@@ -681,6 +755,7 @@ mod tests {
                 "tools": [{"name": "weather", "description": "查天气",
                            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
             }),
+            Protocol::Gemini => unreachable!("Gemini 不在 6 方向跨协议测试集 ALL 内"),
         }
     }
 
@@ -911,6 +986,7 @@ mod tests {
                         assert!(out.contains("event: message_stop"));
                         assert!(out.contains("\"stop_reason\":\"end_turn\""));
                     }
+                    Protocol::Gemini => unreachable!(),
                 }
             }
         }
@@ -959,6 +1035,7 @@ mod tests {
                     Protocol::OpenAiChat => assert!(out.contains("tool_calls")),
                     Protocol::AnthropicMessages => assert!(out.contains("tool_use")),
                     Protocol::OpenAiResponses => assert!(out.contains("function_call")),
+                    Protocol::Gemini => unreachable!(),
                 }
             }
         }
@@ -986,7 +1063,7 @@ mod tests {
                 Protocol::AnthropicMessages | Protocol::OpenAiResponses => {
                     assert!(text.starts_with("event: error\n"))
                 }
-                Protocol::OpenAiChat => assert!(text.starts_with("data: ")),
+                Protocol::OpenAiChat | Protocol::Gemini => assert!(text.starts_with("data: ")),
             }
         }
     }
@@ -1286,5 +1363,88 @@ mod tests {
                 .any(|event| matches!(event, Event::TextDelta { text, .. } if text == "ok")),
             "含 error:null 的正常 chunk 不得被丢弃：{events:?}"
         );
+    }
+
+    #[test]
+    fn gemini_stream_error_usage_only_and_terminal_frames() {
+        // 1) Gemini stream error: data-only frame (no `event: error`), Google RPC error JSON.
+        let err_bytes = stream_error(
+            Protocol::Gemini,
+            crate::gateway::error::ErrorCode::UpstreamTimeout,
+            "raw detail",
+            Some("req_gem"),
+        );
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        assert!(err_text.starts_with("data: "), "{err_text}");
+        assert!(!err_text.contains("event: error"), "{err_text}");
+        let parsed_err = sse::parse_frame(&err_text);
+        let err_json: Value = serde_json::from_str(&parsed_err.data).unwrap();
+        assert_eq!(err_json["error"]["code"], 504);
+        assert_eq!(err_json["error"]["status"], "DEADLINE_EXCEEDED");
+        assert_eq!(err_json["error"]["akhub_error_code"], "upstream_timeout");
+        assert_eq!(err_json["error"]["request_id"], "req_gem");
+
+        // 2) Gemini usage_only_frame: candidates:[], no finishReason, no double-count of thoughts.
+        let usage = canonical::Usage {
+            input: Some(100),
+            output: Some(50),
+            cache_read: Some(40),
+            cache_write: None,
+            reasoning: Some(20),
+        };
+        let only = usage_only_frame(Protocol::Gemini, usage, None).expect("gemini usage frame");
+        let only_text = String::from_utf8_lossy(&only);
+        assert!(only_text.starts_with("data: "), "{only_text}");
+        assert!(!only_text.contains("finishReason"), "{only_text}");
+        let only_json: Value = serde_json::from_str(&sse::parse_frame(&only_text).data).unwrap();
+        assert_eq!(only_json["candidates"], json!([]));
+        assert_eq!(only_json["usageMetadata"]["promptTokenCount"], 100);
+        assert_eq!(only_json["usageMetadata"]["candidatesTokenCount"], 30);
+        assert_eq!(only_json["usageMetadata"]["thoughtsTokenCount"], 20);
+        assert_eq!(only_json["usageMetadata"]["totalTokenCount"], 150);
+
+        // 3) Gemini terminal_usage_frames: usage-only (never synthetic finishReason: STOP).
+        let term = terminal_usage_frames(Protocol::Gemini, usage, None);
+        assert_eq!(term.len(), 1);
+        let term_text = String::from_utf8_lossy(&term[0]);
+        assert!(!term_text.contains("finishReason"), "{term_text}");
+        let term_json: Value = serde_json::from_str(&sse::parse_frame(&term_text).data).unwrap();
+        assert_eq!(term_json["candidates"], json!([]));
+        assert_eq!(term_json["usageMetadata"]["promptTokenCount"], 100);
+        assert_eq!(term_json["usageMetadata"]["candidatesTokenCount"], 30);
+        assert_eq!(term_json["usageMetadata"]["thoughtsTokenCount"], 20);
+        assert_eq!(term_json["usageMetadata"]["totalTokenCount"], 150);
+
+        // 3b) Unknown output is omitted rather than fabricated as 0.
+        let partial_usage = canonical::Usage {
+            input: Some(100),
+            output: None,
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+        };
+        let partial_term = terminal_usage_frames(Protocol::Gemini, partial_usage, None);
+        assert_eq!(partial_term.len(), 1);
+        let partial_json: Value = serde_json::from_str(
+            &sse::parse_frame(&String::from_utf8_lossy(&partial_term[0])).data,
+        )
+        .unwrap();
+        assert_eq!(partial_json["usageMetadata"]["promptTokenCount"], 100);
+        assert!(
+            partial_json["usageMetadata"]
+                .get("candidatesTokenCount")
+                .is_none()
+        );
+        assert!(
+            partial_json["usageMetadata"]
+                .get("totalTokenCount")
+                .is_none()
+        );
+
+        // 4) frame_error recognizes array-wrapped Gemini error.
+        let arr_err = sse::parse_frame(
+            "data: [{\"error\":{\"code\":429,\"message\":\"quota hit\",\"status\":\"RESOURCE_EXHAUSTED\"}}]\n\n",
+        );
+        assert_eq!(frame_error(&arr_err).as_deref(), Some("quota hit"));
     }
 }

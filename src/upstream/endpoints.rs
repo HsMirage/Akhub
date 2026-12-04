@@ -44,19 +44,17 @@ impl Choice {
 ///
 /// 只用于层内排序：自适应账号也可能有这条路由，所以它不是资格判定。
 pub fn serves_natively(protocol: Protocol, endpoint: Endpoint) -> bool {
-    match endpoint {
-        Endpoint::CountTokens => protocol == Protocol::AnthropicMessages,
-        Endpoint::ResponsesCompact | Endpoint::ResponsesInputTokens => {
-            protocol == Protocol::OpenAiResponses
-        }
-        Endpoint::ImagesGenerations
-        | Endpoint::ImagesEdits
-        | Endpoint::ImagesVariations
-        | Endpoint::ImagesGenerationsAsync
-        | Endpoint::ImagesEditsAsync => {
+    let spec = endpoint.spec();
+    if !spec.native_only {
+        return false;
+    }
+    match spec.protocol {
+        Protocol::AnthropicMessages => protocol == Protocol::AnthropicMessages,
+        Protocol::OpenAiResponses => protocol == Protocol::OpenAiResponses,
+        Protocol::Gemini => protocol == Protocol::Gemini,
+        Protocol::OpenAiChat => {
             matches!(protocol, Protocol::OpenAiChat | Protocol::OpenAiResponses)
         }
-        _ => false,
     }
 }
 
@@ -78,48 +76,66 @@ pub fn choices(
     now: Instant,
     rejected: &[Endpoint],
 ) -> Result<Vec<Choice>, Unsupported> {
-    // `count_tokens`、`compact` 与 `input_tokens` 只能原生转发：没有跨协议
-    // 等价物，本地精确计数也不可行，按 §15.4、§15.5 直接返回不支持，而不是
-    // 估算一个数字或替换一种语义来冒充。
+    // 只能原生转发的端点（计数、压缩、图片、视频、音频、Embeddings、Gemini 原生等）：
+    // 没有跨协议等价物，按端点所属协议族决定哪些账号可以承载，不做伪造转换。
     if downstream.is_native_only() {
-        let (plausible, missing) = match downstream {
-            Endpoint::CountTokens => (
+        let spec = downstream.spec();
+        let (plausible, missing) = match spec.protocol {
+            Protocol::AnthropicMessages => (
                 account.adaptive_protocol
                     || account.preferred_protocol == Protocol::AnthropicMessages,
-                "该账号没有 /v1/messages/count_tokens 端点，Token 计数无法跨协议表达",
+                match downstream {
+                    Endpoint::CountTokens => {
+                        "该账号没有 /v1/messages/count_tokens 端点，Token 计数无法跨协议表达"
+                            .to_string()
+                    }
+                    _ => format!(
+                        "该账号没有 /{} 端点（仅支持 Anthropic 原生转发）",
+                        downstream.path()
+                    ),
+                },
             ),
-            Endpoint::ResponsesCompact => (
+            Protocol::OpenAiResponses => (
                 account.adaptive_protocol
                     || account.preferred_protocol == Protocol::OpenAiResponses,
-                "该账号没有 /v1/responses/compact 端点，压缩无法跨协议表达",
+                match downstream {
+                    Endpoint::ResponsesCompact => {
+                        "该账号没有 /v1/responses/compact 端点，压缩无法跨协议表达".to_string()
+                    }
+                    Endpoint::ResponsesInputTokens => {
+                        "该账号没有 /v1/responses/input_tokens 端点，Token 计数无法跨协议表达"
+                            .to_string()
+                    }
+                    _ => format!(
+                        "该账号没有 /{} 端点（仅支持 OpenAI Responses 原生转发）",
+                        downstream.path()
+                    ),
+                },
             ),
-            Endpoint::ResponsesInputTokens => (
-                account.adaptive_protocol
-                    || account.preferred_protocol == Protocol::OpenAiResponses,
-                "该账号没有 /v1/responses/input_tokens 端点，Token 计数无法跨协议表达",
+            Protocol::Gemini => (
+                account.adaptive_protocol || account.preferred_protocol == Protocol::Gemini,
+                format!(
+                    "该账号没有 /{} 端点（仅支持 Gemini 原生转发）",
+                    downstream.path()
+                ),
             ),
-            Endpoint::ImagesGenerations
-            | Endpoint::ImagesEdits
-            | Endpoint::ImagesVariations
-            | Endpoint::ImagesGenerationsAsync
-            | Endpoint::ImagesEditsAsync => {
-                let plausible = matches!(
+            Protocol::OpenAiChat => (
+                matches!(
                     account.preferred_protocol,
                     Protocol::OpenAiChat | Protocol::OpenAiResponses
-                ) || account.adaptive_protocol;
-                let missing = format!(
-                    "该账号没有 /{} 端点（图片接口仅支持 OpenAI 兼容上游原生转发）",
-                    downstream.path()
-                );
-                if !plausible || rejected.contains(&downstream) {
-                    return Err(Unsupported::new(missing));
-                }
-                return Ok(vec![Choice {
-                    endpoint: downstream,
-                    fidelity: Fidelity::Lossless,
-                }]);
-            }
-            _ => unreachable!("is_native_only 只覆盖辅助端点"),
+                ) || account.adaptive_protocol,
+                if spec.is_image {
+                    format!(
+                        "该账号没有 /{} 端点（图片接口仅支持 OpenAI 兼容上游原生转发）",
+                        downstream.path()
+                    )
+                } else {
+                    format!(
+                        "该账号没有 /{} 端点（仅支持 OpenAI 兼容上游原生转发）",
+                        downstream.path()
+                    )
+                },
+            ),
         };
         if !plausible || rejected.contains(&downstream) {
             return Err(Unsupported::new(missing));
@@ -212,8 +228,12 @@ fn tier(
 /// 首选端点保持既有错误处理；其余端点可在本次请求内试一次转换。
 /// 这个判断不能用于推断整个账号的接口是否存在，也不写跨请求限制。
 pub fn may_try_other_endpoint(account: &Account, endpoint: Endpoint, status: u16) -> bool {
-    let speculative = endpoint != Endpoint::native(account.preferred_protocol);
-    speculative && matches!(status, 404 | 405)
+    let primary_native = endpoint == Endpoint::native(account.preferred_protocol)
+        || matches!(
+            (account.preferred_protocol, endpoint),
+            (Protocol::Gemini, Endpoint::GeminiStreamGenerateContent)
+        );
+    !primary_native && matches!(status, 404 | 405)
 }
 
 #[cfg(test)]
@@ -528,6 +548,36 @@ mod tests {
         // 5xx 与限流仍走各自的故障切换与等待流程。
         assert!(!may_try_other_endpoint(&account, Endpoint::Messages, 500));
         assert!(!may_try_other_endpoint(&account, Endpoint::Messages, 429));
+        // 图片端点在 OpenAI 账号上仍属于推测端点（404 触发 unsupported_parameter）。
+        assert!(may_try_other_endpoint(
+            &account,
+            Endpoint::ImagesGenerations,
+            404
+        ));
+
+        // Gemini 首选账号上，:generateContent 与 :streamGenerateContent 同为主原生端点，
+        // 404/405 必须对称走正常上游错误分类，而不是误判为“不支持 /v1beta/models 端点”。
+        let gemini = super::tests::account(Protocol::Gemini, true);
+        assert!(!may_try_other_endpoint(
+            &gemini,
+            Endpoint::GeminiGenerateContent,
+            404
+        ));
+        assert!(!may_try_other_endpoint(
+            &gemini,
+            Endpoint::GeminiStreamGenerateContent,
+            404
+        ));
+        assert!(!may_try_other_endpoint(
+            &gemini,
+            Endpoint::GeminiStreamGenerateContent,
+            405
+        ));
+        assert!(may_try_other_endpoint(
+            &gemini,
+            Endpoint::ChatCompletions,
+            404
+        ));
     }
     /// 五档排序：已确认支持的原生端点最前，其次是能力未知的原生端点，
     /// 然后是账号首选端点，再是已确认支持的其他端点，降级端点永远最后（§14.3）。

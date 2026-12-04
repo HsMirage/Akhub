@@ -19,7 +19,7 @@ pub struct Translation<'a> {
     downstream: Protocol,
     body: &'a Value,
     canonical: OnceLock<Result<Request, Unsupported>>,
-    emitted: [OnceLock<Result<Arc<Emitted>, Unsupported>>; 3],
+    emitted: [OnceLock<Result<Arc<Emitted>, Unsupported>>; 4],
 }
 
 impl<'a> Translation<'a> {
@@ -28,7 +28,12 @@ impl<'a> Translation<'a> {
             downstream,
             body,
             canonical: OnceLock::new(),
-            emitted: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            emitted: [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
         }
     }
 
@@ -96,6 +101,7 @@ fn slot(protocol: Protocol) -> usize {
         Protocol::OpenAiChat => 0,
         Protocol::OpenAiResponses => 1,
         Protocol::AnthropicMessages => 2,
+        Protocol::Gemini => 3,
     }
 }
 
@@ -157,5 +163,33 @@ mod tests {
             Fidelity::Lossless,
             "原生目标不该因为跨协议的限制被降权"
         );
+    }
+
+    #[test]
+    fn gemini_protocol_passthrough_and_cross_protocol_rejection_never_panic() {
+        let gemini_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"temperature": 0.2}
+        });
+        let translation = Translation::new(Protocol::Gemini, &gemini_body);
+        let emitted = translation.emit(Protocol::Gemini).unwrap();
+        assert_eq!(emitted.body, gemini_body);
+        assert_eq!(
+            translation.fidelity(Protocol::Gemini).unwrap(),
+            Fidelity::Lossless
+        );
+        for target in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+        ] {
+            assert!(translation.emit(target).is_err());
+            assert!(translation.fidelity(target).is_err());
+        }
+
+        let chat_body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let chat_translation = Translation::new(Protocol::OpenAiChat, &chat_body);
+        assert!(chat_translation.emit(Protocol::Gemini).is_err());
+        assert!(chat_translation.fidelity(Protocol::Gemini).is_err());
     }
 }

@@ -10,13 +10,14 @@
 //! 搬家与调和放进同一个事务（§21）。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use time::OffsetDateTime;
 
 use crate::app::SharedState;
 use crate::config::Revision;
-use crate::domain::{Account, DispatchTarget, Limits, LogicalModel};
+use crate::domain::{Account, DispatchTarget, Limits, LogicalModel, Protocol};
 use crate::storage::ConfigTx;
 use crate::storage::now_unix;
 use crate::storage::store::{AccountModelRow, ids};
@@ -68,6 +69,10 @@ const TRAFFIC_WINDOW_SECS: i64 = 24 * 3600;
 
 // -------------------------------------------------------------- 拉取与合并
 
+/// Gemini `/v1beta/models` 分页拉取的最大页数上限，防止异常上游循环返回 `nextPageToken`。
+const MAX_GEMINI_MODEL_PAGES: usize = 10;
+const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// 用账号 Key 池拉上游模型列表（§4.2.1）：第一把启用的 Key，401/403 换下一把。
 ///
 /// 只有"这把 Key 不被接受"才换：超时与 5xx 是站点的问题，换 Key 只会把同一个
@@ -78,14 +83,16 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
     for row in keys.iter().filter(|row| row.enabled) {
         let plaintext = state.cipher.open(&row.sealed_key)?;
         let api_key = String::from_utf8_lossy(&plaintext).into_owned();
-        match crate::upstream::fetch_model_list(
-            state.upstream.http_for(account.allow_private_network),
+        let http = state.upstream.http_for(account.allow_private_network);
+        let result = fetch_models_with_fallback(
+            http,
             &account.base_url,
             account.preferred_protocol,
+            account.adaptive_protocol,
             &api_key,
         )
-        .await
-        {
+        .await;
+        match result {
             Ok(names) => return Ok(names),
             Err(error @ UpstreamError::BadStatus(401 | 403)) => last_error = Some(error),
             Err(error) => return Err(error).context("上游模型列表请求失败"),
@@ -95,6 +102,194 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
         Some(error) => Err(error).context("上游模型列表请求失败"),
         None => bail!("账号还没有启用的 API Key"),
     }
+}
+
+/// 按首选协议拉取模型列表；当首选 Gemini 且开启自适应协议时，若 `/v1beta/models`
+/// 返回 401/403/404/405 或空列表（双协议中转站常见），优雅回退到 `GET /v1/models`（Bearer）。
+async fn fetch_models_with_fallback(
+    http: &reqwest::Client,
+    base_url: &str,
+    preferred_protocol: Protocol,
+    adaptive_protocol: bool,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, UpstreamError> {
+    if preferred_protocol != Protocol::Gemini {
+        return crate::upstream::fetch_model_list(http, base_url, preferred_protocol, api_key)
+            .await;
+    }
+
+    match fetch_gemini_model_list_tracked(http, base_url, api_key).await {
+        Ok(names) if !names.is_empty() || !adaptive_protocol => Ok(names),
+        Ok(empty) => {
+            match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
+                .await
+            {
+                Ok(fallback_names) if !fallback_names.is_empty() => Ok(fallback_names),
+                // 回退端点明确拒绝凭据时传递给外层，让多 Key 轮换继续尝试下一把 Key。
+                Err(fallback_err @ UpstreamError::BadStatus(401 | 403)) => Err(fallback_err),
+                _ => Ok(empty),
+            }
+        }
+        // 仅在首请求（page == 0）遇 401/403/404/405 时回退到 OpenAI `/v1/models`；
+        // 后续分页中途失败说明上游支持 Gemini 分页端点，应直接传播错误（401/403 由外层换 Key 重试）。
+        Err((primary_err @ UpstreamError::BadStatus(401 | 403 | 404 | 405), true))
+            if adaptive_protocol =>
+        {
+            match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
+                .await
+            {
+                Ok(names) => Ok(names),
+                // 若回退端点明确报告 Key 鉴权失败，保留 401/403 以便外层继续轮换下一把 Key。
+                Err(fallback_err @ UpstreamError::BadStatus(401 | 403)) => Err(fallback_err),
+                Err(_) => Err(primary_err),
+            }
+        }
+        Err((err, _)) => Err(err),
+    }
+}
+
+/// 分页拉取 Gemini `/v1beta/models`（支持 `nextPageToken`，最多 [`MAX_GEMINI_MODEL_PAGES`] 页）。
+#[cfg(test)]
+async fn fetch_gemini_model_list(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, UpstreamError> {
+    fetch_gemini_model_list_tracked(http, base_url, api_key)
+        .await
+        .map_err(|(err, _)| err)
+}
+
+/// 分页拉取 Gemini `/v1beta/models`，错误时附带是否发生在首请求（`page == 0`）。
+async fn fetch_gemini_model_list_tracked(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, (UpstreamError, bool)> {
+    let base = crate::upstream::models_url_for_protocol(base_url, Protocol::Gemini)
+        .map_err(|err| (err, true))?;
+    let headers = crate::upstream::headers_for_protocol(Protocol::Gemini, api_key)
+        .map_err(|err| (err, true))?;
+    let mut seen_models = HashSet::new();
+    let mut seen_tokens = HashSet::new();
+    let mut names = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    for page in 0..MAX_GEMINI_MODEL_PAGES {
+        let is_first_page = page == 0;
+        let mut url = base.clone();
+        if let Some(token) = page_token.as_deref() {
+            url.query_pairs_mut().append_pair("pageToken", token);
+        }
+        let response = http
+            .get(url)
+            .headers(headers.clone())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|error| {
+                let reason = if error.is_timeout() {
+                    "请求超时".to_string()
+                } else if error.is_connect() {
+                    "连接上游失败".to_string()
+                } else {
+                    crate::security::redact::text(&error.to_string())
+                };
+                (UpstreamError::Transport(reason), is_first_page)
+            })?;
+        let bytes = crate::upstream::read_json_response(response, MODELS_MAX_BYTES)
+            .await
+            .map_err(|err| (err, is_first_page))?;
+        let (page_names, next_token) =
+            parse_gemini_model_page(&bytes).map_err(|err| (err, is_first_page))?;
+        for name in page_names {
+            if seen_models.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+        match next_token {
+            None => return Ok(names),
+            Some(token) => {
+                if !seen_tokens.insert(token.clone()) {
+                    return Err((
+                        UpstreamError::BadResponse(
+                            "上游 Gemini 模型列表返回重复的 nextPageToken，已拒绝不完整目录".into(),
+                        ),
+                        false,
+                    ));
+                }
+                if page + 1 >= MAX_GEMINI_MODEL_PAGES {
+                    return Err((
+                        UpstreamError::BadResponse(format!(
+                            "上游 Gemini 模型列表超过 {MAX_GEMINI_MODEL_PAGES} 页上限仍未结束，已拒绝不完整目录"
+                        )),
+                        false,
+                    ));
+                }
+                page_token = Some(token);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn parse_gemini_model_page(
+    bytes: &[u8],
+) -> std::result::Result<(Vec<String>, Option<String>), UpstreamError> {
+    let body: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| UpstreamError::BadResponse(e.to_string()))?;
+    let next_token = body
+        .get("nextPageToken")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let mut names = Vec::new();
+    if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
+        names.reserve(models.len());
+        for entry in models {
+            let raw = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().strip_prefix("models/").unwrap_or(s.trim()))
+                .or_else(|| {
+                    entry
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                });
+            let Some(trimmed) = raw else {
+                continue;
+            };
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
+            {
+                continue;
+            }
+            names.push(trimmed.to_string());
+        }
+        return Ok((names, next_token));
+    }
+    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
+        names.reserve(data.len());
+        for entry in data {
+            let Some(trimmed) = entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
+            {
+                continue;
+            }
+            names.push(trimmed.to_string());
+        }
+        return Ok((names, next_token));
+    }
+    Err(UpstreamError::BadResponse(
+        "缺少 models 或 data 数组".into(),
+    ))
 }
 
 /// 拉取上游模型列表并合并进账号目录（§16.1 第 1–5 步、§16.5）。
@@ -670,5 +865,170 @@ mod tests {
             normalize_alias("gpt-5.6-sol", " gpt-5.6-sol-openai ").unwrap(),
             "gpt-5.6-sol-openai"
         );
+    }
+
+    #[test]
+    fn parse_gemini_model_page_strips_prefix_and_reads_next_page_token() {
+        let raw = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.5-pro"},
+                {"name": "models/gemini-2.5-flash"},
+                {"name": "invalid name with spaces"}
+            ],
+            "nextPageToken": "tok_2"
+        });
+        let (names, token) =
+            parse_gemini_model_page(raw.to_string().as_bytes()).expect("valid page");
+        assert_eq!(names, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
+        assert_eq!(token.as_deref(), Some("tok_2"));
+    }
+
+    #[tokio::test]
+    async fn fetch_gemini_model_list_paginates_and_caps_pages() {
+        use axum::{Router, extract::Query, routing::get};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) Normal 2-page pagination with deduplication
+        let app = Router::new().route(
+            "/v1beta/models",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                match params.get("pageToken").map(String::as_str) {
+                    None => axum::Json(serde_json::json!({
+                        "models": [{"name": "models/gemini-2.5-pro"}, {"name": "models/gemini-2.5-flash"}],
+                        "nextPageToken": "page2"
+                    })),
+                    Some("page2") => axum::Json(serde_json::json!({
+                        "models": [{"name": "models/gemini-2.5-flash"}, {"name": "models/gemini-3-pro-image"}]
+                    })),
+                    _ => axum::Json(serde_json::json!({"models": []})),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let models = fetch_gemini_model_list(&client, &format!("http://{addr}"), "test-key")
+            .await
+            .unwrap();
+        assert_eq!(
+            models,
+            vec!["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-image"]
+        );
+        server.abort();
+
+        // 2) Infinite pagination server is capped at MAX_GEMINI_MODEL_PAGES and returns error
+        //    instead of replacing the catalog with an incomplete slice.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let loop_app = Router::new().route(
+            "/v1beta/models",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(serde_json::json!({
+                        "models": [{"name": format!("models/gemini-page-{n}")}],
+                        "nextPageToken": format!("next-{n}")
+                    }))
+                }
+            }),
+        );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move { axum::serve(listener2, loop_app).await.unwrap() });
+        let capped = fetch_gemini_model_list(&client, &format!("http://{addr2}"), "test-key")
+            .await
+            .unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_GEMINI_MODEL_PAGES);
+        assert!(matches!(capped, UpstreamError::BadResponse(_)), "{capped}");
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_model_discovery_falls_back_to_openai_v1_models_when_adaptive() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+
+        // 1) `/v1beta/models` 返回 404，`/v1/models` 接受 Bearer 并返回模型列表
+        let app_404 = Router::new()
+            .route("/v1beta/models", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if auth == Some("Bearer relay-key") {
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "data": [{"id": "gemini-2.5-pro"}, {"id": "gemini-3-pro"}]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "missing bearer"})),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app_404).await.unwrap() });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let fallback =
+            fetch_models_with_fallback(&client, &base, Protocol::Gemini, true, "relay-key")
+                .await
+                .unwrap();
+        assert_eq!(fallback, vec!["gemini-2.5-pro", "gemini-3-pro"]);
+
+        // 关闭 adaptive_protocol 时不回退，直接返回 404。
+        let strict =
+            fetch_models_with_fallback(&client, &base, Protocol::Gemini, false, "relay-key")
+                .await
+                .unwrap_err();
+        assert!(matches!(strict, UpstreamError::BadStatus(404)));
+        server.abort();
+
+        // 2) `/v1beta/models` 返回 401（拒绝 x-goog-api-key）或空列表时同样回退到 `/v1/models`
+        for status_or_empty in [Some(StatusCode::UNAUTHORIZED), None] {
+            let app = Router::new()
+                .route(
+                    "/v1beta/models",
+                    get(move || async move {
+                        match status_or_empty {
+                            Some(code) => (code, axum::Json(serde_json::json!({"error": "no"}))),
+                            None => (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({"models": []})),
+                            ),
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/models",
+                    get(|| async {
+                        axum::Json(serde_json::json!({"data": [{"id": "gemini-4-argon"}]}))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let names = fetch_models_with_fallback(
+                &client,
+                &format!("http://{addr}"),
+                Protocol::Gemini,
+                true,
+                "relay-key",
+            )
+            .await
+            .unwrap();
+            assert_eq!(names, vec!["gemini-4-argon"]);
+            srv.abort();
+        }
     }
 }

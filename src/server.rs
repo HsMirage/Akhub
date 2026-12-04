@@ -5,23 +5,78 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::http::StatusCode;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::app::SharedState;
 
+/// 管理台请求体大小上限（64 MiB），允许导入大型加密备份。
+const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// 关闭时等待请求记录落盘的上限。
 const RECORDER_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 网关路由专用 CORS 中间件，仅挂载在公开 API 路由上，与 `/admin` 严格隔离。
+fn gateway_cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::RANGE,
+            header::IF_RANGE,
+            header::IF_NONE_MATCH,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderName::from_static("x-goog-api-client"),
+            HeaderName::from_static("anthropic-version"),
+            HeaderName::from_static("anthropic-beta"),
+            HeaderName::from_static("openai-organization"),
+            HeaderName::from_static("openai-project"),
+            HeaderName::from_static("openai-beta"),
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-session-id"),
+            HeaderName::from_static("x-conversation-id"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("x-akhub-request-id"),
+            HeaderName::from_static("x-akhub-degraded"),
+            header::RETRY_AFTER,
+            header::CONTENT_DISPOSITION,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+        ])
+        .max_age(Duration::from_secs(86_400))
+}
+
 /// 装配全部路由。
 pub fn router(state: SharedState) -> Router {
+    // 网关路由禁用 Axum 默认 2 MiB 请求体上限，由 `Settings::max_request_bytes` 统一管控；
+    // 同时只对网关路由挂载 CORS，避免扩大 `/admin` 管理后台的跨域暴露面。
+    let gateway_routes = crate::gateway::router()
+        .layer(DefaultBodyLimit::disable())
+        .layer(gateway_cors_layer());
+    let admin_routes = crate::admin::router().layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES));
     assemble(
         Router::new()
-            .merge(crate::gateway::router())
-            .merge(crate::admin::router())
+            .merge(gateway_routes)
+            .merge(admin_routes)
             .route("/health/live", get(live))
             .route("/health/ready", get(ready))
             .route("/", get(|| async { Redirect::temporary("/admin") }))
@@ -39,8 +94,20 @@ pub fn router(state: SharedState) -> Router {
 /// 单独抽出来是为了让测试能用**同一套**中间件包一个会 panic 的处理器，
 /// 验证隔离层真的生效——测 tower-http 自己的行为没有意义，要测的是我们的接线。
 fn assemble(router: Router<SharedState>, state: SharedState) -> Router {
+    let trace_layer = TraceLayer::new_for_http().make_span_with(
+        |request: &axum::http::Request<axum::body::Body>| {
+            let raw_uri = request.uri().to_string();
+            let safe_uri = crate::security::redact::redact_uri_query(&raw_uri);
+            tracing::debug_span!(
+                "request",
+                method = %request.method(),
+                uri = %safe_uri,
+                version = ?request.version(),
+            )
+        },
+    );
     router
-        .layer(TraceLayer::new_for_http())
+        .layer(trace_layer)
         // 单个请求任务的 panic 必须被隔离（§19.4）。tokio 本来就只终止出错的
         // 那个任务、不会杀进程，但客户端会看到连接被重置、拿不到任何解释。
         // 这一层把它变成一个带稳定错误码的 500，同时记一条日志。
@@ -119,7 +186,7 @@ async fn ready(axum::extract::State(state): axum::extract::State<SharedState>) -
 
 async fn not_found() -> Response {
     crate::gateway::error::GatewayError::new(
-        crate::gateway::error::ErrorCode::ModelNotFound,
+        crate::gateway::error::ErrorCode::RouteNotFound,
         "接口不存在",
     )
     .into_response()
