@@ -42,6 +42,7 @@ fn gateway_cors_layer() -> CorsLayer {
             header::IF_NONE_MATCH,
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("x-goog-api-key"),
+            HeaderName::from_static("x-goog-api-client"),
             HeaderName::from_static("anthropic-version"),
             HeaderName::from_static("anthropic-beta"),
             HeaderName::from_static("openai-organization"),

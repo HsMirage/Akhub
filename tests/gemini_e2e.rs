@@ -437,9 +437,16 @@ async fn stream_generate_content_without_alt_sse_passes_json_array_uncorrupted()
         "part2"
     );
 
-    let seen = upstream.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(seen[0].query.is_none());
+    {
+        let seen = upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].query.is_none());
+    }
+    let record = wait_for_record(&hub, "gemini_stream_generate_content").await;
+    assert_eq!(record.http_status, 200);
+    assert_eq!(record.error_code, None);
+    assert_eq!(record.input_tokens, Some(10));
+    assert_eq!(record.output_tokens, Some(8));
 }
 
 #[tokio::test]
@@ -820,13 +827,13 @@ async fn gemini_400_api_key_invalid_rotates_key_and_fails_over_to_healthy_target
     // 场景 A：单账号双 Key（坏 Key 回 400 API_KEY_INVALID -> 同账号轮换到健康 Key 成功）
     {
         let (url, upstream) = GeminiUpstream::spawn(GeminiReply::Json(
-            StatusCode::OK,
-            ok_generate_content("from-good-key"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": {"code": 500, "message": "unexpected unregistered key"}}),
         ))
         .await;
         upstream.set_key_reply(
             "AIza-bad-key",
-            GeminiReply::Json(StatusCode::BAD_REQUEST, invalid_key_err.clone()),
+            GeminiReply::Json(StatusCode::OK, ok_generate_content("warmup-bad-key")),
         );
         upstream.set_key_reply(
             "AIza-good-key",
@@ -846,6 +853,53 @@ async fn gemini_400_api_key_invalid_rotates_key_and_fails_over_to_healthy_target
             ),
         )
         .await;
+        // 先只启用 bad-key 并用显式会话预热粘性，确保下一次请求确定性先打到 AIza-bad-key。
+        hub.state
+            .store
+            .replace_account_keys(
+                &wired.account_id,
+                &[
+                    AccountKeyWrite {
+                        id: "k-bad".into(),
+                        label: "bad".into(),
+                        sealed_key: hub.state.cipher.seal(b"AIza-bad-key").unwrap(),
+                        credential_digest: akhub::security::credential_digest("AIza-bad-key"),
+                        limits: akhub::domain::Limits::default(),
+                        enabled: true,
+                    },
+                    AccountKeyWrite {
+                        id: "k-good".into(),
+                        label: "good".into(),
+                        sealed_key: hub.state.cipher.seal(b"AIza-good-key").unwrap(),
+                        credential_digest: akhub::security::credential_digest("AIza-good-key"),
+                        limits: akhub::domain::Limits::default(),
+                        enabled: false,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        hub.state.reload_credentials().await.unwrap();
+
+        let warmup = client()
+            .post(format!(
+                "{}/v1beta/models/gemini-2.5-flash:generateContent",
+                hub.base_url
+            ))
+            .header("x-goog-api-key", &hub.key)
+            .header("x-session-id", "pin-bad-key-first")
+            .json(&json!({"contents": [{"parts": [{"text": "warmup"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(warmup.status(), StatusCode::OK);
+        upstream.seen.lock().unwrap().clear();
+
+        // 启用 good-key 并让 bad-key 返回 400 API_KEY_INVALID，验证确定性先试坏 Key 再轮换到好 Key。
+        upstream.set_key_reply(
+            "AIza-bad-key",
+            GeminiReply::Json(StatusCode::BAD_REQUEST, invalid_key_err.clone()),
+        );
         hub.state
             .store
             .replace_account_keys(
@@ -879,6 +933,7 @@ async fn gemini_400_api_key_invalid_rotates_key_and_fails_over_to_healthy_target
                 hub.base_url
             ))
             .header("x-goog-api-key", &hub.key)
+            .header("x-session-id", "pin-bad-key-first")
             .json(&json!({"contents": [{"parts": [{"text": "rotate key"}]}]}))
             .send()
             .await
@@ -888,6 +943,26 @@ async fn gemini_400_api_key_invalid_rotates_key_and_fails_over_to_healthy_target
         assert_eq!(
             body["candidates"][0]["content"]["parts"][0]["text"],
             "from-good-key"
+        );
+        let seen_keys: Vec<Option<String>> = upstream
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.headers
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            seen_keys,
+            vec![
+                Some("AIza-bad-key".to_string()),
+                Some("AIza-good-key".to_string())
+            ],
+            "必须确定性先观测到坏 Key 被拒绝，再轮换到好 Key"
         );
     }
 

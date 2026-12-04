@@ -990,7 +990,7 @@ async fn slash_model_id_cors_preflight_isolation_and_unknown_route_404() {
     assert_eq!(model_body["object"], "model");
     assert_eq!(model_body["owned_by"], "akhub");
 
-    // 2. 网关路由 CORS 预检：OPTIONS /v1/images/edits
+    // 2. 网关路由 CORS 预检：OPTIONS /v1/images/edits（含 @google/genai 默认头 x-goog-api-client）
     let cors_gateway = client()
         .request(
             reqwest::Method::OPTIONS,
@@ -1000,7 +1000,7 @@ async fn slash_model_id_cors_preflight_isolation_and_unknown_route_404() {
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .header(
             header::ACCESS_CONTROL_REQUEST_HEADERS,
-            "authorization, content-type",
+            "authorization, content-type, x-goog-api-key, x-goog-api-client",
         )
         .send()
         .await
@@ -1017,6 +1017,23 @@ async fn slash_model_id_cors_preflight_isolation_and_unknown_route_404() {
             .and_then(|v| v.to_str().ok()),
         Some("*")
     );
+    let allowed_headers = cors_gateway
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for expected in [
+        "authorization",
+        "content-type",
+        "x-goog-api-key",
+        "x-goog-api-client",
+    ] {
+        assert!(
+            allowed_headers.contains(expected),
+            "CORS Access-Control-Allow-Headers 缺少 {expected}: {allowed_headers}"
+        );
+    }
 
     // 3. 确认 /admin 不返回网关通配 CORS
     for (method, path) in [

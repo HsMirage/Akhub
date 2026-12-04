@@ -626,7 +626,11 @@ impl Endpoint {
                 non_text_token_estimation: true,
                 ..base(Protocol::OpenAiChat)
             },
-            Self::Embeddings | Self::Rerank | Self::Moderations => base(Protocol::OpenAiChat),
+            Self::Embeddings | Self::Rerank => base(Protocol::OpenAiChat),
+            Self::Moderations => EndpointSpec {
+                model_source: ModelSource::Optional,
+                ..base(Protocol::OpenAiChat)
+            },
             Self::Completions => EndpointSpec {
                 response_mode: ResponseMode::SseOrJson,
                 ..base(Protocol::OpenAiChat)

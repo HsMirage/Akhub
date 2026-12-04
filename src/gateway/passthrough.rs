@@ -542,6 +542,9 @@ struct Walk<'a> {
     /// 保住 Key 才是保住缓存。目标会不会变由层内抽签决定——某个账号变慢时，
     /// 评分把它的权重压下去，流量才真的走得掉。
     soft_affinity: Option<String>,
+    /// 资源强钉（`input_file_id` / `cachedContent`）绑定的原凭据摘要：
+    /// 重试时严格禁止切换到同账号的其他 Key。
+    pinned_key_digest: Option<String>,
     /// 这次请求命中的绑定指向哪个目标（§24.1）。
     ///
     /// 用来回答"绑定目标有没有真的被用上"——与 `soft_affinity`（偏的是 Key）
@@ -923,6 +926,12 @@ async fn forward_inner(
         attempt_log: Vec::new(),
         // 软亲和偏好哪把 Key 由绑定决定，填充在下面（弱身份才有）。
         soft_affinity: None,
+        pinned_key_digest: forward
+            .chain
+            .meta
+            .resource_pin
+            .as_ref()
+            .and_then(|pin| pin.key_digest.clone()),
         // 绑定指向哪个目标同样在下面填充，用于判断"到底粘住了没有"（§24.1）。
         bound_target_id: None,
         project_key: None,
@@ -1941,8 +1950,8 @@ impl Walk<'_> {
                             .unwrap_or(health::Outcome::KeyInvalid),
                         None,
                     );
-                    if switches >= MAX_KEY_SWITCHES_PER_TARGET {
-                        // 换 Key 次数用尽：当作这个目标不可用，交给上层换目标。
+                    if switches >= MAX_KEY_SWITCHES_PER_TARGET || self.pinned_key_digest.is_some() {
+                        // 换 Key 次数用尽或请求强钉原凭据（资源关联）：不切换其他 Key。
                         return Flow::Continue;
                     }
                     switches += 1;
@@ -2098,7 +2107,16 @@ impl Walk<'_> {
                             drain_budget: Duration::ZERO,
                             sticky_key: None,
                             project_key: None,
-                            billing: None,
+                            billing: (self.forward.endpoint
+                                == Endpoint::GeminiStreamGenerateContent)
+                                .then(|| settle::BillingContext {
+                                    endpoint: self.forward.endpoint,
+                                    request_bytes: self.forward.request_bytes,
+                                    body: std::sync::Arc::clone(&self.forward.body),
+                                    raw: self.forward.raw.clone(),
+                                    responses_id: None,
+                                }),
+                            pending_resource: None,
                         },
                     )))
                 } else if self.streaming {
@@ -2185,6 +2203,24 @@ impl Walk<'_> {
                                 raw: self.forward.raw.clone(),
                                 responses_id,
                             }),
+                            pending_resource: (self.forward.endpoint
+                                == Endpoint::GeminiInteractions)
+                                .then(|| settle::PendingStreamResource {
+                                    state: self.forward.state.clone(),
+                                    group_id: self.forward.group.group.id.clone(),
+                                    kind: upstream::ResourceKind::GeminiInteraction,
+                                    account_id: candidate.target.account.id.clone(),
+                                    target_id: candidate.target.target.id.clone(),
+                                    key_digest: credential
+                                        .as_ref()
+                                        .map(|key| key.credential_digest.clone())
+                                        .unwrap_or_default(),
+                                    logical_model: self.forward.logical_model.clone(),
+                                    upstream_model: candidate.target.target.upstream_model.clone(),
+                                    protocol: self.forward.endpoint.protocol(),
+                                    endpoint: self.forward.endpoint,
+                                    request_id: self.forward.request_id.clone(),
+                                }),
                         },
                         strip,
                     )))
@@ -3603,6 +3639,7 @@ fn classify_outcome(
         Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => health::Outcome::KeyInvalid,
         Some(StatusCode::PAYMENT_REQUIRED) => health::Outcome::QuotaExhausted { retry_after },
         Some(StatusCode::TOO_MANY_REQUESTS) => health::Outcome::RateLimited { retry_after },
+        Some(_) if code == ErrorCode::RateLimited => health::Outcome::RateLimited { retry_after },
         Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => {
             if auxiliary_endpoint {
                 health::Outcome::Neutral
@@ -3652,15 +3689,30 @@ async fn attempt(
     timeout: Duration,
 ) -> Result<Success, AttemptFailure> {
     let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
+    // 记录上游已返回的 HTTP 状态码（如 202 Accepted 后进入 `complete_job` 轮询），
+    // 确保外层 `attempt` 先到期取消轮询时，请求记录仍保留真实的 202 而不是 None。
+    let observed_status = std::sync::atomic::AtomicU16::new(0);
     // 只限制提交前的等待。不能把总超时绑在 reqwest 的响应体上：
     // 长思考即使一直有数据，也会在十分钟整被它掐断。
     tokio::time::timeout(
         timeout,
-        attempt_inner(forward, target, credential, prepared, streaming, timeout),
+        attempt_inner(
+            forward,
+            target,
+            credential,
+            prepared,
+            streaming,
+            timeout,
+            &observed_status,
+        ),
     )
     .await
     .unwrap_or_else(|_| {
         if guard_paid {
+            let saved = observed_status.load(std::sync::atomic::Ordering::Relaxed);
+            let upstream_status = (saved != 0)
+                .then(|| StatusCode::from_u16(saved).ok())
+                .flatten();
             Err(AttemptFailure::AcceptedJob {
                 error: GatewayError::new(
                     ErrorCode::UpstreamTimeout,
@@ -3668,7 +3720,7 @@ async fn attempt(
                 )
                 .with_protocol(forward.endpoint.protocol())
                 .with_request_id(forward.request_id.as_str()),
-                upstream_status: None,
+                upstream_status,
             })
         } else {
             Err(AttemptFailure::switchable(
@@ -3686,6 +3738,7 @@ async fn attempt_inner(
     prepared: &Prepared,
     streaming: bool,
     timeout: Duration,
+    observed_status: &std::sync::atomic::AtomicU16,
 ) -> Result<Success, AttemptFailure> {
     let account = &target.account;
     let spec = prepared.endpoint.spec();
@@ -3869,6 +3922,7 @@ async fn attempt_inner(
     };
 
     let status = response.status();
+    observed_status.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
     if !status.is_success() {
         // 只为本次请求尝试其他端点，保留原始响应供失败诊断。
         if endpoints::may_try_other_endpoint(account, prepared.endpoint, status.as_u16()) {
@@ -4405,42 +4459,74 @@ async fn commit_stream(
         };
         let chunk = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）。
+            // 流在产生任何语义内容前就结束：这是损坏响应（§13.2）；
+            // 但不可重放计费创建（如流式生图）已收到 2xx 后断流不可自动换号重试，避免重复扣费。
             Ok(Ok(None)) => {
-                return Err(AttemptFailure::switchable(
-                    ErrorCode::UpstreamProtocolError,
-                    format!(
-                        "账号「{}」的流式响应在产生内容前就结束",
-                        target.account.name
-                    ),
-                )
-                .with_status(status));
+                let message = format!(
+                    "账号「{}」的流式响应在产生内容前就结束",
+                    target.account.name
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            ErrorCode::UpstreamProtocolError,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(
+                    AttemptFailure::switchable(ErrorCode::UpstreamProtocolError, message)
+                        .with_status(status),
+                );
             }
             Ok(Err(error)) => {
-                return Err(AttemptFailure::switchable(
-                    if error.is_timeout() {
-                        ErrorCode::UpstreamTimeout
-                    } else {
-                        ErrorCode::UpstreamExhausted
-                    },
-                    format!(
-                        "账号「{}」的流式响应中断：{}",
-                        target.account.name,
-                        safe_reason(&error)
-                    ),
-                )
-                .with_status(status));
+                let code = if error.is_timeout() {
+                    ErrorCode::UpstreamTimeout
+                } else {
+                    ErrorCode::UpstreamExhausted
+                };
+                let message = format!(
+                    "账号「{}」的流式响应中断：{}",
+                    target.account.name,
+                    safe_reason(&error)
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            code,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(AttemptFailure::switchable(code, message).with_status(status));
             }
-            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选。
+            // 单块空闲超时（尚未临近 attempt 总超时）：上游彻底无字节活动，可切换至下一候选（不可重放计费创建除外）。
             Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
-                return Err(AttemptFailure::switchable(
-                    ErrorCode::UpstreamTimeout,
-                    format!(
-                        "账号「{}」的流式响应在首个语义内容前空闲超时",
-                        target.account.name
-                    ),
-                )
-                .with_status(status));
+                let message = format!(
+                    "账号「{}」的流式响应在首个语义内容前空闲超时",
+                    target.account.name
+                );
+                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                    return Err(AttemptFailure::AcceptedJob {
+                        error: GatewayError::new(
+                            ErrorCode::UpstreamTimeout,
+                            format!("{message}，为避免重复扣费不再重试"),
+                        )
+                        .with_protocol(forward.endpoint.protocol())
+                        .with_request_id(forward.request_id.as_str()),
+                        upstream_status: Some(status),
+                    });
+                }
+                return Err(
+                    AttemptFailure::switchable(ErrorCode::UpstreamTimeout, message)
+                        .with_status(status),
+                );
             }
             // 宽限期用完还没等到语义事件：已经不能再换目标，但也绝不能继续
             // 零字节——那正是 524/522 的直接来源。
@@ -4681,6 +4767,21 @@ async fn commit_body(
         .get("error")
         .is_some_and(|error| !error.is_null())
     {
+        if guard_paid {
+            return Err(AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    ErrorCode::UpstreamProtocolError,
+                    format!(
+                        "账号「{}」的计费创建接口返回 {} 且正文包含错误对象，为避免重复扣费不再重试",
+                        target.account.name,
+                        status.as_u16()
+                    ),
+                )
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status: Some(status),
+            });
+        }
         return Err(AttemptFailure::switchable(
             ErrorCode::UpstreamProtocolError,
             "供应商返回了错误对象".into(),
@@ -5821,10 +5922,17 @@ fn is_json_content_type(response: &reqwest::Response) -> bool {
         })
 }
 
-/// 是否为不可重放的计费创建请求（无 `Idempotency-Key` 的图片/视频创建类 POST）。
+/// 是否为不可重放的计费创建请求（无上游实际接收的 `Idempotency-Key` 的图片/视频/Gemini 计费创建类 POST）。
+///
+/// 仅 OpenAI 协议族转发 `idempotency-key` 请求头；Gemini 原生端点不会将该头转发给上游，
+/// 因此 `GeminiPredict` / `GeminiPredictLongRunning` 即使客户端带了该头也必须禁止自动换号重试。
 fn is_non_idempotent_paid_create(forward: &Forward, endpoint: Endpoint) -> bool {
+    let forwards_idempotency_key = matches!(
+        endpoint.protocol(),
+        Protocol::OpenAiChat | Protocol::OpenAiResponses
+    );
     endpoint.spec().non_idempotent_paid_create
-        && !forward.downstream_headers.contains_key("idempotency-key")
+        && !(forwards_idempotency_key && forward.downstream_headers.contains_key("idempotency-key"))
 }
 
 /// 按端点的 `ModelSource` 规格安全改写 JSON 请求体中的模型字段。
@@ -5962,23 +6070,26 @@ fn resolve_pinned_resource_candidate(
         priority: target_ref.priority,
     });
     let scoped = context.with_bound_credential(pin.key_digest.clone());
-    let (multiplier, endpoints) = routing::check_eligibility(&forward.group, &target, &scoped)
-        .or_else(|_| routing::check_eligibility(&forward.group, &target, context))
-        .map_err(|reason| {
-            let code = match reason {
-                routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
-                routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
-                routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
-                routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
-                    ErrorCode::RateLimited
-                }
-                _ => ErrorCode::NoEligibleTarget,
-            };
-            (
-                code,
-                format!("资源所属账号「{}」当前不可用", target.account.name),
-            )
-        })?;
+    let eligibility = if pin.key_digest.is_some() {
+        routing::check_eligibility(&forward.group, &target, &scoped)
+    } else {
+        routing::check_eligibility(&forward.group, &target, context)
+    };
+    let (multiplier, endpoints) = eligibility.map_err(|reason| {
+        let code = match reason {
+            routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+            routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
+            routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
+            routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
+                ErrorCode::RateLimited
+            }
+            _ => ErrorCode::NoEligibleTarget,
+        };
+        (
+            code,
+            format!("资源所属账号「{}」当前不可用", target.account.name),
+        )
+    })?;
     Ok(routing::Candidate {
         target,
         multiplier,
@@ -5999,55 +6110,56 @@ fn plan_model_less(
 ) -> Result<routing::Plan, (ErrorCode, String)> {
     use std::collections::HashMap;
 
-    let mut per_account: HashMap<String, Arc<TargetView>> = HashMap::new();
+    // 先做资格检查再按账号去重（check_eligibility 只读无副作用），
+    // 避免同一账号上某个正在冷却的目标把该账号另一个健康目标提前挤掉。
+    let mut best_per_account: HashMap<String, routing::Candidate> = HashMap::new();
+    let mut last_error: Option<(ErrorCode, String)> = None;
     for model in forward.group.models.values() {
         for target in &model.targets {
             if !target.account.enabled || !target.target.enabled {
                 continue;
             }
-            let replace = match per_account.get(&target.account.id) {
-                None => true,
-                Some(existing) => target.priority > existing.priority,
-            };
-            if replace {
-                per_account.insert(target.account.id.clone(), Arc::clone(target));
-            }
-        }
-    }
-
-    let mut eligible: Vec<routing::Candidate> = Vec::new();
-    let mut last_error: Option<(ErrorCode, String)> = None;
-    for target in per_account.into_values() {
-        match routing::check_eligibility(&forward.group, &target, context) {
-            Ok((multiplier, endpoints)) => {
-                eligible.push(routing::Candidate {
-                    target,
-                    multiplier,
-                    score: neutral_score(),
-                    endpoints,
-                    catalog_discouraged: false,
-                    emergency_probe_pool: None,
-                    fallback_probe: false,
-                    fallback_rank: 0,
-                });
-            }
-            Err(reason) => {
-                let code = match reason {
-                    routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
-                    routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
-                    routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
-                    routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
-                        ErrorCode::RateLimited
+            match routing::check_eligibility(&forward.group, target, context) {
+                Ok((multiplier, endpoints)) => {
+                    let replace = match best_per_account.get(&target.account.id) {
+                        None => true,
+                        Some(existing) => target.priority > existing.target.priority,
+                    };
+                    if replace {
+                        best_per_account.insert(
+                            target.account.id.clone(),
+                            routing::Candidate {
+                                target: Arc::clone(target),
+                                multiplier,
+                                score: neutral_score(),
+                                endpoints,
+                                catalog_discouraged: false,
+                                emergency_probe_pool: None,
+                                fallback_probe: false,
+                                fallback_rank: 0,
+                            },
+                        );
                     }
-                    _ => ErrorCode::NoEligibleTarget,
-                };
-                last_error = Some((
-                    code,
-                    format!("当前分组没有可用于 /{} 的上游账号", forward.endpoint.path()),
-                ));
+                }
+                Err(reason) => {
+                    let code = match reason {
+                        routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+                        routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
+                        routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
+                        routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
+                            ErrorCode::RateLimited
+                        }
+                        _ => ErrorCode::NoEligibleTarget,
+                    };
+                    last_error = Some((
+                        code,
+                        format!("当前分组没有可用于 /{} 的上游账号", forward.endpoint.path()),
+                    ));
+                }
             }
         }
     }
+    let eligible: Vec<routing::Candidate> = best_per_account.into_values().collect();
 
     if eligible.is_empty() {
         return Err(last_error.unwrap_or_else(|| {
@@ -6271,7 +6383,7 @@ fn classify_gemini_error(
                 target.account.name,
                 status.as_u16()
             ),
-            upstream_status: Some(StatusCode::TOO_MANY_REQUESTS),
+            upstream_status: Some(status),
             retry_after,
             upstream_body: Some(bytes.to_vec()),
             structural: false,

@@ -45,6 +45,7 @@ async fn scripted(script: Script) -> String {
         .route("/v1/messages", post(handler))
         .route("/v1/chat/completions", post(handler))
         .route("/v1/responses", post(handler))
+        .route("/v1beta/models/{*rest}", post(handler))
         .with_state(script);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -365,4 +366,69 @@ async fn missing_final_usage_is_unknown_but_a_real_zero_is_preserved() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn native_gemini_sse_idle_timeout_emits_usage_then_deadline_exceeded_without_stop() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let url = scripted(Script {
+        frames: vec![
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]}}],\"usageMetadata\":{\"promptTokenCount\":120}}\n\n"
+                .to_string(),
+        ],
+        delay: Duration::ZERO,
+        hang: true,
+        hits: hits.clone(),
+    })
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            request_timeout: Duration::from_secs(3),
+            stream_idle_timeout: Duration::from_millis(150),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    let wired = wire(&akhub, &url, Protocol::Gemini).await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/v1beta/models/claude-sonnet-4-5:streamGenerateContent?alt=sse",
+            akhub.base_url
+        ))
+        .header("x-goog-api-key", &akhub.key)
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(2), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(text.contains("usageMetadata"), "应先发用量帧：{text}");
+    assert!(
+        text.contains("DEADLINE_EXCEEDED"),
+        "Gemini 空闲超时应发 DEADLINE_EXCEEDED 错误帧：{text}"
+    );
+    assert!(
+        !text.contains("\"finishReason\":\"STOP\""),
+        "Gemini 超时绝不能伪造 finishReason: STOP：{text}"
+    );
+    let r = record(&akhub).await;
+    assert_eq!(r.error_code.as_deref(), Some("upstream_timeout"), "{r:?}");
+    assert_eq!(r.input_tokens, Some(120), "{r:?}");
+    assert_eq!(r.output_tokens, None, "{r:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "超时不得重放上游");
+    assert_eq!(
+        akhub
+            .state
+            .runtime
+            .health
+            .target(&wired.target_id)
+            .inflight(),
+        0
+    );
 }

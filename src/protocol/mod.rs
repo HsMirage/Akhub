@@ -416,21 +416,26 @@ impl StreamEmitter {
 ///
 /// Gemini 规范中 `candidatesTokenCount` 不含 `thoughtsTokenCount`，而 canonical
 /// `Usage::output` 含思考 token（与 OpenAI 同口径），这里做差值还原避免重复计费。
+/// 保留未知字段：仅当输出用量已知时写入 `candidatesTokenCount` 与 `totalTokenCount`，
+/// 不把未知输出伪造成 0。
 fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
-    let prompt = usage.input.unwrap_or(0);
-    let thoughts = usage.reasoning.unwrap_or(0);
-    let total_out = usage.output.unwrap_or(0);
-    let candidates = total_out.saturating_sub(thoughts);
-    let total = prompt.saturating_add(candidates).saturating_add(thoughts);
-    let mut meta = serde_json::json!({
-        "promptTokenCount": prompt,
-        "candidatesTokenCount": candidates,
-        "totalTokenCount": total,
-    });
-    if thoughts > 0 {
-        meta["thoughtsTokenCount"] = serde_json::json!(thoughts);
+    let mut meta = serde_json::Map::new();
+    if let Some(prompt) = usage.input {
+        meta.insert("promptTokenCount".into(), serde_json::json!(prompt));
     }
-    meta
+    let thoughts = usage.reasoning.unwrap_or(0);
+    if thoughts > 0 {
+        meta.insert("thoughtsTokenCount".into(), serde_json::json!(thoughts));
+    }
+    if let Some(total_out) = usage.output {
+        let candidates = total_out.saturating_sub(thoughts);
+        meta.insert("candidatesTokenCount".into(), serde_json::json!(candidates));
+        if let Some(prompt) = usage.input {
+            let total = prompt.saturating_add(candidates).saturating_add(thoughts);
+            meta.insert("totalTokenCount".into(), serde_json::json!(total));
+        }
+    }
+    Value::Object(meta)
 }
 
 /// 流异常结束（EOF / 客户端断开）时补发的协议终止帧，携带结算用量。
@@ -451,8 +456,10 @@ pub fn terminal_usage_frames(
         return Vec::new();
     }
     if protocol == Protocol::Gemini {
+        // Gemini 超时或提前 EOF 不能合成 `finishReason: "STOP"`（STOP 仅表示模型正常结束）；
+        // 先发出仅含用量的帧，由结算器紧随其后补发对应的 Gemini 错误帧。
         let value = serde_json::json!({
-            "candidates": [{"index": 0, "finishReason": "STOP"}],
+            "candidates": [],
             "usageMetadata": gemini_usage_metadata(&usage),
         });
         return vec![sse::format_frame(None, &value.to_string())];
@@ -1396,16 +1403,43 @@ mod tests {
         assert_eq!(only_json["usageMetadata"]["thoughtsTokenCount"], 20);
         assert_eq!(only_json["usageMetadata"]["totalTokenCount"], 150);
 
-        // 3) Gemini terminal_usage_frames: finishReason + usageMetadata.
+        // 3) Gemini terminal_usage_frames: usage-only (never synthetic finishReason: STOP).
         let term = terminal_usage_frames(Protocol::Gemini, usage, None);
         assert_eq!(term.len(), 1);
         let term_text = String::from_utf8_lossy(&term[0]);
+        assert!(!term_text.contains("finishReason"), "{term_text}");
         let term_json: Value = serde_json::from_str(&sse::parse_frame(&term_text).data).unwrap();
-        assert_eq!(term_json["candidates"][0]["finishReason"], "STOP");
+        assert_eq!(term_json["candidates"], json!([]));
         assert_eq!(term_json["usageMetadata"]["promptTokenCount"], 100);
         assert_eq!(term_json["usageMetadata"]["candidatesTokenCount"], 30);
         assert_eq!(term_json["usageMetadata"]["thoughtsTokenCount"], 20);
         assert_eq!(term_json["usageMetadata"]["totalTokenCount"], 150);
+
+        // 3b) Unknown output is omitted rather than fabricated as 0.
+        let partial_usage = canonical::Usage {
+            input: Some(100),
+            output: None,
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+        };
+        let partial_term = terminal_usage_frames(Protocol::Gemini, partial_usage, None);
+        assert_eq!(partial_term.len(), 1);
+        let partial_json: Value = serde_json::from_str(
+            &sse::parse_frame(&String::from_utf8_lossy(&partial_term[0])).data,
+        )
+        .unwrap();
+        assert_eq!(partial_json["usageMetadata"]["promptTokenCount"], 100);
+        assert!(
+            partial_json["usageMetadata"]
+                .get("candidatesTokenCount")
+                .is_none()
+        );
+        assert!(
+            partial_json["usageMetadata"]
+                .get("totalTokenCount")
+                .is_none()
+        );
 
         // 4) frame_error recognizes array-wrapped Gemini error.
         let arr_err = sse::parse_frame(

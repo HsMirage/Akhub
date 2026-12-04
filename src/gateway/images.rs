@@ -22,7 +22,7 @@ use crate::domain::Protocol;
 use crate::gateway::error::{ErrorCode, GatewayError};
 use crate::gateway::passthrough::{self, unavailable_code};
 use crate::gateway::resources::rewrite_response_model;
-use crate::gateway::stream::{self, UsageBreakdown};
+use crate::gateway::stream::UsageBreakdown;
 use crate::health;
 use crate::storage::store::RequestRecord;
 use crate::upstream::{self, Endpoint, ResourceKind};
@@ -582,24 +582,17 @@ pub async fn task_status(
         &target.account.base_url,
         credential.secret.as_ref(),
     );
-    let (bytes, usage) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(mut value) => {
-            let mut usage = stream::usage_breakdown(&value);
-            if usage == UsageBreakdown::default()
-                && let Some(inner) = value.get("result")
-            {
-                usage = stream::usage_breakdown(inner);
-            }
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
             if rewrite_response_model(&mut value, &locator.logical_model, &locator.upstream_model) {
                 modified = true;
             }
-            let body_bytes = if modified {
+            if modified {
                 axum::body::Bytes::from(value.to_string())
             } else {
                 bytes
-            };
-            (body_bytes, usage)
+            }
         }
         Err(_) => {
             record_poll(
@@ -624,6 +617,8 @@ pub async fn task_status(
             );
         }
     };
+    // 轮询仅记录状态查询，不把上游完成态响应里的 token 用量重复计入每次轮询，
+    // 避免客户端多次查询同一任务时在 cost_summary 里重复累计生成用量。
     record_poll(
         &state,
         &group.group.id,
@@ -636,14 +631,10 @@ pub async fn task_status(
         upstream_status,
         None,
         Some(&credential),
-        usage,
+        UsageBreakdown::default(),
     );
-    // 原样回传：状态码、正文与 Retry-After 都是上游对"这个任务现在怎么样"的
-    // 权威回答，网关不加工（§14.9 与图片端点同一口径）。
-    //
-    // 但**必须显式 no-store**：同一个 URL 的答案随任务进度变化，任何中间层
-    // 缓存住它，客户端就会永远看到"处理中"。上游自己带 cache-control 时以它为
-    // 准；没带也不能让缓存替我们决定。
+    // 原样回传状态码、正文与 Retry-After，但依赖分组鉴权的资源查询必须统一强制
+    // `Cache-Control: no-store`，绝不继承上游 `public` 缓存头（防共享缓存跨组泄漏）。
     let mut builder = Response::builder().status(upstream_status);
     if let Some(value) = upstream_headers.get(header::CONTENT_TYPE) {
         builder = builder.header(header::CONTENT_TYPE, value.as_bytes());
@@ -651,11 +642,8 @@ pub async fn task_status(
     if let Some(value) = upstream_headers.get(header::RETRY_AFTER) {
         builder = builder.header(header::RETRY_AFTER, value.as_bytes());
     }
-    match upstream_headers.get(header::CACHE_CONTROL) {
-        Some(value) => builder = builder.header(header::CACHE_CONTROL, value.as_bytes()),
-        None => builder = builder.header(header::CACHE_CONTROL, "no-store"),
-    }
     builder
+        .header(header::CACHE_CONTROL, "no-store")
         .header("x-akhub-request-id", request_id)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())

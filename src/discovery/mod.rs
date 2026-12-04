@@ -125,6 +125,8 @@ async fn fetch_models_with_fallback(
                 .await
             {
                 Ok(fallback_names) if !fallback_names.is_empty() => Ok(fallback_names),
+                // 回退端点明确拒绝凭据时传递给外层，让多 Key 轮换继续尝试下一把 Key。
+                Err(fallback_err @ UpstreamError::BadStatus(401 | 403)) => Err(fallback_err),
                 _ => Ok(empty),
             }
         }
@@ -155,7 +157,7 @@ async fn fetch_gemini_model_list(
     let mut names = Vec::new();
     let mut page_token: Option<String> = None;
 
-    for _ in 0..MAX_GEMINI_MODEL_PAGES {
+    for page in 0..MAX_GEMINI_MODEL_PAGES {
         let mut url = base.clone();
         if let Some(token) = page_token.as_deref() {
             url.query_pairs_mut().append_pair("pageToken", token);
@@ -184,10 +186,20 @@ async fn fetch_gemini_model_list(
             }
         }
         match next_token {
-            Some(token) if seen_tokens.insert(token.clone()) => {
+            None => return Ok(names),
+            Some(token) => {
+                if !seen_tokens.insert(token.clone()) {
+                    return Err(UpstreamError::BadResponse(
+                        "上游 Gemini 模型列表返回重复的 nextPageToken，已拒绝不完整目录".into(),
+                    ));
+                }
+                if page + 1 >= MAX_GEMINI_MODEL_PAGES {
+                    return Err(UpstreamError::BadResponse(format!(
+                        "上游 Gemini 模型列表超过 {MAX_GEMINI_MODEL_PAGES} 页上限仍未结束，已拒绝不完整目录"
+                    )));
+                }
                 page_token = Some(token);
             }
-            _ => break,
         }
     }
     Ok(names)
@@ -878,7 +890,8 @@ mod tests {
         );
         server.abort();
 
-        // 2) Infinite pagination server is capped at MAX_GEMINI_MODEL_PAGES
+        // 2) Infinite pagination server is capped at MAX_GEMINI_MODEL_PAGES and returns error
+        //    instead of replacing the catalog with an incomplete slice.
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         let loop_app = Router::new().route(
@@ -899,9 +912,9 @@ mod tests {
         let server2 = tokio::spawn(async move { axum::serve(listener2, loop_app).await.unwrap() });
         let capped = fetch_gemini_model_list(&client, &format!("http://{addr2}"), "test-key")
             .await
-            .unwrap();
+            .unwrap_err();
         assert_eq!(hits.load(Ordering::SeqCst), MAX_GEMINI_MODEL_PAGES);
-        assert_eq!(capped.len(), MAX_GEMINI_MODEL_PAGES);
+        assert!(matches!(capped, UpstreamError::BadResponse(_)), "{capped}");
         server2.abort();
     }
 

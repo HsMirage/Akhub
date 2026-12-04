@@ -332,6 +332,24 @@ async fn proxy_lifecycle(
     }
     if action == Lifecycle::InputItems {
         crate::upstream::append_whitelisted_query(&mut url, raw_query);
+        // `/v1/responses/{id}/input_items` 支持可重复的 `include` / `include[]` 参数
+        //（如 `reasoning.encrypted_content`），仅限定在 input_items 路径放行并继续剥离 `key`。
+        if let Some(raw) = raw_query.map(str::trim).filter(|q| !q.is_empty()) {
+            let raw = raw.strip_prefix('?').unwrap_or(raw);
+            if let Ok(parsed) = reqwest::Url::parse(&format!("http://akhub.invalid/?{raw}")) {
+                let includes: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| matches!(k.as_ref(), "include" | "include[]"))
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if !includes.is_empty() {
+                    let mut serializer = url.query_pairs_mut();
+                    for (k, v) in includes {
+                        serializer.append_pair(&k, &v);
+                    }
+                }
+            }
+        }
     }
 
     crate::security::url_guard::assert_resolvable(&url, target.account.allow_private_network)

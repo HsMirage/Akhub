@@ -701,6 +701,38 @@ async fn handle_with_meta(
             .unwrap_or(requested_model)
     };
 
+    // Anthropic Message Batches 单次请求只能发往同一个上游账号：校验所有项的
+    // `params.model` 均解析到同一逻辑模型，避免混合模型批次把未映射模型名错发给首项账号。
+    if endpoint.spec().model_source == ModelSource::BatchItems
+        && !model_less
+        && let Some(items) = body.get("requests").and_then(serde_json::Value::as_array)
+    {
+        for item in items {
+            if let Some(item_model) = item
+                .pointer("/params/model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let resolved = group
+                    .find_model(item_model)
+                    .map(|m| m.model.name.as_str())
+                    .unwrap_or(item_model);
+                if resolved != logical_model {
+                    return GatewayError::new(
+                        ErrorCode::UnsupportedParameter,
+                        format!(
+                            "批处理请求包含多个不同的逻辑模型（{logical_model} 与 {item_model}），请按模型拆分批次"
+                        ),
+                    )
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                }
+            }
+        }
+    }
+
     // Responses 状态链在入口一次性处理：准备原生续链与可重放合并体、或
     // 立即报过期（§15.2）。仅作用于 OpenAI Responses 协议入口。
     let mut chain = responses::ChainPlan::new(group.group.id.clone(), logical_model.clone());
@@ -749,6 +781,67 @@ async fn handle_with_meta(
                     .with_protocol(protocol)
                     .with_request_id(request_id)
                     .into_response();
+            }
+        }
+    }
+
+    // Gemini 生成请求携带 `cachedContent` / `cached_content` 时，强制钉回创建该缓存的原账号与原凭据，
+    // 避免首次请求被加权抽签派发到不持有该缓存的其他账号。
+    if endpoint.is_gemini()
+        && chain.meta.resource_pin.is_none()
+        && let Some(cached_name) = body
+            .get("cachedContent")
+            .or_else(|| body.get("cached_content"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        let short_id = cached_name
+            .strip_prefix("cachedContents/")
+            .unwrap_or(cached_name);
+        let full_id = format!("cachedContents/{short_id}");
+        let mut found = None;
+        for candidate_id in [full_id.as_str(), short_id] {
+            match state
+                .store
+                .lookup_upstream_resource(
+                    &group.group.id,
+                    ResourceKind::GeminiCachedContent.as_str(),
+                    candidate_id,
+                    started_unix,
+                )
+                .await
+            {
+                Ok(Some(row)) => {
+                    found = Some(row);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, request_id, cached_name, "查询 Gemini 缓存归属失败");
+                    return GatewayError::new(ErrorCode::InternalError, "读取资源定位失败")
+                        .with_protocol(protocol)
+                        .with_request_id(request_id)
+                        .into_response();
+                }
+            }
+        }
+        match found {
+            Some(row) => {
+                chain.meta.resource_pin = Some(responses::PinnedResource {
+                    account_id: row.account_id,
+                    target_id: row.target_id,
+                    key_digest: (!row.key_digest.is_empty()).then_some(row.key_digest),
+                });
+            }
+            None => {
+                return GatewayError::new(
+                    ErrorCode::ResourceNotFound,
+                    format!("缓存上下文 {cached_name} 不存在或已过期"),
+                )
+                .with_protocol(protocol)
+                .with_request_id(request_id)
+                .into_response();
             }
         }
     }

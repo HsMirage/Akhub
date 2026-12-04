@@ -202,20 +202,34 @@ fn anthropic_list(names: &[String], group: &GroupView) -> Value {
     })
 }
 
-const GEMINI_GENERATION_METHODS: &[&str] = &[
-    "generateContent",
-    "streamGenerateContent",
-    "countTokens",
-    "embedContent",
-    "batchEmbedContents",
-];
+fn gemini_supported_methods(name: &str) -> Option<&'static [&'static str]> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("embedding")
+        || lower.contains("embed-")
+        || lower.starts_with("text-embedding")
+    {
+        return Some(&["embedContent", "batchEmbedContents"]);
+    }
+    if lower.starts_with("imagen") || lower.contains("/imagen") {
+        return Some(&["predict"]);
+    }
+    if lower.starts_with("veo") || lower.contains("/veo") {
+        return Some(&["predictLongRunning"]);
+    }
+    if lower.starts_with("gemini") || lower.contains("/gemini") || lower.starts_with("gemma") {
+        return Some(&["generateContent", "streamGenerateContent", "countTokens"]);
+    }
+    None
+}
 
 fn gemini_entry(name: &str) -> Value {
-    json!({
-        "name": format!("models/{name}"),
-        "displayName": name,
-        "supportedGenerationMethods": GEMINI_GENERATION_METHODS,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(format!("models/{name}")));
+    obj.insert("displayName".into(), json!(name));
+    if let Some(methods) = gemini_supported_methods(name) {
+        obj.insert("supportedGenerationMethods".into(), json!(methods));
+    }
+    Value::Object(obj)
 }
 
 fn gemini_list(names: &[String]) -> Value {
@@ -386,6 +400,7 @@ mod tests {
     fn gemini_shape_and_model_path_normalization() {
         let names = vec![
             "gemini-2.5-pro".to_string(),
+            "text-embedding-004".to_string(),
             "deepseek-ai/DeepSeek-V3".to_string(),
         ];
         let body = gemini_list(&names);
@@ -393,13 +408,17 @@ mod tests {
         assert_eq!(body["models"][0]["displayName"], "gemini-2.5-pro");
         assert_eq!(
             body["models"][0]["supportedGenerationMethods"],
-            json!([
-                "generateContent",
-                "streamGenerateContent",
-                "countTokens",
-                "embedContent",
-                "batchEmbedContents"
-            ])
+            json!(["generateContent", "streamGenerateContent", "countTokens"])
+        );
+        assert_eq!(
+            body["models"][1]["supportedGenerationMethods"],
+            json!(["embedContent", "batchEmbedContents"])
+        );
+        assert!(
+            body["models"][2]
+                .get("supportedGenerationMethods")
+                .is_none(),
+            "未知能力模型不应虚报 supportedGenerationMethods"
         );
 
         assert_eq!(

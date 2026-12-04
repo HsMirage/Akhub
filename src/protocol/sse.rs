@@ -91,6 +91,15 @@ impl FrameReader {
         let mut from = self.scanned;
         while let Some(end) = find_frame_end(&self.buffer, from) {
             let raw = &self.buffer[consumed..end];
+            if raw.len() > self.max_frame_bytes {
+                self.overflow = Some(format!(
+                    "上游单帧超过 {} 字节（已拒收），疑似上游异常或非 SSE 响应",
+                    self.max_frame_bytes
+                ));
+                self.buffer = Vec::new();
+                self.scanned = 0;
+                return frames;
+            }
             let frame = parse_frame(&String::from_utf8_lossy(raw));
             consumed = end;
             from = end;

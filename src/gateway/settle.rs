@@ -120,6 +120,24 @@ pub struct StreamSettlement {
     /// 防止 60 秒活跃防抖窗口阻止同项目其他会话切换到健康目标。
     pub project_key: Option<crate::routing::sticky::Key>,
     pub billing: Option<BillingContext>,
+    /// 流式创建的 Gemini Interaction 等有状态资源：收到 `interaction.created` 帧时
+    /// 在向客户端转发该帧之前写入 `upstream_resources`，避免客户端拿到 ID 后查询 404。
+    pub pending_resource: Option<PendingStreamResource>,
+}
+
+/// 流式响应中途从事件提取 ID 后写入 `upstream_resources` 所需的上下文。
+pub struct PendingStreamResource {
+    pub state: SharedState,
+    pub group_id: String,
+    pub kind: crate::upstream::ResourceKind,
+    pub account_id: String,
+    pub target_id: String,
+    pub key_digest: String,
+    pub logical_model: String,
+    pub upstream_model: String,
+    pub protocol: Protocol,
+    pub endpoint: crate::upstream::Endpoint,
+    pub request_id: String,
 }
 
 /// 异常结束时补发计费终止帧所需的请求上下文。
@@ -207,7 +225,7 @@ fn observed_first_content(settlement: &StreamSettlement) -> Option<Duration> {
 /// 等于白问上游一句。要变的是「网关知不知道用量」，不是「客户端看到什么」。
 pub fn settle_stream(
     response: Response,
-    settlement: StreamSettlement,
+    mut settlement: StreamSettlement,
     strip_unrequested_usage: bool,
 ) -> Response {
     let (parts, body) = response.into_parts();
@@ -216,6 +234,7 @@ pub fn settle_stream(
     let upstream_activity = settlement.upstream_activity.clone();
     let request_id = settlement.record.request_id.clone();
     let drain_budget = settlement.drain_budget;
+    let pending_resource = settlement.pending_resource.take();
     let is_image_endpoint = settlement
         .billing
         .as_ref()
@@ -261,6 +280,7 @@ pub fn settle_stream(
         request_id: request_id.clone(),
         is_image: is_image_endpoint,
         protocol,
+        pending_resource,
     }));
 
     let stream = downstream_stream(receiver, strip_unrequested_usage, client_gone);
@@ -292,6 +312,8 @@ struct UpstreamPump {
     is_image: bool,
     /// 下游协议：补发的终止帧/错误帧要长成它认的样子。
     protocol: Protocol,
+    /// 流式创建有状态资源（如 Gemini Interactions）的延迟登记上下文。
+    pending_resource: Option<PendingStreamResource>,
 }
 
 /// 收到上游错误帧但尚未拿到真实用量时，短暂等待上游补发尾帧 `usage` 的上限。
@@ -314,6 +336,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         request_id,
         is_image,
         protocol,
+        mut pending_resource,
     } = pump;
     let mut bytes_read = 0usize;
     let mut saw_error_frame = false;
@@ -413,9 +436,22 @@ async fn pump_upstream(pump: UpstreamPump) {
                     };
                     let frames = guard.settle(ending);
                     // 超时也要按上游口径补出带用量的终止帧，否则下游只看到流凭空
-                    // 断掉、无从计费（§26.3）。
+                    // 断掉、无从计费（§26.3）。Gemini 不能用合成 STOP 掩盖超时，
+                    // 先补仅含用量的帧，再发 DEADLINE_EXCEEDED 错误帧。
                     if gone_at.is_none() {
-                        if is_image || frames.is_empty() {
+                        if protocol == Protocol::Gemini {
+                            for frame in frames {
+                                let _ = sender.send(UpstreamChunk::Data(frame)).await;
+                            }
+                            let _ = sender
+                                .send(UpstreamChunk::Data(crate::protocol::stream_error(
+                                    protocol,
+                                    crate::gateway::error::ErrorCode::UpstreamTimeout,
+                                    "上游流式响应长时间未返回数据，请重试",
+                                    Some(&request_id),
+                                )))
+                                .await;
+                        } else if is_image || frames.is_empty() {
                             let _ = sender
                                 .send(UpstreamChunk::Data(crate::protocol::stream_error(
                                     protocol,
@@ -493,6 +529,13 @@ async fn pump_upstream(pump: UpstreamPump) {
                         }
                         let parsed =
                             crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+                        if pending_resource.is_some()
+                            && let Some(resource_id) =
+                                crate::gateway::stream::extract_gemini_interaction_id(&parsed)
+                            && let Some(pending) = pending_resource.take()
+                        {
+                            register_stream_resource(pending, resource_id).await;
+                        }
                         if is_error_frame(&parsed) {
                             saw_error_frame = true;
                             let has_real_input =
@@ -542,6 +585,13 @@ async fn pump_upstream(pump: UpstreamPump) {
             pending_after_error.push(raw_frame);
         } else {
             let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+            if pending_resource.is_some()
+                && let Some(resource_id) =
+                    crate::gateway::stream::extract_gemini_interaction_id(&parsed)
+                && let Some(pending) = pending_resource.take()
+            {
+                register_stream_resource(pending, resource_id).await;
+            }
             if is_error_frame(&parsed) {
                 saw_error_frame = true;
                 if gone_at.is_none()
@@ -592,25 +642,71 @@ async fn pump_upstream(pump: UpstreamPump) {
         Ending::Failed("upstream_exhausted")
     };
     let frames = guard.settle(ending);
-    // 客户端还在：上游传输中途断开时必须发出错误帧（包括图片流，避免静默截断）。
-    if upstream_broken && gone_at.is_none() {
-        let _ = sender
-            .send(UpstreamChunk::Data(crate::protocol::stream_error(
-                protocol,
-                crate::gateway::error::ErrorCode::UpstreamExhausted,
-                "上游流式响应中断",
-                Some(&request_id),
-            )))
-            .await;
-    }
-    // **图片端点不补 Chat 形状终止帧**：图片流的 usage 就挂在 `image_generation.completed`
-    // / `image_edit.completed` 事件上，再补一帧 Chat 形状的用量/收尾只会污染下游事件序列。
-    if !is_image {
-        for frame in frames {
-            let _ = sender.send(UpstreamChunk::Data(frame)).await;
+    // 客户端还在：仅在流未正常完成时（包括未完成的图片流）发出错误帧；
+    // Gemini 提前 EOF / 断流先发仅含用量的帧，再发 Gemini 错误帧（绝不合成 STOP）。
+    if gone_at.is_none() {
+        if protocol == Protocol::Gemini && matches!(ending, Ending::Failed(_)) && !saw_error_frame {
+            for frame in frames {
+                let _ = sender.send(UpstreamChunk::Data(frame)).await;
+            }
+            let _ = sender
+                .send(UpstreamChunk::Data(crate::protocol::stream_error(
+                    protocol,
+                    crate::gateway::error::ErrorCode::UpstreamExhausted,
+                    "上游流式响应中断",
+                    Some(&request_id),
+                )))
+                .await;
+        } else {
+            if upstream_broken && !matches!(ending, Ending::Completed) {
+                let _ = sender
+                    .send(UpstreamChunk::Data(crate::protocol::stream_error(
+                        protocol,
+                        crate::gateway::error::ErrorCode::UpstreamExhausted,
+                        "上游流式响应中断",
+                        Some(&request_id),
+                    )))
+                    .await;
+            }
+            // **图片端点不补 Chat 形状终止帧**：图片流的 usage 就挂在 `image_generation.completed`
+            // / `image_edit.completed` 事件上，再补一帧 Chat 形状的用量/收尾只会污染下游事件序列。
+            if !is_image {
+                for frame in frames {
+                    let _ = sender.send(UpstreamChunk::Data(frame)).await;
+                }
+            }
         }
     }
     let _ = sender.send(UpstreamChunk::End).await;
+}
+
+/// 将流式事件中提取出的有状态资源 ID 持久化到 `upstream_resources`（失败仅记警告）。
+async fn register_stream_resource(pending: PendingStreamResource, resource_id: String) {
+    let now = crate::storage::now_unix();
+    let row = crate::storage::store::UpstreamResourceRow {
+        group_id: pending.group_id,
+        kind: pending.kind.as_str().to_string(),
+        resource_id: resource_id.clone(),
+        account_id: pending.account_id,
+        target_id: pending.target_id,
+        key_digest: pending.key_digest,
+        logical_model: pending.logical_model,
+        upstream_model: pending.upstream_model,
+        protocol: pending.protocol.as_str().to_string(),
+        endpoint: pending.endpoint.as_str().to_string(),
+        meta_json: None,
+        created_at: now,
+        expires_at: now.saturating_add(pending.kind.default_ttl_secs()),
+    };
+    if let Err(error) = pending.state.store.upsert_upstream_resource(&row).await {
+        tracing::warn!(
+            %error,
+            request_id = pending.request_id,
+            kind = pending.kind.as_str(),
+            resource_id,
+            "流式写入上游资源定位记录失败"
+        );
+    }
 }
 
 /// 收尾信号与输出用量都已到手：drain 再读也不会多出可计费的东西。
@@ -985,6 +1081,7 @@ fn settle_one(
 pub fn settle_raw_stream(response: Response, settlement: StreamSettlement) -> Response {
     let (parts, body) = response.into_parts();
     let idle_timeout = settlement.idle_timeout;
+    let sniff_gemini_json_usage = settlement.protocol == Protocol::Gemini;
     let expected_len = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -994,12 +1091,19 @@ pub fn settle_raw_stream(response: Response, settlement: StreamSettlement) -> Re
         settlement: Some(settlement),
         expected_len,
         bytes_sent: 0,
+        gemini_usage: sniff_gemini_json_usage.then(GeminiJsonArrayUsageSniffer::new),
     };
     let stream = async_stream::stream! {
         let mut input = body.into_data_stream();
+        let mut last_progress = tokio::time::Instant::now();
         loop {
             let next = match idle_timeout {
-                Some(wait) => match tokio::time::timeout(wait, input.next()).await {
+                Some(wait) => match tokio::time::timeout(
+                    wait.saturating_sub(last_progress.elapsed()),
+                    input.next(),
+                )
+                .await
+                {
                     Ok(item) => item,
                     Err(_) => {
                         guard.settle(Ending::Failed("upstream_timeout"));
@@ -1017,8 +1121,10 @@ pub fn settle_raw_stream(response: Response, settlement: StreamSettlement) -> Re
             match next {
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {
+                        last_progress = tokio::time::Instant::now();
                         guard.mark_first_byte();
                         guard.record_bytes(chunk.len() as u64);
+                        guard.observe_chunk(&chunk);
                     }
                     yield Ok(chunk);
                 }
@@ -1041,6 +1147,7 @@ struct RawSettlementGuard {
     settlement: Option<StreamSettlement>,
     expected_len: Option<u64>,
     bytes_sent: u64,
+    gemini_usage: Option<GeminiJsonArrayUsageSniffer>,
 }
 
 impl RawSettlementGuard {
@@ -1056,13 +1163,158 @@ impl RawSettlementGuard {
         self.bytes_sent = self.bytes_sent.saturating_add(len);
     }
 
+    fn observe_chunk(&mut self, chunk: &[u8]) {
+        if let Some(sniffer) = self.gemini_usage.as_mut() {
+            sniffer.push(chunk);
+        }
+    }
+
     fn settle(&mut self, ending: Ending) {
         let Some(settlement) = self.settlement.take() else {
             return;
         };
-        let accounting = StreamAccounting::new(settlement.protocol);
-        settle_one(settlement, ending, &accounting, None);
+        let input_estimate = settlement.billing.as_ref().map(|ctx| {
+            crate::gateway::passthrough::estimate_input_tokens(
+                ctx.endpoint,
+                ctx.request_bytes,
+                &ctx.body,
+                ctx.raw.as_ref(),
+            )
+        });
+        let mut accounting = StreamAccounting::new(settlement.protocol);
+        if let Some(mut sniffer) = self.gemini_usage.take() {
+            sniffer.finish_into(&mut accounting);
+        }
+        settle_one(settlement, ending, &accounting, input_estimate);
     }
+}
+
+/// 面向非 SSE Gemini JSON 数组流（无 `alt=sse` 的 `:streamGenerateContent`）的有界用量提取器。
+///
+/// 不改动任何转发字节，仅在最多 64 KiB 的滑动尾窗里增量提取 `"usageMetadata": {...}` 对象，
+/// 兼容跨 chunk 切分，并用与 SSE 路径完全一致的 [`StreamAccounting::absorb_gemini_usage_metadata`] 结算。
+struct GeminiJsonArrayUsageSniffer {
+    window: Vec<u8>,
+    extracted: Vec<serde_json::Value>,
+}
+
+impl GeminiJsonArrayUsageSniffer {
+    const MAX_WINDOW_BYTES: usize = 64 * 1024;
+    const NEEDLE: &'static [u8] = b"\"usageMetadata\"";
+
+    fn new() -> Self {
+        Self {
+            window: Vec::new(),
+            extracted: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.window.extend_from_slice(chunk);
+        self.drain_complete_objects();
+        if self.window.len() > Self::MAX_WINDOW_BYTES {
+            let keep = Self::MAX_WINDOW_BYTES;
+            let drop_len = self.window.len() - keep;
+            self.window.drain(..drop_len);
+        }
+    }
+
+    fn drain_complete_objects(&mut self) {
+        let mut cursor = 0usize;
+        while let Some(rel) = find_bytes(&self.window[cursor..], Self::NEEDLE) {
+            let key_start = cursor + rel;
+            let mut pos = key_start + Self::NEEDLE.len();
+            while pos < self.window.len() && self.window[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= self.window.len() {
+                break;
+            }
+            if self.window[pos] != b':' {
+                cursor = pos;
+                continue;
+            }
+            pos += 1;
+            while pos < self.window.len() && self.window[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= self.window.len() {
+                break;
+            }
+            if self.window[pos] != b'{' {
+                cursor = pos + 1;
+                continue;
+            }
+            let Some(obj_end) = find_balanced_json_object(&self.window, pos) else {
+                // 该对象尚未收完，保留从 key_start 开始的后缀等下一块到达。
+                if key_start > 0 {
+                    self.window.drain(..key_start);
+                }
+                return;
+            };
+            if let Ok(meta) =
+                serde_json::from_slice::<serde_json::Value>(&self.window[pos..obj_end])
+            {
+                self.extracted.push(meta);
+            }
+            cursor = obj_end;
+        }
+        if cursor > 0 {
+            self.window.drain(..cursor);
+        } else if self.window.len() > Self::NEEDLE.len() * 2 {
+            // 没有命中 key 时只需保留尾部一小段防止 `"usageMetadata"` 跨块被切开。
+            let keep = Self::NEEDLE.len();
+            let drop_len = self.window.len() - keep;
+            self.window.drain(..drop_len);
+        }
+    }
+
+    fn finish_into(&mut self, accounting: &mut StreamAccounting) {
+        self.drain_complete_objects();
+        for meta in self.extracted.drain(..) {
+            accounting.absorb_gemini_usage_metadata(&meta);
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_balanced_json_object(buf: &[u8], start: usize) -> Option<usize> {
+    if buf.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &b) in buf[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Drop for RawSettlementGuard {

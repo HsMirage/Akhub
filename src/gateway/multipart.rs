@@ -472,14 +472,19 @@ impl<'a, R: io::Read> ChunkWindow<'a, R> {
         self.base_offset + self.pos
     }
 
-    /// 压缩已消费的前缀（保留最多 2 字节用于检查 `\r\n`）并尽量补足到至少 `min_avail` 字节。
-    fn compact_and_fill(&mut self, min_avail: usize) -> io::Result<()> {
+    /// 压缩已消费的前缀（保留最多 2 字节用于检查 `\r\n`），同步维护绝对偏移。
+    fn compact_prefix(&mut self) {
         let drop_len = self.pos.saturating_sub(2);
         if drop_len > 0 {
             self.buf.drain(..drop_len);
             self.base_offset += drop_len;
             self.pos -= drop_len;
         }
+    }
+
+    /// 压缩已消费的前缀（保留最多 2 字节用于检查 `\r\n`）并尽量补足到至少 `min_avail` 字节。
+    fn compact_and_fill(&mut self, min_avail: usize) -> io::Result<()> {
+        self.compact_prefix();
         while !self.eof && self.buf.len().saturating_sub(self.pos) < min_avail {
             let mut scratch = [0u8; STREAM_CHUNK_BYTES];
             let read = self.reader.read(&mut scratch)?;
@@ -492,8 +497,9 @@ impl<'a, R: io::Read> ChunkWindow<'a, R> {
         Ok(())
     }
 
-    /// 仅追加读入更多数据，不丢弃 `pos` 之后的待检查字节。
+    /// 补读更多数据前先释放 `pos` 之前已扫描的前缀（保留前导 2 字节），防止连续跨块候选导致窗口膨胀。
     fn fill_more(&mut self) -> io::Result<bool> {
+        self.compact_prefix();
         if self.eof {
             return Ok(false);
         }
@@ -703,6 +709,11 @@ fn advance_to_first_delimiter<R: io::Read>(
                             search = win.pos;
                             continue;
                         }
+                        if let DelimiterCheck::Match(kind) =
+                            classify_delimiter_at(&win.buf, win.pos, delimiter.len(), win.eof)
+                        {
+                            return Ok(Some(kind));
+                        }
                         return Ok(None);
                     }
                     DelimiterCheck::NotMatch => {}
@@ -822,6 +833,13 @@ fn scan_until_next_delimiter<R: io::Read>(
                         if win.fill_more()? {
                             search = win.pos;
                             continue;
+                        }
+                        // fill_more() 首次观测到 EOF：RFC 2046 允许闭合 `--boundary--` 后无 CRLF，
+                        // 用更新后的 win.eof 重新判定同一候选。
+                        if let DelimiterCheck::Match(kind) =
+                            classify_delimiter_at(&win.buf, win.pos, delimiter.len(), win.eof)
+                        {
+                            return Ok(Some((win.pos, kind)));
                         }
                         return Ok(None);
                     }
@@ -1338,5 +1356,40 @@ mod tests {
         .unwrap();
         assert!(parsed.to_reqwest_body(Some("bad\r\nmodel")).is_err());
         assert!(parsed.to_reqwest_body(Some("")).is_err());
+    }
+
+    #[test]
+    fn closing_delimiter_without_trailing_crlf_after_large_part_is_accepted_and_truncated_rejected()
+    {
+        let boundary = "eof-boundary";
+        let big_file = vec![b'X'; 70 * 1024];
+        let mut valid = Vec::new();
+        valid.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        valid.extend_from_slice(&big_file);
+        valid.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nsora-2\r\n--{boundary}--"
+            )
+            .as_bytes(),
+        );
+        let summary = scan_multipart_slice(
+            &valid,
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+        );
+        assert_eq!(summary.model.as_deref(), Some("sora-2"));
+        assert_eq!(summary.model_value_spans.len(), 1);
+
+        // 真正截断的分隔符（缺少第二个 `-`）必须判为不完整，不能误认成闭合。
+        let truncated = &valid[..valid.len() - 1];
+        let bad_summary = scan_multipart_slice(
+            truncated,
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+        );
+        assert_eq!(bad_summary.model, None);
     }
 }

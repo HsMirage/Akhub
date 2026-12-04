@@ -635,46 +635,80 @@ impl Store {
         row.map(Self::upstream_resource_row).transpose()
     }
 
-    /// 删除指定分组下的资源定位记录。
+    /// 删除指定分组与账号下的资源定位记录（附带 `account_id` 避免旧 DELETE 误删同键新定位）。
     pub async fn delete_upstream_resource(
         &self,
         group_id: &str,
         kind: &str,
         resource_id: &str,
+        account_id: &str,
     ) -> Result<bool> {
         let affected = sqlx::query(
             "DELETE FROM upstream_resources
-              WHERE group_id = ? AND kind = ? AND resource_id = ?",
+              WHERE group_id = ? AND kind = ? AND resource_id = ? AND account_id = ?",
         )
         .bind(group_id)
         .bind(kind)
         .bind(resource_id)
+        .bind(account_id)
         .execute(&self.pool)
         .await?
         .rows_affected();
         Ok(affected > 0)
     }
 
-    /// 列出指定分组与类别下尚未过期的近期资源（按创建时间倒序）。
+    /// 列出指定分组与类别下尚未过期的近期资源（按 `(created_at DESC, resource_id DESC)` 稳定游标分页）。
     pub async fn list_upstream_resources(
         &self,
         group_id: &str,
         kind: &str,
         now: i64,
         limit: i64,
+        after_id: Option<&str>,
     ) -> Result<Vec<UpstreamResourceRow>> {
-        let rows = sqlx::query(
-            "SELECT * FROM upstream_resources
-              WHERE group_id = ? AND kind = ? AND expires_at > ?
-              ORDER BY created_at DESC
-              LIMIT ?",
-        )
-        .bind(group_id)
-        .bind(kind)
-        .bind(now)
-        .bind(limit.max(0))
-        .fetch_all(&self.reader)
-        .await?;
+        let rows = if let Some(cursor_id) = after_id.map(str::trim).filter(|id| !id.is_empty()) {
+            let cursor_created: Option<i64> = sqlx::query_scalar(
+                "SELECT created_at FROM upstream_resources
+                  WHERE group_id = ? AND kind = ? AND resource_id = ?",
+            )
+            .bind(group_id)
+            .bind(kind)
+            .bind(cursor_id)
+            .fetch_optional(&self.reader)
+            .await?;
+            let Some(cursor_created) = cursor_created else {
+                return Ok(Vec::new());
+            };
+            sqlx::query(
+                "SELECT * FROM upstream_resources
+                  WHERE group_id = ? AND kind = ? AND expires_at > ?
+                    AND (created_at < ? OR (created_at = ? AND resource_id < ?))
+                  ORDER BY created_at DESC, resource_id DESC
+                  LIMIT ?",
+            )
+            .bind(group_id)
+            .bind(kind)
+            .bind(now)
+            .bind(cursor_created)
+            .bind(cursor_created)
+            .bind(cursor_id)
+            .bind(limit.max(0))
+            .fetch_all(&self.reader)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM upstream_resources
+                  WHERE group_id = ? AND kind = ? AND expires_at > ?
+                  ORDER BY created_at DESC, resource_id DESC
+                  LIMIT ?",
+            )
+            .bind(group_id)
+            .bind(kind)
+            .bind(now)
+            .bind(limit.max(0))
+            .fetch_all(&self.reader)
+            .await?
+        };
         rows.into_iter().map(Self::upstream_resource_row).collect()
     }
 

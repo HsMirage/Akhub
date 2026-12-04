@@ -59,7 +59,7 @@ const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 /// 内网代取重定向时的最大跳数。
 const MAX_INTERNAL_REDIRECTS: usize = 3;
 
-/// 二进制流式下载需要透传给客户端的响应头白名单。
+/// 二进制流式下载需要透传给客户端的响应头白名单（不含 `Cache-Control`，由网关强制 `no-store`）。
 const BINARY_FORWARD_HEADERS: &[HeaderName] = &[
     header::CONTENT_TYPE,
     header::CONTENT_LENGTH,
@@ -68,7 +68,6 @@ const BINARY_FORWARD_HEADERS: &[HeaderName] = &[
     header::CONTENT_RANGE,
     header::ETAG,
     header::LAST_MODIFIED,
-    header::CACHE_CONTROL,
 ];
 
 /// 单次资源直连请求的描述。
@@ -265,6 +264,8 @@ impl DirectResourceProxy {
         };
 
         // 6. 构造防穿越且带白名单查询参数的上游 URL（`?key=` 强制剥离）。
+        let allow_update_mask =
+            req.kind == ResourceKind::GeminiCachedContent && req.method == Method::PATCH;
         let url_result = build_resource_upstream_url(
             &target.account.base_url,
             req.prefer_row_path_under_v1beta,
@@ -272,6 +273,7 @@ impl DirectResourceProxy {
             &req.upstream_suffix,
             &req.upstream_segments,
             req.raw_query,
+            allow_update_mask,
         );
         let url = match url_result {
             Ok(url) => url,
@@ -546,14 +548,11 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                     stream::UsageBreakdown::default(),
                     true,
                 );
-                let mut builder = Response::builder()
+                return Response::builder()
                     .status(status)
                     .header(header::LOCATION, redirect_url.as_str())
-                    .header("x-akhub-request-id", &ctx.request_id);
-                if let Some(cc) = response.headers().get(header::CACHE_CONTROL) {
-                    builder = builder.header(header::CACHE_CONTROL, cc.as_bytes());
-                }
-                return builder
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-akhub-request-id", &ctx.request_id)
                     .body(Body::empty())
                     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
@@ -699,9 +698,40 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
     let upstream_headers = response.headers().clone();
 
     if !upstream_status.is_success() {
-        let bytes = passthrough::read_upstream_body(response, MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
+        let bytes = match tokio::time::timeout(
+            POLL_TIMEOUT,
+            passthrough::read_upstream_body(response, MAX_ERROR_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => Bytes::new(),
+            Err(_) => {
+                ctx.admission.settle(health::Outcome::Fault, None);
+                record_resource_call(
+                    &ctx.state,
+                    &ctx.group_id,
+                    ctx.endpoint,
+                    ctx.protocol,
+                    ctx.logical_model.as_deref(),
+                    Some(&ctx.target),
+                    Some(&ctx.credential),
+                    &ctx.request_id,
+                    ctx.request_bytes,
+                    ctx.started_unix,
+                    ctx.started,
+                    Some(upstream_status.as_u16()),
+                    ErrorCode::UpstreamTimeout.status(),
+                    Some(ErrorCode::UpstreamTimeout),
+                    stream::UsageBreakdown::default(),
+                    true,
+                );
+                return GatewayError::new(ErrorCode::UpstreamTimeout, "读取上游错误响应正文超时")
+                    .with_protocol(ctx.protocol)
+                    .with_request_id(ctx.request_id)
+                    .into_response();
+            }
+        };
         let outcome = if upstream_status.is_server_error() {
             health::Outcome::Fault
         } else {
@@ -752,7 +782,9 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
             builder = builder.header(name, value.as_bytes());
         }
     }
-    builder = builder.header("x-akhub-request-id", &ctx.request_id);
+    builder = builder
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-akhub-request-id", &ctx.request_id);
 
     let expected_len = upstream_headers
         .get(header::CONTENT_LENGTH)
@@ -959,13 +991,22 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
     };
     ctx.admission.settle(outcome, None);
 
-    // DELETE 收到 2xx 或 404 时清理本地资源映射。
+    // DELETE 收到 2xx，或使用原建单凭据收到 404 时清理本地资源映射；
+    // 若原凭据停用后改用替代凭据收到 404，保留原定位避免误删（按凭据隔离的上游）。
+    let used_original_credential =
+        ctx.row.key_digest.is_empty() || ctx.credential.credential_digest == ctx.row.key_digest;
     if ctx.method == Method::DELETE
-        && (upstream_status.is_success() || upstream_status == StatusCode::NOT_FOUND)
+        && (upstream_status.is_success()
+            || (upstream_status == StatusCode::NOT_FOUND && used_original_credential))
         && let Err(error) = ctx
             .state
             .store
-            .delete_upstream_resource(&ctx.group_id, ctx.kind.as_str(), &ctx.row.resource_id)
+            .delete_upstream_resource(
+                &ctx.group_id,
+                ctx.kind.as_str(),
+                &ctx.row.resource_id,
+                &ctx.row.account_id,
+            )
             .await
     {
         tracing::warn!(
@@ -1052,8 +1093,15 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             // 衍生资源 ID 链式绑定：
             // 1) POST /v1/videos/{id}/remix -> 新视频 id 绑定到同一账号/目标/凭据；
             // 2) GET /v1/query/video_generation -> file_id 绑定为 MinimaxFile，供 /v1/files/retrieve 定位。
-            record_derived_resources(&ctx.state, &ctx.row, ctx.endpoint, &value, &ctx.request_id)
-                .await;
+            record_derived_resources(
+                &ctx.state,
+                &ctx.row,
+                &ctx.credential.credential_digest,
+                ctx.endpoint,
+                &value,
+                &ctx.request_id,
+            )
+            .await;
 
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
             if rewrite_response_model(&mut value, &ctx.row.logical_model, &ctx.row.upstream_model) {
@@ -1097,11 +1145,8 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
     if let Some(value) = upstream_headers.get(header::RETRY_AFTER) {
         builder = builder.header(header::RETRY_AFTER, value.as_bytes());
     }
-    match upstream_headers.get(header::CACHE_CONTROL) {
-        Some(value) => builder = builder.header(header::CACHE_CONTROL, value.as_bytes()),
-        None => builder = builder.header(header::CACHE_CONTROL, "no-store"),
-    }
     builder
+        .header(header::CACHE_CONTROL, "no-store")
         .header("x-akhub-request-id", &ctx.request_id)
         .body(Body::from(final_bytes))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
@@ -1134,6 +1179,7 @@ pub(crate) fn rewrite_response_model(
 async fn record_derived_resources(
     state: &SharedState,
     parent: &UpstreamResourceRow,
+    actual_key_digest: &str,
     endpoint: Endpoint,
     value: &Value,
     request_id: &str,
@@ -1155,7 +1201,7 @@ async fn record_derived_resources(
         resource_id: derived_id.clone(),
         account_id: parent.account_id.clone(),
         target_id: parent.target_id.clone(),
-        key_digest: parent.key_digest.clone(),
+        key_digest: actual_key_digest.to_string(),
         logical_model: parent.logical_model.clone(),
         upstream_model: parent.upstream_model.clone(),
         protocol: parent.protocol.clone(),
@@ -1258,14 +1304,22 @@ async fn list_resources(
         }
     }
 
-    // 多账号或零账号分组：从本地资源定位表构造确定性列表响应。
+    // 多账号或零账号分组：从本地资源定位表构造确定性游标分页列表响应。
     let limit = extract_query_param(uri.query(), "limit")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(20)
         .clamp(1, 100);
-    let rows = match state
+    let after_id = extract_query_param(uri.query(), "after_id")
+        .or_else(|| extract_query_param(uri.query(), "after"));
+    let mut rows = match state
         .store
-        .list_upstream_resources(&group.group.id, kind.as_str(), started_unix, limit)
+        .list_upstream_resources(
+            &group.group.id,
+            kind.as_str(),
+            started_unix,
+            limit + 1,
+            after_id.as_deref(),
+        )
         .await
     {
         Ok(rows) => rows,
@@ -1277,8 +1331,10 @@ async fn list_resources(
                 .into_response();
         }
     };
+    let has_more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
 
-    let body = build_local_list_envelope(kind, protocol, &rows);
+    let body = build_local_list_envelope(kind, protocol, &rows, has_more);
     record_resource_call(
         &state,
         &group.group.id,
@@ -1572,6 +1628,7 @@ fn build_local_list_envelope(
     kind: ResourceKind,
     protocol: Protocol,
     rows: &[UpstreamResourceRow],
+    has_more: bool,
 ) -> Value {
     let first_id = rows.first().map(|r| r.resource_id.clone());
     let last_id = rows.last().map(|r| r.resource_id.clone());
@@ -1588,7 +1645,7 @@ fn build_local_list_envelope(
             .collect();
         return json!({
             "data": data,
-            "has_more": false,
+            "has_more": has_more,
             "first_id": first_id,
             "last_id": last_id,
         });
@@ -1616,7 +1673,7 @@ fn build_local_list_envelope(
     json!({
         "object": "list",
         "data": data,
-        "has_more": false,
+        "has_more": has_more,
         "first_id": first_id,
         "last_id": last_id,
     })
@@ -1700,13 +1757,40 @@ fn build_resource_upstream_url(
     upstream_suffix: &str,
     upstream_segments: &[String],
     raw_query: Option<&str>,
+    allow_update_mask: bool,
 ) -> Result<Url, upstream::UpstreamError> {
-    if prefer_row_path_under_v1beta && let Some(rest) = row_resource_id.strip_prefix("models/") {
-        let segs: Vec<&str> = rest.split('/').collect();
-        return upstream::build_dynamic_url(base_url, "v1beta/models", segs, raw_query);
+    let mut url = if prefer_row_path_under_v1beta {
+        if let Some(rest) = row_resource_id.strip_prefix("models/") {
+            let segs: Vec<&str> = rest.split('/').collect();
+            upstream::build_dynamic_url(base_url, "v1beta/models", segs, raw_query)?
+        } else if let Some(rest) = row_resource_id.strip_prefix("operations/") {
+            let segs: Vec<&str> = rest.split('/').collect();
+            upstream::build_dynamic_url(base_url, "v1beta/operations", segs, raw_query)?
+        } else {
+            let seg_refs: Vec<&str> = upstream_segments.iter().map(String::as_str).collect();
+            upstream::build_dynamic_url(base_url, upstream_suffix, seg_refs, raw_query)?
+        }
+    } else {
+        let seg_refs: Vec<&str> = upstream_segments.iter().map(String::as_str).collect();
+        upstream::build_dynamic_url(base_url, upstream_suffix, seg_refs, raw_query)?
+    };
+    if allow_update_mask && let Some(raw) = raw_query.map(str::trim).filter(|q| !q.is_empty()) {
+        let raw = raw.strip_prefix('?').unwrap_or(raw);
+        if let Ok(parsed) = Url::parse(&format!("http://akhub.invalid/?{raw}")) {
+            let masks: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k.as_ref() == "updateMask")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if !masks.is_empty() {
+                let mut serializer = url.query_pairs_mut();
+                for (k, v) in masks {
+                    serializer.append_pair(&k, &v);
+                }
+            }
+        }
     }
-    let seg_refs: Vec<&str> = upstream_segments.iter().map(String::as_str).collect();
-    upstream::build_dynamic_url(base_url, upstream_suffix, seg_refs, raw_query)
+    Ok(url)
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {
@@ -2664,17 +2748,19 @@ mod tests {
             created_at: 1_700_000_000,
             expires_at: 1_700_600_000,
         }];
-        let openai = build_local_list_envelope(ResourceKind::Video, Protocol::OpenAiChat, &rows);
+        let openai =
+            build_local_list_envelope(ResourceKind::Video, Protocol::OpenAiChat, &rows, true);
         assert_eq!(openai["object"], "list");
         assert_eq!(openai["data"][0]["id"], "vid_1");
         assert_eq!(openai["data"][0]["object"], "video");
         assert_eq!(openai["data"][0]["model"], "sora-2");
-        assert_eq!(openai["has_more"], false);
+        assert_eq!(openai["has_more"], true);
 
         let anthropic = build_local_list_envelope(
             ResourceKind::AnthropicBatch,
             Protocol::AnthropicMessages,
             &rows,
+            false,
         );
         assert_eq!(anthropic["data"][0]["id"], "vid_1");
         assert_eq!(anthropic["data"][0]["type"], "message_batch");
@@ -2697,6 +2783,7 @@ mod tests {
                 "v1beta/operations",
                 &["op-123".to_string()],
                 Some("key=secret"),
+                false,
             )
             .unwrap();
             assert_eq!(
@@ -2706,5 +2793,31 @@ mod tests {
             );
             assert!(url.query().is_none(), "key 必须被剥离：{url}");
         }
+
+        // operations/ 前缀也直接映射到 /v1beta/operations/...，不误拼模型路径。
+        let op_url = build_resource_upstream_url(
+            "https://generativelanguage.googleapis.com",
+            true,
+            "operations/op-root-9",
+            "v1beta/models",
+            &["veo-3".into(), "operations".into(), "op-root-9".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(op_url.path(), "/v1beta/operations/op-root-9");
+
+        // Gemini cachedContents PATCH 放行 updateMask 并继续剥离 key。
+        let patch_url = build_resource_upstream_url(
+            "https://generativelanguage.googleapis.com",
+            false,
+            "cachedContents/c1",
+            "v1beta/cachedContents",
+            &["c1".into()],
+            Some("updateMask=ttl&key=secret"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(patch_url.query(), Some("updateMask=ttl"));
     }
 }

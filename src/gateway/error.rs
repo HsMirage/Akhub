@@ -213,7 +213,7 @@ fn private_error_frame(
         frame = with_cyber_code(&frame);
     }
     if let Some(usage) = safe_usage {
-        frame = with_safe_usage(&frame, usage);
+        frame = with_safe_usage(&frame, protocol, usage);
     }
     frame
 }
@@ -223,10 +223,11 @@ fn usage_completeness(usage: &serde_json::Value) -> (bool, bool) {
     let has_in = usage.get("input_tokens").is_some()
         || usage.get("prompt_tokens").is_some()
         || usage.get("promptTokenCount").is_some();
+    // Gemini `thoughtsTokenCount` 仅代表思考用量，不能单独代表完整输出用量
+    // （候选正文 `candidatesTokenCount` 可能在下一帧到达）。
     let has_out = usage.get("output_tokens").is_some()
         || usage.get("completion_tokens").is_some()
-        || usage.get("candidatesTokenCount").is_some()
-        || usage.get("thoughtsTokenCount").is_some();
+        || usage.get("candidatesTokenCount").is_some();
     (has_in, has_out)
 }
 
@@ -244,6 +245,10 @@ fn raw_frame_usage_flags(raw: &[u8]) -> (bool, bool) {
 ///
 /// 逐个对候选调用 `sanitize_usage`，避免 `response.usage: null` 或空对象阻断回退到顶层 `usage`。
 fn extract_safe_usage(payload: &serde_json::Value) -> Option<serde_json::Value> {
+    let root = payload
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(payload);
     [
         "/response/usage",
         "/message/usage",
@@ -251,7 +256,7 @@ fn extract_safe_usage(payload: &serde_json::Value) -> Option<serde_json::Value> 
         "/usageMetadata",
     ]
     .into_iter()
-    .find_map(|path| payload.pointer(path).and_then(sanitize_usage))
+    .find_map(|path| root.pointer(path).and_then(sanitize_usage))
 }
 
 /// 清洗 `usage` 对象：仅保留各协议标准 Token 整数字段及显式白名单的 `*_tokens_details` 整数字段
@@ -355,23 +360,17 @@ fn sanitize_usage(raw: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// 把已清洗的纯数值 `usage` 附加到网关构造的错误帧顶层，供外层结算吸收真实用量。
-fn with_safe_usage(frame: &axum::body::Bytes, usage: serde_json::Value) -> axum::body::Bytes {
+fn with_safe_usage(
+    frame: &axum::body::Bytes,
+    protocol: Protocol,
+    usage: serde_json::Value,
+) -> axum::body::Bytes {
     let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(frame));
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&parsed.data) else {
         return frame.clone();
     };
-    let is_gemini_usage = [
-        "promptTokenCount",
-        "candidatesTokenCount",
-        "thoughtsTokenCount",
-        "cachedContentTokenCount",
-        "toolUsePromptTokenCount",
-        "totalTokenCount",
-    ]
-    .iter()
-    .any(|k| usage.get(*k).is_some());
     if let Some(obj) = value.as_object_mut() {
-        let field = if is_gemini_usage {
+        let field = if protocol == Protocol::Gemini {
             "usageMetadata"
         } else {
             "usage"
