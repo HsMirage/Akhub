@@ -916,13 +916,14 @@ fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
 
 /// 去掉末尾版本段后的站点前缀：形如 `` 或 `/api`，**不带结尾斜杠**。
 ///
-/// 三段判定合在一起才不漏：`/v1` 是纯粹的版本段，剥完就是站点根（空串）；
-/// `/api/v1` 剥掉后还剩前缀 `/api`；其余路径（`/proxy`、`/v1beta`）原样保留。
-/// 少了最后那次 trim，`/api/v1` 会留下 `/api/`，拼出来就是
+/// 末尾为 `/v1` 或 `/v1beta` 时视作推理版本段剥掉：`/v1`、`/v1beta` 剥完就是
+/// 站点根（空串）；`/api/v1`、`/proxy/v1beta` 剥掉后还剩挂载前缀 `/api`、`/proxy`；
+/// 其余路径原样保留。少了最后那次 trim，`/api/v1` 会留下 `/api/`，拼出来就是
 /// `/api//api/user/self/groups` 这种上游肯定不认的地址。
 fn api_root_path(url: &reqwest::Url) -> String {
     let path = url.path().trim_end_matches('/');
-    path.strip_suffix("/v1")
+    path.strip_suffix("/v1beta")
+        .or_else(|| path.strip_suffix("/v1"))
         .unwrap_or(path)
         .trim_end_matches('/')
         .to_string()
@@ -1252,12 +1253,31 @@ mod tests {
                 .as_str(),
             "https://host/api/api/user/self/groups"
         );
-        // 只有末段正好是 `v1` 才剥；别的路径原样保留。
+        // Gemini 账号的 `/v1beta` 版本段同样剥掉，便于 New API / Sub2API 探针命站点根。
         assert_eq!(
             probe_url("https://host/v1beta", "api/user/self/groups")
                 .unwrap()
                 .as_str(),
-            "https://host/v1beta/api/user/self/groups"
+            "https://host/api/user/self/groups"
+        );
+        assert_eq!(
+            probe_url("https://host/v1beta/", "v1/sub2api/billing")
+                .unwrap()
+                .as_str(),
+            "https://host/v1/sub2api/billing"
+        );
+        assert_eq!(
+            probe_url("https://host/proxy/v1beta", "api/user/self/groups")
+                .unwrap()
+                .as_str(),
+            "https://host/proxy/api/user/self/groups"
+        );
+        // 其余非版本路径原样保留。
+        assert_eq!(
+            probe_url("https://host/v2custom", "api/user/self/groups")
+                .unwrap()
+                .as_str(),
+            "https://host/v2custom/api/user/self/groups"
         );
         // 查询串与片段不参与拼接。
         assert_eq!(

@@ -5,6 +5,7 @@ import { navigateTo } from "../lib/store";
 import type { Data } from "../lib/store";
 import {
   ENDPOINT_LABELS,
+  ENDPOINT_PROTOCOLS,
   PROTOCOL_LABELS,
   TARGET_STATUS_LABELS,
   type AttemptRecord,
@@ -142,25 +143,18 @@ function attemptOutcomeTone(
   }
 }
 
+/** 默认主推理端点：列表行里入口协议本身已足够表达，不必再重复拼端点名。 */
+const PRIMARY_ENDPOINTS = new Set([
+  "chat_completions",
+  "responses",
+  "messages",
+  "gemini_generate_content",
+  "gemini_stream_generate_content",
+]);
+
 /** 请求入口协议与实际上游端点是否同一个协议。 */
 function sameProtocol(protocol: string, endpoint: string): boolean {
-  const of: Record<string, string> = {
-    chat_completions: "openai_chat",
-    responses: "openai_responses",
-    messages: "anthropic_messages",
-    count_tokens: "anthropic_messages",
-    responses_compact: "openai_responses",
-    responses_input_tokens: "openai_responses",
-    // 图片端点全部走 OpenAI 兼容协议：不登记的话后台会在每条生图记录上多显示
-    // 一个"Chat → 生图"的箭头，看起来像发生了跨协议转换。
-    images_generations: "openai_chat",
-    images_edits: "openai_chat",
-    images_variations: "openai_chat",
-    images_generations_async: "openai_chat",
-    images_edits_async: "openai_chat",
-    images_tasks: "openai_chat",
-  };
-  return of[endpoint] === protocol;
+  return ENDPOINT_PROTOCOLS[endpoint] === protocol;
 }
 
 function statusLabel(status: string | null): string {
@@ -454,7 +448,7 @@ export function Requests({
       record.request_id,
       record.logical_model ?? "",
       groupName(record.group_id),
-      PROTOCOL_LABELS[record.protocol],
+      PROTOCOL_LABELS[record.protocol] ?? record.protocol,
       record.streaming ? "是" : "否",
       accountName(record.account_id),
       record.upstream_model ?? "",
@@ -844,8 +838,14 @@ export function Requests({
                           style={{ fontSize: 11, marginTop: 2, gap: 6 }}
                         >
                           <span>
-                            {PROTOCOL_LABELS[record.protocol]}
+                            {PROTOCOL_LABELS[record.protocol] ?? record.protocol}
                             {record.streaming && " · 流式"}
+                            {/* 同协议但属于专用端点（生图/视频/音频/Gemini 向量等）：用点号补充端点名。 */}
+                            {record.endpoint &&
+                              sameProtocol(record.protocol, record.endpoint) &&
+                              !PRIMARY_ENDPOINTS.has(record.endpoint) && (
+                                <> · {ENDPOINT_LABELS[record.endpoint] ?? record.endpoint}</>
+                              )}
                             {/* 端点与入口协议不一致，说明这一次走了跨协议转换。 */}
                             {record.endpoint && !sameProtocol(record.protocol, record.endpoint) && (
                               <> → {ENDPOINT_LABELS[record.endpoint] ?? record.endpoint}</>

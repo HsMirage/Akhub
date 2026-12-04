@@ -4,6 +4,7 @@
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
     "api-key",
     "cookie",
     "set-cookie",
@@ -68,7 +69,7 @@ pub fn header_value(name: &str, value: &str) -> String {
 
 /// 密钥前缀。上游把 Key 回显在错误正文里的情况并不少见，转发这类文本前
 /// 必须先过一遍脱敏。
-const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "akh-"];
+const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "akh-", "AIza"];
 /// 没有前缀但足够长的连续 Token 字符也按密钥处理。
 const OPAQUE_LEN: usize = 32;
 /// 词两侧允许剥掉的标点。
@@ -176,6 +177,11 @@ impl ErrorRedactor {
     }
 
     pub(crate) fn payload(&self, value: &serde_json::Value) -> PublicMessage {
+        // Gemini 流式接口的错误有时包裹在 JSON 数组内：`[{"error": {"message": "..."}}]`。
+        let target = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(value);
         let message = [
             "/error/message",
             "/response/error/message",
@@ -185,13 +191,85 @@ impl ErrorRedactor {
         ]
         .iter()
         .find_map(|path| {
-            value
+            target
                 .pointer(path)
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or("");
         self.message(message)
+    }
+}
+
+/// 脱敏 URI 查询串中的 `key=...` 参数（大小写不敏感，且兼容百分号编码的参数名如 `%6bey=`），
+/// 防止 Gemini `?key=` 进入访问日志。
+pub fn redact_uri_query(uri: &str) -> std::borrow::Cow<'_, str> {
+    let Some((before_q, after_q)) = uri.split_once('?') else {
+        return std::borrow::Cow::Borrowed(uri);
+    };
+    let (query, fragment) = match after_q.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (after_q, None),
+    };
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        if let Some((name, _value)) = pair.split_once('=')
+            && decode_query_key_name(name).eq_ignore_ascii_case("key")
+        {
+            changed = true;
+            parts.push(format!("{name}=[REDACTED]"));
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(uri);
+    }
+    let mut out = format!("{before_q}?{}", parts.join("&"));
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// 按 `application/x-www-form-urlencoded` 规则解码查询参数名（与 `url::Url::query_pairs()` 一致），
+/// 确保 `%6bey=` / `%4B%45%59=` 等编码变体无法绕过脱敏。
+fn decode_query_key_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -412,5 +490,41 @@ mod tests {
         assert_eq!(message, "探针返回 HTTP 503，Content-Type 不是 JSON");
         // 时间与 URL 里的冒号不能触发误判。
         assert_eq!(text("10:00:01 https://host/v1"), "10:00:01 https://host/v1");
+    }
+
+    #[test]
+    fn gemini_keys_headers_array_payloads_and_uri_queries_are_redacted() {
+        assert!(is_sensitive_header("x-goog-api-key"));
+        assert!(is_sensitive_header("X-Goog-Api-Key"));
+
+        let masked_key = text("invalid key AIzaSyB1234567890abcdef");
+        assert!(!masked_key.contains("1234567890abcdef"), "{masked_key}");
+        assert!(masked_key.contains('…'), "{masked_key}");
+
+        let redactor = ErrorRedactor::new("gem-acc", "https://gem.example", "AIzaSecret999");
+        let array_payload = serde_json::json!([
+            {"error": {"code": 400, "message": "gem-acc failed with AIzaSecret999", "status": "INVALID_ARGUMENT"}}
+        ]);
+        let public = redactor.payload(&array_payload);
+        assert!(!public.as_str().contains("gem-acc"), "{public:?}");
+        assert!(!public.as_str().contains("AIzaSecret999"), "{public:?}");
+        assert!(public.as_str().contains("failed with"), "{public:?}");
+
+        assert_eq!(
+            redact_uri_query("/v1beta/models/gemini:generateContent?alt=sse&key=akh-secret123"),
+            "/v1beta/models/gemini:generateContent?alt=sse&key=[REDACTED]"
+        );
+        assert_eq!(
+            redact_uri_query("/v1beta/models/gemini:generateContent?%6bey=akh-secret123&alt=sse"),
+            "/v1beta/models/gemini:generateContent?%6bey=[REDACTED]&alt=sse"
+        );
+        assert_eq!(
+            redact_uri_query("/v1beta/models/gemini:generateContent?%4B%45%59=akh-secret123"),
+            "/v1beta/models/gemini:generateContent?%4B%45%59=[REDACTED]"
+        );
+        assert_eq!(
+            redact_uri_query("/v1beta/models/gemini:generateContent?alt=sse"),
+            "/v1beta/models/gemini:generateContent?alt=sse"
+        );
     }
 }

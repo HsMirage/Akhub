@@ -383,6 +383,30 @@ CREATE TABLE IF NOT EXISTS image_tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_image_tasks_expiry ON image_tasks(expires_at);
+CREATE INDEX IF NOT EXISTS idx_image_tasks_group_task ON image_tasks(group_id, task_id, created_at DESC);
+
+-- 统一上游异步/有状态资源定位表（v30）：视频、文件、批处理、Gemini Operations/Files/CachedContents
+-- 等所有"下单由上游签发 ID、后续轮询/下载/取消必须回到同一账号与同一把 Key"的接口共用此表。
+CREATE TABLE IF NOT EXISTS upstream_resources (
+    group_id       TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    resource_id    TEXT NOT NULL,
+    account_id     TEXT NOT NULL,
+    target_id      TEXT NOT NULL,
+    key_digest     TEXT NOT NULL,
+    logical_model  TEXT NOT NULL DEFAULT '',
+    upstream_model TEXT NOT NULL DEFAULT '',
+    protocol       TEXT NOT NULL DEFAULT 'openai_chat',
+    endpoint       TEXT NOT NULL DEFAULT '',
+    meta_json      TEXT,
+    created_at     INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    PRIMARY KEY (group_id, kind, resource_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_upstream_resources_expires ON upstream_resources(expires_at);
+CREATE INDEX IF NOT EXISTS idx_upstream_resources_group_kind_created
+    ON upstream_resources(group_id, kind, created_at DESC);
 
 -- 账号级模型选择集（§16.2）。主键是上游真名：两个不同的上游名可以经别名
 -- 归并到同一个对外名，它们各自占一行，选择后成为同一逻辑模型的两个目标。

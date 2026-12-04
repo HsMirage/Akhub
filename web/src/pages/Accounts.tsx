@@ -139,6 +139,7 @@ export function Accounts({
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState("all");
+  const [protocolFilter, setProtocolFilter] = useState<"all" | Protocol>("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>("all");
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
@@ -181,6 +182,9 @@ export function Accounts({
         } else if (groupFilter !== "all" && account.group_id !== groupFilter) {
           return false;
         }
+        if (protocolFilter !== "all" && account.preferred_protocol !== protocolFilter) {
+          return false;
+        }
         if (statusFilter === "enabled" && !account.enabled) return false;
         if (statusFilter === "disabled" && account.enabled) return false;
         if (statusFilter === "normal" && account.is_backup) return false;
@@ -198,7 +202,7 @@ export function Accounts({
         }
         return true;
       }),
-    [data.accounts, groupFilter, statusFilter, deferredSearch],
+    [data.accounts, groupFilter, protocolFilter, statusFilter, deferredSearch],
   );
 
   /** `null` 是未分配，不是"查不到的 id"——两种"没有分组"必须分开说（§4.2.3）。 */
@@ -445,6 +449,21 @@ export function Accounts({
               </select>
               <select
                 className="select select-sm toolbar-select"
+                value={protocolFilter}
+                aria-label="按协议筛选"
+                onChange={(event) =>
+                  setProtocolFilter(event.target.value as "all" | Protocol)
+                }
+              >
+                <option value="all">全部协议</option>
+                {Object.entries(PROTOCOL_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="select select-sm toolbar-select"
                 value={statusFilter}
                 aria-label="按状态筛选"
                 onChange={(event) =>
@@ -468,11 +487,13 @@ export function Accounts({
                 disabled={
                   !search &&
                   groupFilter === "all" &&
+                  protocolFilter === "all" &&
                   statusFilter === "all"
                 }
                 onClick={() => {
                   setSearch("");
                   setGroupFilter("all");
+                  setProtocolFilter("all");
                   setStatusFilter("all");
                 }}
               >
@@ -522,7 +543,8 @@ export function Accounts({
                             )}
                           </div>
                           <div className="text-faint" style={{ fontSize: 12 }}>
-                            {PROTOCOL_LABELS[account.preferred_protocol]}
+                            {PROTOCOL_LABELS[account.preferred_protocol] ??
+                              account.preferred_protocol}
                           </div>
                         </td>
                         <td>
@@ -1520,7 +1542,14 @@ function AccountDrawer({
         </Field>
 
         <div className="form-row-2">
-          <Field label="首选协议">
+          <Field
+            label="首选协议"
+            hint={
+              form.preferred_protocol === "gemini"
+                ? "Gemini 原生协议使用 x-goog-api-key 鉴权并走 /v1beta/models/... 端点。"
+                : undefined
+            }
+          >
             {(id) => (
               <select
                 id={id}
@@ -1540,7 +1569,7 @@ function AccountDrawer({
 
         <Field
           label="Base URL"
-          hint="填站点地址；已含 /v1 结尾也能识别。"
+          hint="填站点地址；已含 /v1 或 /v1beta 结尾也能识别。"
         >
           {(id) => (
             <input
@@ -1548,7 +1577,11 @@ function AccountDrawer({
               className="input mono"
               value={form.base_url}
               onChange={(e) => set("base_url", e.target.value)}
-              placeholder="https://api.example.com"
+              placeholder={
+                form.preferred_protocol === "gemini"
+                  ? "https://generativelanguage.googleapis.com"
+                  : "https://api.example.com"
+              }
             />
           )}
         </Field>
@@ -1611,7 +1644,7 @@ function AccountDrawer({
                     Sub2API 走 /v1/sub2api/billing，New API 走 /api/user/self/groups。
                   </p>
                   <p style={{ margin: "0 0 6px" }}>
-                    两条都是站点级接口，拼在 Base URL 的站点根上：Base URL 末尾的 /v1
+                    两条都是站点级接口，拼在 Base URL 的站点根上：Base URL 末尾的 /v1、/v1beta
                     属于推理端点，探测时会去掉。
                   </p>
                   <p style={{ margin: 0 }}>探测失败时错误里会回显实际请求的完整地址。</p>

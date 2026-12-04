@@ -413,6 +413,10 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) -> bool {
         store.prune_image_tasks(now, PRUNE_BATCH)
     })
     .await;
+    has_backlog |= prune_all("过期上游资源定位", || {
+        store.prune_expired_upstream_resources(now, PRUNE_BATCH)
+    })
+    .await;
     // 托管后台任务与响应状态共用保留期（计划 §29.1）。
     has_backlog |= prune_all("过期托管后台任务", || {
         store.prune_background_tasks(now, PRUNE_BATCH)

@@ -23,15 +23,32 @@ pub enum Protocol {
     /// `POST /v1/messages`
     #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    /// `POST /v1beta/models/{model}:generateContent`
+    #[serde(rename = "gemini")]
+    Gemini,
 }
 
 impl Protocol {
+    /// 全部受支持的协议变体。
+    pub const ALL: [Self; 4] = [
+        Self::OpenAiChat,
+        Self::OpenAiResponses,
+        Self::AnthropicMessages,
+        Self::Gemini,
+    ];
+
+    /// 返回全部受支持的协议切片。
+    pub fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
     /// 数据库与 API 中使用的稳定标识。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChat => "openai_chat",
             Self::OpenAiResponses => "openai_responses",
             Self::AnthropicMessages => "anthropic_messages",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -40,8 +57,15 @@ impl Protocol {
             "openai_chat" => Some(Self::OpenAiChat),
             "openai_responses" => Some(Self::OpenAiResponses),
             "anthropic_messages" => Some(Self::AnthropicMessages),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
+    }
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -286,24 +310,18 @@ mod tests {
 
     #[test]
     fn protocol_roundtrips_through_its_stable_identifier() {
-        for protocol in [
-            Protocol::OpenAiChat,
-            Protocol::OpenAiResponses,
-            Protocol::AnthropicMessages,
-        ] {
+        for &protocol in Protocol::all() {
             assert_eq!(Protocol::parse(protocol.as_str()), Some(protocol));
+            assert_eq!(protocol.to_string(), protocol.as_str());
         }
-        assert_eq!(Protocol::parse("gemini"), None);
+        assert_eq!(Protocol::parse("gemini"), Some(Protocol::Gemini));
+        assert_eq!(Protocol::parse("unknown"), None);
     }
 
     #[test]
     fn serde_names_match_the_database_identifiers() {
         // 两者分叉会让后台写入的值在网关侧无法识别，必须锁死。
-        for protocol in [
-            Protocol::OpenAiChat,
-            Protocol::OpenAiResponses,
-            Protocol::AnthropicMessages,
-        ] {
+        for &protocol in Protocol::all() {
             let encoded = serde_json::to_string(&protocol).unwrap();
             assert_eq!(encoded, format!("\"{}\"", protocol.as_str()));
             assert_eq!(

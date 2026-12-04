@@ -1211,6 +1211,24 @@ pub fn request(
             as std::pin::Pin<Box<dyn std::future::Future<Output = reqwest::Response> + Send>>,
         Protocol::OpenAiResponses => Box::pin(responses(akhub, body)),
         Protocol::AnthropicMessages => Box::pin(messages(akhub, body)),
+        Protocol::Gemini => {
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("gemini-2.5-pro")
+                .to_string();
+            let url = format!("{}/v1beta/models/{model}:generateContent", akhub.base_url);
+            let key = akhub.key.clone();
+            Box::pin(async move {
+                client()
+                    .post(url)
+                    .header("x-goog-api-key", key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        }
     }
 }
 

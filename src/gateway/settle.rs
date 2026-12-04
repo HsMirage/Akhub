@@ -220,6 +220,10 @@ pub fn settle_stream(
         .billing
         .as_ref()
         .is_some_and(|ctx| ctx.endpoint.is_image());
+    let is_media_or_gemini = protocol == Protocol::Gemini
+        || settlement.billing.as_ref().is_some_and(|ctx| {
+            ctx.endpoint.is_image() || ctx.endpoint.is_video() || ctx.endpoint.is_gemini()
+        });
     let billing = settlement.billing.as_ref().map(|ctx| {
         let input_estimate = crate::gateway::passthrough::estimate_input_tokens(
             ctx.endpoint,
@@ -231,7 +235,7 @@ pub fn settle_stream(
     });
     let guard = SettlementGuard {
         settlement: Some(settlement),
-        accounting: StreamAccounting::new(protocol),
+        accounting: StreamAccounting::for_endpoint(protocol, is_media_or_gemini),
         billing,
         unfinished_at_disconnect: false,
     };
@@ -411,7 +415,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     // 超时也要按上游口径补出带用量的终止帧，否则下游只看到流凭空
                     // 断掉、无从计费（§26.3）。
                     if gone_at.is_none() {
-                        if frames.is_empty() {
+                        if is_image || frames.is_empty() {
                             let _ = sender
                                 .send(UpstreamChunk::Data(crate::protocol::stream_error(
                                     protocol,
@@ -588,16 +592,8 @@ async fn pump_upstream(pump: UpstreamPump) {
         Ending::Failed("upstream_exhausted")
     };
     let frames = guard.settle(ending);
-    // 客户端还在：先告诉它这次断流了（否则它只看到流凭空结束），再补计费终止帧。
-    // 顺序照现场要求：用量帧在错误帧之前，收尾帧在错误之后。
-    //
-    // **图片端点不补**：图片流的 usage 就挂在 `image_generation.completed` 事件上，
-    // 那一帧是图片本体，再补一帧 Chat 形状的用量/收尾只会污染下游的事件序列。
-    if is_image {
-        let _ = sender.send(UpstreamChunk::End).await;
-        return;
-    }
-    if upstream_broken {
+    // 客户端还在：上游传输中途断开时必须发出错误帧（包括图片流，避免静默截断）。
+    if upstream_broken && gone_at.is_none() {
         let _ = sender
             .send(UpstreamChunk::Data(crate::protocol::stream_error(
                 protocol,
@@ -607,8 +603,12 @@ async fn pump_upstream(pump: UpstreamPump) {
             )))
             .await;
     }
-    for frame in frames {
-        let _ = sender.send(UpstreamChunk::Data(frame)).await;
+    // **图片端点不补 Chat 形状终止帧**：图片流的 usage 就挂在 `image_generation.completed`
+    // / `image_edit.completed` 事件上，再补一帧 Chat 形状的用量/收尾只会污染下游事件序列。
+    if !is_image {
+        for frame in frames {
+            let _ = sender.send(UpstreamChunk::Data(frame)).await;
+        }
     }
     let _ = sender.send(UpstreamChunk::End).await;
 }
@@ -973,6 +973,111 @@ fn settle_one(
         // 流失败、或者断开时连最终对象都没等到：删除骨架状态，后续引用会得到
         // 明确的过期错误，而不是缺了助手轮次却继续发送（§15.2）。
         None => delete_state(completion),
+    }
+}
+
+/// 原始/二进制/非 SSE 流式响应的统一结算（MP4/MP3/JSONL/非 SSE Gemini JSON 数组流）。
+///
+/// 与 [`settle_stream`] 的核心区别：
+/// - **零 JSON 解析、零 SSE 切帧、零合成错误帧注入**，确保二进制视频/音频/JSONL/JSON 数组字节原样直通；
+/// - 仍按块施加可选 `idle_timeout`、记录首字节时间（TTFB），并在正常 EOF、传输错误、超时或客户端提前
+///   断开（Drop）时恰好结算一次健康度、准入释放、性能观测与请求记录。
+pub fn settle_raw_stream(response: Response, settlement: StreamSettlement) -> Response {
+    let (parts, body) = response.into_parts();
+    let idle_timeout = settlement.idle_timeout;
+    let expected_len = parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    let mut guard = RawSettlementGuard {
+        settlement: Some(settlement),
+        expected_len,
+        bytes_sent: 0,
+    };
+    let stream = async_stream::stream! {
+        let mut input = body.into_data_stream();
+        loop {
+            let next = match idle_timeout {
+                Some(wait) => match tokio::time::timeout(wait, input.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        guard.settle(Ending::Failed("upstream_timeout"));
+                        yield Err::<axum::body::Bytes, axum::Error>(axum::Error::new(
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "upstream raw stream idle timeout",
+                            ),
+                        ));
+                        return;
+                    }
+                },
+                None => input.next().await,
+            };
+            match next {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        guard.mark_first_byte();
+                        guard.record_bytes(chunk.len() as u64);
+                    }
+                    yield Ok(chunk);
+                }
+                Some(Err(err)) => {
+                    guard.settle(Ending::Failed("upstream_exhausted"));
+                    yield Err(err);
+                    return;
+                }
+                None => {
+                    guard.settle(Ending::Completed);
+                    return;
+                }
+            }
+        }
+    };
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+struct RawSettlementGuard {
+    settlement: Option<StreamSettlement>,
+    expected_len: Option<u64>,
+    bytes_sent: u64,
+}
+
+impl RawSettlementGuard {
+    fn mark_first_byte(&mut self) {
+        if let Some(settlement) = self.settlement.as_mut()
+            && settlement.first_byte.is_none()
+        {
+            settlement.first_byte = Some(settlement.request_started.elapsed());
+        }
+    }
+
+    fn record_bytes(&mut self, len: u64) {
+        self.bytes_sent = self.bytes_sent.saturating_add(len);
+    }
+
+    fn settle(&mut self, ending: Ending) {
+        let Some(settlement) = self.settlement.take() else {
+            return;
+        };
+        let accounting = StreamAccounting::new(settlement.protocol);
+        settle_one(settlement, ending, &accounting, None);
+    }
+}
+
+impl Drop for RawSettlementGuard {
+    fn drop(&mut self) {
+        // 携带 Content-Length 时，hyper 发完最后一个字节后会立刻丢弃 Body 流而不再
+        // 多 poll 一次 None；已足额送完预期字节时应按正常完成结算，而非误记 client_gone。
+        let ending = if self
+            .expected_len
+            .is_some_and(|expected| self.bytes_sent >= expected)
+        {
+            Ending::Completed
+        } else {
+            Ending::Aborted
+        };
+        self.settle(ending);
     }
 }
 

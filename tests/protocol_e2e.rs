@@ -27,6 +27,7 @@ fn name_of(protocol: Protocol) -> &'static str {
         Protocol::OpenAiChat => "chat",
         Protocol::OpenAiResponses => "responses",
         Protocol::AnthropicMessages => "messages",
+        Protocol::Gemini => "gemini",
     }
 }
 
@@ -70,6 +71,7 @@ fn rich_body(protocol: Protocol, stream: bool) -> Value {
             "tools": [{"name": "weather", "description": "查天气",
                        "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
         }),
+        Protocol::Gemini => unreachable!(),
     };
     if stream && let Some(object) = body.as_object_mut() {
         object.insert("stream".into(), json!(true));
@@ -87,6 +89,7 @@ fn asserts_tool_call(protocol: Protocol, body: &str, label: &str) {
         Protocol::OpenAiChat => "tool_calls",
         Protocol::OpenAiResponses => "function_call",
         Protocol::AnthropicMessages => "tool_use",
+        Protocol::Gemini => unreachable!(),
     };
     assert!(body.contains(reason), "{label}：停止原因不对\n{body}");
 }
@@ -131,6 +134,7 @@ async fn every_direction_carries_tools_images_and_system_prompts() {
                     Protocol::OpenAiChat => "chat/completions",
                     Protocol::OpenAiResponses => "responses",
                     Protocol::AnthropicMessages => "messages",
+                    Protocol::Gemini => unreachable!(),
                 }),
                 "{label}：打到了错误的端点 {}",
                 seen.path
@@ -150,6 +154,7 @@ async fn every_direction_carries_tools_images_and_system_prompts() {
                 Protocol::OpenAiChat => assert_eq!(body["object"], "chat.completion", "{label}"),
                 Protocol::OpenAiResponses => assert_eq!(body["object"], "response", "{label}"),
                 Protocol::AnthropicMessages => assert_eq!(body["type"], "message", "{label}"),
+                Protocol::Gemini => unreachable!(),
             }
         }
     }
@@ -246,6 +251,7 @@ async fn streaming_text_survives_every_direction() {
                         "{label}\n{text}"
                     );
                 }
+                Protocol::Gemini => unreachable!(),
             }
         }
     }

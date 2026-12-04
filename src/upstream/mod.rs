@@ -16,8 +16,33 @@ const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// 允许按白名单转发给上游的供应商协议头（§14.7）。
 const ANTHROPIC_PASSTHROUGH_HEADERS: &[&str] = &["anthropic-beta"];
-const OPENAI_PASSTHROUGH_HEADERS: &[&str] =
-    &["openai-beta", "openai-organization", "openai-project"];
+const OPENAI_PASSTHROUGH_HEADERS: &[&str] = &[
+    "openai-beta",
+    "openai-organization",
+    "openai-project",
+    "idempotency-key",
+];
+/// 内容下载类端点允许转发的范围与条件请求头。
+pub const RANGE_PASSTHROUGH_HEADERS: &[&str] = &["range", "if-range", "if-none-match"];
+
+/// 允许转发到上游的查询参数白名单。`key` 永远被剥离，绝不透传给上游。
+pub const ALLOWED_FORWARD_QUERY_PARAMS: &[&str] = &[
+    "alt",
+    "variant",
+    "after",
+    "before",
+    "before_id",
+    "after_id",
+    "limit",
+    "order",
+    "purpose",
+    "pageSize",
+    "pageToken",
+    "task_id",
+    "file_id",
+    "filter",
+    "view",
+];
 
 #[derive(Debug, Error)]
 pub enum UpstreamError {
@@ -199,6 +224,118 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
+/// 上游异步/有状态资源类别，用于 `upstream_resources` 统一亲和定位表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    ImageTask,
+    Video,
+    ArkVideoTask,
+    MinimaxVideoTask,
+    MinimaxFile,
+    File,
+    Batch,
+    AnthropicBatch,
+    GeminiOperation,
+    GeminiFile,
+    GeminiCachedContent,
+    GeminiInteraction,
+}
+
+impl ResourceKind {
+    /// 稳定的数据库与日志标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImageTask => "image_task",
+            Self::Video => "video",
+            Self::ArkVideoTask => "ark_video_task",
+            Self::MinimaxVideoTask => "minimax_video_task",
+            Self::MinimaxFile => "minimax_file",
+            Self::File => "file",
+            Self::Batch => "batch",
+            Self::AnthropicBatch => "anthropic_batch",
+            Self::GeminiOperation => "gemini_operation",
+            Self::GeminiFile => "gemini_file",
+            Self::GeminiCachedContent => "gemini_cached_content",
+            Self::GeminiInteraction => "gemini_interaction",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "image_task" => Some(Self::ImageTask),
+            "video" => Some(Self::Video),
+            "ark_video_task" => Some(Self::ArkVideoTask),
+            "minimax_video_task" => Some(Self::MinimaxVideoTask),
+            "minimax_file" => Some(Self::MinimaxFile),
+            "file" => Some(Self::File),
+            "batch" => Some(Self::Batch),
+            "anthropic_batch" => Some(Self::AnthropicBatch),
+            "gemini_operation" => Some(Self::GeminiOperation),
+            "gemini_file" => Some(Self::GeminiFile),
+            "gemini_cached_content" => Some(Self::GeminiCachedContent),
+            "gemini_interaction" => Some(Self::GeminiInteraction),
+            _ => None,
+        }
+    }
+
+    /// 默认定位记录有效期（秒）：异步生图任务 24 小时，视频/文件/批处理/操作 7 天。
+    pub fn default_ttl_secs(self) -> i64 {
+        match self {
+            Self::ImageTask => 24 * 60 * 60,
+            Self::Video
+            | Self::ArkVideoTask
+            | Self::MinimaxVideoTask
+            | Self::MinimaxFile
+            | Self::File
+            | Self::Batch
+            | Self::AnthropicBatch
+            | Self::GeminiOperation
+            | Self::GeminiFile
+            | Self::GeminiCachedContent
+            | Self::GeminiInteraction => 7 * 24 * 60 * 60,
+        }
+    }
+}
+
+/// 端点提取逻辑模型名的方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSource {
+    JsonField,
+    MultipartOrJson,
+    UrlPath,
+    BatchItems,
+    Optional,
+    None,
+}
+
+/// 端点的上游响应处理模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseMode {
+    Json,
+    SseOrJson,
+    BinaryStream,
+    RawPassthrough,
+}
+
+/// 端点的声明式行为规格：取代散落各处的特判分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointSpec {
+    pub protocol: Protocol,
+    pub native_only: bool,
+    pub accepts_multipart: bool,
+    pub allows_stream_options_usage: bool,
+    pub model_source: ModelSource,
+    pub response_mode: ResponseMode,
+    pub non_idempotent_paid_create: bool,
+    pub non_text_token_estimation: bool,
+    pub records_resource: Option<ResourceKind>,
+    pub is_streaming_by_action: bool,
+    pub is_image: bool,
+    pub is_video: bool,
+    pub is_gemini: bool,
+}
+
 /// 上游端点的标准路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Endpoint {
@@ -221,10 +358,62 @@ pub enum Endpoint {
     /// `POST /v1/images/edits/async`：异步改图下单（§14.9）。
     ImagesEditsAsync,
     /// `GET /v1/images/tasks/{task_id}`：异步任务轮询（§14.9）。
-    ///
-    /// 它与其他图片端点不同：没有请求体、没有模型，也不走调度链路——轮询必须
-    /// 回到当初接单的那个账号（见 `images` 模块）。
     ImagesTasks,
+    // --------------------------------------------------------- Gemini 原生端点
+    GeminiGenerateContent,
+    GeminiStreamGenerateContent,
+    GeminiCountTokens,
+    GeminiEmbedContent,
+    GeminiBatchEmbedContents,
+    GeminiPredict,
+    GeminiPredictLongRunning,
+    GeminiOperations,
+    GeminiModels,
+    GeminiFiles,
+    GeminiCachedContents,
+    GeminiInteractions,
+    // --------------------------------------------------------- 视频生成端点
+    VideosCreate,
+    VideosList,
+    VideosRetrieve,
+    VideosDelete,
+    VideosContent,
+    VideosRemix,
+    VideosGenerations,
+    VideosEdits,
+    VideosExtensions,
+    ArkVideoTasksCreate,
+    ArkVideoTasksGet,
+    ArkVideoTasksDelete,
+    MinimaxVideoCreate,
+    MinimaxVideoQuery,
+    MinimaxFileRetrieve,
+    // --------------------------------------------------- 音频与标准 OpenAI 端点
+    AudioSpeech,
+    AudioTranscriptions,
+    AudioTranslations,
+    Embeddings,
+    Rerank,
+    Moderations,
+    Completions,
+    FilesCreate,
+    FilesList,
+    FilesRetrieve,
+    FilesDelete,
+    FilesContent,
+    BatchesCreate,
+    BatchesList,
+    BatchesRetrieve,
+    BatchesCancel,
+    RealtimeSessions,
+    RealtimeClientSecrets,
+    // ----------------------------------------------------- Anthropic 批处理端点
+    MessagesBatchesCreate,
+    MessagesBatchesList,
+    MessagesBatchesRetrieve,
+    MessagesBatchesResults,
+    MessagesBatchesCancel,
+    MessagesBatchesDelete,
 }
 
 impl Endpoint {
@@ -241,9 +430,270 @@ impl Endpoint {
         Self::ImagesEditsAsync,
     ];
 
+    /// 端点的声明式行为规格。
+    pub fn spec(self) -> EndpointSpec {
+        let base = |protocol: Protocol| EndpointSpec {
+            protocol,
+            native_only: true,
+            accepts_multipart: false,
+            allows_stream_options_usage: false,
+            model_source: ModelSource::JsonField,
+            response_mode: ResponseMode::Json,
+            non_idempotent_paid_create: false,
+            non_text_token_estimation: false,
+            records_resource: None,
+            is_streaming_by_action: false,
+            is_image: false,
+            is_video: false,
+            is_gemini: protocol == Protocol::Gemini,
+        };
+        match self {
+            Self::ChatCompletions => EndpointSpec {
+                native_only: false,
+                allows_stream_options_usage: true,
+                response_mode: ResponseMode::SseOrJson,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::Responses => EndpointSpec {
+                native_only: false,
+                response_mode: ResponseMode::SseOrJson,
+                ..base(Protocol::OpenAiResponses)
+            },
+            Self::Messages => EndpointSpec {
+                native_only: false,
+                response_mode: ResponseMode::SseOrJson,
+                ..base(Protocol::AnthropicMessages)
+            },
+            Self::CountTokens => base(Protocol::AnthropicMessages),
+            Self::ResponsesCompact | Self::ResponsesInputTokens => base(Protocol::OpenAiResponses),
+            Self::ImagesGenerations => EndpointSpec {
+                response_mode: ResponseMode::SseOrJson,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                is_image: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ImagesEdits | Self::ImagesVariations => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::MultipartOrJson,
+                response_mode: ResponseMode::SseOrJson,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                is_image: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ImagesGenerationsAsync => EndpointSpec {
+                response_mode: ResponseMode::SseOrJson,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::ImageTask),
+                is_image: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ImagesEditsAsync => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::MultipartOrJson,
+                response_mode: ResponseMode::SseOrJson,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::ImageTask),
+                is_image: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ImagesTasks => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::OpenAiChat)
+            },
+            // Gemini
+            Self::GeminiGenerateContent => EndpointSpec {
+                model_source: ModelSource::UrlPath,
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiStreamGenerateContent => EndpointSpec {
+                model_source: ModelSource::UrlPath,
+                response_mode: ResponseMode::SseOrJson,
+                is_streaming_by_action: true,
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiCountTokens | Self::GeminiEmbedContent | Self::GeminiBatchEmbedContents => {
+                EndpointSpec {
+                    model_source: ModelSource::UrlPath,
+                    ..base(Protocol::Gemini)
+                }
+            }
+            Self::GeminiPredict => EndpointSpec {
+                model_source: ModelSource::UrlPath,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiPredictLongRunning => EndpointSpec {
+                model_source: ModelSource::UrlPath,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::GeminiOperation),
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiOperations | Self::GeminiModels => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiFiles => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::None,
+                response_mode: ResponseMode::RawPassthrough,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::GeminiFile),
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiCachedContents => EndpointSpec {
+                model_source: ModelSource::Optional,
+                records_resource: Some(ResourceKind::GeminiCachedContent),
+                ..base(Protocol::Gemini)
+            },
+            Self::GeminiInteractions => EndpointSpec {
+                model_source: ModelSource::Optional,
+                response_mode: ResponseMode::SseOrJson,
+                records_resource: Some(ResourceKind::GeminiInteraction),
+                ..base(Protocol::Gemini)
+            },
+            // Video
+            Self::VideosCreate
+            | Self::VideosGenerations
+            | Self::VideosEdits
+            | Self::VideosExtensions => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::MultipartOrJson,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::Video),
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::VideosRemix => EndpointSpec {
+                model_source: ModelSource::Optional,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::Video),
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::VideosList | Self::VideosRetrieve | Self::VideosDelete => EndpointSpec {
+                model_source: ModelSource::None,
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::VideosContent => EndpointSpec {
+                model_source: ModelSource::None,
+                response_mode: ResponseMode::BinaryStream,
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ArkVideoTasksCreate => EndpointSpec {
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::ArkVideoTask),
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ArkVideoTasksGet | Self::ArkVideoTasksDelete => EndpointSpec {
+                model_source: ModelSource::None,
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::MinimaxVideoCreate => EndpointSpec {
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::MinimaxVideoTask),
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::MinimaxVideoQuery | Self::MinimaxFileRetrieve => EndpointSpec {
+                model_source: ModelSource::None,
+                is_video: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            // Audio & Standard OpenAI
+            Self::AudioSpeech => EndpointSpec {
+                response_mode: ResponseMode::BinaryStream,
+                non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::AudioTranscriptions | Self::AudioTranslations => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::MultipartOrJson,
+                response_mode: ResponseMode::RawPassthrough,
+                non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::Embeddings | Self::Rerank | Self::Moderations => base(Protocol::OpenAiChat),
+            Self::Completions => EndpointSpec {
+                response_mode: ResponseMode::SseOrJson,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::FilesCreate => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::None,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::File),
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::FilesList | Self::FilesRetrieve | Self::FilesDelete => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::FilesContent => EndpointSpec {
+                model_source: ModelSource::None,
+                response_mode: ResponseMode::BinaryStream,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::BatchesCreate => EndpointSpec {
+                model_source: ModelSource::Optional,
+                records_resource: Some(ResourceKind::Batch),
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::BatchesList | Self::BatchesRetrieve | Self::BatchesCancel => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::RealtimeSessions | Self::RealtimeClientSecrets => EndpointSpec {
+                model_source: ModelSource::Optional,
+                ..base(Protocol::OpenAiChat)
+            },
+            // Anthropic Batches
+            Self::MessagesBatchesCreate => EndpointSpec {
+                model_source: ModelSource::BatchItems,
+                records_resource: Some(ResourceKind::AnthropicBatch),
+                ..base(Protocol::AnthropicMessages)
+            },
+            Self::MessagesBatchesList
+            | Self::MessagesBatchesRetrieve
+            | Self::MessagesBatchesCancel
+            | Self::MessagesBatchesDelete => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::AnthropicMessages)
+            },
+            Self::MessagesBatchesResults => EndpointSpec {
+                model_source: ModelSource::None,
+                response_mode: ResponseMode::BinaryStream,
+                ..base(Protocol::AnthropicMessages)
+            },
+        }
+    }
+
     /// 这个端点是不是图片入口。
     pub fn is_image(self) -> bool {
-        Self::IMAGES.contains(&self)
+        self.spec().is_image
+    }
+
+    /// 这个端点是不是视频入口。
+    pub fn is_video(self) -> bool {
+        self.spec().is_video
+    }
+
+    /// 这个端点是不是 Gemini 原生入口。
+    pub fn is_gemini(self) -> bool {
+        self.spec().is_gemini
     }
 
     /// 这个端点是不是"异步生图下单"。
@@ -255,8 +705,7 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    /// 三个推理端点。辅助端点（计数、Responses 辅助操作与图片接口）不在其中：
-    /// 它们没有跨协议等价物（§15.4、§15.5）。
+    /// 三个跨协议互转推理端点。辅助端点与仅原生端点不在其中（§15.4、§15.5）。
     pub const INFERENCE: [Endpoint; 3] = [Self::ChatCompletions, Self::Responses, Self::Messages];
 
     /// 某个协议的原生推理端点。
@@ -265,43 +714,18 @@ impl Endpoint {
             Protocol::OpenAiChat => Self::ChatCompletions,
             Protocol::OpenAiResponses => Self::Responses,
             Protocol::AnthropicMessages => Self::Messages,
+            Protocol::Gemini => Self::GeminiGenerateContent,
         }
     }
 
-    /// 只能原生转发、没有跨协议等价物的辅助端点。
+    /// 只能原生转发、没有跨协议等价物的端点。
     pub fn is_native_only(self) -> bool {
-        matches!(
-            self,
-            Self::CountTokens
-                | Self::ResponsesCompact
-                | Self::ResponsesInputTokens
-                | Self::ImagesGenerations
-                | Self::ImagesEdits
-                | Self::ImagesVariations
-                | Self::ImagesGenerationsAsync
-                | Self::ImagesEditsAsync
-                // 轮询端点（§14.9）。它当前只被 images 模块直连使用、不经过
-                // choices，但漏在这里就是一颗定时炸弹：endpoints::choices 的
-                // 兜底分支是 unreachable!，哪天有人从调度路径碰它就会 panic。
-                | Self::ImagesTasks
-        )
+        self.spec().native_only
     }
 
     /// 该端点所属的协议。
     pub fn protocol(self) -> Protocol {
-        match self {
-            Self::ChatCompletions => Protocol::OpenAiChat,
-            Self::Responses | Self::ResponsesCompact | Self::ResponsesInputTokens => {
-                Protocol::OpenAiResponses
-            }
-            Self::Messages | Self::CountTokens => Protocol::AnthropicMessages,
-            Self::ImagesGenerations
-            | Self::ImagesEdits
-            | Self::ImagesVariations
-            | Self::ImagesGenerationsAsync
-            | Self::ImagesEditsAsync
-            | Self::ImagesTasks => Protocol::OpenAiChat,
-        }
+        self.spec().protocol
     }
 
     /// 相对于 API 根的标准路径。
@@ -319,6 +743,61 @@ impl Endpoint {
             Self::ImagesGenerationsAsync => "v1/images/generations/async",
             Self::ImagesEditsAsync => "v1/images/edits/async",
             Self::ImagesTasks => "v1/images/tasks",
+            // Gemini
+            Self::GeminiGenerateContent
+            | Self::GeminiStreamGenerateContent
+            | Self::GeminiCountTokens
+            | Self::GeminiEmbedContent
+            | Self::GeminiBatchEmbedContents
+            | Self::GeminiPredict
+            | Self::GeminiPredictLongRunning
+            | Self::GeminiModels => "v1beta/models",
+            Self::GeminiOperations => "v1beta/operations",
+            Self::GeminiFiles => "v1beta/files",
+            Self::GeminiCachedContents => "v1beta/cachedContents",
+            Self::GeminiInteractions => "v1beta/interactions",
+            // Video
+            Self::VideosCreate
+            | Self::VideosList
+            | Self::VideosRetrieve
+            | Self::VideosDelete
+            | Self::VideosContent
+            | Self::VideosRemix => "v1/videos",
+            Self::VideosGenerations => "v1/videos/generations",
+            Self::VideosEdits => "v1/videos/edits",
+            Self::VideosExtensions => "v1/videos/extensions",
+            Self::ArkVideoTasksCreate | Self::ArkVideoTasksGet | Self::ArkVideoTasksDelete => {
+                "api/v3/contents/generations/tasks"
+            }
+            Self::MinimaxVideoCreate => "v1/video_generation",
+            Self::MinimaxVideoQuery => "v1/query/video_generation",
+            Self::MinimaxFileRetrieve => "v1/files/retrieve",
+            // Audio & Standard OpenAI
+            Self::AudioSpeech => "v1/audio/speech",
+            Self::AudioTranscriptions => "v1/audio/transcriptions",
+            Self::AudioTranslations => "v1/audio/translations",
+            Self::Embeddings => "v1/embeddings",
+            Self::Rerank => "v1/rerank",
+            Self::Moderations => "v1/moderations",
+            Self::Completions => "v1/completions",
+            Self::FilesCreate
+            | Self::FilesList
+            | Self::FilesRetrieve
+            | Self::FilesDelete
+            | Self::FilesContent => "v1/files",
+            Self::BatchesCreate
+            | Self::BatchesList
+            | Self::BatchesRetrieve
+            | Self::BatchesCancel => "v1/batches",
+            Self::RealtimeSessions => "v1/realtime/sessions",
+            Self::RealtimeClientSecrets => "v1/realtime/client_secrets",
+            // Anthropic Batches
+            Self::MessagesBatchesCreate
+            | Self::MessagesBatchesList
+            | Self::MessagesBatchesRetrieve
+            | Self::MessagesBatchesResults
+            | Self::MessagesBatchesCancel
+            | Self::MessagesBatchesDelete => "v1/messages/batches",
         }
     }
 
@@ -337,6 +816,61 @@ impl Endpoint {
             Self::ImagesGenerationsAsync => "images_generations_async",
             Self::ImagesEditsAsync => "images_edits_async",
             Self::ImagesTasks => "images_tasks",
+            // Gemini
+            Self::GeminiGenerateContent => "gemini_generate_content",
+            Self::GeminiStreamGenerateContent => "gemini_stream_generate_content",
+            Self::GeminiCountTokens => "gemini_count_tokens",
+            Self::GeminiEmbedContent => "gemini_embed_content",
+            Self::GeminiBatchEmbedContents => "gemini_batch_embed_contents",
+            Self::GeminiPredict => "gemini_predict",
+            Self::GeminiPredictLongRunning => "gemini_predict_long_running",
+            Self::GeminiOperations => "gemini_operations",
+            Self::GeminiModels => "gemini_models",
+            Self::GeminiFiles => "gemini_files",
+            Self::GeminiCachedContents => "gemini_cached_contents",
+            Self::GeminiInteractions => "gemini_interactions",
+            // Video
+            Self::VideosCreate => "videos_create",
+            Self::VideosList => "videos_list",
+            Self::VideosRetrieve => "videos_retrieve",
+            Self::VideosDelete => "videos_delete",
+            Self::VideosContent => "videos_content",
+            Self::VideosRemix => "videos_remix",
+            Self::VideosGenerations => "videos_generations",
+            Self::VideosEdits => "videos_edits",
+            Self::VideosExtensions => "videos_extensions",
+            Self::ArkVideoTasksCreate => "ark_video_tasks_create",
+            Self::ArkVideoTasksGet => "ark_video_tasks_get",
+            Self::ArkVideoTasksDelete => "ark_video_tasks_delete",
+            Self::MinimaxVideoCreate => "minimax_video_create",
+            Self::MinimaxVideoQuery => "minimax_video_query",
+            Self::MinimaxFileRetrieve => "minimax_file_retrieve",
+            // Audio & Standard OpenAI
+            Self::AudioSpeech => "audio_speech",
+            Self::AudioTranscriptions => "audio_transcriptions",
+            Self::AudioTranslations => "audio_translations",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::Moderations => "moderations",
+            Self::Completions => "completions",
+            Self::FilesCreate => "files_create",
+            Self::FilesList => "files_list",
+            Self::FilesRetrieve => "files_retrieve",
+            Self::FilesDelete => "files_delete",
+            Self::FilesContent => "files_content",
+            Self::BatchesCreate => "batches_create",
+            Self::BatchesList => "batches_list",
+            Self::BatchesRetrieve => "batches_retrieve",
+            Self::BatchesCancel => "batches_cancel",
+            Self::RealtimeSessions => "realtime_sessions",
+            Self::RealtimeClientSecrets => "realtime_client_secrets",
+            // Anthropic Batches
+            Self::MessagesBatchesCreate => "messages_batches_create",
+            Self::MessagesBatchesList => "messages_batches_list",
+            Self::MessagesBatchesRetrieve => "messages_batches_retrieve",
+            Self::MessagesBatchesResults => "messages_batches_results",
+            Self::MessagesBatchesCancel => "messages_batches_cancel",
+            Self::MessagesBatchesDelete => "messages_batches_delete",
         }
     }
 }
@@ -347,17 +881,24 @@ pub fn headers_for_protocol(protocol: Protocol, api_key: &str) -> Result<HeaderM
     let endpoint = match protocol {
         Protocol::OpenAiChat | Protocol::OpenAiResponses => Endpoint::ChatCompletions,
         Protocol::AnthropicMessages => Endpoint::Messages,
+        Protocol::Gemini => Endpoint::GeminiGenerateContent,
     };
     build_headers(endpoint, api_key, &HeaderMap::new())
 }
 
-/// 模型列表接口的 URL（§16.1）。三个协议都使用 `GET /v1/models`。
+/// 模型列表接口的 URL（§16.1）。OpenAI / Anthropic 走 `GET /v1/models`。
 pub fn models_url(base_url: &str) -> Result<Url, UpstreamError> {
-    let endpoint = Endpoint::ChatCompletions; // 借用它的版本段处理逻辑
-    let mut url = build_url(base_url, endpoint)?;
-    let path = url.path().trim_end_matches("/chat/completions").to_string();
-    url.set_path(&format!("{path}/models"));
-    Ok(url)
+    build_url_with_suffix(base_url, "v1/models")
+}
+
+/// 按账号首选协议构造模型列表 URL：Gemini 走 `GET /v1beta/models`，其余走 `GET /v1/models`。
+pub fn models_url_for_protocol(base_url: &str, protocol: Protocol) -> Result<Url, UpstreamError> {
+    match protocol {
+        Protocol::Gemini => build_url_with_suffix(base_url, "v1beta/models"),
+        Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::AnthropicMessages => {
+            models_url(base_url)
+        }
+    }
 }
 
 /// 模型列表响应体大小上限（§16.1 第 2 步：限制响应体大小）。
@@ -373,7 +914,7 @@ pub async fn fetch_model_list(
     protocol: Protocol,
     api_key: &str,
 ) -> std::result::Result<Vec<String>, UpstreamError> {
-    let url = models_url(base_url)?;
+    let url = models_url_for_protocol(base_url, protocol)?;
     let response = http
         .get(url)
         .headers(headers_for_protocol(protocol, api_key)?)
@@ -430,32 +971,59 @@ pub async fn read_json_response(
     Ok(bytes)
 }
 
-/// 从响应体提取模型 ID 列表：OpenAI `{data:[{id}]}` 与 Anthropic
-/// `{data:[{id}]}` 同形，直接按同一规则解析。
+/// 从响应体提取模型 ID 列表：同时兼容 OpenAI/Anthropic 的 `{data:[{id}]}`
+/// 与 Gemini 原生的 `{models:[{name:"models/..."}]}`。
 fn parse_model_list(bytes: &[u8]) -> std::result::Result<Vec<String>, UpstreamError> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| UpstreamError::BadResponse(e.to_string()))?;
-    let data = body
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| UpstreamError::BadResponse("缺少 data 数组".into()))?;
     let mut seen = std::collections::HashSet::new();
-    let mut names = Vec::with_capacity(data.len());
-    for entry in data {
-        let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let trimmed = id.trim();
-        // 去空并拒绝含空白或过长的 ID：它们既无法对应到真实模型，也可能
-        // 只是上游把别的东西塞进了列表。
-        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256 {
-            continue;
+    let mut names = Vec::new();
+    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
+        names.reserve(data.len());
+        for entry in data {
+            let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
+            {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                names.push(trimmed.to_string());
+            }
         }
-        if seen.insert(trimmed.to_string()) {
-            names.push(trimmed.to_string());
-        }
+        return Ok(names);
     }
-    Ok(names)
+    if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
+        names.reserve(models.len());
+        for entry in models {
+            let raw = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().strip_prefix("models/").unwrap_or(s.trim()))
+                .or_else(|| {
+                    entry
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                });
+            let Some(trimmed) = raw else {
+                continue;
+            };
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
+            {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                names.push(trimmed.to_string());
+            }
+        }
+        return Ok(names);
+    }
+    Err(UpstreamError::BadResponse(
+        "缺少 data 或 models 数组".into(),
+    ))
 }
 
 /// 把账号 Base URL 与端点路径拼成最终 URL。
@@ -497,12 +1065,60 @@ pub fn build_url_with_segments<'a>(
     let trimmed = base_url.trim().trim_end_matches('/');
     let mut url = Url::parse(trimmed).map_err(|e| UpstreamError::InvalidBaseUrl(e.to_string()))?;
 
-    let base_path = url.path().trim_end_matches('/').to_string();
-    let mut suffix = suffix;
-    if base_path.ends_with("/v1") || base_path == "/v1" {
-        suffix = suffix.strip_prefix("v1/").unwrap_or(suffix);
+    let mut base_path = url.path().trim_end_matches('/').to_string();
+    let mut suffix = suffix.trim_matches('/');
+    if suffix == "v1beta" || suffix.starts_with("v1beta/") {
+        if base_path.ends_with("/v1beta") || base_path == "/v1beta" {
+            suffix = suffix
+                .strip_prefix("v1beta")
+                .unwrap_or(suffix)
+                .trim_start_matches('/');
+        } else if base_path.ends_with("/v1") || base_path == "/v1" {
+            // 双协议代理账号常把 Base URL 填成 `https://host/v1`；走 Gemini 原生
+            // `/v1beta/...` 时剥掉尾部 `/v1`，避免拼出 `/v1/v1beta/...`。
+            base_path = base_path
+                .strip_suffix("/v1")
+                .unwrap_or(&base_path)
+                .to_string();
+        }
+    } else if suffix == "api/v3" || suffix.starts_with("api/v3/") {
+        if base_path.ends_with("/api/v3") || base_path == "/api/v3" {
+            suffix = suffix
+                .strip_prefix("api/v3")
+                .unwrap_or(suffix)
+                .trim_start_matches('/');
+        } else if base_path.ends_with("/v1") || base_path == "/v1" {
+            base_path = base_path
+                .strip_suffix("/v1")
+                .unwrap_or(&base_path)
+                .to_string();
+        } else if base_path.ends_with("/v1beta") || base_path == "/v1beta" {
+            base_path = base_path
+                .strip_suffix("/v1beta")
+                .unwrap_or(&base_path)
+                .to_string();
+        }
+    } else if suffix == "v1" || suffix.starts_with("v1/") {
+        if base_path.ends_with("/v1") || base_path == "/v1" {
+            suffix = suffix
+                .strip_prefix("v1")
+                .unwrap_or(suffix)
+                .trim_start_matches('/');
+        } else if base_path.ends_with("/v1beta") || base_path == "/v1beta" {
+            // Gemini/双协议账号若把 Base URL 填成 `https://host/v1beta`，走 `/v1/...` 时
+            // 对称剥掉尾部 `/v1beta`，避免拼出 `/v1beta/v1/...`。
+            base_path = base_path
+                .strip_suffix("/v1beta")
+                .unwrap_or(&base_path)
+                .to_string();
+        }
     }
-    let path = format!("{base_path}/{suffix}");
+    let path = match (base_path.is_empty(), suffix.is_empty()) {
+        (true, true) => "/".to_string(),
+        (true, false) => format!("/{suffix}"),
+        (false, true) => base_path,
+        (false, false) => format!("{base_path}/{suffix}"),
+    };
     // 先 set_path 处理固定后缀里的版本段规则（后缀是我们自己写的常量），
     // 再把不可信段逐段 push 上去——两件事分开，注入面就只剩后者。
     url.set_path(&path);
@@ -510,6 +1126,7 @@ pub fn build_url_with_segments<'a>(
         let mut parts = url.path_segments_mut().map_err(|_| {
             UpstreamError::InvalidBaseUrl("Base URL 不能是 cannot-be-a-base".into())
         })?;
+        parts.pop_if_empty();
         for segment in segments {
             // 三种必须显式挡住的形状：
             // - 空串：会拼出尾随斜杠，打到另一个路由；
@@ -528,6 +1145,83 @@ pub fn build_url_with_segments<'a>(
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
+}
+
+/// 将白名单内的查询参数追加到目标 URL，强制剥离 `key` 等敏感参数。
+pub fn append_whitelisted_query(url: &mut Url, raw_query: Option<&str>) {
+    let Some(raw) = raw_query.map(str::trim).filter(|q| !q.is_empty()) else {
+        return;
+    };
+    let raw = raw.strip_prefix('?').unwrap_or(raw);
+    let Ok(parsed) = Url::parse(&format!("http://akhub.invalid/?{raw}")) else {
+        return;
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("key") && ALLOWED_FORWARD_QUERY_PARAMS.contains(&k.as_ref())
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let mut serializer = url.query_pairs_mut();
+    for (k, v) in pairs {
+        serializer.append_pair(&k, &v);
+    }
+}
+
+/// 用固定后缀 + 不可信路径段 + 白名单查询串构造动态上游 URL。
+pub fn build_dynamic_url<'a>(
+    base_url: &str,
+    suffix: &str,
+    segments: impl IntoIterator<Item = &'a str>,
+    raw_query: Option<&str>,
+) -> Result<Url, UpstreamError> {
+    let mut url = build_url_with_segments(base_url, suffix, segments)?;
+    append_whitelisted_query(&mut url, raw_query);
+    Ok(url)
+}
+
+/// 构造 Gemini 原生模型操作 URL：`{base}/{v1beta|v1}/models/{upstream_model}:{action}`。
+///
+/// 对 `upstream_model` 和 `action` 严格校验与编码，防止路径穿越，同时按白名单转发
+/// `alt=sse` 等查询参数并剥离 `key`。
+pub fn build_gemini_url(
+    base_url: &str,
+    version_prefix: &str,
+    upstream_model: &str,
+    action: &str,
+    raw_query: Option<&str>,
+) -> Result<Url, UpstreamError> {
+    let version = match version_prefix.trim().trim_matches('/') {
+        "" | "v1beta" => "v1beta",
+        "v1" => "v1",
+        other => {
+            return Err(UpstreamError::InvalidBaseUrl(format!(
+                "不支持的 Gemini 版本前缀：{other:?}"
+            )));
+        }
+    };
+    let model = upstream_model
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(upstream_model.trim());
+    if model.is_empty() || model == "." || model == ".." || model.contains('/') {
+        return Err(UpstreamError::InvalidBaseUrl(format!(
+            "非法的 Gemini 模型名：{upstream_model:?}"
+        )));
+    }
+    let action = action.trim();
+    if action.is_empty() || !action.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(UpstreamError::InvalidBaseUrl(format!(
+            "非法的 Gemini 操作名：{action:?}"
+        )));
+    }
+    let suffix = format!("{version}/models");
+    let segment = format!("{model}:{action}");
+    build_dynamic_url(base_url, &suffix, [segment.as_str()], raw_query)
 }
 
 /// 构造发往上游的请求头。
@@ -578,9 +1272,20 @@ pub fn build_headers_with_content_type(
             headers.insert(axum::http::header::AUTHORIZATION, value);
             copy_allowed(downstream, &mut headers, OPENAI_PASSTHROUGH_HEADERS);
         }
+        Protocol::Gemini => {
+            headers.insert(
+                HeaderName::from_static("x-goog-api-key"),
+                HeaderValue::from_str(api_key).map_err(|_| UpstreamError::InvalidCredential)?,
+            );
+        }
     }
 
     Ok(headers)
+}
+
+/// 将范围与条件下载请求头复制到发往上游的请求头中（用于 `/content` 等二进制下载）。
+pub fn copy_range_headers(from: &HeaderMap, to: &mut HeaderMap) {
+    copy_allowed(from, to, RANGE_PASSTHROUGH_HEADERS);
 }
 
 /// 按白名单从下游请求头复制供应商协议头。
@@ -851,7 +1556,7 @@ mod tests {
     fn model_list_rejects_structurally_invalid_bodies() {
         for body in [
             serde_json::json!([]),
-            serde_json::json!({"models": []}),
+            serde_json::json!({"items": []}),
             serde_json::json!("not json"),
         ] {
             let bytes = serde_json::to_vec(&body).unwrap();
@@ -860,6 +1565,185 @@ mod tests {
                 "结构异常必须报错：{body}"
             );
         }
+    }
+
+    #[test]
+    fn model_list_parses_gemini_models_and_strips_prefix() {
+        let body = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.5-pro"},
+                {"name": "models/gemini-2.5-pro"},
+                {"name": "gemini-3.1-flash-image"},
+                {"id": "gemini-fallback-id"},
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let names = parse_model_list(&bytes).unwrap();
+        assert_eq!(
+            names,
+            vec![
+                "gemini-2.5-pro".to_string(),
+                "gemini-3.1-flash-image".to_string(),
+                "gemini-fallback-id".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn gemini_urls_deduplicate_version_segments_and_filter_query() {
+        let u1 = build_gemini_url(
+            "https://generativelanguage.googleapis.com",
+            "v1beta",
+            "gemini-2.5-pro",
+            "streamGenerateContent",
+            Some("alt=sse&key=AIzaSecret123"),
+        )
+        .unwrap();
+        assert_eq!(
+            u1.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+
+        let u2 = build_gemini_url(
+            "https://proxy.example/v1",
+            "v1beta",
+            "models/gemini-3.1-flash-image",
+            "generateContent",
+            Some("key=leak"),
+        )
+        .unwrap();
+        assert_eq!(
+            u2.as_str(),
+            "https://proxy.example/v1beta/models/gemini-3.1-flash-image:generateContent"
+        );
+
+        let u3 = build_gemini_url(
+            "https://proxy.example/v1beta",
+            "v1beta",
+            "gemini-2.5-flash",
+            "countTokens",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            u3.as_str(),
+            "https://proxy.example/v1beta/models/gemini-2.5-flash:countTokens"
+        );
+
+        let ark = build_dynamic_url(
+            "https://proxy.example/v1",
+            "api/v3/contents/generations/tasks",
+            ["task_1"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ark.as_str(),
+            "https://proxy.example/api/v3/contents/generations/tasks/task_1"
+        );
+
+        // 精确版本后缀（不含尾随斜杠）也必须去重且不产生双斜杠。
+        let veo_from_v1beta = build_dynamic_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "v1beta",
+            ["models", "veo-3", "operations", "op-1"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            veo_from_v1beta.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/veo-3/operations/op-1"
+        );
+
+        let veo_from_v1 = build_dynamic_url(
+            "https://proxy.example/v1",
+            "v1beta",
+            ["models", "veo-3", "operations", "op-1"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            veo_from_v1.as_str(),
+            "https://proxy.example/v1beta/models/veo-3/operations/op-1"
+        );
+
+        let ark_exact = build_dynamic_url(
+            "https://ark.example/api/v3",
+            "api/v3",
+            ["contents", "generations", "tasks", "task_2"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ark_exact.as_str(),
+            "https://ark.example/api/v3/contents/generations/tasks/task_2"
+        );
+
+        // 对称剥离：Base URL 以 `/v1beta` 结尾时，调用 `/v1/...` 与 `/api/v3/...` 不会拼出 `/v1beta/v1/...`。
+        let chat_from_v1beta =
+            build_url("https://proxy.example/v1beta", Endpoint::ChatCompletions).unwrap();
+        assert_eq!(
+            chat_from_v1beta.as_str(),
+            "https://proxy.example/v1/chat/completions"
+        );
+        let chat_from_subpath_v1beta = build_url(
+            "https://proxy.example/api/v1beta",
+            Endpoint::ImagesGenerations,
+        )
+        .unwrap();
+        assert_eq!(
+            chat_from_subpath_v1beta.as_str(),
+            "https://proxy.example/api/v1/images/generations"
+        );
+        let gemini_v1_from_v1beta = build_gemini_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "v1",
+            "gemini-2.5-pro",
+            "generateContent",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            gemini_v1_from_v1beta.as_str(),
+            "https://generativelanguage.googleapis.com/v1/models/gemini-2.5-pro:generateContent"
+        );
+        let ark_from_v1beta = build_dynamic_url(
+            "https://proxy.example/v1beta",
+            "api/v3/contents/generations/tasks",
+            ["task_3"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ark_from_v1beta.as_str(),
+            "https://proxy.example/api/v3/contents/generations/tasks/task_3"
+        );
+        let v1_exact_from_v1beta =
+            build_url_with_segments("https://proxy.example/v1beta", "v1", ["models"]).unwrap();
+        assert_eq!(
+            v1_exact_from_v1beta.as_str(),
+            "https://proxy.example/v1/models"
+        );
+    }
+
+    #[test]
+    fn gemini_uses_x_goog_api_key_and_openai_forwards_idempotency_key() {
+        let headers = build_headers(
+            Endpoint::GeminiGenerateContent,
+            "AIza-test",
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(headers.get("x-goog-api-key").unwrap(), "AIza-test");
+        assert!(headers.get("authorization").is_none());
+
+        let mut downstream = HeaderMap::new();
+        downstream.insert("idempotency-key", HeaderValue::from_static("idem-123"));
+        downstream.insert("range", HeaderValue::from_static("bytes=0-1023"));
+        let mut openai = build_headers(Endpoint::VideosCreate, "sk-abc", &downstream).unwrap();
+        assert_eq!(openai.get("idempotency-key").unwrap(), "idem-123");
+        copy_range_headers(&downstream, &mut openai);
+        assert_eq!(openai.get("range").unwrap(), "bytes=0-1023");
     }
 
     #[test]

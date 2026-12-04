@@ -222,6 +222,7 @@ async fn idle_stream_times_out_once_without_replay_or_placeholder_usage() {
             Protocol::AnthropicMessages => "message_stop",
             Protocol::OpenAiChat => "[DONE]",
             Protocol::OpenAiResponses => "response.completed",
+            Protocol::Gemini => "usageMetadata",
         };
         assert!(text.contains(terminal), "超时要补终止帧供下游计费：{text}");
         let r = record(&akhub).await;

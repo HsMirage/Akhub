@@ -584,6 +584,136 @@ impl Store {
         Ok(affected)
     }
 
+    // -------------------------------------------------------- 统一上游资源亲和定位
+
+    /// 写入或更新一条上游异步/有状态资源的定位记录（主键 `(group_id, kind, resource_id)`）。
+    pub async fn upsert_upstream_resource(&self, row: &UpstreamResourceRow) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO upstream_resources
+                (group_id, kind, resource_id, account_id, target_id, key_digest,
+                 logical_model, upstream_model, protocol, endpoint, meta_json,
+                 created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&row.group_id)
+        .bind(&row.kind)
+        .bind(&row.resource_id)
+        .bind(&row.account_id)
+        .bind(&row.target_id)
+        .bind(&row.key_digest)
+        .bind(&row.logical_model)
+        .bind(&row.upstream_model)
+        .bind(&row.protocol)
+        .bind(&row.endpoint)
+        .bind(&row.meta_json)
+        .bind(row.created_at)
+        .bind(row.expires_at)
+        .execute(&self.pool)
+        .await
+        .context("写入上游资源定位失败")?;
+        Ok(())
+    }
+
+    /// 按 `(group_id, kind, resource_id)` 查询尚未过期的资源定位记录（惰性过期）。
+    pub async fn lookup_upstream_resource(
+        &self,
+        group_id: &str,
+        kind: &str,
+        resource_id: &str,
+        now: i64,
+    ) -> Result<Option<UpstreamResourceRow>> {
+        let row = sqlx::query(
+            "SELECT * FROM upstream_resources
+              WHERE group_id = ? AND kind = ? AND resource_id = ? AND expires_at > ?",
+        )
+        .bind(group_id)
+        .bind(kind)
+        .bind(resource_id)
+        .bind(now)
+        .fetch_optional(&self.reader)
+        .await?;
+        row.map(Self::upstream_resource_row).transpose()
+    }
+
+    /// 删除指定分组下的资源定位记录。
+    pub async fn delete_upstream_resource(
+        &self,
+        group_id: &str,
+        kind: &str,
+        resource_id: &str,
+    ) -> Result<bool> {
+        let affected = sqlx::query(
+            "DELETE FROM upstream_resources
+              WHERE group_id = ? AND kind = ? AND resource_id = ?",
+        )
+        .bind(group_id)
+        .bind(kind)
+        .bind(resource_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 列出指定分组与类别下尚未过期的近期资源（按创建时间倒序）。
+    pub async fn list_upstream_resources(
+        &self,
+        group_id: &str,
+        kind: &str,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<UpstreamResourceRow>> {
+        let rows = sqlx::query(
+            "SELECT * FROM upstream_resources
+              WHERE group_id = ? AND kind = ? AND expires_at > ?
+              ORDER BY created_at DESC
+              LIMIT ?",
+        )
+        .bind(group_id)
+        .bind(kind)
+        .bind(now)
+        .bind(limit.max(0))
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter().map(Self::upstream_resource_row).collect()
+    }
+
+    /// 分批清理已过期的上游资源定位记录。
+    pub async fn prune_expired_upstream_resources(
+        &self,
+        older_than: i64,
+        batch: i64,
+    ) -> Result<u64> {
+        let affected = sqlx::query(
+            "DELETE FROM upstream_resources WHERE rowid IN
+                (SELECT rowid FROM upstream_resources WHERE expires_at < ? LIMIT ?)",
+        )
+        .bind(older_than)
+        .bind(batch)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
+    }
+
+    fn upstream_resource_row(row: sqlx::sqlite::SqliteRow) -> Result<UpstreamResourceRow> {
+        Ok(UpstreamResourceRow {
+            group_id: row.try_get("group_id")?,
+            kind: row.try_get("kind")?,
+            resource_id: row.try_get("resource_id")?,
+            account_id: row.try_get("account_id")?,
+            target_id: row.try_get("target_id")?,
+            key_digest: row.try_get("key_digest")?,
+            logical_model: row.try_get("logical_model")?,
+            upstream_model: row.try_get("upstream_model")?,
+            protocol: row.try_get("protocol")?,
+            endpoint: row.try_get("endpoint")?,
+            meta_json: row.try_get("meta_json")?,
+            created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
+        })
+    }
+
     /// 该账号各逻辑模型最近一段时间内的请求次数（§16.3 的取消勾选警告）。
     pub async fn recent_request_counts_by_account(
         &self,
@@ -2638,6 +2768,24 @@ pub struct ImageTaskRow {
     /// 下单那把 Key 的凭据摘要（§4.2.1）。为空只可能出现在老记录上：轮询会
     /// 退回账号的第一把 Key——那可能被上游当成"没这个任务"。
     pub key_digest: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// 统一上游异步/有状态资源的定位记录（v30）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamResourceRow {
+    pub group_id: String,
+    pub kind: String,
+    pub resource_id: String,
+    pub account_id: String,
+    pub target_id: String,
+    pub key_digest: String,
+    pub logical_model: String,
+    pub upstream_model: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub meta_json: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
 }

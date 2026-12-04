@@ -1,7 +1,7 @@
 //! 备份跨机恢复：分组 Key 必须照常可用（§20.2、§23.5）。
 
 use akhub::app::{AppState, Settings, SharedState};
-use akhub::auth::{Credential, authenticate};
+use akhub::auth::{ClientStyle, Credential, authenticate};
 use akhub::domain::{Group, Multiplier, SchedulingWeights};
 use akhub::storage::store::ids;
 use time::OffsetDateTime;
@@ -29,7 +29,7 @@ fn authenticates(state: &SharedState, key: &str) -> bool {
     let config = state.config.current();
     let credential = Credential {
         key: key.to_string(),
-        anthropic_style: false,
+        style: ClientStyle::OpenAi,
     };
     authenticate(&config, &state.key_digest, &credential).is_ok()
 }

@@ -21,9 +21,11 @@ use crate::config::TargetView;
 use crate::domain::Protocol;
 use crate::gateway::error::{ErrorCode, GatewayError};
 use crate::gateway::passthrough::{self, unavailable_code};
+use crate::gateway::resources::rewrite_response_model;
+use crate::gateway::stream::{self, UsageBreakdown};
 use crate::health;
 use crate::storage::store::RequestRecord;
-use crate::upstream;
+use crate::upstream::{self, Endpoint, ResourceKind};
 
 /// 轮询上游的等待上限。
 ///
@@ -57,9 +59,10 @@ pub(crate) async fn complete_job(
             .to_owned();
         let path = match kind.as_str() {
             "image.generation.job" => "v1/images/generations",
-            "image.generation.task" => "v1/images/tasks",
+            "image.generation.task" | "image.task" => "v1/images/tasks",
             _ => return Err(job_error("图片入口返回了无法识别的接单对象")),
         };
+        let is_task_kind = matches!(kind.as_str(), "image.generation.task" | "image.task");
         let id = value
             .get("id")
             .and_then(|v| v.as_str())
@@ -82,13 +85,19 @@ pub(crate) async fn complete_job(
         );
         loop {
             match value.get("status").and_then(|v| v.as_str()) {
-                Some("succeeded") => return completed_image(&value),
-                Some("completed") if kind == "image.generation.task" => {
-                    return completed_image(
-                        value
-                            .get("result")
-                            .ok_or_else(|| job_error("任务缺少图片结果"))?,
-                    );
+                Some("succeeded") => {
+                    let payload = value
+                        .get("result")
+                        .filter(|r| r.get("data").is_some())
+                        .unwrap_or(&value);
+                    return completed_image_with_envelope(payload, &value);
+                }
+                Some("completed") if is_task_kind => {
+                    let payload = value
+                        .get("result")
+                        .or_else(|| value.get("data").map(|_| &value))
+                        .ok_or_else(|| job_error("任务缺少图片结果"))?;
+                    return completed_image_with_envelope(payload, &value);
                 }
                 Some("failed" | "blocked" | "cancelled") => {
                     let detail = passthrough::upstream_error_message(value.to_string().as_bytes())
@@ -96,7 +105,7 @@ pub(crate) async fn complete_job(
                     tracing::warn!(request_id, account = target.account.name, %detail, "生图任务失败");
                     return Err(job_error(detail));
                 }
-                Some("processing") => {}
+                Some("processing" | "queued" | "pending" | "in_progress" | "running") => {}
                 _ => return Err(job_error("生图任务返回了未知状态")),
             }
             tokio::time::sleep(wait).await;
@@ -180,7 +189,15 @@ async fn read_job(response: reqwest::Response) -> Result<serde_json::Value, Gate
 }
 
 /// 去掉供应商任务元数据，只返回标准图片响应；不访问或下载图片 URL。
+#[cfg(test)]
 fn completed_image(job: &serde_json::Value) -> Result<serde_json::Value, GatewayError> {
+    completed_image_with_envelope(job, job)
+}
+
+fn completed_image_with_envelope(
+    job: &serde_json::Value,
+    envelope: &serde_json::Value,
+) -> Result<serde_json::Value, GatewayError> {
     let data = job
         .get("data")
         .and_then(|v| v.as_array())
@@ -203,12 +220,62 @@ fn completed_image(job: &serde_json::Value) -> Result<serde_json::Value, Gateway
         }
         images.push(serde_json::Value::Object(image));
     }
-    let mut result = serde_json::json!({"created": job.get("created").and_then(|v| v.as_i64())
-        .unwrap_or_else(crate::storage::now_unix), "data":images});
-    if let Some(usage) = job.get("usage") {
-        result["usage"] = usage.clone();
+    let created = job
+        .get("created")
+        .and_then(|v| v.as_i64())
+        .or_else(|| envelope.get("created").and_then(|v| v.as_i64()))
+        .unwrap_or_else(crate::storage::now_unix);
+    let mut result = serde_json::json!({"created": created, "data": images});
+    for field in ["background", "output_format", "quality", "size", "usage"] {
+        if let Some(value) = job
+            .get(field)
+            .filter(|v| !v.is_null())
+            .or_else(|| envelope.get(field).filter(|v| !v.is_null()))
+        {
+            result[field] = value.clone();
+        }
     }
     Ok(result)
+}
+
+struct TaskLocator {
+    account_id: String,
+    target_id: String,
+    key_digest: Option<String>,
+    logical_model: String,
+    upstream_model: String,
+}
+
+async fn lookup_image_task_locator(
+    state: &SharedState,
+    group_id: &str,
+    task_id: &str,
+    now: i64,
+) -> anyhow::Result<Option<TaskLocator>> {
+    // 优先查新统一资源表 `upstream_resources`，未命中时平滑回退到旧 `image_tasks`。
+    if let Some(row) = state
+        .store
+        .lookup_upstream_resource(group_id, ResourceKind::ImageTask.as_str(), task_id, now)
+        .await?
+    {
+        return Ok(Some(TaskLocator {
+            account_id: row.account_id,
+            target_id: row.target_id,
+            key_digest: (!row.key_digest.is_empty()).then_some(row.key_digest),
+            logical_model: row.logical_model,
+            upstream_model: row.upstream_model,
+        }));
+    }
+    if let Some(legacy) = state.store.image_task(group_id, task_id, now).await? {
+        return Ok(Some(TaskLocator {
+            account_id: legacy.account_id,
+            target_id: legacy.target_id.unwrap_or_default(),
+            key_digest: legacy.key_digest,
+            logical_model: String::new(),
+            upstream_model: legacy.upstream_model.unwrap_or_default(),
+        }));
+    }
+    Ok(None)
 }
 
 /// `GET /v1/images/tasks/{task_id}`：把轮询送回当初接单的账号。
@@ -245,25 +312,29 @@ pub async fn task_status(
     // 分组是查询条件的一部分："查不到"、"已过期"与"不是本组的任务"在这里
     // 就是同一件事，任务 ID 不会成为跨组探测工具（§26.8）。过期也在这里判，
     // 不依赖 600 秒一轮的后台清理（§14.9）。
-    let row = match state
-        .store
-        .image_task(&group.group.id, &task_id, started_unix)
-        .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            return missing_task(&state, &group.group.id, &request_id, started_unix, started);
-        }
-        Err(error) => {
-            tracing::warn!(%error, request_id, "读取异步生图任务定位失败");
-            return GatewayError::new(ErrorCode::InternalError, "读取任务定位失败")
-                .with_protocol(protocol)
-                .with_request_id(request_id)
-                .into_response();
-        }
-    };
-    let Some(target) = config.target_by_account(&row.account_id).cloned() else {
-        // 账号被删、或已经不再被任何分组引用：这个任务无处可问。
+    let locator =
+        match lookup_image_task_locator(&state, &group.group.id, &task_id, started_unix).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return missing_task(&state, &group.group.id, &request_id, started_unix, started);
+            }
+            Err(error) => {
+                tracing::warn!(%error, request_id, "读取异步生图任务定位失败");
+                return GatewayError::new(ErrorCode::InternalError, "读取任务定位失败")
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+            }
+        };
+    let Some(target) = group
+        .resolve_resource_target(&locator.target_id, &locator.account_id)
+        .map(|t| TargetView {
+            target: t.target.clone(),
+            account: Arc::clone(&t.account),
+            priority: t.priority,
+        })
+    else {
+        // 账号已停用、被移出本分组或被删：绝不跨组访问，也绝不继续直连已停用账号。
         return missing_task(&state, &group.group.id, &request_id, started_unix, started);
     };
 
@@ -277,11 +348,11 @@ pub async fn task_status(
     // 两处都必须只要**启用中**的 Key：管理员停用一把泄露的 Key 之后，此前由它
     // 接单的任务不能继续拿它发请求（§4.2.1 的不变量 A）。这条直连路径绕过了
     // 调度器的 select_key，所以过滤要在这里自己做。
-    let credential = row
+    let credential = locator
         .key_digest
         .as_deref()
-        .and_then(|digest| credentials.enabled_by_digest(&row.account_id, digest))
-        .or_else(|| credentials.first_enabled(&row.account_id))
+        .and_then(|digest| credentials.enabled_by_digest(&locator.account_id, digest))
+        .or_else(|| credentials.first_enabled(&locator.account_id))
         .cloned();
     drop(credentials);
     if credential.is_none() {
@@ -363,14 +434,32 @@ pub async fn task_status(
         .into_response();
     }
 
+    let mut upstream_req_headers = match upstream::build_headers(
+        Endpoint::ImagesTasks,
+        credential.secret.as_ref(),
+        &headers,
+    ) {
+        Ok(h) => h,
+        Err(error) => {
+            admission.settle(health::Outcome::Neutral, None);
+            return GatewayError::new(
+                ErrorCode::InternalError,
+                format!("构造上游请求头失败：{error}"),
+            )
+            .with_protocol(protocol)
+            .with_request_id(request_id)
+            .into_response();
+        }
+    };
+    upstream_req_headers.remove(header::CONTENT_TYPE);
+
+    let logical_model = (!locator.logical_model.is_empty()).then(|| locator.logical_model.clone());
+
     let response = state
         .upstream
         .http_for(target.account.allow_private_network)
         .get(url)
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", credential.secret),
-        )
+        .headers(upstream_req_headers)
         .timeout(POLL_TIMEOUT)
         .send()
         .await;
@@ -387,6 +476,7 @@ pub async fn task_status(
             record_poll(
                 &state,
                 &group.group.id,
+                logical_model.as_deref(),
                 Some(&target),
                 &request_id,
                 started_unix,
@@ -395,6 +485,7 @@ pub async fn task_status(
                 code.status(),
                 Some(code),
                 Some(&credential),
+                UsageBreakdown::default(),
             );
             return GatewayError::new(
                 code,
@@ -417,6 +508,7 @@ pub async fn task_status(
                 record_poll(
                     &state,
                     &group.group.id,
+                    logical_model.as_deref(),
                     Some(&target),
                     &request_id,
                     started_unix,
@@ -425,6 +517,7 @@ pub async fn task_status(
                     StatusCode::BAD_GATEWAY,
                     Some(ErrorCode::UpstreamProtocolError),
                     Some(&credential),
+                    UsageBreakdown::default(),
                 );
                 return GatewayError::new(
                     ErrorCode::UpstreamProtocolError,
@@ -446,20 +539,22 @@ pub async fn task_status(
         health::Outcome::Success
     };
     admission.settle(outcome, None);
-    record_poll(
-        &state,
-        &group.group.id,
-        Some(&target),
-        &request_id,
-        started_unix,
-        started,
-        Some(upstream_status.as_u16()),
-        upstream_status,
-        None,
-        Some(&credential),
-    );
 
     if !upstream_status.is_success() {
+        record_poll(
+            &state,
+            &group.group.id,
+            logical_model.as_deref(),
+            Some(&target),
+            &request_id,
+            started_unix,
+            started,
+            Some(upstream_status.as_u16()),
+            upstream_status,
+            None,
+            Some(&credential),
+            UsageBreakdown::default(),
+        );
         let redactor = crate::security::redact::ErrorRedactor::new(
             &target.account.name,
             &target.account.base_url,
@@ -487,15 +582,40 @@ pub async fn task_status(
         &target.account.base_url,
         credential.secret.as_ref(),
     );
-    let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    let (bytes, usage) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(mut value) => {
-            if crate::gateway::error::sanitize_failure(&mut value, &redactor) {
+            let mut usage = stream::usage_breakdown(&value);
+            if usage == UsageBreakdown::default()
+                && let Some(inner) = value.get("result")
+            {
+                usage = stream::usage_breakdown(inner);
+            }
+            let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
+            if rewrite_response_model(&mut value, &locator.logical_model, &locator.upstream_model) {
+                modified = true;
+            }
+            let body_bytes = if modified {
                 axum::body::Bytes::from(value.to_string())
             } else {
                 bytes
-            }
+            };
+            (body_bytes, usage)
         }
         Err(_) => {
+            record_poll(
+                &state,
+                &group.group.id,
+                logical_model.as_deref(),
+                Some(&target),
+                &request_id,
+                started_unix,
+                started,
+                Some(upstream_status.as_u16()),
+                StatusCode::BAD_GATEWAY,
+                Some(ErrorCode::UpstreamProtocolError),
+                Some(&credential),
+                UsageBreakdown::default(),
+            );
             return crate::gateway::error::upstream_response(
                 StatusCode::BAD_GATEWAY,
                 protocol,
@@ -504,6 +624,20 @@ pub async fn task_status(
             );
         }
     };
+    record_poll(
+        &state,
+        &group.group.id,
+        logical_model.as_deref(),
+        Some(&target),
+        &request_id,
+        started_unix,
+        started,
+        Some(upstream_status.as_u16()),
+        upstream_status,
+        None,
+        Some(&credential),
+        usage,
+    );
     // 原样回传：状态码、正文与 Retry-After 都是上游对"这个任务现在怎么样"的
     // 权威回答，网关不加工（§14.9 与图片端点同一口径）。
     //
@@ -542,6 +676,7 @@ fn missing_task(
         state,
         group_id,
         None,
+        None,
         request_id,
         started_unix,
         started,
@@ -550,6 +685,7 @@ fn missing_task(
         Some(ErrorCode::ImageTaskNotFound),
         // 任务都查不到，谈不上用了哪把 Key：不编造。
         None,
+        UsageBreakdown::default(),
     );
     GatewayError::new(
         ErrorCode::ImageTaskNotFound,
@@ -562,11 +698,12 @@ fn missing_task(
 
 /// 记一条轮询的请求记录（§24.1）。
 ///
-/// 轮询没有逻辑模型：它是对某个已存在任务的查询，硬填一个模型名反而是假信息。
+/// 若定位记录携带了建单时的逻辑模型名则沿用；完成态轮询携带 `usage` 时一并提取入账。
 #[allow(clippy::too_many_arguments)]
 fn record_poll(
     state: &SharedState,
     group_id: &str,
+    logical_model: Option<&str>,
     target: Option<&TargetView>,
     request_id: &str,
     started_unix: i64,
@@ -577,6 +714,7 @@ fn record_poll(
     // 这次轮询用的是哪把 Key（§4.2.1 的不变量 A）：异步任务回到接单那把
     // Key 上，记录里必须能看出这一点。没有目标时（任务查不到）为 None。
     credential: Option<&Arc<crate::credential::Credential>>,
+    usage: UsageBreakdown,
 ) {
     state.recorder.record(RequestRecord {
         request_id: request_id.to_string(),
@@ -585,7 +723,7 @@ fn record_poll(
         protocol: Protocol::OpenAiChat,
         streaming: false,
         group_id: Some(group_id.to_string()),
-        logical_model: None,
+        logical_model: logical_model.map(str::to_string),
         target_id: target.map(|target| target.target.id.clone()),
         account_id: target.map(|target| target.account.id.clone()),
         upstream_model: target.map(|target| target.target.upstream_model.clone()),
@@ -603,16 +741,16 @@ fn record_poll(
         sticky_hit: false,
         sticky_kept: None,
         first_token_ms: None,
-        input_tokens: None,
-        output_tokens: None,
+        input_tokens: usage.input.map(|n| n as i64),
+        output_tokens: usage.output.map(|n| n as i64),
         config_version: Some(state.config.current().version as i64),
         sticky_wait_ms: None,
         sticky_freshness: None,
         sticky_origin: None,
         output_tps: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        reasoning_tokens: None,
+        cache_read_tokens: usage.cache_read.map(|n| n as i64),
+        cache_write_tokens: usage.cache_write.map(|n| n as i64),
+        reasoning_tokens: usage.reasoning.map(|n| n as i64),
         multiplier_source: None,
         quota_status: None,
         filter_summary: None,
@@ -623,4 +761,56 @@ fn record_poll(
         effort_retries: 0,
         attempts_detail: Vec::new(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completed_image_preserves_standard_openai_top_level_fields() {
+        let job = json!({
+            "object": "image.generation.job",
+            "id": "job_123",
+            "status": "succeeded",
+            "created": 1_700_000_000,
+            "background": "transparent",
+            "output_format": "png",
+            "quality": "high",
+            "size": "1024x1024",
+            "usage": {"input_tokens": 50, "output_tokens": 1200, "total_tokens": 1250},
+            "provider_internal_secret": "do-not-leak",
+            "data": [{"b64_json": "AAAA", "revised_prompt": "a cat"}]
+        });
+        let result = completed_image(&job).unwrap();
+        assert_eq!(result["created"], 1_700_000_000);
+        assert_eq!(result["background"], "transparent");
+        assert_eq!(result["output_format"], "png");
+        assert_eq!(result["quality"], "high");
+        assert_eq!(result["size"], "1024x1024");
+        assert_eq!(result["usage"]["output_tokens"], 1200);
+        assert!(result.get("provider_internal_secret").is_none());
+        assert_eq!(result["data"][0]["b64_json"], "AAAA");
+    }
+
+    #[test]
+    fn completed_image_merges_envelope_usage_when_nested_under_result() {
+        let envelope = json!({
+            "object": "image.task",
+            "id": "task_1",
+            "status": "completed",
+            "created": 1_700_000_123,
+            "quality": "medium",
+            "usage": {"input_tokens": 10, "output_tokens": 200},
+            "result": {
+                "data": [{"url": "https://cdn.example/a.png"}]
+            }
+        });
+        let out = completed_image_with_envelope(&envelope["result"], &envelope).unwrap();
+        assert_eq!(out["created"], 1_700_000_123);
+        assert_eq!(out["quality"], "medium");
+        assert_eq!(out["usage"]["output_tokens"], 200);
+        assert_eq!(out["data"][0]["url"], "https://cdn.example/a.png");
+    }
 }
