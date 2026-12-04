@@ -728,6 +728,18 @@ fn gemini_verdict(payload: Option<&serde_json::Value>) -> Verdict {
     {
         return Verdict::Semantic;
     }
+    let event_type = value
+        .get("event_type")
+        .or_else(|| value.get("type"))
+        .and_then(serde_json::Value::as_str);
+    if matches!(
+        event_type,
+        Some("interaction.completed" | "interaction.complete" | "content.delta")
+    ) || (event_type == Some("interaction.created")
+        && value.pointer("/interaction/id").is_some())
+    {
+        return Verdict::Semantic;
+    }
     let has_content = value
         .get("candidates")
         .and_then(serde_json::Value::as_array)
@@ -1149,9 +1161,7 @@ impl StreamAccounting {
         self.gemini_raw.merge_from(meta);
         let (parsed, total) = self.gemini_raw.to_breakdown();
         self.usage = parsed;
-        if let Some(total) = total {
-            self.total_tokens = Some(total);
-        }
+        self.total_tokens = total;
     }
 
     /// OpenAI 形状的 usage（Chat 收尾块与 Responses 共用字段名）。

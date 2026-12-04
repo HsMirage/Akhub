@@ -2558,6 +2558,7 @@ impl Walk<'_> {
                 if key_invalid {
                     outcome = health::Outcome::KeyInvalid;
                 } else if !structural
+                    && !matches!(outcome, health::Outcome::RateLimited { .. })
                     && let Some(status) = upstream_status
                     && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
                 {
