@@ -118,7 +118,7 @@ async fn fetch_models_with_fallback(
             .await;
     }
 
-    match fetch_gemini_model_list(http, base_url, api_key).await {
+    match fetch_gemini_model_list_tracked(http, base_url, api_key).await {
         Ok(names) if !names.is_empty() || !adaptive_protocol => Ok(names),
         Ok(empty) => {
             match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
@@ -130,7 +130,11 @@ async fn fetch_models_with_fallback(
                 _ => Ok(empty),
             }
         }
-        Err(primary_err @ UpstreamError::BadStatus(401 | 403 | 404 | 405)) if adaptive_protocol => {
+        // 仅在首请求（page == 0）遇 401/403/404/405 时回退到 OpenAI `/v1/models`；
+        // 后续分页中途失败说明上游支持 Gemini 分页端点，应直接传播错误（401/403 由外层换 Key 重试）。
+        Err((primary_err @ UpstreamError::BadStatus(401 | 403 | 404 | 405), true))
+            if adaptive_protocol =>
+        {
             match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
                 .await
             {
@@ -140,24 +144,39 @@ async fn fetch_models_with_fallback(
                 Err(_) => Err(primary_err),
             }
         }
-        Err(err) => Err(err),
+        Err((err, _)) => Err(err),
     }
 }
 
 /// 分页拉取 Gemini `/v1beta/models`（支持 `nextPageToken`，最多 [`MAX_GEMINI_MODEL_PAGES`] 页）。
+#[cfg(test)]
 async fn fetch_gemini_model_list(
     http: &reqwest::Client,
     base_url: &str,
     api_key: &str,
 ) -> std::result::Result<Vec<String>, UpstreamError> {
-    let base = crate::upstream::models_url_for_protocol(base_url, Protocol::Gemini)?;
-    let headers = crate::upstream::headers_for_protocol(Protocol::Gemini, api_key)?;
+    fetch_gemini_model_list_tracked(http, base_url, api_key)
+        .await
+        .map_err(|(err, _)| err)
+}
+
+/// 分页拉取 Gemini `/v1beta/models`，错误时附带是否发生在首请求（`page == 0`）。
+async fn fetch_gemini_model_list_tracked(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, (UpstreamError, bool)> {
+    let base = crate::upstream::models_url_for_protocol(base_url, Protocol::Gemini)
+        .map_err(|err| (err, true))?;
+    let headers = crate::upstream::headers_for_protocol(Protocol::Gemini, api_key)
+        .map_err(|err| (err, true))?;
     let mut seen_models = HashSet::new();
     let mut seen_tokens = HashSet::new();
     let mut names = Vec::new();
     let mut page_token: Option<String> = None;
 
     for page in 0..MAX_GEMINI_MODEL_PAGES {
+        let is_first_page = page == 0;
         let mut url = base.clone();
         if let Some(token) = page_token.as_deref() {
             url.query_pairs_mut().append_pair("pageToken", token);
@@ -176,10 +195,13 @@ async fn fetch_gemini_model_list(
                 } else {
                     crate::security::redact::text(&error.to_string())
                 };
-                UpstreamError::Transport(reason)
+                (UpstreamError::Transport(reason), is_first_page)
             })?;
-        let bytes = crate::upstream::read_json_response(response, MODELS_MAX_BYTES).await?;
-        let (page_names, next_token) = parse_gemini_model_page(&bytes)?;
+        let bytes = crate::upstream::read_json_response(response, MODELS_MAX_BYTES)
+            .await
+            .map_err(|err| (err, is_first_page))?;
+        let (page_names, next_token) =
+            parse_gemini_model_page(&bytes).map_err(|err| (err, is_first_page))?;
         for name in page_names {
             if seen_models.insert(name.clone()) {
                 names.push(name);
@@ -189,14 +211,20 @@ async fn fetch_gemini_model_list(
             None => return Ok(names),
             Some(token) => {
                 if !seen_tokens.insert(token.clone()) {
-                    return Err(UpstreamError::BadResponse(
-                        "上游 Gemini 模型列表返回重复的 nextPageToken，已拒绝不完整目录".into(),
+                    return Err((
+                        UpstreamError::BadResponse(
+                            "上游 Gemini 模型列表返回重复的 nextPageToken，已拒绝不完整目录".into(),
+                        ),
+                        false,
                     ));
                 }
                 if page + 1 >= MAX_GEMINI_MODEL_PAGES {
-                    return Err(UpstreamError::BadResponse(format!(
-                        "上游 Gemini 模型列表超过 {MAX_GEMINI_MODEL_PAGES} 页上限仍未结束，已拒绝不完整目录"
-                    )));
+                    return Err((
+                        UpstreamError::BadResponse(format!(
+                            "上游 Gemini 模型列表超过 {MAX_GEMINI_MODEL_PAGES} 页上限仍未结束，已拒绝不完整目录"
+                        )),
+                        false,
+                    ));
                 }
                 page_token = Some(token);
             }

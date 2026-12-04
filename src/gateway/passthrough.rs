@@ -1805,6 +1805,13 @@ impl Walk<'_> {
         let account = &candidate.target.account;
         let pool = self.forward.state.runtime.credentials.current();
         let keys = pool.keys_of(&account.id);
+        // 资源强钉的 Key 在排队等待期间若被移除或停用，绝不静默回退到同账号的其他 Key。
+        if self.pinned_key_digest.is_some()
+            && let Some(pin_digest) = pinned
+            && !keys.iter().any(|k| k.credential_digest == pin_digest)
+        {
+            return Picked::Unavailable(format!("账号「{}」的资源绑定凭据已不可用", account.name));
+        }
         let health = &self.forward.state.runtime.health;
         // 账号与目标两级的额度先校到配置值：这里只做资格判断、不校准的话，会
         // 拿着一个"1<<20 个名额"的信号量把"已满"看成"有空位"，排队与限流就全
@@ -3636,10 +3643,12 @@ fn classify_outcome(
         return health::Outcome::StructuralFault;
     }
     match upstream {
+        // 明确的结构化限流（如 Gemini 在 403/503 中返回 RESOURCE_EXHAUSTED）必须优先按限流冷却，
+        // 避免被通用 403 凭据分支误判成 KeyInvalid。
+        Some(_) if code == ErrorCode::RateLimited => health::Outcome::RateLimited { retry_after },
         Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => health::Outcome::KeyInvalid,
         Some(StatusCode::PAYMENT_REQUIRED) => health::Outcome::QuotaExhausted { retry_after },
         Some(StatusCode::TOO_MANY_REQUESTS) => health::Outcome::RateLimited { retry_after },
-        Some(_) if code == ErrorCode::RateLimited => health::Outcome::RateLimited { retry_after },
         Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) => {
             if auxiliary_endpoint {
                 health::Outcome::Neutral
@@ -5043,12 +5052,15 @@ async fn classify_upstream_error(
         if is_non_idempotent_paid_create(forward, prepared.endpoint)
             && matches!(
                 status,
-                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                StatusCode::REQUEST_TIMEOUT | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
             )
         {
             return Err(AttemptFailure::AcceptedJob {
                 error: GatewayError::new(
-                    if status == StatusCode::GATEWAY_TIMEOUT {
+                    if matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                    ) {
                         ErrorCode::UpstreamTimeout
                     } else {
                         ErrorCode::UpstreamExhausted
@@ -6016,14 +6028,15 @@ fn rewrite_body_model_for_endpoint(
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_string)
                     {
-                        let matches_logical = item_model == logical_model
+                        let trimmed = item_model.trim();
+                        let matches_logical = trimmed == logical_model
                             || group
-                                .find_model(&item_model)
+                                .find_model(trimmed)
                                 .is_some_and(|m| m.model.name == logical_model);
                         if matches_logical {
                             params.insert(
                                 "model".into(),
-                                serde_json::Value::String(upstream_model.to_string()),
+                                serde_json::Value::String(upstream_model.trim().to_string()),
                             );
                         }
                     }

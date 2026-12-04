@@ -927,7 +927,7 @@ fn classify_delimiter_at(
             if cur + 1 >= buf.len() && !eof {
                 return DelimiterCheck::NeedMoreData;
             }
-            if cur + 1 >= buf.len() || buf[cur + 1] == b'\n' {
+            if cur + 1 < buf.len() && buf[cur + 1] == b'\n' {
                 return DelimiterCheck::Match(DelimiterKind::Closing);
             }
         }
@@ -1384,12 +1384,20 @@ mod tests {
         assert_eq!(summary.model.as_deref(), Some("sora-2"));
         assert_eq!(summary.model_value_spans.len(), 1);
 
-        // 真正截断的分隔符（缺少第二个 `-`）必须判为不完整，不能误认成闭合。
+        // 真正截断的分隔符（缺少第二个 `-`）或仅带孤立 `\r` 缺 `\n` 都必须判为不完整。
         let truncated = &valid[..valid.len() - 1];
         let bad_summary = scan_multipart_slice(
             truncated,
             Some(&format!("multipart/form-data; boundary={boundary}")),
         );
         assert_eq!(bad_summary.model, None);
+
+        let mut trailing_cr = valid.clone();
+        trailing_cr.push(b'\r');
+        let cr_summary = scan_multipart_slice(
+            &trailing_cr,
+            Some(&format!("multipart/form-data; boundary={boundary}")),
+        );
+        assert_eq!(cr_summary.model, None);
     }
 }

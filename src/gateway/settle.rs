@@ -658,7 +658,9 @@ async fn pump_upstream(pump: UpstreamPump) {
                 )))
                 .await;
         } else {
-            if upstream_broken && !matches!(ending, Ending::Completed) {
+            let needs_error_frame = (upstream_broken && !matches!(ending, Ending::Completed))
+                || (is_image && !matches!(ending, Ending::Completed) && !saw_error_frame);
+            if needs_error_frame {
                 let _ = sender
                     .send(UpstreamChunk::Data(crate::protocol::stream_error(
                         protocol,
@@ -1192,10 +1194,10 @@ impl RawSettlementGuard {
 /// 面向非 SSE Gemini JSON 数组流（无 `alt=sse` 的 `:streamGenerateContent`）的有界用量提取器。
 ///
 /// 不改动任何转发字节，仅在最多 64 KiB 的滑动尾窗里增量提取 `"usageMetadata": {...}` 对象，
-/// 兼容跨 chunk 切分，并用与 SSE 路径完全一致的 [`StreamAccounting::absorb_gemini_usage_metadata`] 结算。
+/// 实时合入 [`StreamAccounting`]（O(1) 内存，不堆积历史快照），兼容任意分块切分。
 struct GeminiJsonArrayUsageSniffer {
     window: Vec<u8>,
-    extracted: Vec<serde_json::Value>,
+    accounting: StreamAccounting,
 }
 
 impl GeminiJsonArrayUsageSniffer {
@@ -1205,7 +1207,7 @@ impl GeminiJsonArrayUsageSniffer {
     fn new() -> Self {
         Self {
             window: Vec::new(),
-            extracted: Vec::new(),
+            accounting: StreamAccounting::new(Protocol::Gemini),
         }
     }
 
@@ -1228,7 +1230,10 @@ impl GeminiJsonArrayUsageSniffer {
                 pos += 1;
             }
             if pos >= self.window.len() {
-                break;
+                if key_start > 0 {
+                    self.window.drain(..key_start);
+                }
+                return;
             }
             if self.window[pos] != b':' {
                 cursor = pos;
@@ -1239,7 +1244,10 @@ impl GeminiJsonArrayUsageSniffer {
                 pos += 1;
             }
             if pos >= self.window.len() {
-                break;
+                if key_start > 0 {
+                    self.window.drain(..key_start);
+                }
+                return;
             }
             if self.window[pos] != b'{' {
                 cursor = pos + 1;
@@ -1255,7 +1263,7 @@ impl GeminiJsonArrayUsageSniffer {
             if let Ok(meta) =
                 serde_json::from_slice::<serde_json::Value>(&self.window[pos..obj_end])
             {
-                self.extracted.push(meta);
+                self.accounting.absorb_gemini_usage_metadata(&meta);
             }
             cursor = obj_end;
         }
@@ -1271,9 +1279,10 @@ impl GeminiJsonArrayUsageSniffer {
 
     fn finish_into(&mut self, accounting: &mut StreamAccounting) {
         self.drain_complete_objects();
-        for meta in self.extracted.drain(..) {
-            accounting.absorb_gemini_usage_metadata(&meta);
-        }
+        *accounting = std::mem::replace(
+            &mut self.accounting,
+            StreamAccounting::new(Protocol::Gemini),
+        );
     }
 }
 

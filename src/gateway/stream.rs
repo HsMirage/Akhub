@@ -469,23 +469,31 @@ struct GeminiRawUsage {
 impl GeminiRawUsage {
     fn merge_from(&mut self, meta: &serde_json::Value) {
         let field = |name: &str| meta.get(name).and_then(serde_json::Value::as_u64);
+        let mut component_updated = false;
         if let Some(v) = field("promptTokenCount") {
             self.prompt = Some(v);
+            component_updated = true;
         }
         if let Some(v) = field("toolUsePromptTokenCount") {
             self.tool_use_prompt = Some(v);
+            component_updated = true;
         }
         if let Some(v) = field("candidatesTokenCount") {
             self.candidates = Some(v);
+            component_updated = true;
         }
         if let Some(v) = field("thoughtsTokenCount") {
             self.thoughts = Some(v);
+            component_updated = true;
         }
         if let Some(v) = field("cachedContentTokenCount") {
             self.cache_read = Some(v);
         }
         if let Some(v) = field("totalTokenCount") {
             self.total = Some(v);
+        } else if component_updated {
+            // 后续帧更新了分项计数但未携带新总量时，清掉滞留的旧 total，由合并后的分项重新汇总。
+            self.total = None;
         }
     }
 
@@ -540,14 +548,12 @@ fn parse_gemini_usage_metadata(meta: &serde_json::Value) -> (UsageBreakdown, Opt
 pub fn usage_tokens(body: &serde_json::Value) -> Option<u64> {
     if let Some(meta) = body.get("usageMetadata").filter(|meta| !meta.is_null()) {
         let (breakdown, total) = parse_gemini_usage_metadata(meta);
-        return total
-            .or_else(|| {
-                breakdown
-                    .input
-                    .zip(breakdown.output)
-                    .map(|(i, o)| i.saturating_add(o))
-            })
-            .or(breakdown.input);
+        return total.or_else(|| {
+            breakdown
+                .input
+                .zip(breakdown.output)
+                .map(|(i, o)| i.saturating_add(o))
+        });
     }
     if let Some(usage) = body.get("usage") {
         if let Some(total) = usage
@@ -687,17 +693,22 @@ fn answers_stop_signal(protocol: Protocol, kind: Option<&str>, value: &serde_jso
             Some("response.completed" | "response.incomplete" | "response.failed")
         ),
         Protocol::Gemini => {
-            value
-                .get("candidates")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|candidates| {
-                    candidates.iter().any(|candidate| {
-                        candidate
-                            .get("finishReason")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|reason| !reason.is_empty())
+            matches!(kind, Some("interaction.completed" | "interaction.complete"))
+                || matches!(
+                    value.get("event_type").and_then(serde_json::Value::as_str),
+                    Some("interaction.completed" | "interaction.complete")
+                )
+                || value
+                    .get("candidates")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            candidate
+                                .get("finishReason")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|reason| !reason.is_empty())
+                        })
                     })
-                })
                 || value
                     .pointer("/promptFeedback/blockReason")
                     .and_then(serde_json::Value::as_str)
@@ -1030,6 +1041,7 @@ impl StreamAccounting {
         // （§9.3 修订）。这里只做廉价的字节探测，解析失败仍然直接忽略。
         let interesting = event.is_some_and(|name| {
             name.starts_with("response.")
+                || name.starts_with("interaction.")
                 || name == "error"
                 || name == "message_stop"
                 || name == "image_generation.completed"
@@ -1044,6 +1056,7 @@ impl StreamAccounting {
             || has(raw, b"response.completed")
             || has(raw, b"response.incomplete")
             || has(raw, b"response.failed")
+            || has(raw, b"interaction.complete")
             || has(raw, b"image_generation.completed")
             || has(raw, b"image_edit.completed");
         if !interesting {
@@ -1119,7 +1132,11 @@ impl StreamAccounting {
                 }
             }
             Protocol::Gemini => {
-                if let Some(meta) = value.get("usageMetadata").filter(|meta| !meta.is_null()) {
+                let root = value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .unwrap_or(&value);
+                if let Some(meta) = root.get("usageMetadata").filter(|meta| !meta.is_null()) {
                     self.absorb_gemini_usage_metadata(meta);
                 }
             }
