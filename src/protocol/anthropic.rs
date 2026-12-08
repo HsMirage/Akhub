@@ -230,13 +230,24 @@ fn parse_block(block: &Value, unsupported: &mut Vec<String>) -> Option<Part> {
             source,
             detail: None,
         }),
-        "document" => parse_source(block.get("source")).map(|source| Part::Document {
-            source,
-            name: block
-                .get("title")
+        // 纯文本来源的文档就是一段文字，跨协议按文本传过去是等价的；
+        // 拒绝它会让本来能走的请求无路可走（§14.6"语义等价才转换"）。
+        "document" => match block.get("source") {
+            Some(source) if source.get("type").and_then(Value::as_str) == Some("text") => source
+                .get("data")
                 .and_then(Value::as_str)
-                .map(str::to_string),
-        }),
+                .map(|data| match block.get("title").and_then(Value::as_str) {
+                    Some(title) if !title.is_empty() => Part::text(format!("{title}\n\n{data}")),
+                    _ => Part::text(data),
+                }),
+            source => parse_source(source).map(|source| Part::Document {
+                source,
+                name: block
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }),
+        },
         "tool_use" => match (
             block.get("id").and_then(Value::as_str),
             block.get("name").and_then(Value::as_str),

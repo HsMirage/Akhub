@@ -304,7 +304,7 @@ fn the_anthropic_session_id_carries_over_as_an_openai_cache_hint() {
 fn anthropic_blocks_without_a_canonical_shape_are_rejected() {
     for block in [
         json!({"type": "image", "source": {"type": "file", "file_id": "file_1"}}),
-        json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}),
+        json!({"type": "document", "source": {"type": "file", "file_id": "file_1"}}),
         json!({"type": "search_result", "source": "s", "title": "t", "content": []}),
     ] {
         let body = json!({
@@ -314,6 +314,51 @@ fn anthropic_blocks_without_a_canonical_shape_are_rejected() {
         rejected(MESSAGES, CHAT, &body);
         rejected(MESSAGES, RESPONSES, &body);
     }
+}
+
+/// 纯文本来源的文档就是一段文字：按文本转过去是等价的，不该拒绝。
+#[test]
+fn anthropic_plain_text_documents_convert_to_text() {
+    let body = json!({
+        "model": "m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "title": "说明",
+             "source": {"type": "text", "media_type": "text/plain", "data": "正文"}},
+            {"type": "text", "text": "总结一下"}
+        ]}],
+    });
+    let chat = convert_request(MESSAGES, CHAT, &body).unwrap();
+    assert!(
+        chat.body.to_string().contains("说明\\n\\n正文"),
+        "{}",
+        chat.body
+    );
+    assert_eq!(chat.fidelity, Fidelity::Lossless);
+    let responses = convert_request(MESSAGES, RESPONSES, &body).unwrap();
+    assert!(
+        responses.body.to_string().contains("说明\\n\\n正文"),
+        "{}",
+        responses.body
+    );
+
+    let untitled = json!({
+        "model": "m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "title": "",
+             "source": {"type": "text", "media_type": "text/plain", "data": "纯正文"}}
+        ]}],
+    });
+    let untitled_chat = convert_request(MESSAGES, CHAT, &untitled).unwrap();
+    assert!(
+        untitled_chat.body.to_string().contains("纯正文"),
+        "{}",
+        untitled_chat.body
+    );
+    assert!(
+        !untitled_chat.body.to_string().contains("\\n\\n纯正文"),
+        "{}",
+        untitled_chat.body
+    );
 }
 
 #[test]
