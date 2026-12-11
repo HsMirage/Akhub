@@ -158,12 +158,14 @@ impl SelectionFailure {
     }
 }
 
-/// 一个候选目标及其此刻的倍率、评分与端点尝试顺序。
+/// 一个候选目标及其此刻的倍率、按次单价、评分与端点尝试顺序。
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub target: Arc<TargetView>,
     /// 此刻的有效倍率，已含校准系数与峰值时段。
     pub multiplier: Multiplier,
+    /// 此刻的有效按次单价（`基准按次价 × 有效倍率`）；`None` 表示按倍率/Token 计费。
+    pub call_price: Option<Multiplier>,
     pub score: score::Score,
     /// 按 §14.3 排好的端点尝试顺序，第一个是保真度最高的。
     pub endpoints: Vec<Choice>,
@@ -223,6 +225,9 @@ pub struct Plan {
     /// 分组内最便宜与最贵的合格目标倍率，用于成本反事实基准（§11.6）。
     pub cheapest: Option<Multiplier>,
     pub dearest: Option<Multiplier>,
+    /// 分组内最便宜与最贵的合格目标有效按次单价，用于按次收费对比与反事实基准。
+    pub cheapest_call_price: Option<Multiplier>,
+    pub dearest_call_price: Option<Multiplier>,
     /// 被过滤掉的目标及原因，用于请求记录的"候选过滤原因"（§24.1）。
     pub filtered: Vec<FilteredReason>,
 }
@@ -728,7 +733,7 @@ pub fn plan(
     // 也不影响正常请求的最便宜/最贵倍率反事实基准；正常层始终排在所有备用层之前。
     let requested = context.translation.requested_capabilities();
     let has_normal = !normal_entries.is_empty();
-    let (mut layers, normal_cheapest, normal_dearest) = build_pool_layers(
+    let (mut layers, normal_bounds) = build_pool_layers(
         normal_entries,
         false,
         group,
@@ -737,7 +742,7 @@ pub fn plan(
         if has_normal { affinity } else { None },
         random,
     );
-    let (backup_layers, backup_cheapest, backup_dearest) = build_pool_layers(
+    let (backup_layers, backup_bounds) = build_pool_layers(
         backup_entries,
         true,
         group,
@@ -748,15 +753,17 @@ pub fn plan(
     );
     layers.extend(backup_layers);
 
-    let (cheapest, dearest) = if has_normal {
-        (normal_cheapest, normal_dearest)
+    let bounds = if has_normal {
+        normal_bounds
     } else {
-        (backup_cheapest, backup_dearest)
+        backup_bounds
     };
     Ok(Plan {
         layers,
-        cheapest,
-        dearest,
+        cheapest: bounds.cheapest,
+        dearest: bounds.dearest,
+        cheapest_call_price: bounds.cheapest_call_price,
+        dearest_call_price: bounds.dearest_call_price,
         filtered,
     })
 }
@@ -770,7 +777,15 @@ type EligibleEntry = (
     u8,
 );
 
-/// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率区间。
+#[derive(Default, Clone, Copy)]
+struct PoolPriceBounds {
+    cheapest: Option<Multiplier>,
+    dearest: Option<Multiplier>,
+    cheapest_call_price: Option<Multiplier>,
+    dearest_call_price: Option<Multiplier>,
+}
+
+/// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率与按次单价区间。
 fn build_pool_layers(
     entries: Vec<EligibleEntry>,
     is_backup: bool,
@@ -779,18 +794,19 @@ fn build_pool_layers(
     requested: &[&'static str],
     affinity: Option<&str>,
     random: &mut impl FnMut() -> f64,
-) -> (Vec<Layer>, Option<Multiplier>, Option<Multiplier>) {
+) -> (Vec<Layer>, PoolPriceBounds) {
     if entries.is_empty() {
-        return (Vec::new(), None, None);
+        return (Vec::new(), PoolPriceBounds::default());
     }
 
-    // 参照系按优先级层独立计算：避免低优先级备线压缩主力层的倍率与延迟区分度，
-    // 同时单次查询每个目标的倍率与跨维度统计，消除重复计算。
+    // 参照系按优先级层独立计算：避免低优先级备线压缩主力层的倍率/按次价与延迟区分度，
+    // 同时单次查询每个目标的倍率、有效按次单价与跨维度统计，消除重复计算。
     let scoring: Vec<score::Candidate> = entries
         .iter()
         .map(|(target, multiplier, _, _, _, _)| score::Candidate {
             target_id: target.target.id.clone(),
             multiplier: *multiplier,
+            call_price: target.effective_call_price(*multiplier),
             multiplier_stale: context
                 .multipliers
                 .effective(
@@ -845,6 +861,7 @@ fn build_pool_layers(
             group.group.weights,
             score::FrameOptions {
                 cheapest_in_group: None,
+                cheapest_call_in_group: None,
                 multiplier_limit: Some(group.group.multiplier_limit),
                 streaming: Some(context.streaming),
             },
@@ -875,10 +892,12 @@ fn build_pool_layers(
                 stats,
             )| {
                 let catalog_discouraged = catalog_discouraged(&target, requested);
+                let call_price = target.effective_call_price(multiplier);
                 (
                     Candidate {
                         target,
                         multiplier,
+                        call_price,
                         score,
                         endpoints,
                         catalog_discouraged,
@@ -892,8 +911,12 @@ fn build_pool_layers(
         )
         .collect();
 
-    let cheapest = candidates.iter().map(|(c, _)| c.multiplier).min();
-    let dearest = candidates.iter().map(|(c, _)| c.multiplier).max();
+    let bounds = PoolPriceBounds {
+        cheapest: candidates.iter().map(|(c, _)| c.multiplier).min(),
+        dearest: candidates.iter().map(|(c, _)| c.multiplier).max(),
+        cheapest_call_price: candidates.iter().filter_map(|(c, _)| c.call_price).min(),
+        dearest_call_price: candidates.iter().filter_map(|(c, _)| c.call_price).max(),
+    };
     let layers = into_layers(
         candidates,
         is_backup,
@@ -903,7 +926,7 @@ fn build_pool_layers(
         context.now_unix,
         random,
     );
-    (layers, cheapest, dearest)
+    (layers, bounds)
 }
 
 /// 动态健康故障在全员异常兜底中的优先级档位（小者优先）：
@@ -1372,6 +1395,8 @@ mod tests {
             },
             account,
             priority,
+            upstream_call_price: None,
+            manual_call_price: None,
         })
     }
 
@@ -1393,6 +1418,8 @@ mod tests {
             },
             account: Arc::clone(&base.account),
             priority,
+            upstream_call_price: None,
+            manual_call_price: None,
         })
     }
 

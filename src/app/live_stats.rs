@@ -40,14 +40,17 @@ pub struct LiveError {
 pub struct LiveModelUsage {
     pub requests: i64,
     pub tokens: i64,
-    /// 账号 ID → （请求数, token 数）。
-    pub per_account: HashMap<String, (i64, i64)>,
+    /// 账号 ID → （请求数, token 数, 按次请求数, 按次累计花费定点原值）。
+    pub per_account: HashMap<String, (i64, i64, i64, i128)>,
 }
 
-/// 一个（分组, 逻辑模型）的倍率样本：定点倍率原值 → 请求数。
+/// 一个（分组, 逻辑模型）的倍率与按次价格样本：定点原值 → 请求数。
 #[derive(Debug, Clone, Default)]
 pub struct LiveMultiplierSample {
     pub by_multiplier: HashMap<i64, i64>,
+    pub by_call_price: HashMap<i64, i64>,
+    pub cheapest_call: Option<i64>,
+    pub dearest_call: Option<i64>,
 }
 
 /// 当日成本快照（一次加锁同时取出用量与倍率样本）。
@@ -157,18 +160,46 @@ impl LiveStats {
                 let entry = usage.per_account.entry(account.clone()).or_default();
                 entry.0 += 1;
                 entry.1 += tokens;
+                if success && let Some(call_price) = record.effective_call_price {
+                    entry.2 += 1;
+                    entry.3 += i128::from(call_price.raw());
+                }
             }
-            // 与读库路径的口径一致：只有成功请求的有效倍率进样本，
-            // 失败请求的倍率不参与加权均倍率（§6.8、§11.6）。
-            if success && let Some(multiplier) = record.effective_multiplier {
-                inner
-                    .samples
-                    .entry(key)
-                    .or_default()
-                    .by_multiplier
-                    .entry(multiplier.raw())
-                    .and_modify(|count| *count += 1)
-                    .or_insert(1);
+            // 与读库路径的口径一致：只有成功请求的有效倍率与按次价格进样本，
+            // 失败请求不参与加权均倍率/均单次价（§6.8、§11.6）。
+            if success {
+                if let Some(multiplier) = record.effective_multiplier {
+                    inner
+                        .samples
+                        .entry(key.clone())
+                        .or_default()
+                        .by_multiplier
+                        .entry(multiplier.raw())
+                        .and_modify(|count| *count += 1)
+                        .or_insert(1);
+                }
+                if let Some(call_price) = record.effective_call_price {
+                    let sample = inner.samples.entry(key).or_default();
+                    sample
+                        .by_call_price
+                        .entry(call_price.raw())
+                        .and_modify(|count| *count += 1)
+                        .or_insert(1);
+                    if let Some(c) = record.cheapest_call_price {
+                        sample.cheapest_call = Some(
+                            sample
+                                .cheapest_call
+                                .map_or(c.raw(), |prev| prev.min(c.raw())),
+                        );
+                    }
+                    if let Some(d) = record.dearest_call_price {
+                        sample.dearest_call = Some(
+                            sample
+                                .dearest_call
+                                .map_or(d.raw(), |prev| prev.max(d.raw())),
+                        );
+                    }
+                }
             }
         }
     }

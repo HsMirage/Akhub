@@ -3,6 +3,7 @@ import type {
   AccountKeyInput,
   AccountModel,
   AvailableModel,
+  CallPriceRefreshResult,
   CalibrationRecord,
   CalibrationResult,
   CostView,
@@ -410,11 +411,22 @@ export const api = {
   /** 拉取上游模型列表并合并目录（§16.1）。失败时保留原目录，只报错。 */
   refreshAccountModels: (id: string) =>
     post<AccountModel[]>(`/accounts/${id}/models/refresh`),
+  /** 从上游 Sub2API / New API 同步已有模型目录的按次基准价格。 */
+  refreshAccountCallPrices: (id: string) =>
+    post<CallPriceRefreshResult>(`/accounts/${id}/models/refresh-call-prices`),
   /** 手动添加上游模型并纳入调度（§16.5）。 */
-  addManualModel: (id: string, upstreamModel: string, publicName?: string) =>
+  addManualModel: (
+    id: string,
+    upstreamModel: string,
+    publicName?: string,
+    manualCallPrice?: string,
+  ) =>
     post<void>(`/accounts/${id}/models`, {
       upstream_model: upstreamModel,
       public_name: publicName || undefined,
+      ...(manualCallPrice && manualCallPrice.trim()
+        ? { manual_call_price: manualCallPrice.trim() }
+        : {}),
     }),
   /**
    * 批量应用模型目录改动（§16.3）。
@@ -431,6 +443,7 @@ export const api = {
       upstream_model: string;
       alias?: string;
       selected?: boolean;
+      manual_call_price?: string | null;
       delete?: boolean;
     }[],
     force = false,

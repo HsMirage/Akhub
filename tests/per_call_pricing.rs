@@ -1,0 +1,811 @@
+//! 按次收费模型拉取、评分对比、请求结算与成本对比端到端验收测试。
+
+mod common;
+
+use akhub::domain::Protocol;
+use common::{Akhub, FakeUpstream, spawn_akhub_with};
+use serde_json::{Value, json};
+
+async fn spawn_admin_with_settings(settings: akhub::app::Settings) -> (Akhub, reqwest::Client) {
+    let akhub = spawn_akhub_with(settings, |_| {}).await;
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(akhub.data_dir().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("{}/admin/api/setup", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"username": "admin", "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    (akhub, client)
+}
+
+async fn admin_post(client: &reqwest::Client, url: String, payload: Value) -> reqwest::Response {
+    client
+        .post(url)
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// 端到端覆盖：
+/// 1. Sub2API `/v1/models` `per_request_pricing` 自动识别按次价格（`1.0x × 0.30 = 0.30/次`）；
+/// 2. New API `/api/pricing` 经典 `quota_type=1`（`0.5x × 1.20 = 0.60/次`）与 `v1.0` `tiered_expr` `fixed(...)` 自动识别；
+/// 3. 手动覆盖与清除恢复；
+/// 4. 调度评分对比（`1.0x @ 0.30/次` 击败倍率更低但单次更贵的 `0.5x @ 1.20 = 0.60/次`）；
+/// 5. 网关请求记录（`effective_call_price` / `cheapest_call_price` / `dearest_call_price`）与成本页对比（`billing_mode=per_call`、均单次价、累计花费、可再省比例）。
+#[tokio::test]
+async fn sub2api_and_new_api_per_call_pricing_end_to_end_comparison() {
+    let (akhub, client) = spawn_admin_with_settings(akhub::app::Settings::default()).await;
+
+    // 上游 A：Sub2API 站点，Key 倍率 1.0x，seedream-5-0 按次单价 0.30/次，gpt-4o 为普通 Token 模型。
+    let sub2 = FakeUpstream::spawn().await;
+    sub2.set_billing(Some(json!({
+        "object": "sub2api.key_billing",
+        "schema_version": 1,
+        "billing_scope": "token",
+        "effective_rate_multiplier": 1.0,
+        "observed_at": "2026-12-09T00:00:00Z"
+    })));
+    sub2.set_models(Some(json!({
+        "object": "list",
+        "data": [
+            {
+                "id": "seedream-5-0",
+                "per_request_pricing": {"per_request": 0.30, "unit": "USD/request"},
+                "metadata_source": "channel"
+            },
+            {
+                "id": "gpt-4o",
+                "input_price": 2.5,
+                "output_price": 10.0,
+                "metadata_source": "channel"
+            }
+        ]
+    })));
+
+    // 上游 B：New API 站点，分组倍率 0.5x，seedream-5-0 在 `/api/pricing` 基准 1.20/次（有效 0.60/次），
+    // gpt-image-1.5 为 v1.0 `tiered_expr` 多档按次表达式（std 0.60 × 0.5x = 0.30/次）。
+    let newapi = FakeUpstream::spawn().await;
+    newapi.set_groups(Some(json!({
+        "success": true,
+        "data": {
+            "vip": {"ratio": 0.5, "desc": "半价分组"}
+        }
+    })));
+    newapi.set_models(Some(json!({
+        "object": "list",
+        "data": [
+            {"id": "seedream-5-0"},
+            {"id": "gpt-image-1.5"},
+            {"id": "gpt-4o"}
+        ]
+    })));
+    newapi.set_pricing(Some(json!({
+        "success": true,
+        "data": [
+            {
+                "model_name": "seedream-5-0",
+                "quota_type": 1,
+                "model_price": 1.20
+            },
+            {
+                "model_name": "gpt-image-1.5",
+                "quota_type": 0,
+                "billing_mode": "tiered_expr",
+                "billing_expr": "(size == \"4k\" ? tier(\"4k\", fixed(0.90)) : tier(\"std\", fixed(0.60))) * image_count"
+            },
+            {
+                "model_name": "gpt-4o",
+                "quota_type": 0,
+                "model_ratio": 1.25,
+                "model_price": 0
+            }
+        ]
+    })));
+
+    // 创建两个账号并立即刷新各自倍率。
+    let resp_a = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": akhub.group_id,
+            "name": "Sub2API站",
+            "base_url": sub2.base_url,
+            "keys": [{"api_key": "sk-sub2"}],
+            "preferred_protocol": Protocol::OpenAiChat.as_str(),
+            "multiplier_mode": "sub2api",
+            "manual_multiplier": "1",
+            "allow_private_network": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp_a.status(), 201);
+    let acc_sub2 = resp_a.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp_b = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": akhub.group_id,
+            "name": "NewAPI半价站",
+            "base_url": newapi.base_url,
+            "keys": [{"api_key": "sk-newapi"}],
+            "preferred_protocol": Protocol::OpenAiChat.as_str(),
+            "multiplier_mode": "new_api",
+            "manual_multiplier": "0.5",
+            "new_api_token": "na-access-token",
+            "new_api_user_id": "42",
+            "new_api_group": "vip",
+            "allow_private_network": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp_b.status(), 201);
+    let acc_newapi = resp_b.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for id in [&acc_sub2, &acc_newapi] {
+        let r = admin_post(
+            &client,
+            format!(
+                "{}/admin/api/accounts/{id}/refresh-multiplier",
+                akhub.base_url
+            ),
+            json!({}),
+        )
+        .await;
+        assert_eq!(r.status(), 200);
+    }
+
+    // 1. 拉取两个账号的模型目录，验证自动识别的按次基准价与折算有效单次价。
+    let sub2_models: Vec<Value> = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_sub2}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let sub2_seedream = sub2_models
+        .iter()
+        .find(|m| m["upstream_model"] == "seedream-5-0")
+        .expect("sub2 seedream");
+    assert_eq!(sub2_seedream["upstream_call_price"], json!("0.3"));
+    assert_eq!(sub2_seedream["effective_call_price"], json!("0.3"));
+    assert_eq!(sub2_seedream["call_price_source"], json!("upstream"));
+    let sub2_gpt4o = sub2_models
+        .iter()
+        .find(|m| m["upstream_model"] == "gpt-4o")
+        .expect("sub2 gpt-4o");
+    assert!(sub2_gpt4o["effective_call_price"].is_null());
+
+    let newapi_models: Vec<Value> = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_newapi}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let na_seedream = newapi_models
+        .iter()
+        .find(|m| m["upstream_model"] == "seedream-5-0")
+        .expect("newapi seedream");
+    assert_eq!(na_seedream["upstream_call_price"], json!("1.2"));
+    assert_eq!(
+        na_seedream["effective_call_price"],
+        json!("0.6"),
+        "1.20 基准价 × 0.5 分组倍率 = 0.60/次"
+    );
+    let na_gpt_img = newapi_models
+        .iter()
+        .find(|m| m["upstream_model"] == "gpt-image-1.5")
+        .expect("newapi gpt-image-1.5");
+    assert_eq!(na_gpt_img["upstream_call_price"], json!("0.6"));
+    assert_eq!(na_gpt_img["effective_call_price"], json!("0.3"));
+
+    // 2. 启用两个账号的 seedream-5-0，并验证手动覆盖与清除。
+    let apply_a = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_sub2}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "seedream-5-0", "selected": true, "manual_call_price": "0.25"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(apply_a.status(), 200);
+    let applied_a: Vec<Value> = apply_a.json().await.unwrap();
+    let overridden = applied_a
+        .iter()
+        .find(|m| m["upstream_model"] == "seedream-5-0")
+        .unwrap();
+    assert_eq!(overridden["manual_call_price"], json!("0.25"));
+    assert_eq!(overridden["effective_call_price"], json!("0.25"));
+    assert_eq!(overridden["call_price_source"], json!("manual"));
+
+    // 清除手动按次价后恢复跟随上游 API 的 0.30/次。
+    let clear_a = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_sub2}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "seedream-5-0", "manual_call_price": null}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(clear_a.status(), 200);
+
+    let apply_b = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_newapi}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "seedream-5-0", "selected": true}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(apply_b.status(), 200);
+
+    // 3. 验证调度目标视图 `/admin/api/targets`：
+    // Sub2API（1.0x @ 0.30/次）的按次评分与预计分配必须高于 New API（0.5x @ 1.20 = 0.60/次）！
+    let targets_page: Value = client
+        .get(format!("{}/admin/api/targets", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let targets = targets_page["data"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    let t_sub2 = targets
+        .iter()
+        .find(|t| t["account_id"] == acc_sub2)
+        .unwrap();
+    let t_newapi = targets
+        .iter()
+        .find(|t| t["account_id"] == acc_newapi)
+        .unwrap();
+    assert_eq!(t_sub2["effective_call_price"], json!("0.3"));
+    assert_eq!(t_newapi["effective_call_price"], json!("0.6"));
+    assert_eq!(t_sub2["score"]["pricing_basis"], json!("per_call"));
+    assert_eq!(t_newapi["score"]["pricing_basis"], json!("per_call"));
+    assert_eq!(t_sub2["score"]["multiplier"], json!(1.0));
+    assert_eq!(t_newapi["score"]["multiplier"], json!(0.5));
+    assert!(
+        t_sub2["share"].as_f64().unwrap() > t_newapi["share"].as_f64().unwrap(),
+        "0.30/次 的期望流量份额必须高于 0.60/次：{t_sub2} vs {t_newapi}"
+    );
+
+    // 4. 发送真实网关推理请求（包括切换演示：让一跳落到 0.30/次，再暂时把 Sub2 返一次 503 让一跳切换到 0.60/次），
+    //    验证请求记录与成本页按次价格对比与可再省比例计算。
+    let gw_client = reqwest::Client::new();
+    let r1 = gw_client
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "model": "seedream-5-0",
+            "messages": [{"role": "user", "content": "draw a cat"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // 停用 Sub2API 账号发一次请求让流量走 0.60/次，再重新启用 Sub2API 账号，形成 0.30 + 0.60 的真实样本对比。
+    client
+        .patch(format!("{}/admin/api/accounts/{acc_sub2}", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "name": "Sub2API站",
+            "base_url": sub2.base_url,
+            "preferred_protocol": "openai_chat",
+            "enabled": false,
+            "allow_private_network": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let r2 = gw_client
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "model": "seedream-5-0",
+            "messages": [{"role": "user", "content": "draw a dog"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    client
+        .patch(format!("{}/admin/api/accounts/{acc_sub2}", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "name": "Sub2API站",
+            "base_url": sub2.base_url,
+            "preferred_protocol": "openai_chat",
+            "enabled": true,
+            "allow_private_network": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 刷入请求记录队列。
+    akhub.state.recorder.flush().await;
+
+    let reqs: Value = client
+        .get(format!("{}/admin/api/requests", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_items = reqs["data"].as_array().unwrap();
+    assert!(req_items.len() >= 2);
+    assert!(
+        req_items
+            .iter()
+            .any(|r| r["effective_call_price"] == json!("0.3")
+                || r["effective_call_price"] == json!("0.6")),
+        "请求记录必须包含有效按次单价：{req_items:?}"
+    );
+
+    let cost_view: Value = client
+        .get(format!("{}/admin/api/cost?period=day", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model_cost = cost_view["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["logical_model"] == "seedream-5-0")
+        .expect("seedream-5-0 cost block");
+    assert_eq!(model_cost["billing_mode"], json!("per_call"));
+    assert_eq!(model_cost["cheapest_call_price"], json!("0.3"));
+    assert_eq!(model_cost["dearest_call_price"], json!("0.6"));
+    // 一次 0.30 或两次请求的加权均价与累计按次花费必须精确。
+    let total_cost: f64 = model_cost["total_call_cost"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (total_cost - 0.9).abs() < 1e-6 || (total_cost - 1.2).abs() < 1e-6,
+        "累计按次花费异常：{model_cost}"
+    );
+    assert!(
+        model_cost["saving_vs_cheapest"].as_f64().unwrap() > 0.0,
+        "走过 0.60/次 目标后按次可再省比例应大于 0：{model_cost}"
+    );
+
+    // 5. 验证「同步按次价格」接口在上游改价后原地更新 `upstream_call_price`，以及备份导出/恢复保留按次单价。
+    newapi.set_pricing(Some(json!({
+        "success": true,
+        "data": [
+            {"model_name": "seedream-5-0", "quota_type": 1, "model_price": 0.80}
+        ]
+    })));
+    let sync_res = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_newapi}/models/refresh-call-prices",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(sync_res.status(), 200);
+    let sync_json: Value = sync_res.json().await.unwrap();
+    assert_eq!(sync_json["source"], json!("new_api_pricing"));
+    let updated_na = sync_json["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "seedream-5-0")
+        .unwrap();
+    assert_eq!(updated_na["upstream_call_price"], json!("0.8"));
+    assert_eq!(updated_na["effective_call_price"], json!("0.4"));
+
+    // 导出加密备份并恢复到全新实例，确认 upstream_call_price 与 manual_call_price 完整保留。
+    admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_sub2}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "seedream-5-0", "manual_call_price": "0.28"}
+            ]
+        }),
+    )
+    .await;
+    let backup_text = admin_post(
+        &client,
+        format!("{}/admin/api/backup/export", akhub.base_url),
+        json!({"password": "backup-password-123"}),
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+
+    let (fresh, fresh_client) = spawn_admin_with_settings(akhub::app::Settings::default()).await;
+    let import_res = admin_post(
+        &fresh_client,
+        format!("{}/admin/api/backup/import", fresh.base_url),
+        json!({"password": "backup-password-123", "content": backup_text}),
+    )
+    .await;
+    assert_eq!(import_res.status(), 200);
+
+    let restored_sub2: Vec<Value> = fresh_client
+        .get(format!(
+            "{}/admin/api/accounts/{acc_sub2}/models",
+            fresh.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let restored_row = restored_sub2
+        .iter()
+        .find(|m| m["upstream_model"] == "seedream-5-0")
+        .unwrap();
+    assert_eq!(restored_row["upstream_call_price"], json!("0.3"));
+    assert_eq!(restored_row["manual_call_price"], json!("0.28"));
+    assert_eq!(restored_row["call_price_source"], json!("manual"));
+}
+
+/// 验证老版 Sub2API（`/v1/models` 无定价字段、靠 `/api/v1/model-plaza` 兜底）以及
+/// `retention_days = 0`（内存实时统计模式）下的按次计费聚合与对比。
+#[tokio::test]
+async fn sub2api_model_plaza_fallback_and_zero_retention_live_per_call_cost() {
+    let settings = akhub::app::Settings {
+        retention_days: 0,
+        ..Default::default()
+    };
+    let (akhub, client) = spawn_admin_with_settings(settings).await;
+
+    let sub2 = FakeUpstream::spawn().await;
+    sub2.set_billing(Some(json!({
+        "object": "sub2api.key_billing",
+        "schema_version": 1,
+        "billing_scope": "token",
+        "effective_rate_multiplier": 0.5,
+        "observed_at": "2026-12-09T00:00:00Z"
+    })));
+    // `/v1/models` 不带任何定价元数据，迫使走 `/api/v1/model-plaza` 兜底。
+    sub2.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "taco-2.0-video"}]
+    })));
+    sub2.set_model_plaza(Some(json!({
+        "code": 0,
+        "data": {
+            "groups": [
+                {
+                    "name": "video-half",
+                    "rate_multiplier": 0.5,
+                    "models": [
+                        {
+                            "id": "taco-2.0-video",
+                            "pricing": {
+                                "billing_mode": "per_request",
+                                "per_request_price": 0.80
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    })));
+
+    let acc_resp = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": akhub.group_id,
+            "name": "Sub2API广场站",
+            "base_url": sub2.base_url,
+            "keys": [{"api_key": "sk-plaza"}],
+            "preferred_protocol": Protocol::OpenAiChat.as_str(),
+            "multiplier_mode": "sub2api",
+            "manual_multiplier": "0.5",
+            "allow_private_network": true,
+        }),
+    )
+    .await;
+    assert_eq!(acc_resp.status(), 201);
+    let acc_id = acc_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/refresh-multiplier",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+
+    let models: Vec<Value> = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(models[0]["upstream_call_price"], json!("0.8"));
+    assert_eq!(
+        models[0]["effective_call_price"],
+        json!("0.4"),
+        "0.80 基准单价 × 0.5 倍率 = 0.40/次"
+    );
+
+    admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/apply",
+            akhub.base_url
+        ),
+        json!({"changes": [{"upstream_model": "taco-2.0-video", "selected": true}]}),
+    )
+    .await;
+
+    let gw = reqwest::Client::new();
+    for _ in 0..2 {
+        let res = gw
+            .post(format!("{}/v1/chat/completions", akhub.base_url))
+            .bearer_auth(&akhub.key)
+            .json(&json!({
+                "model": "taco-2.0-video",
+                "messages": [{"role": "user", "content": "ocean wave"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    akhub.state.recorder.flush().await;
+
+    let cost: Value = client
+        .get(format!("{}/admin/api/cost?period=day", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cost["retention_off"], json!(true));
+    let m = &cost["models"][0];
+    assert_eq!(m["billing_mode"], json!("per_call"));
+    assert_eq!(m["weighted_avg_call_price"], json!("0.4"));
+    assert_eq!(m["total_call_cost"], json!("0.8"));
+}
+
+/// 回归验证：
+/// 1. 开启 `auto_sync`（托管模式）的账号若管理员为某模型手动配置了 `manual_call_price`，
+///    当上游短暂漏报该模型时保留 `missing=true` 与手动按次单价，恢复上报后手动按次单价不丢失；
+/// 2. 成本页 `call_saving_vs_cheapest` 严格基于请求发生时的反事实候选区间，事后把单价调低不会虚增历史请求的可再省比例。
+#[tokio::test]
+async fn auto_sync_manual_call_price_survives_upstream_blip_and_cost_counterfactual_is_historical()
+{
+    let (akhub, client) = spawn_admin_with_settings(akhub::app::Settings::default()).await;
+
+    let up = FakeUpstream::spawn().await;
+    up.set_models(Some(json!({
+        "object": "list",
+        "data": [
+            {"id": "flux-pro-image"},
+            {"id": "gpt-4o"}
+        ]
+    })));
+
+    let acc_resp = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": akhub.group_id,
+            "name": "Managed-Relay",
+            "base_url": up.base_url,
+            "keys": [{"api_key": "sk-managed-test"}],
+            "preferred_protocol": Protocol::OpenAiChat.as_str(),
+            "multiplier_mode": "manual",
+            "manual_multiplier": "1",
+            "allow_private_network": true,
+            "auto_sync": true,
+        }),
+    )
+    .await;
+    assert_eq!(acc_resp.status(), 201);
+    let acc_id = acc_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+
+    // 托管模式下设置手动按次基准单价 0.50/次（不传 selected/delete，托管模式允许保存本地价格覆盖）。
+    let apply_resp = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "flux-pro-image", "manual_call_price": "0.5"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(apply_resp.status(), 200);
+
+    // 上游短暂抽风只返回 `gpt-4o`，漏掉 `flux-pro-image`。
+    up.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "gpt-4o"}]
+    })));
+    let during_blip: Vec<Value> = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let missing_flux = during_blip
+        .iter()
+        .find(|m| m["upstream_model"] == "flux-pro-image")
+        .expect("设置了 manual_call_price 的托管模型在上游短暂漏报时应保留 missing 占位");
+    assert_eq!(missing_flux["missing"], json!(true));
+    assert_eq!(missing_flux["manual_call_price"], json!("0.5"));
+
+    // 上游恢复返回 `flux-pro-image`，手动按次单价完好无损并重新生效。
+    up.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "flux-pro-image"}, {"id": "gpt-4o"}]
+    })));
+    let recovered: Vec<Value> = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let flux = recovered
+        .iter()
+        .find(|m| m["upstream_model"] == "flux-pro-image")
+        .unwrap();
+    assert_eq!(flux["missing"], json!(false));
+    assert_eq!(flux["manual_call_price"], json!("0.5"));
+    assert_eq!(flux["effective_call_price"], json!("0.5"));
+
+    // 发送 1 次请求（按当时唯一候选 0.50/次结算）。
+    let gw = reqwest::Client::new();
+    let res = gw
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "model": "flux-pro-image",
+            "messages": [{"role": "user", "content": "draw"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    akhub.state.recorder.flush().await;
+
+    // 事后把该模型的手动按次单价下调为 0.10/次：历史请求发生时没有 0.10/次 候选，不能虚构历史可省比例。
+    let lower_resp = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                {"upstream_model": "flux-pro-image", "manual_call_price": "0.1"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(lower_resp.status(), 200);
+
+    let cost: Value = client
+        .get(format!("{}/admin/api/cost?period=day", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let flux_cost = cost["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["logical_model"] == "flux-pro-image")
+        .unwrap();
+    assert_eq!(flux_cost["weighted_avg_call_price"], json!("0.5"));
+    assert_eq!(flux_cost["cheapest_call_price"], json!("0.5"));
+    assert_eq!(flux_cost["call_saving_vs_cheapest"], Value::Null);
+}

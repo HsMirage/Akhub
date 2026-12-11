@@ -432,6 +432,9 @@ struct Telemetry {
     cheapest: Option<Multiplier>,
     dearest: Option<Multiplier>,
     effective: Option<Multiplier>,
+    cheapest_call_price: Option<Multiplier>,
+    dearest_call_price: Option<Multiplier>,
+    effective_call_price: Option<Multiplier>,
     /// 实际使用的上游端点。
     endpoint: Option<Endpoint>,
     /// 本次为了完成请求丢弃的白名单能力（§14.8）。
@@ -1142,6 +1145,8 @@ async fn forward_inner(
     }
     walk.telemetry.cheapest = plan.cheapest;
     walk.telemetry.dearest = plan.dearest;
+    walk.telemetry.cheapest_call_price = plan.cheapest_call_price;
+    walk.telemetry.dearest_call_price = plan.dearest_call_price;
     walk.telemetry.filter_summary = Some(plan.filter_summary());
     walk.telemetry.filter_details = plan.filter_details();
     walk.telemetry.selected_layer = plan.layers.first().map(|layer| i64::from(layer.priority));
@@ -2014,6 +2019,7 @@ impl Walk<'_> {
             .push((candidate.target.target.id.clone(), digest.clone()));
         self.telemetry.attempts += 1;
         self.telemetry.effective = Some(candidate.multiplier);
+        self.telemetry.effective_call_price = candidate.call_price;
         self.telemetry.key_id = credential.as_ref().map(|key| key.id.clone());
         self.telemetry.key_label = credential.as_ref().map(|key| key.label.clone());
         // 这一次尝试的上游状态码由 walk_endpoints 内部逐次填写：一个目标可能打
@@ -3436,6 +3442,11 @@ impl Walk<'_> {
             effective_multiplier: candidate.map(|c| c.multiplier).or(self.telemetry.effective),
             cheapest_multiplier: self.telemetry.cheapest,
             dearest_multiplier: self.telemetry.dearest,
+            effective_call_price: candidate
+                .and_then(|c| c.call_price)
+                .or(self.telemetry.effective_call_price),
+            cheapest_call_price: self.telemetry.cheapest_call_price,
+            dearest_call_price: self.telemetry.dearest_call_price,
             attempts: self.telemetry.attempts,
             queued_ms: self.telemetry.queued.as_millis() as i64,
             sticky_hit: self.telemetry.sticky_hit,
@@ -6078,11 +6089,7 @@ fn resolve_pinned_resource_candidate(
             "关联资源不存在或所属账号已不可用".to_string(),
         ));
     };
-    let target = Arc::new(TargetView {
-        target: target_ref.target.clone(),
-        account: Arc::clone(&target_ref.account),
-        priority: target_ref.priority,
-    });
+    let target = Arc::new(target_ref.clone());
     let scoped = context.with_bound_credential(pin.key_digest.clone());
     let eligibility = if pin.key_digest.is_some() {
         routing::check_eligibility(&forward.group, &target, &scoped)
@@ -6104,9 +6111,11 @@ fn resolve_pinned_resource_candidate(
             format!("资源所属账号「{}」当前不可用", target.account.name),
         )
     })?;
+    let call_price = target.effective_call_price(multiplier);
     Ok(routing::Candidate {
         target,
         multiplier,
+        call_price,
         score: neutral_score(),
         endpoints,
         catalog_discouraged: false,
@@ -6143,6 +6152,7 @@ fn plan_model_less(
                         best_per_account.insert(
                             target.account.id.clone(),
                             routing::Candidate {
+                                call_price: target.effective_call_price(multiplier),
                                 target: Arc::clone(target),
                                 multiplier,
                                 score: neutral_score(),
@@ -6220,10 +6230,22 @@ fn plan_model_less(
         .flat_map(|l| l.candidates.iter())
         .map(|c| c.multiplier)
         .max();
+    let cheapest_call_price = layers
+        .iter()
+        .flat_map(|l| l.candidates.iter())
+        .filter_map(|c| c.call_price)
+        .min();
+    let dearest_call_price = layers
+        .iter()
+        .flat_map(|l| l.candidates.iter())
+        .filter_map(|c| c.call_price)
+        .max();
     Ok(routing::Plan {
         layers,
         cheapest,
         dearest,
+        cheapest_call_price,
+        dearest_call_price,
         filtered: Vec::new(),
     })
 }

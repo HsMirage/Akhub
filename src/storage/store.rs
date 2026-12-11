@@ -828,26 +828,28 @@ impl Store {
                 upstream_model, request_bytes, upstream_status, http_status, error_code,
                 endpoint, degraded,
                 effective_multiplier, cheapest_multiplier, dearest_multiplier,
+                effective_call_price, cheapest_call_price, dearest_call_price,
                 attempts, queued_ms, sticky_hit, sticky_kept,
                 first_token_ms, input_tokens, output_tokens, config_version,
                 sticky_wait_ms, sticky_freshness, sticky_origin, output_tps, multiplier_source,
                 quota_status, filter_summary, filter_details, selected_layer,
                 cache_read_tokens, cache_write_tokens, reasoning_tokens,
                 key_id, key_label, effort_retries)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         } else {
             "INSERT OR IGNORE INTO request_records (request_id, started_at, duration_ms,
                 protocol, streaming, group_id, logical_model, target_id, account_id,
                 upstream_model, request_bytes, upstream_status, http_status, error_code,
                 endpoint, degraded,
                 effective_multiplier, cheapest_multiplier, dearest_multiplier,
+                effective_call_price, cheapest_call_price, dearest_call_price,
                 attempts, queued_ms, sticky_hit, sticky_kept,
                 first_token_ms, input_tokens, output_tokens, config_version,
                 sticky_wait_ms, sticky_freshness, sticky_origin, output_tps, multiplier_source,
                 quota_status, filter_summary, filter_details, selected_layer,
                 cache_read_tokens, cache_write_tokens, reasoning_tokens,
                 key_id, key_label, effort_retries)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         };
         let done = sqlx::query(sql)
             .bind(&record.request_id)
@@ -869,6 +871,9 @@ impl Store {
             .bind(record.effective_multiplier.map(Multiplier::raw))
             .bind(record.cheapest_multiplier.map(Multiplier::raw))
             .bind(record.dearest_multiplier.map(Multiplier::raw))
+            .bind(record.effective_call_price.map(Multiplier::raw))
+            .bind(record.cheapest_call_price.map(Multiplier::raw))
+            .bind(record.dearest_call_price.map(Multiplier::raw))
             .bind(record.attempts)
             .bind(record.queued_ms)
             .bind(record.sticky_hit)
@@ -1135,7 +1140,8 @@ impl Store {
              FROM admin_audit_log
              WHERE action NOT IN ('test_account', 'refresh_multiplier',
                                   'refresh_all_multipliers', 'refresh_account_models',
-                                  'sync_account_models', 'reveal_account_key')
+                                  'refresh_account_call_prices', 'sync_account_models',
+                                  'reveal_account_key')
              ORDER BY occurred_at DESC LIMIT ?",
         )
         .bind(limit.clamp(1, 50))
@@ -1246,21 +1252,27 @@ impl Store {
     /// 这里的 Token 用量以响应侧上报的输出 Token 之和为准——它已经随健康
     /// 评分进入内存，但按元数据表可得的口径只有请求数。Token 列当前恒为 0，
     /// 前端在缺 Token 时退化为按请求数占比展示，绝不虚构 token 数。
-    /// 一次 SQL 扫描同时聚合成本页的账号用量与倍率样本，将大窗口（本月 30 天）I/O 减半。
+    /// 一次 SQL 扫描同时聚合成本页的账号用量、倍率样本与按次价格样本，将大窗口（本月 30 天）I/O 减半。
     pub async fn cost_summary(
         &self,
         since: i64,
-    ) -> Result<(Vec<CostUsageRow>, Vec<CostSampleRow>)> {
+    ) -> Result<(
+        Vec<CostUsageRow>,
+        Vec<CostSampleRow>,
+        Vec<CostCallSampleRow>,
+    )> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT group_id, logical_model, account_id, effective_multiplier,
+            "SELECT group_id, logical_model, account_id, effective_multiplier, effective_call_price,
                     COUNT(*) AS requests,
                     SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
                     MIN(cheapest_multiplier) AS cheapest,
-                    MAX(dearest_multiplier) AS dearest
+                    MAX(dearest_multiplier) AS dearest,
+                    MIN(cheapest_call_price) AS cheapest_call,
+                    MAX(dearest_call_price) AS dearest_call
              FROM request_records
              WHERE started_at >= ? AND {SUCCESS}
                AND group_id IS NOT NULL AND logical_model IS NOT NULL
-             GROUP BY group_id, logical_model, account_id, effective_multiplier"
+             GROUP BY group_id, logical_model, account_id, effective_multiplier, effective_call_price"
         )))
         .bind(since)
         .fetch_all(&self.reader)
@@ -1273,9 +1285,19 @@ impl Store {
             dearest: Option<i64>,
         }
 
-        let mut usage_map: std::collections::BTreeMap<(String, String, String), (i64, i64)> =
+        #[derive(Default)]
+        struct UsageAcc {
+            requests: i64,
+            tokens: i64,
+            call_requests: i64,
+            call_cost_raw: i128,
+        }
+
+        let mut usage_map: std::collections::BTreeMap<(String, String, String), UsageAcc> =
             std::collections::BTreeMap::new();
         let mut sample_map: std::collections::BTreeMap<(String, String, i64), SampleAcc> =
+            std::collections::BTreeMap::new();
+        let mut call_sample_map: std::collections::BTreeMap<(String, String, i64), SampleAcc> =
             std::collections::BTreeMap::new();
 
         for row in &rows {
@@ -1283,21 +1305,28 @@ impl Store {
             let logical_model: String = row.try_get("logical_model")?;
             let account_id: Option<String> = row.try_get("account_id")?;
             let effective_multiplier: Option<i64> = row.try_get("effective_multiplier")?;
+            let effective_call_price: Option<i64> = row.try_get("effective_call_price")?;
             let requests: i64 = row.try_get("requests")?;
             let tokens: i64 = row.try_get::<Option<i64>, _>("tokens")?.unwrap_or(0);
             let cheapest: Option<i64> = row.try_get("cheapest")?;
             let dearest: Option<i64> = row.try_get("dearest")?;
+            let cheapest_call: Option<i64> = row.try_get("cheapest_call")?;
+            let dearest_call: Option<i64> = row.try_get("dearest_call")?;
 
             if let Some(account_id) = account_id {
                 let entry = usage_map
                     .entry((group_id.clone(), logical_model.clone(), account_id))
                     .or_default();
-                entry.0 += requests;
-                entry.1 += tokens;
+                entry.requests += requests;
+                entry.tokens += tokens;
+                if let Some(raw_call) = effective_call_price {
+                    entry.call_requests += requests;
+                    entry.call_cost_raw += i128::from(raw_call) * i128::from(requests);
+                }
             }
             if let Some(raw_multiplier) = effective_multiplier {
                 let entry = sample_map
-                    .entry((group_id, logical_model, raw_multiplier))
+                    .entry((group_id.clone(), logical_model.clone(), raw_multiplier))
                     .or_default();
                 entry.requests += requests;
                 if let Some(c) = cheapest {
@@ -1307,17 +1336,31 @@ impl Store {
                     entry.dearest = Some(entry.dearest.map_or(d, |prev| prev.max(d)));
                 }
             }
+            if let Some(raw_call) = effective_call_price {
+                let entry = call_sample_map
+                    .entry((group_id, logical_model, raw_call))
+                    .or_default();
+                entry.requests += requests;
+                if let Some(c) = cheapest_call {
+                    entry.cheapest = Some(entry.cheapest.map_or(c, |prev| prev.min(c)));
+                }
+                if let Some(d) = dearest_call {
+                    entry.dearest = Some(entry.dearest.map_or(d, |prev| prev.max(d)));
+                }
+            }
         }
 
         let usage = usage_map
             .into_iter()
             .map(
-                |((group_id, logical_model, account_id), (requests, tokens))| CostUsageRow {
+                |((group_id, logical_model, account_id), acc)| CostUsageRow {
                     group_id,
                     logical_model,
                     account_id,
-                    requests,
-                    tokens,
+                    requests: acc.requests,
+                    tokens: acc.tokens,
+                    call_requests: acc.call_requests,
+                    call_cost_raw: acc.call_cost_raw,
                 },
             )
             .collect();
@@ -1332,13 +1375,26 @@ impl Store {
                 dearest_available: acc.dearest.map(Multiplier::from_raw),
             })
             .collect();
-        Ok((usage, samples))
+        let call_samples = call_sample_map
+            .into_iter()
+            .map(|((group_id, logical_model, raw), acc)| CostCallSampleRow {
+                group_id,
+                logical_model,
+                effective_call_price: Multiplier::from_raw(raw),
+                requests: acc.requests,
+                cheapest_available: acc.cheapest.map(Multiplier::from_raw),
+                dearest_available: acc.dearest.map(Multiplier::from_raw),
+            })
+            .collect();
+        Ok((usage, samples, call_samples))
     }
 
     pub async fn cost_usage(&self, since: i64) -> Result<Vec<CostUsageRow>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT group_id, logical_model, account_id, COUNT(*) AS requests,
-                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
+                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
+                    SUM(CASE WHEN effective_call_price IS NOT NULL THEN 1 ELSE 0 END) AS call_requests,
+                    SUM(COALESCE(effective_call_price, 0)) AS call_cost_raw
              FROM request_records
              WHERE started_at >= ? AND {SUCCESS}
                AND group_id IS NOT NULL AND logical_model IS NOT NULL
@@ -1358,6 +1414,10 @@ impl Store {
                     // 上游没上报 usage 的历史记录按 0 计，前端在整段区间都没有
                     // Token 时退化为请求数口径，绝不虚构 token 数（§6.8）。
                     tokens: row.try_get::<Option<i64>, _>("tokens")?.unwrap_or(0),
+                    call_requests: row.try_get::<Option<i64>, _>("call_requests")?.unwrap_or(0),
+                    call_cost_raw: i128::from(
+                        row.try_get::<Option<i64>, _>("call_cost_raw")?.unwrap_or(0),
+                    ),
                 })
             })
             .collect()
@@ -1603,6 +1663,8 @@ impl Store {
                         "selected",
                         "excluded",
                         "missing",
+                        "upstream_call_price",
+                        "manual_call_price",
                         "discovered_at",
                     ],
                 )
@@ -1810,8 +1872,9 @@ impl Store {
         for row in &data.account_models {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
-                    selected, excluded, missing, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    selected, excluded, missing, upstream_call_price, manual_call_price,
+                    discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -1819,6 +1882,14 @@ impl Store {
             .bind(bool_field(row, "selected"))
             .bind(bool_field(row, "excluded"))
             .bind(bool_field(row, "missing"))
+            .bind(
+                int_opt_field(row, "upstream_call_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(
+                int_opt_field(row, "manual_call_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
             .await?;
@@ -2372,6 +2443,10 @@ pub struct RequestRecord {
     pub effective_multiplier: Option<Multiplier>,
     pub cheapest_multiplier: Option<Multiplier>,
     pub dearest_multiplier: Option<Multiplier>,
+    /// 按次计费模型本次实际使用的有效按次价，以及当时同一逻辑模型内按次价格区间。
+    pub effective_call_price: Option<Multiplier>,
+    pub cheapest_call_price: Option<Multiplier>,
+    pub dearest_call_price: Option<Multiplier>,
     pub attempts: i64,
     pub queued_ms: i64,
     pub sticky_hit: bool,
@@ -2653,6 +2728,10 @@ pub struct CostUsageRow {
     pub requests: i64,
     /// request_records 不存 usage，恒为 0；留作阶段 5C 的分钟聚合接入口。
     pub tokens: i64,
+    /// 该账号在该逻辑模型上按次计费的成功请求数。
+    pub call_requests: i64,
+    /// 该账号在该逻辑模型上累计按次花费（定点 10^6 原值之和）。
+    pub call_cost_raw: i128,
 }
 
 /// 成本页的一行倍率样本：某分组某逻辑模型在某个有效倍率上的请求次数。
@@ -2669,6 +2748,17 @@ pub struct CostSampleRow {
     /// min——流量从没落到最便宜那个目标上时，后者算出的节省恒为 0。
     pub cheapest_available: Option<Multiplier>,
     /// 同上，最贵合格目标的倍率。
+    pub dearest_available: Option<Multiplier>,
+}
+
+/// 成本页的一行按次价格样本：某分组某逻辑模型在某个有效按次价上的请求次数。
+#[derive(Debug, Clone)]
+pub struct CostCallSampleRow {
+    pub group_id: String,
+    pub logical_model: String,
+    pub effective_call_price: Multiplier,
+    pub requests: i64,
+    pub cheapest_available: Option<Multiplier>,
     pub dearest_available: Option<Multiplier>,
 }
 
@@ -2900,6 +2990,15 @@ fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<RequestRecord> {
         dearest_multiplier: row
             .try_get::<Option<i64>, _>("dearest_multiplier")?
             .map(Multiplier::from_raw),
+        effective_call_price: row
+            .try_get::<Option<i64>, _>("effective_call_price")?
+            .map(Multiplier::from_raw),
+        cheapest_call_price: row
+            .try_get::<Option<i64>, _>("cheapest_call_price")?
+            .map(Multiplier::from_raw),
+        dearest_call_price: row
+            .try_get::<Option<i64>, _>("dearest_call_price")?
+            .map(Multiplier::from_raw),
         attempts: row.try_get("attempts")?,
         queued_ms: row.try_get("queued_ms")?,
         sticky_hit: row.try_get("sticky_hit")?,
@@ -3112,6 +3211,9 @@ mod tests {
                 effective_multiplier: Some(Multiplier::parse("0.5").unwrap()),
                 cheapest_multiplier: Some(Multiplier::parse("0.5").unwrap()),
                 dearest_multiplier: Some(Multiplier::ONE),
+                effective_call_price: None,
+                cheapest_call_price: None,
+                dearest_call_price: None,
                 attempts: 1,
                 first_token_ms: None,
                 input_tokens: None,
@@ -3224,6 +3326,9 @@ mod tests {
                 effective_multiplier: Some(Multiplier::ONE),
                 cheapest_multiplier: Some(Multiplier::ONE),
                 dearest_multiplier: Some(Multiplier::ONE),
+                effective_call_price: None,
+                cheapest_call_price: None,
+                dearest_call_price: None,
                 attempts: 1,
                 first_token_ms: None,
                 input_tokens: Some(10),
@@ -3431,6 +3536,9 @@ mod tests {
             effective_multiplier: None,
             cheapest_multiplier: None,
             dearest_multiplier: None,
+            effective_call_price: None,
+            cheapest_call_price: None,
+            dearest_call_price: None,
             attempts: 1,
             first_token_ms: Some(120),
             input_tokens: None,

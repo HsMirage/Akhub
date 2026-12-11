@@ -13,6 +13,9 @@ export type MultiplierMode = "manual" | "sub2api" | "new_api";
 /** 倍率状态：已知、宽限期内过期、宽限期结束硬停（§12.2）。 */
 export type MultiplierStatus = "known" | "multiplier_stale" | "multiplier_unknown";
 
+/** 按次基准单价的来源：管理员手动覆盖，或从上游 Sub2API / New API 自动拉取。 */
+export type CallPriceSource = "manual" | "upstream";
+
 /** 目标的动态运行状态（§12.2）。 */
 export type TargetStatus =
   | "active"
@@ -118,6 +121,8 @@ export interface Account {
   hide_original: boolean;
   /** 上一次托管同步完成的时间戳；null 表示从未同步。 */
   model_synced_at: number | null;
+  /** 当前启用中的调度目标里，带有按次单价的模型数量。 */
+  call_price_models?: number;
   /** 账号级健康摘要（§6.9）：列表行内徽标用它。 */
   health: AccountHealth;
   /** 账号内 Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。 */
@@ -217,6 +222,24 @@ export interface AccountModel {
    * excluded 恒为 false（2026-10-15 修订）。
    */
   managed: boolean;
+  /** 上游 API 自动拉取的按次基准单价（未乘有效倍率）。 */
+  upstream_call_price?: string | null;
+  /** 管理员手动设定的按次基准单价（优先于 upstream_call_price）。 */
+  manual_call_price?: string | null;
+  /** 结合账号当前有效倍率折算后的实际按次单价（基准按次价 × 有效倍率）。 */
+  effective_call_price?: string | null;
+  /** 当前生效按次单价的来源。 */
+  call_price_source?: CallPriceSource | null;
+}
+
+/** 同步账号模型按次价格的响应。 */
+export interface CallPriceRefreshResult {
+  models: AccountModel[];
+  total_models: number;
+  priced_models: number;
+  updated_models: number;
+  source: string;
+  notice: string;
 }
 
 /** 分组下游账号目录里可直接选择的模型。 */
@@ -282,6 +305,8 @@ export interface Score {
   effective_total_ms?: number | null;
   /** 当前生效延迟评分口径。 */
   latency_mode?: "first_token" | "total" | "none";
+  /** 成本维度的计分基准：按有效单次价格相对比值，或按有效倍率。 */
+  pricing_basis?: "per_call" | "multiplier";
   active_dimensions?: {
     latency: boolean;
     throughput: boolean;
@@ -361,6 +386,16 @@ export interface DispatchTarget {
   last_error_at?: number | null;
   consecutive_failures?: number;
   cooldown_level?: number;
+  /** 上游 API 拉取的按次基准单价。 */
+  upstream_call_price?: string | null;
+  /** 手动覆盖的按次基准单价。 */
+  manual_call_price?: string | null;
+  /** 当前生效的按次基准单价。 */
+  base_call_price?: string | null;
+  /** 结合当前账号有效倍率折算的实际按次单价。 */
+  effective_call_price?: string | null;
+  /** 按次单价来源。 */
+  call_price_source?: CallPriceSource | null;
 }
 
 export interface RequestRecord {
@@ -387,6 +422,9 @@ export interface RequestRecord {
   effective_multiplier: string | null;
   cheapest_multiplier: string | null;
   dearest_multiplier: string | null;
+  effective_call_price?: string | null;
+  cheapest_call_price?: string | null;
+  dearest_call_price?: string | null;
   attempts: number;
   queued_ms: number;
   sticky_hit: boolean;
@@ -673,12 +711,19 @@ export interface CostAccountRow {
   tokens: number;
   share: number;
   effective_multiplier: string | null;
+  base_call_price?: string | null;
+  effective_call_price?: string | null;
+  call_price_source?: CallPriceSource | null;
+  call_requests?: number;
+  call_cost?: string | null;
 }
 
 /** 成本页的一个逻辑模型块（§6.8）：绝不跨模型加总。 */
 export interface CostModel {
   group_id: string;
   logical_model: string;
+  /** 该模型的计费口径：纯按次、按次与按倍率混合、或纯按倍率。 */
+  billing_mode?: "per_call" | "mixed" | "multiplier";
   requests: number;
   tokens: number;
   /** 该模型块的占比口径：tokens 或 requests。 */
@@ -690,6 +735,20 @@ export interface CostModel {
   /** 全用最便宜目标还能再省的比例；单目标或无样本时为 null。 */
   saving_vs_cheapest: number | null;
   single_target: boolean;
+  /** 按次计费样本请求数。 */
+  call_requests?: number;
+  /** 加权平均有效按次单价。 */
+  weighted_avg_call_price?: string | null;
+  /** 区间内累计按次总花费（同模型同币种口径）。 */
+  total_call_cost?: string | null;
+  /** 候选池最便宜有效按次单价。 */
+  cheapest_call_price?: string | null;
+  /** 候选池最贵有效按次单价。 */
+  dearest_call_price?: string | null;
+  /** 按次口径下的可再省比例。 */
+  call_saving_vs_cheapest?: number | null;
+  /** 倍率口径下的可再省比例。 */
+  multiplier_saving_vs_cheapest?: number | null;
 }
 
 export interface CostView {

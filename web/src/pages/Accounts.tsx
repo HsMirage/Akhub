@@ -911,6 +911,8 @@ function MultiplierCell({
         <span className="text-faint" style={{ fontSize: 11.5 }}>
           {MULTIPLIER_MODE_LABELS[account.multiplier_mode]}
           {account.calibration !== "1" && ` · 校准 ×${account.calibration}`}
+          {(account.call_price_models ?? 0) > 0 &&
+            ` · ${account.call_price_models} 个按次`}
         </span>
         {automatic && (
           <button

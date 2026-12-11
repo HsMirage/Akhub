@@ -439,6 +439,8 @@ export function Requests({
       // 上游未上报时留空，并在错误码列同时出现 client_gone 之类的结局标识（§18.1）。
       "首字ms",
       "耗时ms",
+      "有效倍率",
+      "有效按次单价",
       "状态码",
       "错误码",
       "降级",
@@ -459,6 +461,8 @@ export function Requests({
       record.cache_write_tokens ?? "",
       record.first_token_ms ?? "",
       record.duration_ms,
+      record.effective_multiplier ?? "",
+      record.effective_call_price ?? "",
       record.http_status,
       record.error_code ?? "",
       record.degraded ?? "",
@@ -764,7 +768,7 @@ export function Requests({
                   </button>
                 </th>
                 <th>调度</th>
-                <th>倍率</th>
+                <th>倍率 / 单价</th>
                 <th aria-sort={sort.key === "http_status" ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
                   <button type="button" className="th-sort" onClick={() => toggleSort("http_status")}>
                     状态 {sort.key === "http_status" ? (sort.dir === "asc" ? "↑" : "↓") : ""}
@@ -950,19 +954,40 @@ export function Requests({
                         </span>
                       </td>
                       <td className="mono cell-dim" style={{ fontSize: 12 }}>
-                        {record.effective_multiplier ?? "—"}
-                        {record.multiplier_source && (
-                          <div className="text-faint" style={{ fontSize: 11 }}>
-                            {record.multiplier_source === "manual" ? "手动" : "自动"}
-                          </div>
-                        )}
-                        {record.cheapest_multiplier &&
-                          record.dearest_multiplier &&
-                          record.cheapest_multiplier !== record.dearest_multiplier && (
+                        {record.effective_call_price != null ? (
+                          <>
+                            <div className="cell-strong">{record.effective_call_price}/次</div>
                             <div className="text-faint" style={{ fontSize: 11 }}>
-                              区间 {record.cheapest_multiplier}–{record.dearest_multiplier}
+                              倍率 {record.effective_multiplier ?? "—"}
+                              {record.multiplier_source
+                                ? ` · ${record.multiplier_source === "manual" ? "手动" : "自动"}`
+                                : ""}
                             </div>
-                          )}
+                            {record.cheapest_call_price &&
+                              record.dearest_call_price &&
+                              record.cheapest_call_price !== record.dearest_call_price && (
+                                <div className="text-faint" style={{ fontSize: 11 }}>
+                                  区间 {record.cheapest_call_price}–{record.dearest_call_price}/次
+                                </div>
+                              )}
+                          </>
+                        ) : (
+                          <>
+                            {record.effective_multiplier ?? "—"}
+                            {record.multiplier_source && (
+                              <div className="text-faint" style={{ fontSize: 11 }}>
+                                {record.multiplier_source === "manual" ? "手动" : "自动"}
+                              </div>
+                            )}
+                            {record.cheapest_multiplier &&
+                              record.dearest_multiplier &&
+                              record.cheapest_multiplier !== record.dearest_multiplier && (
+                                <div className="text-faint" style={{ fontSize: 11 }}>
+                                  区间 {record.cheapest_multiplier}–{record.dearest_multiplier}
+                                </div>
+                              )}
+                          </>
+                        )}
                       </td>
                       <td>
                         <Badge tone={statusTone(record.http_status)}>
@@ -1036,6 +1061,17 @@ export function Requests({
                                   {record.reasoning_tokens ?? "未上报"}
                                 </span>
                               </span>
+                              {record.effective_call_price != null && (
+                                <span>
+                                  <b>有效单次价</b>{" "}
+                                  <span className="mono">
+                                    {record.effective_call_price}/次
+                                    {record.cheapest_call_price && record.dearest_call_price
+                                      ? `（候选 ${record.cheapest_call_price}–${record.dearest_call_price}/次）`
+                                      : ""}
+                                  </span>
+                                </span>
+                              )}
                               <span className="request-diagnostics-filter">
                                 <b>候选过滤</b>{" "}
                                 <span className="mono">{record.filter_summary ?? "—"}</span>

@@ -68,6 +68,56 @@ export function validateMultiplier(raw: string): string | null {
   return null;
 }
 
+/** 校验可选的按次基准单价：留空表示清除手动按次价，填写时须为 0..=1,000,000 的 6 位以内十进制数。 */
+export function validateOptionalCallPrice(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const err = validateMultiplier(text);
+  if (err) return err;
+  const parsed = parseFixedMicros(text);
+  if (parsed === null || parsed > 1_000_000n * 1_000_000n) {
+    return "按次价格不能超过 1,000,000";
+  }
+  return null;
+}
+
+function parseFixedMicros(raw: string): bigint | null {
+  const text = raw.trim();
+  if (!text || !/^\d*\.?\d*$/.test(text) || text === ".") return null;
+  const [intPart = "0", fracPart = ""] = text.split(".");
+  if (fracPart.length > 6) return null;
+  const units = intPart === "" ? 0n : BigInt(intPart);
+  const paddedFrac = (fracPart + "000000").slice(0, 6);
+  return units * 1_000_000n + BigInt(paddedFrac);
+}
+
+function formatFixedMicros(raw: bigint): string {
+  const scale = 1_000_000n;
+  const units = raw / scale;
+  const frac = raw % scale;
+  if (frac === 0n) return units.toString();
+  const text = frac.toString().padStart(6, "0").replace(/0+$/, "");
+  return `${units.toString()}.${text}`;
+}
+
+/**
+ * 按 Rust 侧 `Multiplier::mul_ceil` 同一定点向上取整公式预估有效按次单价（`基准按次价 × 有效倍率`）。
+ * 用于模型管理草稿态的即时预览，确保保存前后数值零漂移。
+ */
+export function computeEffectiveCallPrice(
+  baseCallPrice: string | null | undefined,
+  effectiveMultiplier: string | null | undefined,
+): string | null {
+  if (!baseCallPrice) return null;
+  const base = parseFixedMicros(baseCallPrice);
+  if (base === null) return null;
+  const mult = parseFixedMicros(effectiveMultiplier ?? "1") ?? 1_000_000n;
+  const scale = 1_000_000n;
+  const product = base * mult;
+  const rounded = product / scale + (product % scale !== 0n ? 1n : 0n);
+  return formatFixedMicros(rounded);
+}
+
 /** 把大数压成 200K / 1.5M 这种可扫读的形式。 */
 export function formatCompact(value: number): string {
   if (value < 1000) return String(value);
@@ -138,6 +188,8 @@ const CHANGE_ACTION_LABELS: Record<string, string> = {
   update_target: "更新调度目标",
   delete_target: "移除调度目标",
   refresh_account_models: "刷新模型目录",
+  refresh_account_call_prices: "同步按次价格",
+  apply_account_models: "更新模型目录",
   select_account_models: "更新模型选择集",
   sync_account_models: "执行托管同步",
   reveal_account_key: "查看 Key 明文",

@@ -116,6 +116,10 @@ pub struct FakeUpstream {
     groups_locked: Arc<Mutex<bool>>,
     /// `/v1/models` 的响应体；`None` 时返回 500（§16.1）。
     models: Arc<Mutex<Option<Value>>>,
+    /// `/api/pricing` 的响应体；`None` 时返回 404。
+    pricing: Arc<Mutex<Option<Value>>>,
+    /// `/api/v1/model-plaza` 的响应体；`None` 时返回 404。
+    model_plaza: Arc<Mutex<Option<Value>>>,
 }
 
 impl FakeUpstream {
@@ -133,6 +137,8 @@ impl FakeUpstream {
             token_search: Arc::new(Mutex::new(None)),
             user_self: Arc::new(Mutex::new(None)),
             models: Arc::new(Mutex::new(None)),
+            pricing: Arc::new(Mutex::new(None)),
+            model_plaza: Arc::new(Mutex::new(None)),
             billing_absent: Arc::new(Mutex::new(false)),
             groups_absent: Arc::new(Mutex::new(false)),
             billing_locked: Arc::new(Mutex::new(false)),
@@ -148,6 +154,8 @@ impl FakeUpstream {
             .route("/api/user/self/groups", get(groups))
             .route("/api/token/search", get(token_search))
             .route("/api/user/self", get(user_self))
+            .route("/api/pricing", get(pricing))
+            .route("/api/v1/model-plaza", get(model_plaza))
             .with_state(upstream.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,6 +205,14 @@ impl FakeUpstream {
 
     pub fn set_models(&self, body: Option<Value>) {
         *self.models.lock().unwrap() = body;
+    }
+
+    pub fn set_pricing(&self, body: Option<Value>) {
+        *self.pricing.lock().unwrap() = body;
+    }
+
+    pub fn set_model_plaza(&self, body: Option<Value>) {
+        *self.model_plaza.lock().unwrap() = body;
     }
 
     /// 让管理接口按 404 回，模拟"这个站根本没有这个接口"（§11.2 的识别）。
@@ -563,6 +579,20 @@ async fn models(State(upstream): State<FakeUpstream>, headers: HeaderMap) -> Res
     match upstream.models.lock().unwrap().clone() {
         Some(body) => axum::Json(body).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn pricing(State(upstream): State<FakeUpstream>) -> Response {
+    match upstream.pricing.lock().unwrap().clone() {
+        Some(body) => axum::Json(body).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn model_plaza(State(upstream): State<FakeUpstream>) -> Response {
+    match upstream.model_plaza.lock().unwrap().clone() {
+        Some(body) => axum::Json(body).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -1114,6 +1144,8 @@ pub async fn wire_extra_target(
                 selected: true,
                 excluded: false,
                 missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
                 discovered_at: akhub::storage::now_unix(),
             },
         )

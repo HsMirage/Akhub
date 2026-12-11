@@ -421,6 +421,8 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
                     selected: true,
                     excluded: false,
                     missing: false,
+                    upstream_call_price: None,
+                    manual_call_price: None,
                     discovered_at: 1,
                 },
             )
@@ -520,6 +522,8 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
                 selected: true,
                 excluded: false,
                 missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
                 discovered_at: 1,
             },
         )

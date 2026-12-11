@@ -17,6 +17,11 @@ use crate::upstream::UpstreamClient;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 响应体上限。倍率信息只有几百字节，超过这个量级说明拿错了东西。
 const MAX_BODY: usize = 64 * 1024;
+/// 站点定价目录响应体上限（4 MiB）。`/api/pricing` 与 `/api/v1/model-plaza`
+/// 往往携带全站数百个模型的完整价格表，需要独立于单号倍率探针的上限。
+const MAX_PRICING_BODY: usize = 4 * 1024 * 1024;
+/// 单次调用基准价格的合理上限（1,000,000 / 次），避免异常脏数据导致定点累加溢出。
+const MAX_CALL_PRICE_UNITS: i64 = 1_000_000;
 
 /// 一次成功探测的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -858,7 +863,917 @@ fn group_ratio(raw: &serde_json::Value) -> Result<Multiplier> {
     }
 }
 
+// --------------------------------------------------------- 按次价格目录拉取
+
+/// 上游站点级模型按次定价目录（New API `/api/pricing`、`/api/ratio_config`
+/// 或 Sub2API `/api/v1/model-plaza`）。
+///
+/// 区分三种状态：
+/// - `lookup(m) == Some(Some(p))`：明确为按次计费，基准单价为 `p`（尚未乘账号有效倍率）；
+/// - `lookup(m) == Some(None)`：明确在定价表中按倍率/Token 计费，不是按次模型；
+/// - `lookup(m) == None`：该模型未出现在站点定价表中。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PricingCatalog {
+    exact: std::collections::HashMap<String, Option<Multiplier>>,
+    prefixes: Vec<(String, Option<Multiplier>)>,
+}
+
+impl PricingCatalog {
+    pub fn insert_rule(&mut self, raw_name: &str, call_price: Option<Multiplier>) {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if name != "*"
+            && let Some(prefix) = name.strip_suffix('*')
+            && !prefix.is_empty()
+        {
+            if let Some((_, existing)) = self.prefixes.iter_mut().find(|(p, _)| p == prefix) {
+                *existing = call_price;
+            } else {
+                self.prefixes.push((prefix.to_string(), call_price));
+                self.prefixes
+                    .sort_by_key(|(left, _)| std::cmp::Reverse(left.len()));
+            }
+            return;
+        }
+        self.exact.insert(name.to_string(), call_price);
+    }
+
+    pub fn lookup(&self, model: &str) -> Option<Option<Multiplier>> {
+        if let Some(found) = self.exact.get(model) {
+            return Some(*found);
+        }
+        for (prefix, price) in &self.prefixes {
+            if model.starts_with(prefix.as_str()) {
+                return Some(*price);
+            }
+        }
+        None
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.prefixes.is_empty()
+    }
+
+    pub fn per_call_count(&self) -> usize {
+        self.exact.values().filter(|v| v.is_some()).count()
+            + self.prefixes.iter().filter(|(_, v)| v.is_some()).count()
+    }
+}
+
+/// 拉取 New API 站点的模型按次价格目录：优先 `GET /api/pricing`（支持经典 `quota_type=1`
+/// 与 New API v1.0 `tiered_expr` `fixed(...)`），404/405/非此接口时回退 `GET /api/ratio_config`。
+///
+/// 鉴权策略兼容公开站点与开启了登录鉴权的站点（如 New API `v1.0.0-rc.49`）：
+/// 1. 若提供了 `(access_token, user_id)`，先发原生 `Authorization: <token>` + `New-Api-User`，
+///    401/403 或 `success:false` 时再试 `Authorization: Bearer <token>` + `New-Api-User`，
+///    仍被拒时尝试无鉴权公开请求；
+/// 2. 若未提供管理凭据，先试无鉴权公开请求，被拒且提供了 `api_key` 时再试 `Bearer <api_key>`。
+pub async fn new_api_pricing(
+    client: &UpstreamClient,
+    base_url: &str,
+    credentials: Option<(&str, &str)>,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    match verdict(
+        fetch_new_api_pricing_endpoint(client, base_url, credentials, api_key, allow_private).await,
+    ) {
+        Verdict::Ok(catalog) => Ok(catalog),
+        Verdict::NoMatch => {
+            fetch_new_api_ratio_config(client, base_url, credentials, api_key, allow_private).await
+        }
+        Verdict::Inconclusive(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PricingAuth<'a> {
+    RawToken(&'a str, &'a str),
+    BearerToken(&'a str, &'a str),
+    Anonymous,
+    ApiKey(&'a str),
+}
+
+async fn send_pricing_get(
+    client: &UpstreamClient,
+    url: reqwest::Url,
+    auth: PricingAuth<'_>,
+    allow_private: bool,
+) -> Result<reqwest::Response> {
+    let mut req = client
+        .http_for(allow_private)
+        .get(url)
+        .timeout(PROBE_TIMEOUT);
+    req = match auth {
+        PricingAuth::RawToken(token, user_id) => req
+            .header(reqwest::header::AUTHORIZATION, token)
+            .header("New-Api-User", user_id),
+        PricingAuth::BearerToken(token, user_id) => {
+            req.bearer_auth(token).header("New-Api-User", user_id)
+        }
+        PricingAuth::Anonymous => req,
+        PricingAuth::ApiKey(key) => req.bearer_auth(key),
+    };
+    req.send()
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string())))
+        .context("New API 定价接口请求失败")
+}
+
+fn build_pricing_auth_plan<'a>(
+    credentials: Option<(&'a str, &'a str)>,
+    api_key: Option<&'a str>,
+) -> Vec<PricingAuth<'a>> {
+    let mut plan = Vec::with_capacity(4);
+    if let Some((token, user_id)) = credentials
+        && !token.trim().is_empty()
+    {
+        let trimmed = token.trim();
+        if let Some(stripped) = trimmed.strip_prefix("Bearer ").map(str::trim) {
+            if !stripped.is_empty() {
+                plan.push(PricingAuth::BearerToken(stripped, user_id));
+                plan.push(PricingAuth::RawToken(stripped, user_id));
+            }
+        } else {
+            plan.push(PricingAuth::RawToken(trimmed, user_id));
+            plan.push(PricingAuth::BearerToken(trimmed, user_id));
+        }
+        plan.push(PricingAuth::Anonymous);
+    } else {
+        plan.push(PricingAuth::Anonymous);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            plan.push(PricingAuth::ApiKey(key));
+        }
+    }
+    plan
+}
+
+fn is_auth_error(error: &anyhow::Error) -> bool {
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+        .map(|s| s.0);
+    if matches!(status, Some(401 | 403)) {
+        return true;
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("unauthorized")
+        || text.contains("无权")
+        || text.contains("未登录")
+        || text.contains("token")
+        || text.contains("令牌")
+}
+
+async fn fetch_new_api_pricing_endpoint(
+    client: &UpstreamClient,
+    base_url: &str,
+    credentials: Option<(&str, &str)>,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let url = probe_url(base_url, "api/pricing")?;
+    url_guard::assert_resolvable(&url, allow_private).await?;
+    let endpoint = url.to_string();
+    let plan = build_pricing_auth_plan(credentials, api_key);
+    let mut last_error = None;
+
+    for (idx, auth) in plan.iter().copied().enumerate() {
+        let response = send_pricing_get(client, url.clone(), auth, allow_private).await?;
+        let body = match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
+            Ok(body) => body,
+            Err(err) => {
+                let retryable_auth = is_auth_error(&err) && idx + 1 < plan.len();
+                if retryable_auth {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        match parse_new_api_pricing_body(&body) {
+            Ok(catalog) => return Ok(catalog),
+            Err(err) => {
+                let retryable_auth = is_auth_error(&err) && idx + 1 < plan.len();
+                if retryable_auth {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("New API 定价接口请求失败")))
+}
+
+async fn fetch_new_api_ratio_config(
+    client: &UpstreamClient,
+    base_url: &str,
+    credentials: Option<(&str, &str)>,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let url = probe_url(base_url, "api/ratio_config")?;
+    url_guard::assert_resolvable(&url, allow_private).await?;
+    let endpoint = url.to_string();
+    let plan = build_pricing_auth_plan(credentials, api_key);
+    let mut last_error = None;
+
+    for (idx, auth) in plan.iter().copied().enumerate() {
+        let response = send_pricing_get(client, url.clone(), auth, allow_private).await?;
+        let body = match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
+            Ok(body) => body,
+            Err(err) => {
+                if is_auth_error(&err) && idx + 1 < plan.len() {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        match parse_new_api_ratio_config_body(&body) {
+            Ok(catalog) => return Ok(catalog),
+            Err(err) => {
+                if is_auth_error(&err) && idx + 1 < plan.len() {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("New API ratio_config 接口请求失败")))
+}
+
+/// 解析 New API `/api/pricing` 响应体。
+pub(crate) fn parse_new_api_pricing_body(body: &[u8]) -> Result<PricingCatalog> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        anyhow::Error::new(error)
+            .context(NotThisApi)
+            .context("New API /api/pricing 响应不是合法 JSON")
+    })?;
+    if let Some(false) = value.get("success").and_then(serde_json::Value::as_bool) {
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("上游拒绝访问 /api/pricing");
+        bail!("New API /api/pricing 返回失败：{message}");
+    }
+    let items = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|d| d.get("items").or_else(|| d.get("pricing")))
+                .and_then(serde_json::Value::as_array)
+        })
+        .ok_or_else(|| {
+            anyhow::Error::new(NotThisApi).context("New API /api/pricing 缺少 data 数组")
+        })?;
+
+    let mut catalog = PricingCatalog::default();
+    for item in items {
+        let Some(name) = item
+            .get("model_name")
+            .or_else(|| item.get("model"))
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let call_price = extract_new_api_item_call_price(item);
+        catalog.insert_rule(name, call_price);
+    }
+    Ok(catalog)
+}
+
+/// 解析老版 One-API / New API `/api/ratio_config` 响应体（`data.model_price` + `data.model_ratio`）。
+pub(crate) fn parse_new_api_ratio_config_body(body: &[u8]) -> Result<PricingCatalog> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        anyhow::Error::new(error)
+            .context(NotThisApi)
+            .context("New API /api/ratio_config 响应不是合法 JSON")
+    })?;
+    if let Some(false) = value.get("success").and_then(serde_json::Value::as_bool) {
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("上游拒绝访问 /api/ratio_config");
+        bail!("New API /api/ratio_config 返回失败：{message}");
+    }
+    let data = value
+        .get("data")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            anyhow::Error::new(NotThisApi).context("New API /api/ratio_config 缺少 data 对象")
+        })?;
+    let model_price = data
+        .get("model_price")
+        .or_else(|| data.get("ModelPrice"))
+        .and_then(serde_json::Value::as_object);
+    let model_ratio = data
+        .get("model_ratio")
+        .or_else(|| data.get("ModelRatio"))
+        .and_then(serde_json::Value::as_object);
+    if model_price.is_none() && model_ratio.is_none() {
+        return Err(anyhow::Error::new(NotThisApi)
+            .context("New API /api/ratio_config 不含 model_price 或 model_ratio"));
+    }
+
+    let mut catalog = PricingCatalog::default();
+    if let Some(ratios) = model_ratio {
+        for name in ratios.keys() {
+            catalog.insert_rule(name, None);
+        }
+    }
+    // New API relay 优先查 `model_price`，命中即按次计费，因此后写入覆盖同名 `model_ratio`。
+    if let Some(prices) = model_price {
+        for (name, raw) in prices {
+            if let Some(price) = parse_json_price(raw) {
+                catalog.insert_rule(name, Some(price));
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+/// Sub2API 公开模型广场 `GET /api/v1/model-plaza` 的兜底按次价格拉取。
+///
+/// Sub2API 2.4+ 的 `GET /v1/models` 已经按 Key 所属分组直接注入 `per_request_pricing`；
+/// 仅当老版本 `/v1/models` 不含任何定价元数据时，才退回查询公开模型广场。
+/// 若同一模型出现在多个分组中，优先取与 `rate_hint` 倍率一致的分组价格卡。
+pub async fn sub2api_plaza_call_prices(
+    client: &UpstreamClient,
+    base_url: &str,
+    api_key: Option<&str>,
+    rate_hint: Option<Multiplier>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let url = probe_url(base_url, "api/v1/model-plaza")?;
+    url_guard::assert_resolvable(&url, allow_private).await?;
+    let endpoint = url.to_string();
+
+    let mut req = client
+        .http_for(allow_private)
+        .get(url)
+        .timeout(PROBE_TIMEOUT);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string())))
+        .context("Sub2API 模型广场接口请求失败")?;
+    let body = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await?;
+    parse_sub2api_plaza_body(&body, rate_hint)
+}
+
+pub(crate) fn parse_sub2api_plaza_body(
+    body: &[u8],
+    rate_hint: Option<Multiplier>,
+) -> Result<PricingCatalog> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        anyhow::Error::new(error)
+            .context(NotThisApi)
+            .context("Sub2API /api/v1/model-plaza 响应不是合法 JSON")
+    })?;
+    let groups = value
+        .get("data")
+        .and_then(|d| d.get("groups"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("groups").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| {
+            anyhow::Error::new(NotThisApi).context("Sub2API /api/v1/model-plaza 缺少 groups 数组")
+        })?;
+
+    // 记录 `(是否命中 rate_hint, Option<按次基准价>)`，让匹配当前 Key 倍率的分组优先。
+    let mut best: std::collections::HashMap<String, (bool, Option<Multiplier>)> =
+        std::collections::HashMap::new();
+    for group in groups {
+        let group_rate = group
+            .get("rate_multiplier")
+            .or_else(|| group.get("multiplier"))
+            .and_then(parse_json_price);
+        let rate_matched = matches!((rate_hint, group_rate), (Some(a), Some(b)) if a == b);
+        let Some(models) = group.get("models").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for model in models {
+            let Some(id) = model
+                .get("id")
+                .or_else(|| model.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let call_price = extract_sub2api_pricing_object(model.get("pricing").unwrap_or(model));
+            match best.get_mut(id) {
+                None => {
+                    best.insert(id.to_string(), (rate_matched, call_price));
+                }
+                Some((prev_matched, prev_price)) => {
+                    if rate_matched && !*prev_matched {
+                        *prev_matched = true;
+                        *prev_price = call_price;
+                    } else if rate_matched == *prev_matched
+                        && let (Some(curr), Some(prev)) = (call_price, *prev_price)
+                        && curr > prev
+                    {
+                        // 无法区分具体分组时取较高基准价，保持成本估计的保守方向。
+                        *prev_price = Some(curr);
+                    } else if rate_matched == *prev_matched && prev_price.is_none() {
+                        *prev_price = call_price;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut catalog = PricingCatalog::default();
+    for (id, (_, price)) in best {
+        catalog.insert_rule(&id, price);
+    }
+    Ok(catalog)
+}
+
+/// 从 Sub2API 的 `pricing` / `per_request_pricing` 结构中提取按次基准单价。
+pub(crate) fn extract_sub2api_pricing_object(pricing: &serde_json::Value) -> Option<Multiplier> {
+    if let Some(prp) = pricing.get("per_request_pricing")
+        && !prp.is_null()
+        && let Some(p) = extract_per_request_pricing_value(prp)
+    {
+        return Some(p);
+    }
+    if let Some(mode) = pricing
+        .get("billing_mode")
+        .and_then(serde_json::Value::as_str)
+    {
+        let lower = mode.trim().to_ascii_lowercase();
+        // Sub2API 中 `billing_mode = "video"` 是按秒计费（`单价 × 时长 × 条数`），
+        // 按次一口价视频在 Sub2API 中使用 `billing_mode = "per_request"`。
+        if matches!(
+            lower.as_str(),
+            "token" | "tokens" | "per_token" | "video" | "per_second" | "second" | "seconds"
+        ) {
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "per_request" | "per_call" | "request" | "image" | "fixed"
+        ) {
+            if let Some(direct) = pricing
+                .get("per_request_price")
+                .or_else(|| pricing.get("per_request"))
+                .or_else(|| pricing.get("price"))
+                .and_then(parse_json_price)
+            {
+                return Some(direct);
+            }
+            if let Some(intervals) = pricing
+                .get("intervals")
+                .or_else(|| pricing.get("tiers"))
+                .and_then(serde_json::Value::as_array)
+                && let Some(p) = select_tier_call_price(intervals)
+            {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+    // 未带 billing_mode 时，仅在存在显式 per_request / per_request_price 且没有 token 输入单价时认定为按次。
+    let has_token_price = pricing
+        .get("input_price")
+        .or_else(|| pricing.get("prompt"))
+        .is_some_and(|v| !v.is_null());
+    if !has_token_price
+        && let Some(direct) = pricing
+            .get("per_request_price")
+            .or_else(|| pricing.get("per_request"))
+            .and_then(parse_json_price)
+    {
+        return Some(direct);
+    }
+    None
+}
+
+pub(crate) fn extract_per_request_pricing_value(prp: &serde_json::Value) -> Option<Multiplier> {
+    if prp.is_number() || prp.is_string() {
+        return parse_json_price(prp);
+    }
+    let obj = prp.as_object()?;
+    for key in [
+        "per_request",
+        "per_request_price",
+        "price",
+        "per_call",
+        "default",
+    ] {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+            && let Some(price) = parse_json_price(val)
+        {
+            return Some(price);
+        }
+    }
+    for list_key in ["intervals", "tiers"] {
+        if let Some(arr) = obj.get(list_key).and_then(serde_json::Value::as_array)
+            && let Some(price) = select_tier_call_price(arr)
+        {
+            return Some(price);
+        }
+    }
+    // 兼容 `{"by_context": {"default": 0.45, "4k": 0.90}}` 字典形状。
+    for map_key in ["by_context", "by_size", "by_tier"] {
+        if let Some(map) = obj.get(map_key).and_then(serde_json::Value::as_object) {
+            let mut candidates: Vec<(Option<&str>, Multiplier)> = Vec::new();
+            for (label, raw) in map {
+                if let Some(p) = parse_json_price(raw) {
+                    candidates.push((Some(label.as_str()), p));
+                }
+            }
+            if let Some(chosen) = choose_preferred_tier(&candidates) {
+                return Some(chosen);
+            }
+        }
+    }
+    None
+}
+
+fn select_tier_call_price(items: &[serde_json::Value]) -> Option<Multiplier> {
+    let mut candidates: Vec<(Option<&str>, Multiplier)> = Vec::new();
+    for item in items {
+        let price = item
+            .get("per_request_price")
+            .or_else(|| item.get("per_request"))
+            .or_else(|| item.get("price"))
+            .and_then(parse_json_price);
+        if let Some(p) = price {
+            let label = item
+                .get("tier_label")
+                .or_else(|| item.get("label"))
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("tier"))
+                .and_then(serde_json::Value::as_str);
+            candidates.push((label, p));
+        }
+    }
+    choose_preferred_tier(&candidates)
+}
+
+fn choose_preferred_tier(candidates: &[(Option<&str>, Multiplier)]) -> Option<Multiplier> {
+    if candidates.is_empty() {
+        return None;
+    }
+    const PREFERRED: &[&str] = &[
+        "default", "std", "standard", "request", "1k", "normal", "base",
+    ];
+    for wanted in PREFERRED {
+        if let Some((_, price)) = candidates
+            .iter()
+            .find(|(label, _)| label.is_some_and(|l| l.trim().eq_ignore_ascii_case(wanted)))
+        {
+            return Some(*price);
+        }
+    }
+    candidates.iter().map(|(_, p)| *p).min()
+}
+
+/// 从 New API `/api/pricing` 单条记录（或兼容形状）中提取按次基准单价。
+pub(crate) fn extract_new_api_item_call_price(item: &serde_json::Value) -> Option<Multiplier> {
+    // 1. New API v1.0 预估计费单位字段。
+    if let Some(unit) = item
+        .get("estimated_billing_unit")
+        .or_else(|| item.get("billing_unit"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let lower = unit.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "request" | "requests" | "per_call" | "per_request" | "call" | "calls"
+        ) {
+            if let Some(p) = item
+                .get("estimated_fixed_price")
+                .or_else(|| item.get("fixed_price"))
+                .or_else(|| item.get("model_price"))
+                .or_else(|| item.get("price"))
+                .and_then(parse_json_price)
+            {
+                return Some(p);
+            }
+        } else if matches!(
+            lower.as_str(),
+            "token" | "tokens" | "second" | "seconds" | "minute" | "minutes"
+        ) {
+            return None;
+        }
+    }
+
+    // 2. New API v1.0 `tiered_expr` 计费表达式（如 `fixed(10.5)`、`tier("std", fixed(0.60))`）。
+    let is_tiered_expr = item
+        .get("billing_mode")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("tiered_expr"));
+    if let Some(expr) = item
+        .get("billing_expr")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_fixed_billing_expr(expr);
+    }
+    if is_tiered_expr {
+        return None;
+    }
+
+    // 3. 经典 New API / One-API：`quota_type == 1` + `model_price`。
+    if item.get("quota_type").is_some_and(is_per_call_quota_type) {
+        return item
+            .get("model_price")
+            .or_else(|| item.get("price"))
+            .and_then(parse_json_price);
+    }
+
+    None
+}
+
+fn is_per_call_quota_type(raw: &serde_json::Value) -> bool {
+    match raw {
+        serde_json::Value::Number(n) => n.as_i64() == Some(1),
+        serde_json::Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "per_call" | "per_request" | "request" | "fixed" | "times"
+        ),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExprTok {
+    Ident(String),
+    Str(String),
+    Num(String),
+    Punct(char),
+}
+
+fn tokenize_billing_expr(expr: &str) -> Option<Vec<ExprTok>> {
+    let mut tokens = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    s.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                // 字符串内容可能包含 UTF-8 字符。
+                let ch = expr[i..].chars().next()?;
+                s.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return None;
+            }
+            tokens.push(ExprTok::Str(s));
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                let exp_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == exp_start {
+                    return None;
+                }
+            }
+            tokens.push(ExprTok::Num(expr[start..i].to_string()));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(ExprTok::Ident(expr[start..i].to_string()));
+            continue;
+        }
+        if b.is_ascii_punctuation() {
+            tokens.push(ExprTok::Punct(b as char));
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some(tokens)
+}
+
+/// 解析 New API `tiered_expr` 中的纯按次定价表达式。
+///
+/// 支持 `fixed(10.5)`、`tier("request", fixed(0.00075))`、多档条件按次表达式
+/// `(max(u("width"), u("height")) > 2048 ? tier("4k", fixed(0.90)) : tier("std", fixed(0.60))) * u("image_count")`
+/// 以及 `u("request", 0.45)`；任何包含 Token、缓存或时长计费变量/单位（如 `p`、`c`、`cr`、`cc12h`、
+/// `u("tokens")`、`u("seconds")`）的表达式一律返回 `None`。
+pub(crate) fn parse_fixed_billing_expr(expr: &str) -> Option<Multiplier> {
+    const ALLOWED_HELPER_FUNCS: &[&str] = &[
+        "max",
+        "min",
+        "abs",
+        "lower",
+        "upper",
+        "trim",
+        "contains",
+        "hasprefix",
+        "hassuffix",
+    ];
+
+    let tokens = tokenize_billing_expr(expr)?;
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let parse_num = |num: &str| -> Option<Multiplier> {
+        let normalized = normalize_decimal(num).ok()?;
+        let m = Multiplier::parse(&normalized).ok()?;
+        (m.raw() <= MAX_CALL_PRICE_UNITS * crate::domain::fixed::SCALE).then_some(m)
+    };
+
+    let mut tiers: Vec<(Option<String>, Multiplier)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if let ExprTok::Ident(ident) = &tokens[i] {
+            let lower = ident.to_ascii_lowercase();
+            let is_call = matches!(tokens.get(i + 1), Some(ExprTok::Punct('(')));
+            if !is_call && is_non_call_usage_ident(&lower) {
+                return None;
+            }
+            if is_call {
+                match lower.as_str() {
+                    "tier" => {
+                        // `tier("label", fixed(0.60))` 或 `tier("label", u("request", 0.60))`
+                        let Some(ExprTok::Str(label)) = tokens.get(i + 2) else {
+                            return None;
+                        };
+                        if !matches!(tokens.get(i + 3), Some(ExprTok::Punct(','))) {
+                            return None;
+                        }
+                        if matches!(tokens.get(i + 4), Some(ExprTok::Ident(f)) if f.eq_ignore_ascii_case("fixed"))
+                            && matches!(tokens.get(i + 5), Some(ExprTok::Punct('(')))
+                            && let Some(ExprTok::Num(num)) = tokens.get(i + 6)
+                            && matches!(tokens.get(i + 7), Some(ExprTok::Punct(')')))
+                            && matches!(tokens.get(i + 8), Some(ExprTok::Punct(')')))
+                        {
+                            tiers.push((Some(label.clone()), parse_num(num)?));
+                            i += 9;
+                            continue;
+                        }
+                        if matches!(tokens.get(i + 4), Some(ExprTok::Ident(f)) if f.eq_ignore_ascii_case("u"))
+                            && matches!(tokens.get(i + 5), Some(ExprTok::Punct('(')))
+                            && let Some(ExprTok::Str(unit)) = tokens.get(i + 6)
+                            && is_request_billing_unit(unit)
+                            && matches!(tokens.get(i + 7), Some(ExprTok::Punct(',')))
+                            && let Some(ExprTok::Num(num)) = tokens.get(i + 8)
+                            && matches!(tokens.get(i + 9), Some(ExprTok::Punct(')')))
+                            && matches!(tokens.get(i + 10), Some(ExprTok::Punct(')')))
+                        {
+                            tiers.push((Some(label.clone()), parse_num(num)?));
+                            i += 11;
+                            continue;
+                        }
+                        return None;
+                    }
+                    "fixed" => {
+                        let Some(ExprTok::Num(num)) = tokens.get(i + 2) else {
+                            return None;
+                        };
+                        if !matches!(tokens.get(i + 3), Some(ExprTok::Punct(')'))) {
+                            return None;
+                        }
+                        tiers.push((None, parse_num(num)?));
+                        i += 4;
+                        continue;
+                    }
+                    "u" => {
+                        let Some(ExprTok::Str(key_or_unit)) = tokens.get(i + 2) else {
+                            return None;
+                        };
+                        // 单参数 `u("width")` / `u("image_count")`：属性或张数读取（拦截 `u("tokens")` / `u("seconds")`）。
+                        if matches!(tokens.get(i + 3), Some(ExprTok::Punct(')'))) {
+                            if is_non_call_usage_ident(key_or_unit) {
+                                return None;
+                            }
+                            i += 4;
+                            continue;
+                        }
+                        // 双参数 `u("request", 0.45)`：显式按次计费单位。
+                        if !is_request_billing_unit(key_or_unit) {
+                            return None;
+                        }
+                        if !matches!(tokens.get(i + 3), Some(ExprTok::Punct(','))) {
+                            return None;
+                        }
+                        let Some(ExprTok::Num(num)) = tokens.get(i + 4) else {
+                            return None;
+                        };
+                        if !matches!(tokens.get(i + 5), Some(ExprTok::Punct(')'))) {
+                            return None;
+                        }
+                        tiers.push((None, parse_num(num)?));
+                        i += 6;
+                        continue;
+                    }
+                    helper if ALLOWED_HELPER_FUNCS.contains(&helper) => {
+                        // 仅跳过函数名与左括号，继续向内扫描所有实参以拦截嵌套的 Token / 时长变量。
+                        i += 2;
+                        continue;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let borrowed: Vec<(Option<&str>, Multiplier)> = tiers
+        .iter()
+        .map(|(label, p)| (label.as_deref(), *p))
+        .collect();
+    choose_preferred_tier(&borrowed)
+}
+
+fn is_non_call_usage_ident(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "p" | "c" | "cr" | "cw" | "cc" | "cc5m" | "cc1h" | "cc12h" | "in" | "out" | "sec" | "dur"
+    ) {
+        return true;
+    }
+    [
+        "token", "second", "minute", "hour", "duration", "char", "byte", "cache", "audio",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_request_billing_unit(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "request" | "requests" | "call" | "calls" | "image" | "images" | "per_call" | "per_request"
+    )
+}
+
 // ---------------------------------------------------------------- 公共辅助
+
+/// 把 JSON 数值或字符串解析为合理范围内的按次单价（`0..=1_000_000`）。
+pub(crate) fn parse_json_price(raw: &serde_json::Value) -> Option<Multiplier> {
+    to_multiplier(raw)
+        .ok()
+        .filter(|m| m.raw() <= MAX_CALL_PRICE_UNITS * crate::domain::fixed::SCALE)
+}
 
 /// 把 JSON 数值或字符串转成定点倍率，绝不经过浮点比较（§20.3）。
 fn to_multiplier(raw: &serde_json::Value) -> Result<Multiplier> {
@@ -935,7 +1850,15 @@ fn api_root_path(url: &reqwest::Url) -> String {
 /// 与“地址拼错了”，而管理员能看到的只有这一行文本。给出实际请求的地址，
 /// 才能一眼分辨是上游不认还是 Base URL 填得不对。
 async fn read_json_body(endpoint: &str, response: reqwest::Response) -> Result<Vec<u8>> {
-    crate::upstream::read_json_response(response, MAX_BODY)
+    read_json_body_capped(endpoint, response, MAX_BODY).await
+}
+
+async fn read_json_body_capped(
+    endpoint: &str,
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    crate::upstream::read_json_response(response, max_bytes)
         .await
         .map_err(|error| match error {
             // 状态码单独挂一层：识别动作靠它区分“端点不存在”与“这次没到上游”，
@@ -1287,5 +2210,175 @@ mod tests {
             "https://host/v1/sub2api/billing"
         );
         assert!(probe_url("不是地址", "v1/sub2api/billing").is_err());
+    }
+
+    #[test]
+    fn parses_new_api_classic_and_rc49_tiered_expr_pricing() {
+        let body = serde_json::to_vec(&json!({
+            "success": true,
+            "data": [
+                {
+                    "model_name": "gpt-4o",
+                    "quota_type": 0,
+                    "model_ratio": 1.25,
+                    "model_price": 0
+                },
+                {
+                    "model_name": "dall-e-3",
+                    "quota_type": 1,
+                    "model_price": 0.04
+                },
+                {
+                    "model_name": "sora-2-video",
+                    "quota_type": 0,
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "fixed(10.5)"
+                },
+                {
+                    "model_name": "web-search-tool",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "tier(\"request\", fixed(0.00075))"
+                },
+                {
+                    "model_name": "gpt-image-1.5",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "(size == \"4k\" ? tier(\"4k\", fixed(0.90)) : tier(\"std\", fixed(0.60))) * image_count"
+                },
+                {
+                    "model_name": "grok-imagine-image-2.0",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "(max(u(\"width\"), u(\"height\")) <= 1536 ? tier(\"1k\", fixed(0.04)) : (max(u(\"width\"), u(\"height\")) <= 2048 ? tier(\"2k\", fixed(0.05)) : tier(\"4k\", fixed(0.06)))) * u(\"image_count\")"
+                },
+                {
+                    "model_name": "doubao-seedance-2.5",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "u(\"resolution\") == \"1080p\" ? tier(\"1080p\", u(\"seconds\") * 3.7422) : tier(\"hd\", u(\"seconds\") * 1.512)"
+                },
+                {
+                    "model_name": "gpt-6-luna",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "cc12h * 5.0 + cr * 0.25"
+                },
+                {
+                    "model_name": "claude-sonnet-4-6",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "p > 200000 ? u(\"tokens\", p * 6 + c * 30) : u(\"tokens\", p * 3 + c * 15)"
+                },
+                {
+                    "model_name": "kling-video-sec",
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": "u(\"seconds\", duration * 0.15)"
+                },
+                {
+                    "model_name": "gpt-4-gizmo-*",
+                    "quota_type": 1,
+                    "model_price": 0.12
+                }
+            ]
+        }))
+        .unwrap();
+
+        let catalog = parse_new_api_pricing_body(&body).unwrap();
+        assert_eq!(catalog.lookup("gpt-4o"), Some(None));
+        assert_eq!(catalog.lookup("dall-e-3"), Some(Some(multiplier("0.04"))));
+        assert_eq!(
+            catalog.lookup("sora-2-video"),
+            Some(Some(multiplier("10.5")))
+        );
+        assert_eq!(
+            catalog.lookup("web-search-tool"),
+            Some(Some(multiplier("0.00075")))
+        );
+        assert_eq!(
+            catalog.lookup("gpt-image-1.5"),
+            Some(Some(multiplier("0.6")))
+        );
+        assert_eq!(
+            catalog.lookup("grok-imagine-image-2.0"),
+            Some(Some(multiplier("0.04")))
+        );
+        assert_eq!(catalog.lookup("doubao-seedance-2.5"), Some(None));
+        assert_eq!(catalog.lookup("gpt-6-luna"), Some(None));
+        assert_eq!(catalog.lookup("claude-sonnet-4-6"), Some(None));
+        assert_eq!(catalog.lookup("kling-video-sec"), Some(None));
+        assert_eq!(
+            catalog.lookup("gpt-4-gizmo-g-123"),
+            Some(Some(multiplier("0.12")))
+        );
+        assert_eq!(catalog.lookup("unlisted-model"), None);
+    }
+
+    #[test]
+    fn parses_new_api_ratio_config_and_sub2api_model_plaza() {
+        let ratio_body = serde_json::to_vec(&json!({
+            "success": true,
+            "data": {
+                "model_ratio": {"gpt-4o": 1.25, "mj_imagine": 10},
+                "model_price": {"mj_imagine": 0.25}
+            }
+        }))
+        .unwrap();
+        let ratio_cat = parse_new_api_ratio_config_body(&ratio_body).unwrap();
+        assert_eq!(ratio_cat.lookup("gpt-4o"), Some(None));
+        assert_eq!(
+            ratio_cat.lookup("mj_imagine"),
+            Some(Some(multiplier("0.25")))
+        );
+
+        let plaza_body = serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "groups": [
+                    {
+                        "name": "premium",
+                        "rate_multiplier": 1.0,
+                        "models": [
+                            {
+                                "id": "seedream-5-0",
+                                "pricing": {"billing_mode": "per_request", "per_request_price": 0.08}
+                            }
+                        ]
+                    },
+                    {
+                        "name": "discount",
+                        "rate_multiplier": 0.5,
+                        "models": [
+                            {
+                                "id": "seedream-5-0",
+                                "pricing": {"billing_mode": "per_request", "per_request_price": 0.06}
+                            },
+                            {
+                                "id": "gemini-3-image",
+                                "pricing": {
+                                    "billing_mode": "image",
+                                    "intervals": [
+                                        {"tier_label": "4K", "per_request_price": 0.24},
+                                        {"tier_label": "1K", "per_request_price": 0.12}
+                                    ]
+                                }
+                            },
+                            {
+                                "id": "per-second-video",
+                                "pricing": {
+                                    "billing_mode": "video",
+                                    "per_request_price": 0.50
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let plaza_cat = parse_sub2api_plaza_body(&plaza_body, Some(multiplier("0.5"))).unwrap();
+        assert_eq!(
+            plaza_cat.lookup("seedream-5-0"),
+            Some(Some(multiplier("0.06")))
+        );
+        assert_eq!(
+            plaza_cat.lookup("gemini-3-image"),
+            Some(Some(multiplier("0.12")))
+        );
+        assert_eq!(plaza_cat.lookup("per-second-video"), Some(None));
     }
 }

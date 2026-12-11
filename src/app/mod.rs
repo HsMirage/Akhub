@@ -477,10 +477,11 @@ impl OverviewCache {
     }
 }
 
-/// 成本页缓存内容：（账号用量行，倍率样本行）。
+/// 成本页缓存内容：（账号用量行，倍率样本行，按次价格样本行）。
 pub type CostAggregates = (
     Vec<crate::storage::store::CostUsageRow>,
     Vec<crate::storage::store::CostSampleRow>,
+    Vec<crate::storage::store::CostCallSampleRow>,
 );
 
 /// 成本页聚合查询（含 30 天全量窗口）的短命缓存与单飞保护。

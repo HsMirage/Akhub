@@ -11,16 +11,39 @@ use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
 
 use crate::app::AppState;
-use crate::domain::{Account, DispatchTarget, Group, Limits, LogicalModel};
+use crate::domain::{Account, DispatchTarget, Group, Limits, LogicalModel, Multiplier};
+use crate::storage::store::AccountModelRow;
 use crate::storage::{ConfigTx, Store};
 
-/// 一个调度目标及其解析后的账号与有效优先级。
-#[derive(Debug)]
+/// 按次基准单价的配置来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallPriceSource {
+    /// 管理员在模型目录中手动设置或覆盖的按次单价。
+    Manual,
+    /// 从上游 Sub2API / New API 自动拉取的按次单价。
+    Upstream,
+}
+
+impl CallPriceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Upstream => "upstream",
+        }
+    }
+}
+
+/// 一个调度目标及其解析后的账号、有效优先级与按次基准单价。
+#[derive(Debug, Clone)]
 pub struct TargetView {
     pub target: DispatchTarget,
     pub account: Arc<Account>,
     /// 有效优先级只来自账号默认人工优先级（§9.2 修订）。
     pub priority: i32,
+    /// 上游 API 拉取的按次基准单价（未乘有效倍率）。
+    pub upstream_call_price: Option<Multiplier>,
+    /// 管理员手动设定的按次基准单价（优先于 `upstream_call_price`）。
+    pub manual_call_price: Option<Multiplier>,
 }
 
 impl TargetView {
@@ -30,6 +53,22 @@ impl TargetView {
     /// 的限制。
     pub fn limits(&self) -> Limits {
         self.account.limits.overridden_by(self.target.limits)
+    }
+
+    /// 该目标生效的按次基准单价与来源（手动覆盖优先于上游 API）。
+    pub fn base_call_price(&self) -> Option<(Multiplier, CallPriceSource)> {
+        if let Some(price) = self.manual_call_price {
+            Some((price, CallPriceSource::Manual))
+        } else {
+            self.upstream_call_price
+                .map(|price| (price, CallPriceSource::Upstream))
+        }
+    }
+
+    /// 结合此刻账号的有效倍率计算实际按次单价（`基准按次价 × 有效倍率`，定点向上取整）。
+    pub fn effective_call_price(&self, effective_multiplier: Multiplier) -> Option<Multiplier> {
+        self.base_call_price()
+            .map(|(base, _)| base.mul_ceil(effective_multiplier))
     }
 }
 
@@ -282,13 +321,21 @@ impl ConfigService {
     }
 }
 
-/// 在事务内读四张表并装配（尚未校验、版本号未定）。
+/// 在事务内读五张表并装配（尚未校验、版本号未定）。
 async fn assemble(tx: &mut ConfigTx) -> Result<RuntimeConfig> {
     let groups = tx.list_groups().await?;
     let accounts = tx.list_accounts().await?;
     let models = tx.list_logical_models().await?;
     let targets = tx.list_targets().await?;
-    Ok(build(0, groups, accounts, models, targets))
+    let account_models = tx.list_all_account_models().await?;
+    Ok(build_with_account_models(
+        0,
+        groups,
+        accounts,
+        models,
+        targets,
+        account_models,
+    ))
 }
 
 /// 候选配置校验：目标必须与账号同组。[`build`] 对这类行是静默丢弃（保护热
@@ -370,6 +417,7 @@ impl AppState {
 }
 
 /// 把扁平的数据库记录组装成按分组、逻辑模型索引的快照。
+#[cfg(test)]
 fn build(
     version: u64,
     groups: Vec<Group>,
@@ -377,6 +425,27 @@ fn build(
     models: Vec<LogicalModel>,
     targets: Vec<DispatchTarget>,
 ) -> RuntimeConfig {
+    build_with_account_models(version, groups, accounts, models, targets, Vec::new())
+}
+
+fn build_with_account_models(
+    version: u64,
+    groups: Vec<Group>,
+    accounts: Vec<Account>,
+    models: Vec<LogicalModel>,
+    targets: Vec<DispatchTarget>,
+    account_models: Vec<(String, AccountModelRow)>,
+) -> RuntimeConfig {
+    let call_prices_by_row: HashMap<(String, String), (Option<Multiplier>, Option<Multiplier>)> =
+        account_models
+            .into_iter()
+            .map(|(account_id, row)| {
+                (
+                    (account_id, row.upstream_model),
+                    (row.upstream_call_price, row.manual_call_price),
+                )
+            })
+            .collect();
     // 配置快照是网关的硬隔离边界。即使数据库或备份里出现了跨分组引用，
     // 也不能让一个分组的请求拿到另一个分组的上游账号。
     let model_groups: HashMap<&str, &str> = models
@@ -433,6 +502,10 @@ fn build(
         }
         // 调度目标不再有独立优先级：统一继承账号默认人工优先级（§9.2 修订）。
         let priority = account.default_priority;
+        let (upstream_call_price, manual_call_price) = call_prices_by_row
+            .get(&(target.account_id.clone(), target.upstream_model.clone()))
+            .copied()
+            .unwrap_or((None, None));
         targets_by_model
             .entry(target.logical_model_id.clone())
             .or_default()
@@ -440,6 +513,8 @@ fn build(
                 target,
                 account,
                 priority,
+                upstream_call_price,
+                manual_call_price,
             }));
     }
 

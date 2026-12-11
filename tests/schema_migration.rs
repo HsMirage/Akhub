@@ -91,6 +91,11 @@ async fn a_v25_database_upgrades_without_losing_configuration() {
     assert!(!has_column("account_models", "hide_original").await);
     assert!(!has_column("logical_models", "origin").await);
     assert!(has_column("account_models", "excluded").await);
+    assert!(has_column("account_models", "upstream_call_price").await);
+    assert!(has_column("account_models", "manual_call_price").await);
+    assert!(has_column("request_records", "effective_call_price").await);
+    assert!(has_column("request_records", "cheapest_call_price").await);
+    assert!(has_column("request_records", "dearest_call_price").await);
     assert!(has_column("upstream_accounts", "is_backup").await);
     let gone: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master
