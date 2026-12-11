@@ -809,3 +809,169 @@ async fn auto_sync_manual_call_price_survives_upstream_blip_and_cost_counterfact
     assert_eq!(flux_cost["cheapest_call_price"], json!("0.5"));
     assert_eq!(flux_cost["call_saving_vs_cheapest"], Value::Null);
 }
+
+/// 回归验证真实 `api.78ai.me` 现场场景：
+/// 1. `/v1/models` 不含定价元数据，回退 `/api/v1/model-plaza`（上游拒绝携带 `Bearer sk-...`，
+///    必须匿名请求才能返回 200）；
+/// 2. 同一 Sub2API 站点存在多个同倍率（`rate_multiplier = 1`）的按次/生图分组
+///    （`Gemini【酒馆按次-稳定】` 0.05/次、`🌇GPT-Image-不超分` 0.006/张、`🌇GPT-image-0.003/张` 0.003/张），
+///    点击「同步按次价格」后每个账号都能精确命中各自所属分组的按次单价，互不串价。
+#[tokio::test]
+async fn sub2api_plaza_anonymous_auth_and_multi_group_disambiguation_78ai_shape() {
+    let (akhub, client) = spawn_admin_with_settings(akhub::app::Settings::default()).await;
+
+    let up_tavern = FakeUpstream::spawn().await;
+    let up_img_006 = FakeUpstream::spawn().await;
+    let up_img_003 = FakeUpstream::spawn().await;
+
+    let plaza_payload = json!({
+        "code": 0,
+        "message": "ok",
+        "data": {
+            "groups": [
+                {
+                    "id": 69,
+                    "name": "Gemini【性价比-反重力】",
+                    "rate_multiplier": 0.3,
+                    "models": [
+                        {"name": "gemini-3.8-flash", "pricing": {"billing_mode": "token", "input_price": 7.5e-7}}
+                    ]
+                },
+                {
+                    "id": 59,
+                    "name": "Gemini【酒馆按次-稳定】",
+                    "description": "全模型0.05/次",
+                    "rate_multiplier": 1,
+                    "models": [
+                        {"name": "gemini-3.8-flash", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}},
+                        {"name": "gemini-4-carbon", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}}
+                    ]
+                },
+                {
+                    "id": 46,
+                    "name": "🌇GPT-Image-不超分",
+                    "description": "不超分-0.006/张",
+                    "rate_multiplier": 1,
+                    "models": [
+                        {"name": "gpt-image-2", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.006}]}},
+                        {"name": "gpt-image-2.5", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.006}]}}
+                    ]
+                },
+                {
+                    "id": 10,
+                    "name": "🌇GPT-image-0.003/张",
+                    "description": "全网源头低价",
+                    "rate_multiplier": 1,
+                    "models": [
+                        {"name": "gpt-image-2", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.003}]}},
+                        {"name": "gpt-image-2.5", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.003}]}}
+                    ]
+                }
+            ]
+        }
+    });
+
+    for up in [&up_tavern, &up_img_006, &up_img_003] {
+        up.set_billing(Some(json!({
+            "object": "sub2api.key_billing",
+            "schema_version": 1,
+            "billing_scope": "token",
+            "effective_rate_multiplier": 1.0,
+            "observed_at": "2026-12-11T00:00:00Z"
+        })));
+        up.set_model_plaza(Some(plaza_payload.clone()));
+    }
+    up_tavern.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "gemini-3.8-flash"}, {"id": "gemini-4-carbon"}]
+    })));
+    for up in [&up_img_006, &up_img_003] {
+        up.set_models(Some(json!({
+            "object": "list",
+            "data": [{"id": "gpt-image-2"}, {"id": "gpt-image-2.5"}]
+        })));
+    }
+
+    let create = |name: &str, base_url: &str| {
+        json!({
+            "group_id": akhub.group_id,
+            "name": name,
+            "base_url": base_url,
+            "keys": [{"api_key": "sk-78ai-test"}],
+            "preferred_protocol": Protocol::OpenAiResponses.as_str(),
+            "multiplier_mode": "sub2api",
+            "manual_multiplier": "1",
+            "allow_private_network": true,
+        })
+    };
+
+    let cases = [
+        (
+            "api.78ai.me-Gemini-酒馆专用005每次",
+            &up_tavern.base_url,
+            "gemini-4-carbon",
+            "0.05",
+        ),
+        (
+            "api.78ai.me-GPT-image-0.006/张",
+            &up_img_006.base_url,
+            "gpt-image-2",
+            "0.006",
+        ),
+        (
+            "api.78ai.me-GPT-image-0.003/张",
+            &up_img_003.base_url,
+            "gpt-image-2",
+            "0.003",
+        ),
+    ];
+
+    for (acc_name, base_url, check_model, expected_price) in cases {
+        let resp = admin_post(
+            &client,
+            format!("{}/admin/api/accounts", akhub.base_url),
+            create(acc_name, base_url),
+        )
+        .await;
+        assert_eq!(resp.status(), 201);
+        let acc_id = resp.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let refresh_m = admin_post(
+            &client,
+            format!(
+                "{}/admin/api/accounts/{acc_id}/models/refresh",
+                akhub.base_url
+            ),
+            json!({}),
+        )
+        .await;
+        assert_eq!(refresh_m.status(), 200);
+
+        let sync_res = admin_post(
+            &client,
+            format!(
+                "{}/admin/api/accounts/{acc_id}/models/refresh-call-prices",
+                akhub.base_url
+            ),
+            json!({}),
+        )
+        .await;
+        assert_eq!(sync_res.status(), 200, "{acc_name} 同步按次价格应成功");
+        let body: Value = sync_res.json().await.unwrap();
+        assert_eq!(body["source"], json!("sub2api_plaza"));
+        let model = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["upstream_model"] == check_model)
+            .unwrap();
+        assert_eq!(
+            model["upstream_call_price"],
+            json!(expected_price),
+            "{acc_name} 的 {check_model} 应命中精确按次价 {expected_price}"
+        );
+    }
+}

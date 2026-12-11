@@ -230,21 +230,13 @@ async fn enrich_catalog_call_prices(
                     catalog.has_pricing_metadata = true;
                 }
             }
-            if !catalog.has_pricing_metadata {
-                let rate_hint = state
-                    .runtime
-                    .multipliers
-                    .get(&account.id)
-                    .map(|entry| entry.upstream);
-                if let Ok(plaza) = probe::sub2api_plaza_call_prices(
-                    &state.upstream,
-                    &account.base_url,
-                    working_key,
-                    rate_hint,
-                    account.allow_private_network,
-                )
-                .await
+            let has_call_prices_in_catalog = catalog.entries.iter().any(|e| e.call_price.is_some());
+            if !catalog.has_pricing_metadata || !has_call_prices_in_catalog {
+                let model_ids: Vec<String> = catalog.entries.iter().map(|e| e.id.clone()).collect();
+                if let Ok(plaza) =
+                    fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids).await
                     && !plaza.is_empty()
+                    && (!catalog.has_pricing_metadata || plaza.per_call_count() > 0)
                 {
                     return Some(plaza);
                 }
@@ -788,43 +780,77 @@ async fn fetch_call_price_resolution(
             }
         }
         MultiplierMode::Sub2Api => {
+            let mut models_had_meta: Option<HashMap<String, Option<Multiplier>>> = None;
+            let mut account_models: Vec<String> = state
+                .store
+                .list_account_models(&account.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.upstream_model)
+                .collect();
+
             if let Ok((cat, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
-                && cat.has_pricing_metadata
             {
-                let map = cat
-                    .entries
-                    .into_iter()
-                    .map(|e| (e.id, e.call_price))
-                    .collect();
-                return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                if account_models.is_empty() {
+                    account_models = cat.entries.iter().map(|e| e.id.clone()).collect();
+                }
+                if cat.has_pricing_metadata {
+                    let has_any_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                    let map: HashMap<String, Option<Multiplier>> = cat
+                        .entries
+                        .into_iter()
+                        .map(|e| (e.id, e.call_price))
+                        .collect();
+                    if has_any_call {
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
+                    models_had_meta = Some(map);
+                }
             }
-            let rate_hint = state
-                .runtime
-                .multipliers
-                .get(&account.id)
-                .map(|entry| entry.upstream);
-            match probe::sub2api_plaza_call_prices(
-                &state.upstream,
-                &account.base_url,
+
+            match fetch_sub2api_plaza_with_hints(
+                state,
+                account,
                 first_key.as_deref(),
-                rate_hint,
-                account.allow_private_network,
+                &account_models,
             )
             .await
             {
                 Ok(plaza) if !plaza.is_empty() => {
+                    if models_had_meta.is_none() || plaza.per_call_count() > 0 {
+                        return Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"));
+                    }
+                    if let Some(map) = models_had_meta {
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
                     Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"))
                 }
-                _ => bail!(
-                    "上游 Sub2API 的 /v1/models 与 /api/v1/model-plaza 均未返回按次价格元数据"
-                ),
+                Ok(_) => {
+                    if let Some(map) = models_had_meta {
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
+                    bail!(
+                        "上游 Sub2API 的 /v1/models 与 /api/v1/model-plaza 均未返回按次价格元数据"
+                    )
+                }
+                Err(plaza_err) => {
+                    if let Some(map) = models_had_meta {
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
+                    let detail = crate::security::redact::text(&format!("{plaza_err:#}"));
+                    bail!(
+                        "上游 Sub2API 的 /v1/models 未携带按次定价且 /api/v1/model-plaza 拉取失败：{detail}（可在模型列表中直接手动填写单次价格）"
+                    )
+                }
             }
         }
         MultiplierMode::Manual => {
             if let Ok((cat, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
                 && cat.has_pricing_metadata
+                && cat.entries.iter().any(|e| e.call_price.is_some())
             {
                 let map = cat
                     .entries
@@ -847,12 +873,19 @@ async fn fetch_call_price_resolution(
             {
                 return Ok((PricingResolution::SiteCatalog(site), "new_api_pricing"));
             }
-            if let Ok(plaza) = probe::sub2api_plaza_call_prices(
-                &state.upstream,
-                &account.base_url,
+            let account_models: Vec<String> = state
+                .store
+                .list_account_models(&account.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.upstream_model)
+                .collect();
+            if let Ok(plaza) = fetch_sub2api_plaza_with_hints(
+                state,
+                account,
                 first_key.as_deref(),
-                None,
-                account.allow_private_network,
+                &account_models,
             )
             .await
                 && !plaza.is_empty()
@@ -864,6 +897,58 @@ async fn fetch_call_price_resolution(
             )
         }
     }
+}
+
+async fn fetch_sub2api_plaza_with_hints(
+    state: &SharedState,
+    account: &Account,
+    api_key: Option<&str>,
+    account_models: &[String],
+) -> Result<PricingCatalog> {
+    let mut rate_hint = if account.multiplier_mode == MultiplierMode::Sub2Api {
+        state
+            .runtime
+            .multipliers
+            .get(&account.id)
+            .map(|entry| entry.upstream)
+    } else {
+        None
+    };
+    let billing_hint = if account.multiplier_mode == MultiplierMode::Sub2Api
+        && let Some(key) = api_key
+    {
+        probe::sub2api_billing_hint(
+            &state.upstream,
+            &account.base_url,
+            key,
+            account.allow_private_network,
+        )
+        .await
+    } else {
+        None
+    };
+    if rate_hint.is_none() {
+        rate_hint = billing_hint.as_ref().and_then(|h| h.rate_multiplier);
+    }
+    let group_name = billing_hint
+        .as_ref()
+        .and_then(|h| h.group_name.as_deref())
+        .or(account.new_api_group.as_deref());
+    let hint = probe::Sub2ApiPlazaHint {
+        rate_hint,
+        group_id: billing_hint.as_ref().and_then(|h| h.group_id),
+        group_name,
+        account_name: Some(account.name.as_str()),
+        account_models,
+    };
+    probe::sub2api_plaza_call_prices(
+        &state.upstream,
+        &account.base_url,
+        api_key,
+        &hint,
+        account.allow_private_network,
+    )
+    .await
 }
 
 /// 一键移除目录里所有"上游已消失"的行（§16.5，2026-10-15 修订）。
