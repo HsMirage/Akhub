@@ -589,7 +589,23 @@ async fn pricing(State(upstream): State<FakeUpstream>) -> Response {
     }
 }
 
-async fn model_plaza(State(upstream): State<FakeUpstream>) -> Response {
+async fn model_plaza(State(upstream): State<FakeUpstream>, headers: HeaderMap) -> Response {
+    // 复现真实 Sub2API 的 `OptionalJWTAuth` 行为：`/api/v1/model-plaza` 是公开端点，
+    // 携带 `Authorization: Bearer sk-...`（API Key 而非用户 JWT）会被直接拒为 401 INVALID_TOKEN。
+    if headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer sk-"))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({
+                "code": "INVALID_TOKEN",
+                "message": "登录凭据无效，请重新登录"
+            })),
+        )
+            .into_response();
+    }
     match upstream.model_plaza.lock().unwrap().clone() {
         Some(body) => axum::Json(body).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),

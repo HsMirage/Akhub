@@ -344,6 +344,14 @@ fn sanitize_probe_error(error: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ Sub2API
 
+#[derive(Debug, Deserialize)]
+struct Sub2ApiBillingGroup {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
 /// Sub2API 的 Key 级计费响应（兼容两代现场形状）。
 ///
 /// 现场（2026-09，`sub2api:latest`）返回 `sub2api.key_billing`：
@@ -367,6 +375,14 @@ struct Sub2ApiBilling {
     /// 现场形状的备用来源：站点解析后的倍率。
     #[serde(default)]
     resolved_rate_multiplier: Option<serde_json::Value>,
+    #[serde(default)]
+    group_rate_multiplier: Option<serde_json::Value>,
+    #[serde(default)]
+    group_id: Option<i64>,
+    #[serde(default)]
+    group_name: Option<String>,
+    #[serde(default)]
+    group: Option<Sub2ApiBillingGroup>,
     #[serde(default)]
     observed_at: Option<serde_json::Value>,
     #[serde(default)]
@@ -1207,48 +1223,138 @@ pub(crate) fn parse_new_api_ratio_config_body(body: &[u8]) -> Result<PricingCata
     Ok(catalog)
 }
 
+/// 从 Sub2API `/v1/sub2api/billing` 顺带提取 Key 所属分组线索（最佳努力，供模型广场消歧）。
+#[derive(Debug, Default, Clone)]
+pub struct Sub2ApiBillingHint {
+    pub group_id: Option<i64>,
+    pub group_name: Option<String>,
+    pub rate_multiplier: Option<Multiplier>,
+}
+
+pub async fn sub2api_billing_hint(
+    client: &UpstreamClient,
+    base_url: &str,
+    api_key: &str,
+    allow_private: bool,
+) -> Option<Sub2ApiBillingHint> {
+    let url = probe_url(base_url, "v1/sub2api/billing").ok()?;
+    url_guard::assert_resolvable(&url, allow_private)
+        .await
+        .ok()?;
+    let endpoint = url.to_string();
+    let response = client
+        .http_for(allow_private)
+        .get(url)
+        .bearer_auth(api_key)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    let body = read_json_body(&endpoint, response).await.ok()?;
+    let billing: Sub2ApiBilling = serde_json::from_slice(&body).ok()?;
+    let group_id = billing
+        .group_id
+        .or_else(|| billing.group.as_ref().and_then(|g| g.id));
+    let group_name = billing
+        .group_name
+        .as_deref()
+        .or_else(|| billing.group.as_ref().and_then(|g| g.name.as_deref()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let rate_multiplier = billing
+        .group_rate_multiplier
+        .as_ref()
+        .or_else(|| billing.effective())
+        .and_then(parse_json_price);
+    Some(Sub2ApiBillingHint {
+        group_id,
+        group_name,
+        rate_multiplier,
+    })
+}
+
+/// 匹配 Sub2API 公开模型广场分组时使用的账号线索。
+#[derive(Debug, Default, Clone)]
+pub struct Sub2ApiPlazaHint<'a> {
+    pub rate_hint: Option<Multiplier>,
+    pub group_id: Option<i64>,
+    pub group_name: Option<&'a str>,
+    pub account_name: Option<&'a str>,
+    pub account_models: &'a [String],
+}
+
 /// Sub2API 公开模型广场 `GET /api/v1/model-plaza` 的兜底按次价格拉取。
 ///
-/// Sub2API 2.4+ 的 `GET /v1/models` 已经按 Key 所属分组直接注入 `per_request_pricing`；
-/// 仅当老版本 `/v1/models` 不含任何定价元数据时，才退回查询公开模型广场。
-/// 若同一模型出现在多个分组中，优先取与 `rate_hint` 倍率一致的分组价格卡。
+/// 注意：Sub2API 的 `/api/v1/model-plaza` 使用 `OptionalJWTAuth`（校验用户登录 JWT 而非 `sk-` API Key），
+/// 携带 `Authorization: Bearer sk-...` 会直接被拒为 `401 INVALID_TOKEN`；
+/// 因此必须**优先发无鉴权公开请求**，仅当站点明确要求鉴权（401/403）时才回退尝试 `api_key`。
 pub async fn sub2api_plaza_call_prices(
     client: &UpstreamClient,
     base_url: &str,
     api_key: Option<&str>,
-    rate_hint: Option<Multiplier>,
+    hint: &Sub2ApiPlazaHint<'_>,
     allow_private: bool,
 ) -> Result<PricingCatalog> {
     let url = probe_url(base_url, "api/v1/model-plaza")?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
 
-    let mut req = client
-        .http_for(allow_private)
-        .get(url)
-        .timeout(PROBE_TIMEOUT);
+    let mut auth_plan = vec![PricingAuth::Anonymous];
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
+        auth_plan.push(PricingAuth::ApiKey(key));
     }
-    let response = req
-        .send()
-        .await
-        .map_err(|error| anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string())))
-        .context("Sub2API 模型广场接口请求失败")?;
-    let body = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await?;
-    parse_sub2api_plaza_body(&body, rate_hint)
+
+    let mut last_error = None;
+    for (idx, auth) in auth_plan.iter().copied().enumerate() {
+        let mut req = client
+            .http_for(allow_private)
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(PROBE_TIMEOUT);
+        if let PricingAuth::ApiKey(key) = auth {
+            req = req.bearer_auth(key);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
+            })
+            .context("Sub2API 模型广场接口请求失败")?;
+        match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
+            Ok(body) => return parse_sub2api_plaza_body(&body, hint),
+            Err(err) => {
+                if is_auth_error(&err) && idx + 1 < auth_plan.len() {
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Sub2API 模型广场接口请求失败")))
+}
+
+struct PlazaGroupParsed {
+    id: Option<i64>,
+    name: String,
+    description: String,
+    rate_multiplier: Option<Multiplier>,
+    image_rate_independent: bool,
+    image_rate_multiplier: Option<Multiplier>,
+    models: Vec<(String, Option<Multiplier>)>,
 }
 
 pub(crate) fn parse_sub2api_plaza_body(
     body: &[u8],
-    rate_hint: Option<Multiplier>,
+    hint: &Sub2ApiPlazaHint<'_>,
 ) -> Result<PricingCatalog> {
     let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
         anyhow::Error::new(error)
             .context(NotThisApi)
             .context("Sub2API /api/v1/model-plaza 响应不是合法 JSON")
     })?;
-    let groups = value
+    let groups_raw = value
         .get("data")
         .and_then(|d| d.get("groups"))
         .and_then(serde_json::Value::as_array)
@@ -1257,19 +1363,13 @@ pub(crate) fn parse_sub2api_plaza_body(
             anyhow::Error::new(NotThisApi).context("Sub2API /api/v1/model-plaza 缺少 groups 数组")
         })?;
 
-    // 记录 `(是否命中 rate_hint, Option<按次基准价>)`，让匹配当前 Key 倍率的分组优先。
-    let mut best: std::collections::HashMap<String, (bool, Option<Multiplier>)> =
-        std::collections::HashMap::new();
-    for group in groups {
-        let group_rate = group
-            .get("rate_multiplier")
-            .or_else(|| group.get("multiplier"))
-            .and_then(parse_json_price);
-        let rate_matched = matches!((rate_hint, group_rate), (Some(a), Some(b)) if a == b);
-        let Some(models) = group.get("models").and_then(serde_json::Value::as_array) else {
+    let mut parsed_groups: Vec<PlazaGroupParsed> = Vec::with_capacity(groups_raw.len());
+    for group in groups_raw {
+        let Some(models_raw) = group.get("models").and_then(serde_json::Value::as_array) else {
             continue;
         };
-        for model in models {
+        let mut models = Vec::with_capacity(models_raw.len());
+        for model in models_raw {
             let Some(id) = model
                 .get("id")
                 .or_else(|| model.get("name"))
@@ -1280,9 +1380,132 @@ pub(crate) fn parse_sub2api_plaza_body(
                 continue;
             };
             let call_price = extract_sub2api_pricing_object(model.get("pricing").unwrap_or(model));
+            models.push((id.to_string(), call_price));
+        }
+        if models.is_empty() {
+            continue;
+        }
+        parsed_groups.push(PlazaGroupParsed {
+            id: group.get("id").and_then(serde_json::Value::as_i64),
+            name: group
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            description: group
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            rate_multiplier: group
+                .get("rate_multiplier")
+                .or_else(|| group.get("multiplier"))
+                .and_then(parse_json_price),
+            image_rate_independent: group
+                .get("image_rate_independent")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            image_rate_multiplier: group
+                .get("image_rate_multiplier")
+                .and_then(parse_json_price),
+            models,
+        });
+    }
+
+    // 当具备明确的分组标识或账号模型集合时，优先锁定最匹配的单个广场分组：
+    // 1. 避免同一站点同为 `rate_multiplier=1` 的多个生图分组（如 0.003/张、0.006/张、0.15/张）互相串价；
+    // 2. 避免按 Token 计费的普通分组被按次分组（如酒馆 0.05/次）污染。
+    let has_specific_hint =
+        hint.group_id.is_some() || hint.group_name.is_some() || !hint.account_models.is_empty();
+    if has_specific_hint {
+        let account_set: std::collections::HashSet<&str> =
+            hint.account_models.iter().map(String::as_str).collect();
+        let wanted_group_name = hint.group_name.map(normalize_plaza_label);
+        let account_name_lower = hint.account_name.map(|s| s.to_ascii_lowercase());
+        let account_prices = hint
+            .account_name
+            .map(extract_account_name_price_hints)
+            .unwrap_or_default();
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct PlazaGroupScore {
+            id_matched: bool,
+            group_name_matched: bool,
+            rate_matched: bool,
+            model_overlap: usize,
+            jaccard_permille: usize,
+            name_score: usize,
+        }
+
+        let mut best_group: Option<(&PlazaGroupParsed, PlazaGroupScore)> = None;
+        for group in &parsed_groups {
+            let id_matched = hint.group_id.is_some() && group.id == hint.group_id;
+            let clean_gname = normalize_plaza_label(&group.name);
+            let group_name_matched = wanted_group_name
+                .as_ref()
+                .is_some_and(|wanted| !wanted.is_empty() && wanted == &clean_gname);
+            let model_overlap = if account_set.is_empty() {
+                0
+            } else {
+                group
+                    .models
+                    .iter()
+                    .filter(|(m, _)| account_set.contains(m.as_str()))
+                    .count()
+            };
+            if !id_matched && !group_name_matched && model_overlap == 0 {
+                continue;
+            }
+            let union_len = account_set.len() + group.models.len() - model_overlap;
+            let jaccard_permille = if union_len > 0 && !account_set.is_empty() {
+                model_overlap * 1000 / union_len
+            } else {
+                0
+            };
+            let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
+            let name_score = score_plaza_group_against_account_name(
+                group,
+                &clean_gname,
+                account_name_lower.as_deref(),
+                &account_prices,
+            );
+            let score = PlazaGroupScore {
+                id_matched,
+                group_name_matched,
+                rate_matched,
+                model_overlap,
+                jaccard_permille,
+                name_score,
+            };
+            if best_group
+                .as_ref()
+                .is_none_or(|(_, prev_score)| score > *prev_score)
+            {
+                best_group = Some((group, score));
+            }
+        }
+
+        if let Some((winner, _)) = best_group {
+            let mut catalog = PricingCatalog::default();
+            for (id, price) in &winner.models {
+                catalog.insert_rule(id, *price);
+            }
+            return Ok(catalog);
+        }
+    }
+
+    // 兜底：缺少账号模型集合或无重叠分组时，按模型维度合并（优先匹配 `rate_hint` 的分组）。
+    let mut best: std::collections::HashMap<String, (bool, Option<Multiplier>)> =
+        std::collections::HashMap::new();
+    for group in &parsed_groups {
+        let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
+        for (id, call_price) in &group.models {
+            let call_price = *call_price;
             match best.get_mut(id) {
                 None => {
-                    best.insert(id.to_string(), (rate_matched, call_price));
+                    best.insert(id.clone(), (rate_matched, call_price));
                 }
                 Some((prev_matched, prev_price)) => {
                     if rate_matched && !*prev_matched {
@@ -1309,9 +1532,157 @@ pub(crate) fn parse_sub2api_plaza_body(
     Ok(catalog)
 }
 
+fn group_matches_rate_hint(group: &PlazaGroupParsed, rate_hint: Option<Multiplier>) -> bool {
+    let Some(wanted) = rate_hint else {
+        return false;
+    };
+    if group.rate_multiplier == Some(wanted) {
+        return true;
+    }
+    group.image_rate_independent && group.image_rate_multiplier == Some(wanted)
+}
+
+/// 去掉分组名前导 Emoji 与首尾符号并统一小写，用于账号名与广场分组名的子串匹配。
+fn normalize_plaza_label(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(|ch: char| !ch.is_alphanumeric() && !is_cjk(ch))
+        .trim_end_matches(|ch: char| !ch.is_alphanumeric() && !is_cjk(ch))
+        .to_ascii_lowercase()
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+/// 从账号名称中提取显式价格线索：`(价格定点值, 是否为精确小数写法)`。
+///
+/// 例如 `"api.78ai.me-GPT-image-0.006/张"` 提取 `(0.006, true)`；
+/// `"api.78ai.me-Gemini-酒馆专用005每次"` 提取 `(0.05, false)`。
+fn extract_account_name_price_hints(name: &str) -> Vec<(Multiplier, bool)> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte_start, ch) = chars[i];
+        if ch.is_ascii_digit() {
+            let mut j = i;
+            let mut has_dot = false;
+            while j < chars.len() {
+                let c = chars[j].1;
+                if c.is_ascii_digit() {
+                    j += 1;
+                } else if c == '.'
+                    && !has_dot
+                    && j + 1 < chars.len()
+                    && chars[j + 1].1.is_ascii_digit()
+                {
+                    has_dot = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let byte_end = if j < chars.len() {
+                chars[j].0
+            } else {
+                name.len()
+            };
+            let token = &name[byte_start..byte_end];
+            if has_dot {
+                if let Ok(m) = Multiplier::parse(token)
+                    && m.raw() > 0
+                    && m.raw() <= MAX_CALL_PRICE_UNITS * crate::domain::fixed::SCALE
+                {
+                    out.push((m, true));
+                }
+            } else if token.starts_with('0') && token.len() >= 2 && token.len() <= 5 {
+                let tail = &name[byte_end..];
+                let looks_per_call = tail.starts_with("每次")
+                    || tail.starts_with("/次")
+                    || tail.starts_with("按次")
+                    || tail.starts_with("/张")
+                    || tail.starts_with("每张");
+                if looks_per_call {
+                    let as_decimal = format!("0.{}", &token[1..]);
+                    if let Ok(m) = Multiplier::parse(&as_decimal)
+                        && m.raw() > 0
+                    {
+                        out.push((m, false));
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn score_plaza_group_against_account_name(
+    group: &PlazaGroupParsed,
+    clean_gname: &str,
+    account_name_lower: Option<&str>,
+    account_prices: &[(Multiplier, bool)],
+) -> usize {
+    let Some(acc_lower) = account_name_lower else {
+        return 0;
+    };
+    let mut score = 0usize;
+
+    // 1. 完整分组名子串命中（如 `gpt-image-不超分` ⊂ `api.78ai.me-gpt-image-不超分-0.006/张`）。
+    if clean_gname.chars().count() >= 3 && acc_lower.contains(clean_gname) {
+        score += 2000 + clean_gname.len();
+    }
+
+    // 2. 分组名特征词命中（如 `酒馆`、`adobe`、`不超分`、`原生max`）。
+    const GENERIC_TOKENS: &[&str] = &[
+        "gpt", "image", "gemini", "claude", "openai", "grok", "deepseek", "api", "pro", "ultra",
+        "max", "mini", "flash", "video",
+    ];
+    for part in clean_gname.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
+        if part.chars().count() < 2 || GENERIC_TOKENS.contains(&part) {
+            continue;
+        }
+        if acc_lower.contains(part) {
+            score += 120;
+        }
+    }
+
+    // 3. 账号名中的显式单价命中分组内模型的按次基准单价或分组描述（精确区分 0.006/张 vs 0.003/张）。
+    if !account_prices.is_empty() {
+        let mut exact_price_hit = false;
+        let mut shorthand_price_hit = false;
+        let desc_lower = group.description.to_ascii_lowercase();
+        for &(hint_price, is_exact_decimal) in account_prices {
+            let model_hit = group.models.iter().any(|(_, p)| *p == Some(hint_price));
+            let desc_hit = desc_lower.contains(&hint_price.to_string());
+            if model_hit || desc_hit {
+                if is_exact_decimal {
+                    exact_price_hit = true;
+                } else {
+                    shorthand_price_hit = true;
+                }
+            }
+        }
+        if exact_price_hit {
+            score += 600;
+        } else if shorthand_price_hit {
+            score += 250;
+        }
+    }
+
+    score
+}
+
 /// 从 Sub2API 的 `pricing` / `per_request_pricing` 结构中提取按次基准单价。
 pub(crate) fn extract_sub2api_pricing_object(pricing: &serde_json::Value) -> Option<Multiplier> {
-    if let Some(prp) = pricing.get("per_request_pricing")
+    if let Some(prp) = pricing
+        .get("per_request_pricing")
+        .or_else(|| pricing.get("image_pricing"))
         && !prp.is_null()
         && let Some(p) = extract_per_request_pricing_value(prp)
     {
@@ -1380,6 +1751,16 @@ pub(crate) fn extract_per_request_pricing_value(prp: &serde_json::Value) -> Opti
         "price",
         "per_call",
         "default",
+        "1k",
+        "1K",
+        "price_1k",
+        "image_price_1k",
+        "2k",
+        "2K",
+        "price_2k",
+        "4k",
+        "4K",
+        "price_4k",
     ] {
         if let Some(val) = obj.get(key)
             && !val.is_null()
@@ -2370,7 +2751,14 @@ mod tests {
             }
         }))
         .unwrap();
-        let plaza_cat = parse_sub2api_plaza_body(&plaza_body, Some(multiplier("0.5"))).unwrap();
+        let plaza_cat = parse_sub2api_plaza_body(
+            &plaza_body,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("0.5")),
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             plaza_cat.lookup("seedream-5-0"),
             Some(Some(multiplier("0.06")))
@@ -2380,5 +2768,130 @@ mod tests {
             Some(Some(multiplier("0.12")))
         );
         assert_eq!(plaza_cat.lookup("per-second-video"), Some(None));
+
+        // 同站点同倍率（1.0x）多生图/酒馆分组精准消歧（真实 api.78ai.me 形状）。
+        let multi_78ai = serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "groups": [
+                    {
+                        "id": 69,
+                        "name": "Gemini【性价比-反重力】",
+                        "rate_multiplier": 0.3,
+                        "models": [
+                            {"name": "gemini-3.8-flash", "pricing": {"billing_mode": "token", "input_price": 7.5e-7}},
+                            {"name": "gemini-4-hydrogen", "pricing": {"billing_mode": "token", "input_price": 1.5e-6}}
+                        ]
+                    },
+                    {
+                        "id": 59,
+                        "name": "Gemini【酒馆按次-稳定】",
+                        "description": "全模型0.05/次",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"name": "gemini-3.8-flash", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}},
+                            {"name": "gemini-4-carbon", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}},
+                            {"name": "gemini-4-hydrogen", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}},
+                            {"name": "gemini-4-neon", "pricing": {"billing_mode": "per_request", "per_request_price": 0.05}}
+                        ]
+                    },
+                    {
+                        "id": 46,
+                        "name": "🌇GPT-Image-不超分",
+                        "description": "不超分-0.006/张",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"name": "gpt-image-2", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.006}]}},
+                            {"name": "gpt-image-2.5", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.006}]}}
+                        ]
+                    },
+                    {
+                        "id": 10,
+                        "name": "🌇GPT-image-0.003/张",
+                        "description": "全网源头低价",
+                        "rate_multiplier": 1,
+                        "image_rate_independent": true,
+                        "image_rate_multiplier": 1,
+                        "models": [
+                            {"name": "gpt-image-2", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.003}]}},
+                            {"name": "gpt-image-2.5", "pricing": {"billing_mode": "image", "intervals": [{"tier_label": "1K", "per_request_price": 0.003}]}}
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let tavern_models = vec![
+            "gemini-3.8-flash".to_string(),
+            "gemini-4-carbon".to_string(),
+            "gemini-4-hydrogen".to_string(),
+            "gemini-4-neon".to_string(),
+        ];
+        let tavern = parse_sub2api_plaza_body(
+            &multi_78ai,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("api.78ai.me-Gemini-酒馆专用005每次"),
+                account_models: &tavern_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tavern.lookup("gemini-4-carbon"),
+            Some(Some(multiplier("0.05")))
+        );
+
+        let token_gemini_models = vec![
+            "gemini-3.8-flash".to_string(),
+            "gemini-4-hydrogen".to_string(),
+        ];
+        let token_gemini = parse_sub2api_plaza_body(
+            &multi_78ai,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("0.3")),
+                account_name: Some("api.78ai.me-Gemini反重力"),
+                account_models: &token_gemini_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            token_gemini.lookup("gemini-3.8-flash"),
+            Some(None),
+            "按 Token 计费的低倍率分组绝不能被同站按次分组污染"
+        );
+
+        let img_models = vec!["gpt-image-2".to_string(), "gpt-image-2.5".to_string()];
+        let img_006 = parse_sub2api_plaza_body(
+            &multi_78ai,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("api.78ai.me-GPT-image-0.006/张"),
+                account_models: &img_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            img_006.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.006")))
+        );
+
+        let img_003 = parse_sub2api_plaza_body(
+            &multi_78ai,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("api.78ai.me-GPT-image-0.003/张"),
+                account_models: &img_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            img_003.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.003")))
+        );
     }
 }

@@ -1085,7 +1085,6 @@ fn extract_entry_call_price(
         "per_request_price",
         "pricing",
         "reference_pricing",
-        "metadata_source",
         "input_price",
         "output_price",
         "image_pricing",
@@ -1095,9 +1094,13 @@ fn extract_entry_call_price(
         "billing_expr",
         "estimated_billing_unit",
     ];
-    let has_meta = PRICING_KEYS.iter().any(|k| obj.contains_key(*k));
+    let has_meta = PRICING_KEYS
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
 
-    if let Some(prp) = obj.get("per_request_pricing")
+    if let Some(prp) = obj
+        .get("per_request_pricing")
+        .or_else(|| obj.get("image_pricing"))
         && !prp.is_null()
         && let Some(price) = crate::multiplier::probe::extract_per_request_pricing_value(prp)
     {
@@ -1944,13 +1947,17 @@ mod tests {
                         "billing_mode": "token",
                         "per_request_price": 0
                     }
+                },
+                {
+                    "id": "gpt-image-2",
+                    "image_pricing": {"1k": 0.006, "2k": 0.012, "4k": 0.024}
                 }
             ]
         }))
         .unwrap();
         let cat = parse_model_catalog(&sub2api).unwrap();
         assert!(cat.has_pricing_metadata);
-        assert_eq!(cat.entries.len(), 4);
+        assert_eq!(cat.entries.len(), 5);
         assert_eq!(cat.entries[0].call_price, None);
         assert_eq!(
             cat.entries[1].call_price,
@@ -1961,5 +1968,25 @@ mod tests {
             Some(Multiplier::parse("0.12").unwrap())
         );
         assert_eq!(cat.entries[3].call_price, None);
+        assert_eq!(
+            cat.entries[4].call_price,
+            Some(Multiplier::parse("0.006").unwrap())
+        );
+
+        let all_null = serde_json::to_vec(&serde_json::json!({
+            "data": [{
+                "id": "gpt-image-2",
+                "input_price": null,
+                "output_price": null,
+                "per_request_pricing": null,
+                "metadata_source": "default"
+            }]
+        }))
+        .unwrap();
+        let null_cat = parse_model_catalog(&all_null).unwrap();
+        assert!(
+            !null_cat.has_pricing_metadata,
+            "全 null 定价字段不应阻断 /api/v1/model-plaza 兜底"
+        );
     }
 }
