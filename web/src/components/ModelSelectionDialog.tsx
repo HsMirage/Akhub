@@ -29,6 +29,7 @@
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../lib/api";
+import { computeEffectiveCallPrice, validateOptionalCallPrice } from "../lib/format";
 import type {
   Account,
   AccountModel,
@@ -56,6 +57,7 @@ interface ModelManagerData {
 interface PendingChange {
   alias?: string;
   selected?: boolean;
+  manual_call_price?: string | null;
   delete?: boolean;
 }
 
@@ -119,15 +121,18 @@ export function ModelSelectionDialog({
   const [draftCount, setDraftCount] = useState(0);
   const [query, setQuery] = useState("");
   const [onlyEnabled, setOnlyEnabled] = useState(false);
+  const [onlyPerCall, setOnlyPerCall] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   /** 「移除消失模型」的二次确认：唯一会连带撤下调度目标的批量清理。 */
   const [confirmRemoveMissing, setConfirmRemoveMissing] = useState(false);
 
   const [editing, setEditing] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState("");
+  const [editCallPrice, setEditCallPrice] = useState("");
   const [adding, setAdding] = useState(false);
   const [newUpstream, setNewUpstream] = useState("");
   const [newAlias, setNewAlias] = useState("");
+  const [newCallPrice, setNewCallPrice] = useState("");
   /** 有流量模型被停用/删除时的二次确认（§16.3，服务端 409 驱动，不是本地确认框）。 */
   const [confirmWarnings, setConfirmWarnings] = useState<SelectionWarning[] | null>(null);
   /** 左列选择集：纯界面状态，只服务批量操作，**不进草稿**。 */
@@ -326,11 +331,14 @@ export function ModelSelectionDialog({
     if (!open) return;
     setQuery("");
     setOnlyEnabled(false);
+    setOnlyPerCall(false);
     setEditing(null);
     setEditAlias("");
+    setEditCallPrice("");
     setAdding(false);
     setNewUpstream("");
     setNewAlias("");
+    setNewCallPrice("");
     setNotice(null);
     setConfirmWarnings(null);
     conflictRetried.current = false;
@@ -383,13 +391,14 @@ export function ModelSelectionDialog({
       .sort((a, b) => a.public_name.localeCompare(b.public_name, "zh-CN"))
       .filter((row) => {
         if (onlyEnabled && !row.selected) return false;
+        if (onlyPerCall && row.effective_call_price == null) return false;
         if (!needle) return true;
         return (
           row.upstream_model.toLowerCase().includes(needle) ||
           row.public_name.toLowerCase().includes(needle)
         );
       });
-  }, [rows, onlyEnabled, query]);
+  }, [rows, onlyEnabled, onlyPerCall, query]);
 
   /** 当前列表里可操作的行：上游已消失的行不能选、也不能批量改。 */
   const selectable = useMemo(() => visible.filter((row) => !row.missing), [visible]);
@@ -430,6 +439,8 @@ export function ModelSelectionDialog({
   /** 上游已消失、留在目录里等它回来的行数：提示条与一键清理按钮都看它。 */
   const missingCount = rows.filter((row) => row.missing).length;
   const renamedCount = rows.filter(hasDownstreamName).length;
+  const pricedCount = rows.filter((row) => row.effective_call_price != null).length;
+  const accountMultiplier = account?.effective_multiplier ?? "1";
   const blockedCount = hideOriginal ? rows.filter((row) => !hasDownstreamName(row)).length : 0;
   /** 被移除的行数：底部状态行与「撤销移除」都看它。 */
   const removedCount = removedRows.length;
@@ -447,6 +458,7 @@ export function ModelSelectionDialog({
     setRows((current) => {
       const row = current.find((item) => item.upstream_model === upstreamModel);
       setEditAlias(row && hasDownstreamName(row) ? row.public_name : "");
+      setEditCallPrice(row?.manual_call_price ?? "");
       return current;
     });
   }, []);
@@ -454,29 +466,50 @@ export function ModelSelectionDialog({
   const cancelEdit = useCallback(() => {
     setEditing(null);
     setEditAlias("");
+    setEditCallPrice("");
   }, []);
 
   const saveEdit = useCallback(() => {
     if (!account || !editing) return;
+    const priceError = validateOptionalCallPrice(editCallPrice);
+    if (priceError) {
+      toast.error(`按次单价填写有误：${priceError}`);
+      return;
+    }
     const alias = editAlias.trim();
+    const rawManualPrice = editCallPrice.trim();
+    const manualPrice =
+      rawManualPrice === "" ? null : (computeEffectiveCallPrice(rawManualPrice, "1") ?? rawManualPrice);
+    const mult = account.effective_multiplier ?? "1";
     setRows((current) =>
       current.map((row) => {
         if (row.upstream_model !== editing) return row;
+        const basePrice = manualPrice ?? row.upstream_call_price ?? null;
+        const source = manualPrice !== null
+          ? "manual"
+          : row.upstream_call_price != null
+            ? "upstream"
+            : null;
         const updated: AccountModel = {
           ...row,
           public_name: alias === "" ? row.upstream_model : alias,
+          manual_call_price: manualPrice,
+          effective_call_price: computeEffectiveCallPrice(basePrice, mult),
+          call_price_source: source,
         };
         return { ...updated, exposed_names: exposedNames(updated, hideOriginal) };
       }),
     );
-    queueDraft(editing, { alias });
+    queueDraft(editing, { alias, manual_call_price: manualPrice });
     cancelEdit();
     setNotice(
-      alias
-        ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
-        : `已清空「${editing}」的下游模型名，这个模型会使用上游模型名；点「保存」后生效。`,
+      manualPrice !== null
+        ? `已更新「${editing}」（按次基准价 ${manualPrice}/次），点右下角「保存」后生效。`
+        : alias
+          ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
+          : `已更新「${editing}」配置，点「保存」后生效。`,
     );
-  }, [account, editing, editAlias, hideOriginal, queueDraft, cancelEdit]);
+  }, [account, editing, editAlias, editCallPrice, hideOriginal, queueDraft, cancelEdit, toast]);
 
   const saveHideOriginal = async (next: boolean) => {
     if (!account) return;
@@ -605,7 +638,11 @@ export function ModelSelectionDialog({
     for (const row of restored) {
       const change = pending.current.get(row.upstream_model);
       if (!change) continue;
-      if (change.alias === undefined && change.selected === undefined) {
+      if (
+        change.alias === undefined &&
+        change.selected === undefined &&
+        change.manual_call_price === undefined
+      ) {
         pending.current.delete(row.upstream_model);
       } else {
         delete change.delete;
@@ -675,10 +712,11 @@ export function ModelSelectionDialog({
       setRows(list);
       const created = list.filter((row) => row.is_new).length;
       const missing = list.filter((row) => row.missing).length;
+      const priced = list.filter((row) => row.effective_call_price != null).length;
       setNotice(
         `已从上游拉取 ${list.length} 个模型${created > 0 ? `，其中 ${created} 个是新增` : ""}${
-          missing > 0 ? `；${missing} 个已从上游消失` : ""
-        }。`,
+          priced > 0 ? `，识别到 ${priced} 个按次计费模型` : ""
+        }${missing > 0 ? `；${missing} 个已从上游消失` : ""}。`,
       );
       toast.success(`已同步 ${list.length} 个模型`);
       await onChanged();
@@ -689,14 +727,43 @@ export function ModelSelectionDialog({
     }
   };
 
+  const refreshCallPrices = async () => {
+    if (!account) return;
+    setBusy("call-prices");
+    setNotice(null);
+    try {
+      if (!(await commitDraft())) return;
+      const res = await api.refreshAccountCallPrices(account.id);
+      setRows(res.models);
+      setNotice(res.notice);
+      toast.success(res.notice);
+      await onChanged();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "同步按次价格失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const addModel = async () => {
     if (!account || !newUpstream.trim()) return;
+    const priceErr = validateOptionalCallPrice(newCallPrice);
+    if (priceErr) {
+      toast.error(`按次单价填写有误：${priceErr}`);
+      return;
+    }
     setBusy("add");
     try {
       if (!(await commitDraft())) return;
-      await api.addManualModel(account.id, newUpstream.trim(), newAlias.trim());
+      await api.addManualModel(
+        account.id,
+        newUpstream.trim(),
+        newAlias.trim(),
+        newCallPrice.trim() || undefined,
+      );
       setNewUpstream("");
       setNewAlias("");
+      setNewCallPrice("");
       setAdding(false);
       await load();
       toast.success("模型已加入");
@@ -759,8 +826,11 @@ export function ModelSelectionDialog({
         // 行内改名框与添加模型表单填了一半就关窗，输入会无声消失。
         dirty={
           draftCount > 0 ||
-          (editing !== null && editAlias.trim() !== "") ||
-          (adding && (newUpstream.trim() !== "" || newAlias.trim() !== ""))
+          (editing !== null && (editAlias.trim() !== "" || editCallPrice.trim() !== "")) ||
+          (adding &&
+            (newUpstream.trim() !== "" ||
+              newAlias.trim() !== "" ||
+              newCallPrice.trim() !== ""))
         }
         title={account ? `模型管理 · ${account.name}` : "模型管理"}
         className="model-selection-modal"
@@ -770,6 +840,7 @@ export function ModelSelectionDialog({
               {loading
                 ? "加载中…"
                 : `${rows.length} 个模型 · ${enabledCount} 个启用 · ${renamedCount} 个已设下游名`}
+              {pricedCount > 0 && ` · ${pricedCount} 个按次计费`}
               {blockedCount > 0 && ` · ${blockedCount} 个未设下游名且被隐藏`}
               {removedCount > 0 &&
                 ` · 已移除 ${removedCount} 个模型（连带撤下 ${removedTargets} 个调度目标）`}
@@ -858,7 +929,36 @@ export function ModelSelectionDialog({
               />
               只看已启用
             </label>
+            {(pricedCount > 0 || onlyPerCall) && (
+              <label className="filter-toggle">
+                <input
+                  type="checkbox"
+                  checked={onlyPerCall}
+                  onChange={(event) => setOnlyPerCall(event.target.checked)}
+                />
+                只看按次{pricedCount > 0 ? ` (${pricedCount})` : ""}
+              </label>
+            )}
             <span className="spacer" />
+            <Button
+              variant="ghost"
+              icon={
+                busy === "call-prices" ? (
+                  <span className="spinner spinner-sm" aria-hidden="true" />
+                ) : (
+                  <IconRefresh size={13} />
+                )
+              }
+              title={
+                rows.length === 0
+                  ? "请先点击「获取上游模型」拉取目录，再同步按次价格"
+                  : "从上游 Sub2API（/v1/models 或模型广场）或 New API（/api/pricing）自动同步模型按次单价"
+              }
+              onClick={() => void refreshCallPrices()}
+              disabled={rows.length === 0 || fetching || busy !== null || saving}
+            >
+              {busy === "call-prices" ? "同步单价中…" : "同步按次价格"}
+            </Button>
             <Button
               variant="ghost"
               icon={
@@ -1077,6 +1177,14 @@ export function ModelSelectionDialog({
                 list="akhub-group-model-names"
                 onChange={(event) => setNewAlias(event.target.value)}
               />
+              <input
+                className="input mono"
+                style={{ maxWidth: 190 }}
+                value={newCallPrice}
+                placeholder="按次基准价（选填，如 0.45）"
+                aria-label="按次基准单价"
+                onChange={(event) => setNewCallPrice(event.target.value)}
+              />
               <Button
                 variant="primary"
                 icon={
@@ -1133,6 +1241,9 @@ export function ModelSelectionDialog({
                     <th>上游模型名</th>
                     <th>下游模型名</th>
                     <th>下游可用名称</th>
+                    <th title="按次收费模型的有效单次价格（基准按次价 × 账号有效倍率）；未配置按次价的模型按倍率计费">
+                      按次价格
+                    </th>
                     <th>{managed ? "状态（后台托管）" : "状态（点击切换）"}</th>
                     <th />
                   </tr>
@@ -1140,7 +1251,7 @@ export function ModelSelectionDialog({
                 <tbody>
                   {visible.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="table-empty-cell">
+                      <td colSpan={7} className="table-empty-cell">
                         没有符合条件的模型
                       </td>
                     </tr>
@@ -1151,6 +1262,7 @@ export function ModelSelectionDialog({
                         <ModelRow
                           key={row.upstream_model}
                           row={row}
+                          accountMultiplier={accountMultiplier}
                           renamed={hasDownstreamName(row)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
                           hideOriginal={hideOriginal}
@@ -1158,11 +1270,13 @@ export function ModelSelectionDialog({
                           managed={managed}
                           locked={rowBusy}
                           editAlias={isEditing ? editAlias : ""}
+                          editCallPrice={isEditing ? editCallPrice : ""}
                           mergeSuggestions={isEditing ? mergeSuggestions : NO_NAMES}
                           existingNames={isEditing ? existingNames : NO_NAMES}
                           onEdit={beginEdit}
                           onCancelEdit={cancelEdit}
                           onAliasChange={setEditAlias}
+                          onCallPriceChange={setEditCallPrice}
                           onSave={saveEdit}
                           onToggle={toggleRow}
                           selected={selectedNames.has(row.upstream_model)}
@@ -1240,6 +1354,7 @@ export function ModelSelectionDialog({
  */
 const ModelRow = memo(function ModelRow({
   row,
+  accountMultiplier,
   renamed,
   hiddenWithoutName,
   hideOriginal,
@@ -1248,11 +1363,13 @@ const ModelRow = memo(function ModelRow({
   locked,
   selected,
   editAlias,
+  editCallPrice,
   mergeSuggestions,
   existingNames,
   onEdit,
   onCancelEdit,
   onAliasChange,
+  onCallPriceChange,
   onSave,
   onToggle,
   onSelect,
@@ -1261,6 +1378,7 @@ const ModelRow = memo(function ModelRow({
   testingModel,
 }: {
   row: AccountModel;
+  accountMultiplier: string;
   renamed: boolean;
   hiddenWithoutName: boolean;
   hideOriginal: boolean;
@@ -1271,11 +1389,13 @@ const ModelRow = memo(function ModelRow({
   /** 是否被左列的选择框选中。选择只服务批量操作，与「启用 / 停用」是两回事。 */
   selected: boolean;
   editAlias: string;
+  editCallPrice: string;
   mergeSuggestions: string[];
   existingNames: string[];
   onEdit: (upstreamModel: string) => void;
   onCancelEdit: () => void;
   onAliasChange: (value: string) => void;
+  onCallPriceChange: (value: string) => void;
   onSave: () => void;
   onToggle: (upstreamModel: string, selected: boolean) => void;
   onSelect: (upstreamModel: string, on: boolean) => void;
@@ -1342,6 +1462,41 @@ const ModelRow = memo(function ModelRow({
           </div>
         </td>
         <td>
+          {row.effective_call_price != null ? (
+            <div className="stack" style={{ gap: 2 }}>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="mono cell-strong">{row.effective_call_price}/次</span>
+                <Badge tone={row.call_price_source === "manual" ? "accent" : "info"}>
+                  {row.call_price_source === "manual" ? "手动" : "API"}
+                </Badge>
+              </div>
+              {(() => {
+                const base = row.manual_call_price ?? row.upstream_call_price;
+                const notes: string[] = [];
+                if (base && base !== row.effective_call_price) {
+                  notes.push(`基准 ${base} × 倍率 ${accountMultiplier}`);
+                }
+                if (
+                  row.call_price_source === "manual" &&
+                  row.upstream_call_price != null &&
+                  row.upstream_call_price !== row.manual_call_price
+                ) {
+                  notes.push(`上游 ${row.upstream_call_price}`);
+                }
+                return notes.length > 0 ? (
+                  <span className="text-faint mono" style={{ fontSize: 11 }}>
+                    {notes.join(" · ")}
+                  </span>
+                ) : null;
+              })()}
+            </div>
+          ) : (
+            <span className="text-faint" style={{ fontSize: 12 }}>
+              按倍率
+            </span>
+          )}
+        </td>
+        <td>
           <div className="row model-state-badges">
             {row.missing ? (
               <Badge tone="danger" dot>
@@ -1390,10 +1545,11 @@ const ModelRow = memo(function ModelRow({
               size="sm"
               icon={<IconEdit size={13} />}
               onClick={() => onEdit(row.upstream_model)}
-              // 改名（下游模型名）是管理员的本地意图，与自动同步不冲突。
+              // 改名（下游模型名）与手动按次单价均为本地配置意图，与自动同步不冲突。
               disabled={locked}
+              title="设置下游模型名或手动覆盖按次单价"
             >
-              改名
+              编辑
             </Button>
             <Button
               size="sm"
@@ -1410,7 +1566,7 @@ const ModelRow = memo(function ModelRow({
       {isEditing && (
         <tr className="model-edit-row">
           <td />
-          <td colSpan={5}>
+          <td colSpan={6}>
             <div className="model-edit-form model-edit-form-plain">
               <div className="model-edit-field">
                 <label className="field-label" htmlFor={`alias-${row.upstream_model}`}>
@@ -1446,6 +1602,47 @@ const ModelRow = memo(function ModelRow({
                 )}
                 <span className="field-hint">
                   留空用上游模型名；多个账号填同一个下游模型名会一起调度
+                </span>
+              </div>
+              <div className="model-edit-field">
+                <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
+                  <label className="field-label" htmlFor={`call-price-${row.upstream_model}`}>
+                    按次基准单价（可选）
+                  </label>
+                  {(editCallPrice.trim() !== "" || row.manual_call_price != null) && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => onCallPriceChange("")}
+                    >
+                      {row.upstream_call_price != null ? "恢复跟随上游" : "清除按次价"}
+                    </button>
+                  )}
+                </div>
+                <input
+                  id={`call-price-${row.upstream_model}`}
+                  className="input mono"
+                  value={editCallPrice}
+                  placeholder={
+                    row.upstream_call_price != null
+                      ? `留空跟随上游 API（${row.upstream_call_price}/次）`
+                      : "留空表示按倍率计费，如 0.45"
+                  }
+                  onChange={(event) => onCallPriceChange(event.target.value)}
+                />
+                <span className="field-hint">
+                  {(() => {
+                    const candidateBase =
+                      editCallPrice.trim() !== ""
+                        ? editCallPrice.trim()
+                        : (row.upstream_call_price ?? null);
+                    const preview = computeEffectiveCallPrice(candidateBase, accountMultiplier);
+                    if (preview !== null && candidateBase !== null) {
+                      return `有效单次价 ${preview}/次（基准 ${candidateBase} × 当前有效倍率 ${accountMultiplier}）`;
+                    }
+                    return "填写上游未乘倍率的单次基准价；调度与成本页会自动乘账号有效倍率横向比价";
+                  })()}
                 </span>
               </div>
               <div className="model-edit-actions">

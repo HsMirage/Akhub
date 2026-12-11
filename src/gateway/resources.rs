@@ -180,11 +180,7 @@ impl DirectResourceProxy {
         // 2. 严格在当前分组内解析目标，且要求账号处于启用状态。
         let Some(target) = group
             .resolve_resource_target(&row.target_id, &row.account_id)
-            .map(|t| TargetView {
-                target: t.target.clone(),
-                account: Arc::clone(&t.account),
-                priority: t.priority,
-            })
+            .cloned()
         else {
             return missing_resource(
                 &state,
@@ -1592,11 +1588,7 @@ fn distinct_enabled_targets_for_endpoint(group: &GroupView, endpoint: Endpoint) 
                 continue;
             }
             if seen_accounts.insert(target.account.id.clone()) {
-                result.push(TargetView {
-                    target: target.target.clone(),
-                    account: Arc::clone(&target.account),
-                    priority: target.priority,
-                });
+                result.push((**target).clone());
             }
         }
     }
@@ -1973,6 +1965,9 @@ fn record_resource_call_raw_code(
         effective_multiplier: None,
         cheapest_multiplier: None,
         dearest_multiplier: None,
+        effective_call_price: None,
+        cheapest_call_price: None,
+        dearest_call_price: None,
         attempts: 1,
         queued_ms: 0,
         sticky_hit: false,

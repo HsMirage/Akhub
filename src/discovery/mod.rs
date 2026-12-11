@@ -17,11 +17,14 @@ use time::OffsetDateTime;
 
 use crate::app::SharedState;
 use crate::config::Revision;
-use crate::domain::{Account, DispatchTarget, Limits, LogicalModel, Protocol};
+use crate::domain::{
+    Account, DispatchTarget, Limits, LogicalModel, Multiplier, MultiplierMode, Protocol,
+};
+use crate::multiplier::probe::{self, PricingCatalog};
 use crate::storage::ConfigTx;
 use crate::storage::now_unix;
 use crate::storage::store::{AccountModelRow, ids};
-use crate::upstream::UpstreamError;
+use crate::upstream::{UpstreamError, UpstreamModelCatalog, UpstreamModelEntry};
 
 /// 取消勾选前的二次确认信息（§16.3）：该模型最近 24 小时的调用次数。
 #[derive(Debug, Clone)]
@@ -67,33 +70,106 @@ enum RowIntent {
 /// "最近有流量"的判定窗口（§16.3）。
 const TRAFFIC_WINDOW_SECS: i64 = 24 * 3600;
 
+/// 按次价格同步结果摘要，供后台提示与日志使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallPriceSyncReport {
+    /// 当前账号目录中的模型总数。
+    pub total_models: usize,
+    /// 同步完成后带有上游按次基准价的模型数。
+    pub priced_models: usize,
+    /// 本次实际写入更新的模型行数。
+    pub updated_models: usize,
+    /// 命中的上游定价来源（`"sub2api_models"` / `"sub2api_plaza"` / `"new_api_pricing"`）。
+    pub source: &'static str,
+}
+
+/// 一次上游模型目录拉取与按次定价补全的合并输入。
+struct FetchedCatalog {
+    entries: Vec<UpstreamModelEntry>,
+    /// 本次是否拿到了权威定价元数据（来自 `/v1/models` 内嵌定价或站点定价表）。
+    /// 为 `false` 时，若某行此前已存有 `upstream_call_price`，不会因纯 `{id}` 列表刷新而误抹掉。
+    authoritative_pricing: bool,
+    site_pricing: Option<PricingCatalog>,
+}
+
+impl FetchedCatalog {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn resolve_call_price(
+        &self,
+        entry: &UpstreamModelEntry,
+        previous: Option<&AccountModelRow>,
+    ) -> Option<Multiplier> {
+        if entry.call_price.is_some() {
+            return entry.call_price;
+        }
+        if let Some(site) = &self.site_pricing
+            && let Some(verdict) = site.lookup(&entry.id)
+        {
+            return verdict;
+        }
+        if self.authoritative_pricing {
+            return None;
+        }
+        previous.and_then(|row| row.upstream_call_price)
+    }
+}
+
 // -------------------------------------------------------------- 拉取与合并
 
 /// Gemini `/v1beta/models` 分页拉取的最大页数上限，防止异常上游循环返回 `nextPageToken`。
 const MAX_GEMINI_MODEL_PAGES: usize = 10;
 const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// 用账号 Key 池拉上游模型列表（§4.2.1）：第一把启用的 Key，401/403 换下一把。
+/// 用账号 Key 池拉上游模型目录并自动补全按次价格（§4.2.1）：第一把启用的 Key，401/403 换下一把。
 ///
 /// 只有"这把 Key 不被接受"才换：超时与 5xx 是站点的问题，换 Key 只会把同一个
 /// 故障重放一遍。
-async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result<Vec<String>> {
+async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result<FetchedCatalog> {
+    let (mut catalog, working_key) = fetch_upstream_catalog_raw(
+        state,
+        account,
+        account.preferred_protocol,
+        account.adaptive_protocol,
+    )
+    .await?;
+    let site_pricing =
+        enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key)).await;
+    let authoritative_pricing = catalog.has_pricing_metadata || site_pricing.is_some();
+    Ok(FetchedCatalog {
+        entries: catalog.entries,
+        authoritative_pricing,
+        site_pricing,
+    })
+}
+
+async fn fetch_upstream_catalog_raw(
+    state: &SharedState,
+    account: &Account,
+    preferred_protocol: Protocol,
+    adaptive_protocol: bool,
+) -> Result<(UpstreamModelCatalog, String)> {
     let keys = state.store.list_account_key_rows(&account.id).await?;
     let mut last_error = None;
     for row in keys.iter().filter(|row| row.enabled) {
         let plaintext = state.cipher.open(&row.sealed_key)?;
         let api_key = String::from_utf8_lossy(&plaintext).into_owned();
+        if api_key.trim().is_empty() {
+            continue;
+        }
         let http = state.upstream.http_for(account.allow_private_network);
-        let result = fetch_models_with_fallback(
+        let result = fetch_catalog_with_fallback(
             http,
             &account.base_url,
-            account.preferred_protocol,
-            account.adaptive_protocol,
+            preferred_protocol,
+            adaptive_protocol,
             &api_key,
         )
         .await;
         match result {
-            Ok(names) => return Ok(names),
+            Ok(catalog) => return Ok((catalog, api_key)),
             Err(error @ UpstreamError::BadStatus(401 | 403)) => last_error = Some(error),
             Err(error) => return Err(error).context("上游模型列表请求失败"),
         }
@@ -104,27 +180,135 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
     }
 }
 
-/// 按首选协议拉取模型列表；当首选 Gemini 且开启自适应协议时，若 `/v1beta/models`
+/// 按账号类型补全上游按次价格元数据（最佳努力：定价旁路失败绝不阻塞模型发现主流程）。
+async fn enrich_catalog_call_prices(
+    state: &SharedState,
+    account: &Account,
+    catalog: &mut UpstreamModelCatalog,
+    working_key: Option<&str>,
+) -> Option<PricingCatalog> {
+    let context = crate::multiplier::refresh::Context {
+        store: state.store.clone(),
+        cipher: state.cipher.clone(),
+        upstream: state.upstream.clone(),
+        registry: std::sync::Arc::clone(&state.runtime.multipliers),
+    };
+    let new_api_creds = crate::multiplier::refresh::new_api_credentials(&context, account)
+        .await
+        .ok()
+        .flatten();
+
+    match account.multiplier_mode {
+        MultiplierMode::Sub2Api => {
+            // Gemini `/v1beta/models` 不携带 Sub2API 的 `per_request_pricing`，补查一次 `/v1/models`。
+            if account.preferred_protocol == Protocol::Gemini
+                && !catalog.has_pricing_metadata
+                && let Some(key) = working_key
+            {
+                let http = state.upstream.http_for(account.allow_private_network);
+                if let Ok(openai_cat) = crate::upstream::fetch_model_catalog(
+                    http,
+                    &account.base_url,
+                    Protocol::OpenAiChat,
+                    key,
+                )
+                .await
+                    && openai_cat.has_pricing_metadata
+                {
+                    let by_id: HashMap<String, Option<Multiplier>> = openai_cat
+                        .entries
+                        .into_iter()
+                        .map(|e| (e.id, e.call_price))
+                        .collect();
+                    for entry in &mut catalog.entries {
+                        if entry.call_price.is_none()
+                            && let Some(&price) = by_id.get(&entry.id)
+                        {
+                            entry.call_price = price;
+                        }
+                    }
+                    catalog.has_pricing_metadata = true;
+                }
+            }
+            if !catalog.has_pricing_metadata {
+                let rate_hint = state
+                    .runtime
+                    .multipliers
+                    .get(&account.id)
+                    .map(|entry| entry.upstream);
+                if let Ok(plaza) = probe::sub2api_plaza_call_prices(
+                    &state.upstream,
+                    &account.base_url,
+                    working_key,
+                    rate_hint,
+                    account.allow_private_network,
+                )
+                .await
+                    && !plaza.is_empty()
+                {
+                    return Some(plaza);
+                }
+            }
+            None
+        }
+        MultiplierMode::NewApi => probe::new_api_pricing(
+            &state.upstream,
+            &account.base_url,
+            new_api_creds
+                .as_ref()
+                .map(|(t, u)| (t.as_str(), u.as_str())),
+            working_key,
+            account.allow_private_network,
+        )
+        .await
+        .ok()
+        .filter(|cat| !cat.is_empty()),
+        MultiplierMode::Manual => {
+            // 手动倍率账号若站点已在设置页或账号页配过 New API 凭据，顺带拉取 `/api/pricing`；
+            // 纯手动站点不额外盲打 `/api/pricing`，避免向官方 OpenAI/Anthropic 制造 404 噪音。
+            if let Some((token, user_id)) = new_api_creds.as_ref() {
+                return probe::new_api_pricing(
+                    &state.upstream,
+                    &account.base_url,
+                    Some((token.as_str(), user_id.as_str())),
+                    working_key,
+                    account.allow_private_network,
+                )
+                .await
+                .ok()
+                .filter(|cat| !cat.is_empty());
+            }
+            None
+        }
+    }
+}
+
+/// 按首选协议拉取模型目录；当首选 Gemini 且开启自适应协议时，若 `/v1beta/models`
 /// 返回 401/403/404/405 或空列表（双协议中转站常见），优雅回退到 `GET /v1/models`（Bearer）。
-async fn fetch_models_with_fallback(
+async fn fetch_catalog_with_fallback(
     http: &reqwest::Client,
     base_url: &str,
     preferred_protocol: Protocol,
     adaptive_protocol: bool,
     api_key: &str,
-) -> std::result::Result<Vec<String>, UpstreamError> {
+) -> std::result::Result<UpstreamModelCatalog, UpstreamError> {
     if preferred_protocol != Protocol::Gemini {
-        return crate::upstream::fetch_model_list(http, base_url, preferred_protocol, api_key)
+        return crate::upstream::fetch_model_catalog(http, base_url, preferred_protocol, api_key)
             .await;
     }
 
-    match fetch_gemini_model_list_tracked(http, base_url, api_key).await {
-        Ok(names) if !names.is_empty() || !adaptive_protocol => Ok(names),
+    match fetch_gemini_model_catalog_tracked(http, base_url, api_key).await {
+        Ok(cat) if !cat.entries.is_empty() || !adaptive_protocol => Ok(cat),
         Ok(empty) => {
-            match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
-                .await
+            match crate::upstream::fetch_model_catalog(
+                http,
+                base_url,
+                Protocol::OpenAiChat,
+                api_key,
+            )
+            .await
             {
-                Ok(fallback_names) if !fallback_names.is_empty() => Ok(fallback_names),
+                Ok(fallback_cat) if !fallback_cat.entries.is_empty() => Ok(fallback_cat),
                 // 回退端点明确拒绝凭据时传递给外层，让多 Key 轮换继续尝试下一把 Key。
                 Err(fallback_err @ UpstreamError::BadStatus(401 | 403)) => Err(fallback_err),
                 _ => Ok(empty),
@@ -135,10 +319,15 @@ async fn fetch_models_with_fallback(
         Err((primary_err @ UpstreamError::BadStatus(401 | 403 | 404 | 405), true))
             if adaptive_protocol =>
         {
-            match crate::upstream::fetch_model_list(http, base_url, Protocol::OpenAiChat, api_key)
-                .await
+            match crate::upstream::fetch_model_catalog(
+                http,
+                base_url,
+                Protocol::OpenAiChat,
+                api_key,
+            )
+            .await
             {
-                Ok(names) => Ok(names),
+                Ok(cat) => Ok(cat),
                 // 若回退端点明确报告 Key 鉴权失败，保留 401/403 以便外层继续轮换下一把 Key。
                 Err(fallback_err @ UpstreamError::BadStatus(401 | 403)) => Err(fallback_err),
                 Err(_) => Err(primary_err),
@@ -148,6 +337,25 @@ async fn fetch_models_with_fallback(
     }
 }
 
+#[cfg(test)]
+async fn fetch_models_with_fallback(
+    http: &reqwest::Client,
+    base_url: &str,
+    preferred_protocol: Protocol,
+    adaptive_protocol: bool,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, UpstreamError> {
+    let cat = fetch_catalog_with_fallback(
+        http,
+        base_url,
+        preferred_protocol,
+        adaptive_protocol,
+        api_key,
+    )
+    .await?;
+    Ok(cat.entries.into_iter().map(|e| e.id).collect())
+}
+
 /// 分页拉取 Gemini `/v1beta/models`（支持 `nextPageToken`，最多 [`MAX_GEMINI_MODEL_PAGES`] 页）。
 #[cfg(test)]
 async fn fetch_gemini_model_list(
@@ -155,24 +363,26 @@ async fn fetch_gemini_model_list(
     base_url: &str,
     api_key: &str,
 ) -> std::result::Result<Vec<String>, UpstreamError> {
-    fetch_gemini_model_list_tracked(http, base_url, api_key)
+    fetch_gemini_model_catalog_tracked(http, base_url, api_key)
         .await
+        .map(|cat| cat.entries.into_iter().map(|e| e.id).collect())
         .map_err(|(err, _)| err)
 }
 
 /// 分页拉取 Gemini `/v1beta/models`，错误时附带是否发生在首请求（`page == 0`）。
-async fn fetch_gemini_model_list_tracked(
+async fn fetch_gemini_model_catalog_tracked(
     http: &reqwest::Client,
     base_url: &str,
     api_key: &str,
-) -> std::result::Result<Vec<String>, (UpstreamError, bool)> {
+) -> std::result::Result<UpstreamModelCatalog, (UpstreamError, bool)> {
     let base = crate::upstream::models_url_for_protocol(base_url, Protocol::Gemini)
         .map_err(|err| (err, true))?;
     let headers = crate::upstream::headers_for_protocol(Protocol::Gemini, api_key)
         .map_err(|err| (err, true))?;
-    let mut seen_models = HashSet::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
     let mut seen_tokens = HashSet::new();
-    let mut names = Vec::new();
+    let mut entries: Vec<UpstreamModelEntry> = Vec::new();
+    let mut has_pricing_metadata = false;
     let mut page_token: Option<String> = None;
 
     for page in 0..MAX_GEMINI_MODEL_PAGES {
@@ -200,15 +410,26 @@ async fn fetch_gemini_model_list_tracked(
         let bytes = crate::upstream::read_json_response(response, MODELS_MAX_BYTES)
             .await
             .map_err(|err| (err, is_first_page))?;
-        let (page_names, next_token) =
-            parse_gemini_model_page(&bytes).map_err(|err| (err, is_first_page))?;
-        for name in page_names {
-            if seen_models.insert(name.clone()) {
-                names.push(name);
+        let (page_cat, next_token) =
+            parse_gemini_model_catalog_page(&bytes).map_err(|err| (err, is_first_page))?;
+        has_pricing_metadata |= page_cat.has_pricing_metadata;
+        for entry in page_cat.entries {
+            if let Some(&idx) = index_by_id.get(&entry.id) {
+                if entries[idx].call_price.is_none() && entry.call_price.is_some() {
+                    entries[idx].call_price = entry.call_price;
+                }
+            } else {
+                index_by_id.insert(entry.id.clone(), entries.len());
+                entries.push(entry);
             }
         }
         match next_token {
-            None => return Ok(names),
+            None => {
+                return Ok(UpstreamModelCatalog {
+                    entries,
+                    has_pricing_metadata,
+                });
+            }
             Some(token) => {
                 if !seen_tokens.insert(token.clone()) {
                     return Err((
@@ -230,12 +451,15 @@ async fn fetch_gemini_model_list_tracked(
             }
         }
     }
-    Ok(names)
+    Ok(UpstreamModelCatalog {
+        entries,
+        has_pricing_metadata,
+    })
 }
 
-fn parse_gemini_model_page(
+fn parse_gemini_model_catalog_page(
     bytes: &[u8],
-) -> std::result::Result<(Vec<String>, Option<String>), UpstreamError> {
+) -> std::result::Result<(UpstreamModelCatalog, Option<String>), UpstreamError> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| UpstreamError::BadResponse(e.to_string()))?;
     let next_token = body
@@ -244,52 +468,29 @@ fn parse_gemini_model_page(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
-    let mut names = Vec::new();
-    if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
-        names.reserve(models.len());
-        for entry in models {
-            let raw = entry
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(|s| s.trim().strip_prefix("models/").unwrap_or(s.trim()))
-                .or_else(|| {
-                    entry
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                });
-            let Some(trimmed) = raw else {
-                continue;
-            };
-            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
-            {
-                continue;
-            }
-            names.push(trimmed.to_string());
-        }
-        return Ok((names, next_token));
+    if body
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+        && body
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .is_none()
+    {
+        return Err(UpstreamError::BadResponse(
+            "缺少 models 或 data 数组".into(),
+        ));
     }
-    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
-        names.reserve(data.len());
-        for entry in data {
-            let Some(trimmed) = entry
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-            else {
-                continue;
-            };
-            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
-            {
-                continue;
-            }
-            names.push(trimmed.to_string());
-        }
-        return Ok((names, next_token));
-    }
-    Err(UpstreamError::BadResponse(
-        "缺少 models 或 data 数组".into(),
-    ))
+    let catalog = crate::upstream::parse_model_catalog(bytes)?;
+    Ok((catalog, next_token))
+}
+
+#[cfg(test)]
+fn parse_gemini_model_page(
+    bytes: &[u8],
+) -> std::result::Result<(Vec<String>, Option<String>), UpstreamError> {
+    let (cat, next) = parse_gemini_model_catalog_page(bytes)?;
+    Ok((cat.entries.into_iter().map(|e| e.id).collect(), next))
 }
 
 /// 拉取上游模型列表并合并进账号目录（§16.1 第 1–5 步、§16.5）。
@@ -301,16 +502,16 @@ pub async fn refresh_catalog(
     account: &Account,
     revision: Revision,
 ) -> Result<Vec<CatalogEntry>> {
-    let upstream_names = fetch_upstream_models(state, account).await?;
+    let fetched = fetch_upstream_models(state, account).await?;
     // 0 个有效模型与请求失败同等对待：保留原列表和选择集，只报错（§16.1）。
     // 否则上游一次抽风返回空列表就会把整份目录和选择集清空。
-    if upstream_names.is_empty() {
+    if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
     state
         .write_config(revision, async |tx| -> Result<Vec<CatalogEntry>> {
             let account = current_account(tx, &account.id).await?;
-            let entries = merge_catalog_in_tx(tx, &account, &upstream_names).await?;
+            let entries = merge_catalog_in_tx(tx, &account, &fetched).await?;
             reconcile_in_tx(tx, &account, account.auto_sync).await?;
             Ok(entries)
         })
@@ -326,7 +527,7 @@ async fn current_account(tx: &mut ConfigTx, id: &str) -> Result<Account> {
 async fn merge_catalog_in_tx(
     tx: &mut ConfigTx,
     account: &Account,
-    upstream_names: &[String],
+    fetched: &FetchedCatalog,
 ) -> Result<Vec<CatalogEntry>> {
     let previous = tx.list_account_models(&account.id).await?;
     let previous_by_name: HashMap<&str, &AccountModelRow> = previous
@@ -344,15 +545,22 @@ async fn merge_catalog_in_tx(
     };
 
     let now = now_unix();
-    let upstream_set: HashSet<&str> = upstream_names.iter().map(String::as_str).collect();
-    let mut entries = Vec::with_capacity(upstream_names.len());
-    for name in upstream_names {
-        let known = previous_by_name.get(name.as_str());
+    let upstream_set: HashSet<&str> = fetched
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let mut entries = Vec::with_capacity(fetched.entries.len());
+    for entry in &fetched.entries {
+        let name = &entry.id;
+        let known = previous_by_name.get(name.as_str()).copied();
+        let upstream_call_price = fetched.resolve_call_price(entry, known);
         let row = match known {
-            // 已启用的保持启用，曾明确取消的保持停用（§16.2）。
+            // 已启用的保持启用，曾明确取消的保持停用，手动覆盖的按次单价原样保留（§16.2）。
             Some(prev) => AccountModelRow {
                 missing: false,
-                ..(*prev).clone()
+                upstream_call_price,
+                ..prev.clone()
             },
             None => AccountModelRow {
                 upstream_model: name.clone(),
@@ -361,6 +569,8 @@ async fn merge_catalog_in_tx(
                 excluded: false,
                 missing: false,
                 discovered_at: now,
+                upstream_call_price,
+                manual_call_price: None,
             },
         };
         entries.push(CatalogEntry {
@@ -375,16 +585,18 @@ async fn merge_catalog_in_tx(
     // 也不会自己消失，只能一直挂在那里等人点「移除消失模型」——那正是"开了自动
     // 同步却只增不删"的现场（2026-11-14）。
     //
-    // 但改过下游模型名的行必须留：那个名字是管理员亲手敲的，目录行是它唯一的
-    // 家，删掉就再也找不回来。
+    // 但改过下游模型名或亲手填过手动按次单价的行必须留：那是管理员亲手敲的本地意图，
+    // 目录行是它唯一的家，删掉就再也找不回来。
     for prev in &previous {
         if upstream_set.contains(prev.upstream_model.as_str()) {
             continue;
         }
+        let has_manual_override =
+            prev.public_name != prev.upstream_model || prev.manual_call_price.is_some();
         let keep = if account.auto_sync {
-            prev.public_name != prev.upstream_model
+            has_manual_override
         } else {
-            prev.selected
+            prev.selected || prev.manual_call_price.is_some()
         };
         if !keep {
             continue;
@@ -442,14 +654,14 @@ pub async fn default_select_in_tx(tx: &mut ConfigTx, account: &Account) -> Resul
 /// 与手动选择的关键区别：托管不写选择集标记，关闭托管后立即回到管理员
 /// 之前启用的那几个模型。这是后台行为，不推进配置修订号（§7.4）。
 pub async fn sync_managed(state: &SharedState, account: &Account) -> Result<usize> {
-    let upstream_names = fetch_upstream_models(state, account).await?;
-    if upstream_names.is_empty() {
+    let fetched = fetch_upstream_models(state, account).await?;
+    if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
     let managed = state
         .write_config(Revision::Background, async |tx| -> Result<usize> {
             let account = current_account(tx, &account.id).await?;
-            merge_catalog_in_tx(tx, &account, &upstream_names).await?;
+            merge_catalog_in_tx(tx, &account, &fetched).await?;
             // 托管无视选择集：所有未消失的目录行都纳入调度。
             reconcile_in_tx(tx, &account, true).await?;
             let catalog = tx.list_account_models(&account.id).await?;
@@ -461,6 +673,197 @@ pub async fn sync_managed(state: &SharedState, account: &Account) -> Result<usiz
         .touch_model_sync(&account.id, now_unix())
         .await?;
     Ok(managed)
+}
+
+enum PricingResolution {
+    ModelCatalog(HashMap<String, Option<Multiplier>>),
+    SiteCatalog(PricingCatalog),
+}
+
+/// 同步该账号已有模型目录的上游按次基准价格（不增删目录行、不改勾选状态、不覆盖手动按次价）。
+///
+/// 同时支持：
+/// - Sub2API：`GET /v1/models`（`per_request_pricing` / `pricing`），老版本回退 `/api/v1/model-plaza`；
+/// - New API：`GET /api/pricing`（`quota_type=1` 与 v1.0 `tiered_expr` `fixed(...)`），老版本回退 `/api/ratio_config`；
+/// - 手动倍率账号：依次探测 `/v1/models` 定价元数据、`/api/pricing` 与 `/api/v1/model-plaza`。
+pub async fn refresh_call_prices(
+    state: &SharedState,
+    account: &Account,
+    revision: Revision,
+) -> Result<CallPriceSyncReport> {
+    let (resolution, source) = fetch_call_price_resolution(state, account).await?;
+    state
+        .write_config(revision, async |tx| -> Result<CallPriceSyncReport> {
+            let account = current_account(tx, &account.id).await?;
+            let catalog = tx.list_account_models(&account.id).await?;
+            let mut writes: Vec<AccountModelRow> = Vec::new();
+            let mut priced_models = 0usize;
+
+            for row in &catalog {
+                let next_upstream = match &resolution {
+                    PricingResolution::ModelCatalog(map) => map
+                        .get(&row.upstream_model)
+                        .copied()
+                        .unwrap_or(row.upstream_call_price),
+                    PricingResolution::SiteCatalog(site) => site
+                        .lookup(&row.upstream_model)
+                        .unwrap_or(row.upstream_call_price),
+                };
+                if next_upstream.is_some() {
+                    priced_models += 1;
+                }
+                if next_upstream != row.upstream_call_price {
+                    writes.push(AccountModelRow {
+                        upstream_call_price: next_upstream,
+                        ..row.clone()
+                    });
+                }
+            }
+            if !writes.is_empty() {
+                tx.upsert_account_models(&account.id, &writes).await?;
+            }
+            Ok(CallPriceSyncReport {
+                total_models: catalog.len(),
+                priced_models,
+                updated_models: writes.len(),
+                source,
+            })
+        })
+        .await
+}
+
+async fn fetch_call_price_resolution(
+    state: &SharedState,
+    account: &Account,
+) -> Result<(PricingResolution, &'static str)> {
+    let context = crate::multiplier::refresh::Context {
+        store: state.store.clone(),
+        cipher: state.cipher.clone(),
+        upstream: state.upstream.clone(),
+        registry: std::sync::Arc::clone(&state.runtime.multipliers),
+    };
+    let new_api_creds = crate::multiplier::refresh::new_api_credentials(&context, account).await?;
+    let first_key = crate::multiplier::refresh::account_api_key(&context, account)
+        .await
+        .ok()
+        .flatten();
+
+    let catalog_protocol = if account.preferred_protocol == Protocol::Gemini {
+        Protocol::OpenAiChat
+    } else {
+        account.preferred_protocol
+    };
+
+    match account.multiplier_mode {
+        MultiplierMode::NewApi => {
+            match probe::new_api_pricing(
+                &state.upstream,
+                &account.base_url,
+                new_api_creds
+                    .as_ref()
+                    .map(|(t, u)| (t.as_str(), u.as_str())),
+                first_key.as_deref(),
+                account.allow_private_network,
+            )
+            .await
+            {
+                Ok(site) if !site.is_empty() => {
+                    Ok((PricingResolution::SiteCatalog(site), "new_api_pricing"))
+                }
+                Ok(_) => bail!("New API 定价接口返回的模型价格表为空"),
+                Err(primary_err) => {
+                    if let Ok((cat, _)) =
+                        fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
+                        && cat.has_pricing_metadata
+                    {
+                        let map = cat
+                            .entries
+                            .into_iter()
+                            .map(|e| (e.id, e.call_price))
+                            .collect();
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
+                    Err(primary_err)
+                }
+            }
+        }
+        MultiplierMode::Sub2Api => {
+            if let Ok((cat, _)) =
+                fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
+                && cat.has_pricing_metadata
+            {
+                let map = cat
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.id, e.call_price))
+                    .collect();
+                return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+            }
+            let rate_hint = state
+                .runtime
+                .multipliers
+                .get(&account.id)
+                .map(|entry| entry.upstream);
+            match probe::sub2api_plaza_call_prices(
+                &state.upstream,
+                &account.base_url,
+                first_key.as_deref(),
+                rate_hint,
+                account.allow_private_network,
+            )
+            .await
+            {
+                Ok(plaza) if !plaza.is_empty() => {
+                    Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"))
+                }
+                _ => bail!(
+                    "上游 Sub2API 的 /v1/models 与 /api/v1/model-plaza 均未返回按次价格元数据"
+                ),
+            }
+        }
+        MultiplierMode::Manual => {
+            if let Ok((cat, _)) =
+                fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
+                && cat.has_pricing_metadata
+            {
+                let map = cat
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.id, e.call_price))
+                    .collect();
+                return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+            }
+            if let Ok(site) = probe::new_api_pricing(
+                &state.upstream,
+                &account.base_url,
+                new_api_creds
+                    .as_ref()
+                    .map(|(t, u)| (t.as_str(), u.as_str())),
+                first_key.as_deref(),
+                account.allow_private_network,
+            )
+            .await
+                && !site.is_empty()
+            {
+                return Ok((PricingResolution::SiteCatalog(site), "new_api_pricing"));
+            }
+            if let Ok(plaza) = probe::sub2api_plaza_call_prices(
+                &state.upstream,
+                &account.base_url,
+                first_key.as_deref(),
+                None,
+                account.allow_private_network,
+            )
+            .await
+                && !plaza.is_empty()
+            {
+                return Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"));
+            }
+            bail!(
+                "未能从上游自动获取按次价格（已尝试 /v1/models 定价字段、New API /api/pricing 与 Sub2API 模型广场）；可在模型列表中直接手动填写单次价格"
+            )
+        }
+    }
 }
 
 /// 一键移除目录里所有"上游已消失"的行（§16.5，2026-10-15 修订）。
@@ -498,6 +901,7 @@ pub async fn add_manual_model(
     account: &Account,
     upstream_model: &str,
     public_name: Option<&str>,
+    manual_call_price: Option<Option<Multiplier>>,
     revision: Revision,
 ) -> Result<()> {
     let upstream = validate_model_id(upstream_model)?;
@@ -508,12 +912,19 @@ pub async fn add_manual_model(
     state
         .write_config(revision, async |tx| -> Result<()> {
             let account = current_account(tx, &account.id).await?;
-            let discovered_at = tx
+            let existing = tx
                 .list_account_models(&account.id)
                 .await?
                 .into_iter()
-                .find(|row| row.upstream_model == upstream)
+                .find(|row| row.upstream_model == upstream);
+            let discovered_at = existing
+                .as_ref()
                 .map_or_else(now_unix, |row| row.discovered_at);
+            let upstream_call_price = existing.as_ref().and_then(|row| row.upstream_call_price);
+            let resolved_manual_price = match manual_call_price {
+                Some(override_price) => override_price,
+                None => existing.as_ref().and_then(|row| row.manual_call_price),
+            };
             let row = AccountModelRow {
                 upstream_model: upstream.clone(),
                 public_name: public.clone(),
@@ -521,6 +932,8 @@ pub async fn add_manual_model(
                 excluded: false,
                 missing: false,
                 discovered_at,
+                upstream_call_price,
+                manual_call_price: resolved_manual_price,
             };
             tx.upsert_account_models(&account.id, std::slice::from_ref(&row))
                 .await?;
@@ -542,6 +955,8 @@ pub struct ModelChange {
     /// `None` 表示不改下游模型名；空字符串表示清空、回到上游原名。
     pub alias: Option<String>,
     pub selected: Option<bool>,
+    /// `None` 表示不改手动按次价；`Some(None)` 清空手动覆盖；`Some(Some(p))` 设定手动按次基准价。
+    pub manual_call_price: Option<Option<Multiplier>>,
     /// 从目录里删除这一行（连同它的调度目标）。
     pub delete: bool,
 }
@@ -617,6 +1032,9 @@ pub async fn apply_changes(
                         updated.excluded = true;
                     }
                     updated.selected = selected;
+                }
+                if let Some(manual_call_price) = change.manual_call_price {
+                    updated.manual_call_price = manual_call_price;
                 }
                 if updated != *row {
                     writes.push(updated);

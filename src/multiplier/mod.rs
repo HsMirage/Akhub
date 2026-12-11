@@ -365,7 +365,7 @@ impl Registry {
         }
     }
 
-    fn get(&self, account_id: &str) -> Option<Entry> {
+    pub(crate) fn get(&self, account_id: &str) -> Option<Entry> {
         self.current.load().get(account_id).cloned()
     }
 

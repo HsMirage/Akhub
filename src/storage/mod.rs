@@ -38,7 +38,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// v29：`upstream_accounts` 新增分组备用账号标记 `is_backup`。
 ///
 /// v30：新增统一异步资源定位表 `upstream_resources` 与 `image_tasks` 组合查询索引。
-pub const SCHEMA_VERSION: i64 = 30;
+///
+/// v31：`account_models` 新增按次计费基准价列 `upstream_call_price` / `manual_call_price`，
+/// `request_records` 新增按次计费反事实记录列 `effective_call_price` / `cheapest_call_price` /
+/// `dearest_call_price`。
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -177,6 +181,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 30 {
                 migrate_v29_to_v30(pool).await?;
+            }
+            if version < 31 {
+                migrate_v30_to_v31(pool).await?;
             }
         }
         Some(_) => {}
@@ -594,6 +601,50 @@ async fn migrate_v29_to_v30(pool: &SqlitePool) -> Result<()> {
     write_schema_version_of(&mut tx, 30).await?;
     tx.commit().await.context("提交 v30 迁移失败")?;
     tracing::info!("数据库结构已从 v29 升级到 v30");
+    Ok(())
+}
+
+/// v30 → v31：为 `account_models` 与 `request_records` 补齐按次计费价格与反事实对比列。
+async fn migrate_v30_to_v31(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v31 迁移事务失败")?;
+    let model_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 account_models 列清单失败")?;
+    for col in ["upstream_call_price", "manual_call_price"] {
+        if !model_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE account_models ADD COLUMN {col} INTEGER");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v31 迁移新增 account_models.{col} 失败"))?;
+        }
+    }
+    let record_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('request_records')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 request_records 列清单失败")?;
+    for col in [
+        "effective_call_price",
+        "cheapest_call_price",
+        "dearest_call_price",
+    ] {
+        if !record_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE request_records ADD COLUMN {col} INTEGER");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v31 迁移新增 request_records.{col} 失败"))?;
+        }
+    }
+    write_schema_version_of(&mut tx, 31).await?;
+    tx.commit().await.context("提交 v31 迁移失败")?;
+    tracing::info!("数据库结构已从 v30 升级到 v31");
     Ok(())
 }
 

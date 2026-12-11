@@ -1,4 +1,9 @@
-import { formatTokenPair, outputUsageNote } from "./format.js";
+import {
+  computeEffectiveCallPrice,
+  formatTokenPair,
+  outputUsageNote,
+  validateOptionalCallPrice,
+} from "./format.js";
 
 function equal(actual: unknown, expected: unknown) {
   if (actual !== expected) throw new Error(`expected ${expected}, got ${actual}`);
@@ -12,3 +17,10 @@ equal(outputUsageNote(null, true, "client_gone"), "输出用量未知 · 未完�
 equal(outputUsageNote(null, true, "upstream_timeout"), "输出用量未知 · 未完成统计");
 equal(outputUsageNote(null, true, null), "输出用量未知 · 上游未上报");
 equal(outputUsageNote(0, true, null), null);
+equal(computeEffectiveCallPrice("1.2", "0.5"), "0.6");
+equal(computeEffectiveCallPrice("0.333333", "0.5"), "0.166667");
+equal(computeEffectiveCallPrice("0.45", "1"), "0.45");
+equal(computeEffectiveCallPrice(null, "0.5"), null);
+equal(validateOptionalCallPrice(""), null);
+equal(validateOptionalCallPrice("0.00075"), null);
+equal(validateOptionalCallPrice("-0.1"), "只能填写非负十进制数");

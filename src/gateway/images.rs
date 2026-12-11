@@ -328,11 +328,7 @@ pub async fn task_status(
         };
     let Some(target) = group
         .resolve_resource_target(&locator.target_id, &locator.account_id)
-        .map(|t| TargetView {
-            target: t.target.clone(),
-            account: Arc::clone(&t.account),
-            priority: t.priority,
-        })
+        .cloned()
     else {
         // 账号已停用、被移出本分组或被删：绝不跨组访问，也绝不继续直连已停用账号。
         return missing_task(&state, &group.group.id, &request_id, started_unix, started);
@@ -724,6 +720,9 @@ fn record_poll(
         effective_multiplier: None,
         cheapest_multiplier: None,
         dearest_multiplier: None,
+        effective_call_price: None,
+        cheapest_call_price: None,
+        dearest_call_price: None,
         attempts: 1,
         queued_ms: 0,
         sticky_hit: false,

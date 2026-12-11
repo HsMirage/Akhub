@@ -551,6 +551,33 @@ const ModelBlock = memo(function ModelBlock({
     }));
   const layers = [...normalLayers, ...backupLayers];
   const primaryLeader = (backupActive ? backupLayers[0] : normalLayers[0])?.targets[0];
+  const pricePool = (backupActive ? backupTargets : normalTargets).filter(isTargetActive);
+  const comparisonPool = pricePool.length > 0 ? pricePool : targets.filter((t) => t.target.enabled);
+  const pricedInPool = comparisonPool
+    .map((item) => item.target.effective_call_price)
+    .filter((price): price is string => price != null);
+  const modelHasCallPrice = targets.some((item) => item.target.effective_call_price != null);
+  const mixedCallPricing =
+    pricedInPool.length > 0 && pricedInPool.length < comparisonPool.length;
+  const callPriceRange = (() => {
+    if (pricedInPool.length === 0) return null;
+    let minStr = pricedInPool[0]!;
+    let maxStr = pricedInPool[0]!;
+    let minVal = Number.parseFloat(minStr);
+    let maxVal = minVal;
+    for (const raw of pricedInPool) {
+      const val = Number.parseFloat(raw);
+      if (val < minVal) {
+        minVal = val;
+        minStr = raw;
+      }
+      if (val > maxVal) {
+        maxVal = val;
+        maxStr = raw;
+      }
+    }
+    return minStr === maxStr ? `${minStr}/次` : `${minStr} → ${maxStr}/次`;
+  })();
   const busy = targets.reduce((sum, { target }) => sum + target.inflight, 0);
   const capped = targets.filter(
     ({ target }) => target.effective_limits.max_concurrency !== null,
@@ -591,6 +618,22 @@ const ModelBlock = memo(function ModelBlock({
           <Badge tone={model.listed ? "success" : "warn"}>
             {model.listed ? "已上架" : "未上架"}
           </Badge>
+          {callPriceRange && (
+            <Badge
+              tone="accent"
+              title="活跃目标的有效按次单价（基准按次价 × 有效倍率）区间"
+            >
+              按次 {callPriceRange}
+            </Badge>
+          )}
+          {mixedCallPricing && (
+            <Badge
+              tone="warn"
+              title="部分目标按次计费、部分目标按倍率计费；可在账号模型管理中统一补充按次单价"
+            >
+              混合计费
+            </Badge>
+          )}
           {backupTakeover && <Badge tone="warn">备用接管</Badge>}
           {issueCount > 0 && <Badge tone="warn">{issueCount} 个异常</Badge>}
           {!expanded && primaryLeader?.account && primaryLeader.share > 0 && (
@@ -680,19 +723,19 @@ const ModelBlock = memo(function ModelBlock({
             <div className="table-wrap">
               <table className="data routing-table" style={{ tableLayout: "fixed" }}>
                 <colgroup>
-                  <col style={{ width: "22%" }} />
-                  <col style={{ width: "7%" }} />
-                  <col style={{ width: "18%" }} />
+                  <col style={{ width: "21%" }} />
+                  <col style={{ width: "10%" }} />
+                  <col style={{ width: "17%" }} />
                   <col style={{ width: "14%" }} />
                   <col style={{ width: "14%" }} />
-                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "10%" }} />
                   <col style={{ width: "10%" }} />
                   <col style={{ width: "4%" }} />
                 </colgroup>
                 <thead>
                   <tr>
                     <th>上游账号 / 上游模型名</th>
-                    <th>有效倍率</th>
+                    <th>{modelHasCallPrice ? "有效单价 / 倍率" : "有效倍率"}</th>
                     <th>综合评分</th>
                     <th>可用性 / 诊断</th>
                     <th>延迟 / 速度 / 缓存</th>
@@ -763,7 +806,32 @@ const ModelBlock = memo(function ModelBlock({
                           </span>
                         </div>
                       </td>
-                      <td className="mono">{account?.effective_multiplier ?? "—"}</td>
+                      <td className="mono">
+                        {target.effective_call_price != null ? (
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span className="cell-strong">{target.effective_call_price}/次</span>
+                            <span
+                              className="text-faint"
+                              style={{ fontSize: 11 }}
+                              title={
+                                target.call_price_source === "manual"
+                                  ? `手动按次基准价 ${target.base_call_price ?? ""} × 有效倍率 ${account?.effective_multiplier ?? "1"}`
+                                  : `上游 API 按次基准价 ${target.base_call_price ?? ""} × 有效倍率 ${account?.effective_multiplier ?? "1"}`
+                              }
+                            >
+                              {target.base_call_price &&
+                              target.base_call_price !== target.effective_call_price
+                                ? `${target.base_call_price}×${account?.effective_multiplier ?? "1"}`
+                                : `倍率 ${account?.effective_multiplier ?? "—"}`}
+                              {target.call_price_source
+                                ? ` · ${target.call_price_source === "manual" ? "手动" : "API"}`
+                                : ""}
+                            </span>
+                          </div>
+                        ) : (
+                          account?.effective_multiplier ?? "—"
+                        )}
+                      </td>
                       <td>
                         {score ? (
                           <span className="row" style={{ gap: 4 }}>
@@ -771,8 +839,17 @@ const ModelBlock = memo(function ModelBlock({
                             <InfoTip label={`查看「${account?.name ?? ""}」的 Scoring v2 评分明细`}>
                               <span className="stack" style={{ gap: 4 }}>
                                 <span>
-                                  倍率 {score.multiplier.toFixed(2)}（贡献{" "}
-                                  {(contrib?.multiplier ?? 0).toFixed(3)} · 上限余量与同层比价各半）
+                                  {score.pricing_basis === "per_call" ? (
+                                    <>
+                                      按次价格 {score.multiplier.toFixed(2)}（贡献{" "}
+                                      {(contrib?.multiplier ?? 0).toFixed(3)} · 按同层最便宜有效单次价相对比值）
+                                    </>
+                                  ) : (
+                                    <>
+                                      倍率 {score.multiplier.toFixed(2)}（贡献{" "}
+                                      {(contrib?.multiplier ?? 0).toFixed(3)} · 上限余量与同层比价各半）
+                                    </>
+                                  )}
                                 </span>
                                 <span>
                                   可靠性 {score.reliability.toFixed(2)}（贡献{" "}

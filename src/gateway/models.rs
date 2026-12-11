@@ -301,6 +301,8 @@ mod tests {
                     },
                     account: Arc::clone(&account),
                     priority: 50,
+                    upstream_call_price: None,
+                    manual_call_price: None,
                 })
             })
             .collect();

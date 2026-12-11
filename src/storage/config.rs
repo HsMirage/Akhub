@@ -55,6 +55,10 @@ pub struct AccountModelRow {
     pub excluded: bool,
     /// 上游列表里已经消失但仍在选择集内（§16.5）。
     pub missing: bool,
+    /// 上游 API（Sub2API `/v1/models` 或 New API `/api/pricing`）探测到的按次基准单价。
+    pub upstream_call_price: Option<Multiplier>,
+    /// 管理员手动配置的按次基准单价覆盖；非空时优先于 `upstream_call_price`。
+    pub manual_call_price: Option<Multiplier>,
     pub discovered_at: i64,
 }
 
@@ -63,6 +67,13 @@ impl AccountModelRow {
     /// 被"同组已有同名模型 → 默认勾选"改写（§16.2）。
     pub fn untouched(&self) -> bool {
         !self.selected && !self.excluded
+    }
+
+    /// 生效中的按次基准单价（尚未乘账号有效倍率）：手填优先于上游 API 值。
+    pub fn configured_call_price(&self) -> Option<(Multiplier, &'static str)> {
+        self.manual_call_price
+            .map(|price| (price, "manual"))
+            .or_else(|| self.upstream_call_price.map(|price| (price, "upstream")))
     }
 }
 
@@ -154,6 +165,23 @@ async fn read_account_keys<'e>(
         .collect()
 }
 
+fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow> {
+    Ok(AccountModelRow {
+        upstream_model: row.try_get("upstream_model")?,
+        public_name: row.try_get("public_name")?,
+        selected: row.try_get("selected")?,
+        excluded: row.try_get("excluded")?,
+        missing: row.try_get("missing")?,
+        upstream_call_price: row
+            .try_get::<Option<i64>, _>("upstream_call_price")?
+            .map(Multiplier::from_raw),
+        manual_call_price: row
+            .try_get::<Option<i64>, _>("manual_call_price")?
+            .map(Multiplier::from_raw),
+        discovered_at: row.try_get("discovered_at")?,
+    })
+}
+
 async fn read_account_models<'e>(
     e: impl SqliteExecutor<'e>,
     account_id: &str,
@@ -163,17 +191,17 @@ async fn read_account_models<'e>(
             .bind(account_id)
             .fetch_all(e)
             .await?;
+    rows.iter().map(row_to_account_model).collect()
+}
+
+async fn read_all_account_models<'e>(
+    e: impl SqliteExecutor<'e>,
+) -> Result<Vec<(String, AccountModelRow)>> {
+    let rows = sqlx::query("SELECT * FROM account_models ORDER BY account_id, public_name")
+        .fetch_all(e)
+        .await?;
     rows.iter()
-        .map(|row| {
-            Ok(AccountModelRow {
-                upstream_model: row.try_get("upstream_model")?,
-                public_name: row.try_get("public_name")?,
-                selected: row.try_get("selected")?,
-                excluded: row.try_get("excluded")?,
-                missing: row.try_get("missing")?,
-                discovered_at: row.try_get("discovered_at")?,
-            })
-        })
+        .map(|row| Ok((row.try_get("account_id")?, row_to_account_model(row)?)))
         .collect()
 }
 
@@ -245,6 +273,10 @@ impl Store {
 
     pub async fn list_account_models(&self, account_id: &str) -> Result<Vec<AccountModelRow>> {
         read_account_models(self.pool(), account_id).await
+    }
+
+    pub async fn list_all_account_models(&self) -> Result<Vec<(String, AccountModelRow)>> {
+        read_all_account_models(self.pool()).await
     }
 
     /// 分组内所有账号目录里可选的模型（§6.5）。返回（对外名, 账号名），
@@ -495,6 +527,10 @@ impl ConfigTx {
 
     pub async fn list_account_models(&mut self, account_id: &str) -> Result<Vec<AccountModelRow>> {
         read_account_models(self.conn(), account_id).await
+    }
+
+    pub async fn list_all_account_models(&mut self) -> Result<Vec<(String, AccountModelRow)>> {
+        read_all_account_models(self.conn()).await
     }
 
     pub async fn list_logical_models(&mut self) -> Result<Vec<LogicalModel>> {
@@ -792,13 +828,16 @@ impl ConfigTx {
         for row in rows {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
-                    selected, excluded, missing, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                    selected, excluded, missing, upstream_call_price, manual_call_price,
+                    discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, upstream_model) DO UPDATE SET
                     public_name = excluded.public_name,
                     selected = excluded.selected,
                     excluded = excluded.excluded,
-                    missing = excluded.missing",
+                    missing = excluded.missing,
+                    upstream_call_price = excluded.upstream_call_price,
+                    manual_call_price = excluded.manual_call_price",
             )
             .bind(account_id)
             .bind(&row.upstream_model)
@@ -806,6 +845,8 @@ impl ConfigTx {
             .bind(row.selected)
             .bind(row.excluded)
             .bind(row.missing)
+            .bind(row.upstream_call_price.map(Multiplier::raw))
+            .bind(row.manual_call_price.map(Multiplier::raw))
             .bind(row.discovered_at)
             .execute(self.conn())
             .await

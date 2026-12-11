@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS request_records (
     effective_multiplier INTEGER,
     cheapest_multiplier  INTEGER,
     dearest_multiplier   INTEGER,
+    -- 按次计费模型本次实际使用的有效按次价（基准按次价 × 有效倍率），以及当时同一
+    -- 逻辑模型内最便宜/最贵合格按次目标的有效按次价（定点放大 10^6 倍）。
+    effective_call_price INTEGER,
+    cheapest_call_price  INTEGER,
+    dearest_call_price   INTEGER,
     -- 尝试过的目标个数、排队时长与是否命中粘性，用于诊断调度行为。
     attempts         INTEGER NOT NULL,
     queued_ms        INTEGER NOT NULL,
@@ -424,6 +429,10 @@ CREATE TABLE IF NOT EXISTS account_models (
     excluded     INTEGER NOT NULL DEFAULT 0,
     -- 上游列表里已经消失但仍在选择集内：停止新请求，重新出现自动解除（§16.5）。
     missing      INTEGER NOT NULL DEFAULT 0,
+    -- 上游接口（Sub2API /v1/models 或 New API /api/pricing）返回的按次基准价（定点 10^6）。
+    upstream_call_price INTEGER,
+    -- 管理员手动填写的按次基准价覆盖（定点 10^6）；非空时优先于 upstream_call_price。
+    manual_call_price   INTEGER,
     discovered_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, upstream_model)
 );

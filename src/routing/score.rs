@@ -872,6 +872,8 @@ pub struct Candidate {
     pub target_id: String,
     /// 此刻的有效倍率。
     pub multiplier: Multiplier,
+    /// 此刻的有效按次单价（`基准按次价 × 有效倍率`）；`None` 表示按倍率/Token 计费。
+    pub call_price: Option<Multiplier>,
     /// 倍率是否已过期（宽限期内），过期要降权（§11.4）。
     pub multiplier_stale: bool,
     pub stats: Stats,
@@ -907,7 +909,9 @@ enum LatencyMode {
 pub struct FrameOptions {
     /// 手动覆盖参照系里的最便宜倍率（测试或跨层统一口径用）。
     pub cheapest_in_group: Option<Multiplier>,
-    /// 分组倍率上限：提供时倍率分融合 50% 相对分组上限余量 + 50% 相对同层在役健康最便宜目标比价。
+    /// 手动覆盖参照系里的最便宜按次单价。
+    pub cheapest_call_in_group: Option<Multiplier>,
+    /// 分组倍率上限：提供时（对纯倍率候选）倍率分融合 50% 相对分组上限余量 + 50% 相对同层在役健康最便宜目标比价。
     pub multiplier_limit: Option<Multiplier>,
     /// 当前维度是否流式：`Some(false)` 时延迟参照系严格使用 `LatencyMode::Total`。
     pub streaming: Option<bool>,
@@ -918,6 +922,10 @@ pub struct FrameOptions {
 struct Reference {
     has_free: bool,
     cheapest_paid: f64,
+    has_call_price: bool,
+    all_call_priced: bool,
+    has_free_call: bool,
+    cheapest_call_paid: f64,
     multiplier_limit: Option<f64>,
     latency_mode: LatencyMode,
     fastest_latency: f64,
@@ -929,6 +937,58 @@ struct Reference {
 impl Reference {
     fn of(candidates: &[Candidate], options: FrameOptions, now: i64) -> Self {
         let multiplier_limit = options.multiplier_limit.map(Multiplier::to_f64);
+        let all_call_priced =
+            !candidates.is_empty() && candidates.iter().all(|c| c.call_price.is_some());
+        let (has_call_price, has_free_call, cheapest_call_paid) =
+            match options.cheapest_call_in_group {
+                Some(override_min) => {
+                    let raw = override_min.to_f64();
+                    if raw <= 0.0 {
+                        let paid = candidates
+                            .iter()
+                            .filter_map(|c| c.call_price.map(Multiplier::to_f64))
+                            .filter(|v| *v > 0.0)
+                            .fold(f64::INFINITY, f64::min);
+                        (true, true, if paid.is_finite() { paid } else { 0.0 })
+                    } else {
+                        (true, false, raw)
+                    }
+                }
+                None => {
+                    let call_candidates: Vec<&Candidate> = candidates
+                        .iter()
+                        .filter(|c| c.call_price.is_some())
+                        .collect();
+                    if call_candidates.is_empty() {
+                        (false, false, 0.0)
+                    } else {
+                        let reliable_call: Vec<&Candidate> = call_candidates
+                            .iter()
+                            .copied()
+                            .filter(|c| !is_degraded(&c.stats, now))
+                            .collect();
+                        let call_pool = if reliable_call.is_empty() {
+                            call_candidates
+                        } else {
+                            reliable_call
+                        };
+                        let has_free_call = call_pool
+                            .iter()
+                            .any(|c| c.call_price.is_some_and(|p| p.to_f64() <= 0.0));
+                        let paid = call_pool
+                            .iter()
+                            .filter_map(|c| c.call_price.map(Multiplier::to_f64))
+                            .filter(|v| *v > 0.0)
+                            .fold(f64::INFINITY, f64::min);
+                        (
+                            true,
+                            has_free_call,
+                            if paid.is_finite() { paid } else { 0.0 },
+                        )
+                    }
+                }
+            };
+
         let (has_free, cheapest_paid) = match options.cheapest_in_group {
             Some(override_min) => {
                 let raw = override_min.to_f64();
@@ -944,12 +1004,24 @@ impl Reference {
                 }
             }
             None => {
-                let reliable_for_price: Vec<&Candidate> = candidates
+                // 混合模型场景下，纯倍率候选优先只跟同为纯倍率的健康候选比价，
+                // 防止一个 `0.1x × $5/次` 的按次目标干扰纯倍率目标的相对比值。
+                let mult_only: Vec<&Candidate> = candidates
                     .iter()
+                    .filter(|c| c.call_price.is_none())
+                    .collect();
+                let base_slice: Vec<&Candidate> = if mult_only.is_empty() {
+                    candidates.iter().collect()
+                } else {
+                    mult_only
+                };
+                let reliable_for_price: Vec<&Candidate> = base_slice
+                    .iter()
+                    .copied()
                     .filter(|c| !is_degraded(&c.stats, now))
                     .collect();
                 let price_pool: Vec<&Candidate> = if reliable_for_price.is_empty() {
-                    candidates.iter().collect()
+                    base_slice
                 } else {
                     reliable_for_price
                 };
@@ -989,6 +1061,10 @@ impl Reference {
             return Self {
                 has_free,
                 cheapest_paid,
+                has_call_price,
+                all_call_priced,
+                has_free_call,
+                cheapest_call_paid,
                 multiplier_limit,
                 latency_mode: LatencyMode::None,
                 fastest_latency: f64::INFINITY,
@@ -1052,6 +1128,10 @@ impl Reference {
         Self {
             has_free,
             cheapest_paid,
+            has_call_price,
+            all_call_priced,
+            has_free_call,
+            cheapest_call_paid,
             multiplier_limit,
             latency_mode,
             fastest_latency,
@@ -1068,6 +1148,8 @@ pub struct FrameSummary {
     pub latency_mode: &'static str,
     pub has_throughput_dim: bool,
     pub has_cache_dim: bool,
+    pub has_call_price: bool,
+    pub all_call_priced: bool,
 }
 
 /// 返回该参照帧下真正参与总分加权的维度摘要（与 `score_all_with_frame` 完全同源）。
@@ -1101,6 +1183,8 @@ pub fn frame_summary_with_options(
         },
         has_throughput_dim: reference.has_throughput_dim,
         has_cache_dim: reference.has_cache_dim,
+        has_call_price: reference.has_call_price,
+        all_call_priced: reference.all_call_priced,
     }
 }
 
@@ -1301,38 +1385,64 @@ fn score_one(
     weights: SchedulingWeights,
     now: i64,
 ) -> Score {
-    let own = candidate.multiplier.to_f64();
-    let multiplier = if own <= 0.0 {
-        1.0
-    } else {
-        let limit_score = reference.multiplier_limit.map(|lim| {
-            if lim > 0.0 {
-                (1.0 - own / lim).clamp(0.0, 1.0)
+    let multiplier = match candidate.call_price {
+        // 按次计费目标：以有效按次单价（`基准按次价 × 有效倍率`）直接按 100% 相对最便宜按次目标比值打分。
+        // 不掺入 `1 - multiplier / multiplier_limit`：否则 `1.0x @ 0.30/次` 会被倍率上限余量误伤，
+        // 反而不如 `0.5x @ 1.20 = 0.60/次` 的更贵目标。分组倍率上限硬门控仍已在资格检查阶段生效。
+        Some(call_price) if reference.has_call_price => {
+            let own_call = call_price.to_f64();
+            if own_call <= 0.0 {
+                1.0
+            } else if reference.has_free_call {
+                if reference.cheapest_call_paid > 0.0 {
+                    ((reference.cheapest_call_paid / own_call).clamp(0.0, 1.0)
+                        * PAID_VS_FREE_FACTOR)
+                        .clamp(MIN_SCORE, 1.0)
+                } else {
+                    MIN_SCORE
+                }
+            } else if reference.cheapest_call_paid > 0.0 {
+                (reference.cheapest_call_paid / own_call).clamp(MIN_SCORE, 1.0)
             } else {
-                0.0
+                1.0
             }
-        });
-        let rel_score = if reference.has_free {
-            if reference.cheapest_paid > 0.0 {
-                Some(
-                    ((reference.cheapest_paid / own).clamp(0.0, 1.0) * PAID_VS_FREE_FACTOR)
-                        .clamp(MIN_SCORE, 1.0),
-                )
+        }
+        Some(_) => 1.0,
+        None => {
+            let own = candidate.multiplier.to_f64();
+            if own <= 0.0 {
+                1.0
             } else {
-                Some(MIN_SCORE)
+                let limit_score = reference.multiplier_limit.map(|lim| {
+                    if lim > 0.0 {
+                        (1.0 - own / lim).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                });
+                let rel_score = if reference.has_free {
+                    if reference.cheapest_paid > 0.0 {
+                        Some(
+                            ((reference.cheapest_paid / own).clamp(0.0, 1.0) * PAID_VS_FREE_FACTOR)
+                                .clamp(MIN_SCORE, 1.0),
+                        )
+                    } else {
+                        Some(MIN_SCORE)
+                    }
+                } else if reference.cheapest_paid > 0.0 {
+                    Some((reference.cheapest_paid / own).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                match (limit_score, rel_score) {
+                    (Some(ls), Some(rs)) => {
+                        MULTIPLIER_LIMIT_WEIGHT * ls + (1.0 - MULTIPLIER_LIMIT_WEIGHT) * rs
+                    }
+                    (Some(ls), None) => ls,
+                    (None, Some(rs)) => rs,
+                    (None, None) => 1.0,
+                }
             }
-        } else if reference.cheapest_paid > 0.0 {
-            Some((reference.cheapest_paid / own).clamp(0.0, 1.0))
-        } else {
-            None
-        };
-        match (limit_score, rel_score) {
-            (Some(ls), Some(rs)) => {
-                MULTIPLIER_LIMIT_WEIGHT * ls + (1.0 - MULTIPLIER_LIMIT_WEIGHT) * rs
-            }
-            (Some(ls), None) => ls,
-            (None, Some(rs)) => rs,
-            (None, None) => 1.0,
         }
     };
 
@@ -1588,6 +1698,7 @@ mod tests {
         Candidate {
             target_id: multiplier_raw.into(),
             multiplier: multiplier(multiplier_raw),
+            call_price: None,
             multiplier_stale: false,
             stats: Stats {
                 samples: MIN_SAMPLES,
@@ -1817,6 +1928,7 @@ mod tests {
         let stale = Candidate {
             target_id: "stale".into(),
             multiplier: multiplier("0.5"),
+            call_price: None,
             multiplier_stale: false,
             stats: Stats {
                 samples: 300,
@@ -1840,6 +1952,7 @@ mod tests {
         let normal = |id: &str, first_ms: f64| Candidate {
             target_id: id.into(),
             multiplier: multiplier("0.5"),
+            call_price: None,
             multiplier_stale: false,
             stats: Stats {
                 samples: 300,
@@ -3357,6 +3470,7 @@ mod tests {
         let limit = Some(multiplier("0.50"));
         let opts = FrameOptions {
             cheapest_in_group: None,
+            cheapest_call_in_group: None,
             multiplier_limit: limit,
             streaming: Some(true),
         };
@@ -3711,5 +3825,46 @@ mod tests {
         let (after_reset, _) = registry.export_dirty(NOW + 8);
         assert_eq!(after_reset.len(), 1);
         assert_eq!(after_reset[0].samples, 1);
+    }
+
+    #[test]
+    fn per_call_pricing_compares_effective_call_price_instead_of_raw_multiplier() {
+        // 目标 A：1.0x 倍率，基准 0.30/次 → 有效 0.30/次（真正更便宜！）
+        // 目标 B：0.5x 倍率，基准 1.20/次 → 有效 0.60/次（倍率虽低，实际单次贵一倍）
+        let mut cheaper_per_call = warm("1", 1.0, 400.0, 60.0);
+        cheaper_per_call.target_id = "call_030".into();
+        cheaper_per_call.call_price = Some(multiplier("0.30"));
+
+        let mut dearer_per_call = warm("0.5", 1.0, 400.0, 60.0);
+        dearer_per_call.target_id = "call_060".into();
+        dearer_per_call.call_price = Some(multiplier("0.60"));
+
+        let frame = [cheaper_per_call.clone(), dearer_per_call.clone()];
+        let scores = score_all_with_options(
+            &frame,
+            &frame,
+            SchedulingWeights::default(),
+            FrameOptions {
+                multiplier_limit: Some(multiplier("1.5")),
+                ..FrameOptions::default()
+            },
+            NOW,
+        );
+        assert!(
+            (scores[0].multiplier - 1.0).abs() < 1e-9,
+            "0.30/次 必须拿到成本维满分 1.0，实际 {}",
+            scores[0].multiplier
+        );
+        assert!(
+            (scores[1].multiplier - 0.5).abs() < 1e-9,
+            "0.60/次 相对 0.30/次 应得 0.5，实际 {}",
+            scores[1].multiplier
+        );
+        assert!(
+            scores[0].total > scores[1].total,
+            "有效按次价更低的目标总分必须胜出：{:?} vs {:?}",
+            scores[0],
+            scores[1]
+        );
     }
 }

@@ -1009,6 +1009,8 @@ pub struct AccountDto {
     pub hide_original: bool,
     /// 上一次模型同步完成的时间。
     pub model_synced_at: Option<i64>,
+    /// 该账号当前启用中的调度目标里，带有按次单价的模型数量。
+    pub call_price_models: usize,
     /// 账号级健康摘要（§6.9）。账号列表行内徽标直接用它，不必点进目标页。
     pub health: AccountHealthDto,
     /// Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。
@@ -1283,6 +1285,10 @@ fn account_dto_in_context(
         .get(account.id.as_str())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let call_price_models = account_targets
+        .iter()
+        .filter(|(_, target)| target.target.enabled && target.base_call_price().is_some())
+        .count();
     let health = account_health_from_parts(
         state,
         account,
@@ -1320,6 +1326,7 @@ fn account_dto_in_context(
         auto_sync: account.auto_sync,
         hide_original: account.hide_original,
         model_synced_at: account.model_synced_at,
+        call_price_models,
         health,
         keys,
         synced_accounts: Vec::new(),
@@ -3045,6 +3052,16 @@ pub struct TargetDto {
     pub last_error_at: Option<i64>,
     pub consecutive_failures: u32,
     pub cooldown_level: u32,
+    /// 上游 API 拉取的按次基准单价（未乘有效倍率）。
+    pub upstream_call_price: Option<Multiplier>,
+    /// 管理员手动设定的按次基准单价（优先于 `upstream_call_price`）。
+    pub manual_call_price: Option<Multiplier>,
+    /// 生效的按次基准单价（`manual_call_price ?? upstream_call_price`）。
+    pub base_call_price: Option<Multiplier>,
+    /// 结合当前有效倍率折算后的实际按次单价（`基准按次价 × 有效倍率`）。
+    pub effective_call_price: Option<Multiplier>,
+    /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
+    pub call_price_source: Option<&'static str>,
 }
 
 /// 分维得分。流式与非流式分开统计，这里给出该模型下样本更多的那一份。
@@ -3089,6 +3106,8 @@ pub struct ScoreDto {
     pub effective_total_ms: Option<f64>,
     /// 当前生效的延迟评分口径：`first_token` / `total` / `none`。
     pub latency_mode: &'static str,
+    /// 成本维度的计分基准：`"per_call"`（按有效单次价格）或 `"multiplier"`（按有效倍率）。
+    pub pricing_basis: &'static str,
     /// 当前真正参与总分动态归一化的性能维度。
     pub active_dimensions: ActiveDimensionsDto,
     /// 静态权重贡献（得分 × 配置权重 ÷ 100，保持向后兼容）。
@@ -3155,6 +3174,43 @@ fn target_dto(
     let health = state.runtime.health.target(&target.id);
     let account_inflight = state.runtime.health.account(&target.account_id).inflight();
     let diag = health.diagnostics();
+    let (
+        status,
+        upstream_call_price,
+        manual_call_price,
+        base_call_price,
+        effective_call_price,
+        call_price_source,
+    ) = match view {
+        Some(view) => {
+            let limit = view
+                .account
+                .group_id
+                .as_deref()
+                .and_then(|id| config.group_by_id(id))
+                .map(|group| group.group.multiplier_limit)
+                .unwrap_or(crate::domain::Multiplier::ONE);
+            let eff_mult = state
+                .runtime
+                .multipliers
+                .view()
+                .effective(&view.account, limit, now)
+                .value;
+            let (base_price, price_src) = match view.base_call_price() {
+                Some((price, src)) => (Some(price), Some(src.as_str())),
+                None => (None, None),
+            };
+            (
+                effective_target_status(state, limit, view),
+                view.upstream_call_price,
+                view.manual_call_price,
+                base_price,
+                base_price.map(|base| base.mul_ceil(eff_mult)),
+                price_src,
+            )
+        }
+        None => ("active", None, None, None, None, None),
+    };
 
     TargetDto {
         id: target.id.clone(),
@@ -3166,18 +3222,7 @@ fn target_dto(
         limits: target.limits,
         effective_limits,
         enabled: target.enabled,
-        status: view
-            .map(|view| {
-                let limit = view
-                    .account
-                    .group_id
-                    .as_deref()
-                    .and_then(|id| config.group_by_id(id))
-                    .map(|group| group.group.multiplier_limit)
-                    .unwrap_or(crate::domain::Multiplier::ONE);
-                effective_target_status(state, limit, view)
-            })
-            .unwrap_or("active"),
+        status,
         cooldown_secs: health
             .cooldown_remaining(tokio::time::Instant::now())
             .map(|d| d.as_secs()),
@@ -3208,6 +3253,11 @@ fn target_dto(
         last_error_at: diag.last_error_at,
         consecutive_failures: diag.consecutive_failures,
         cooldown_level: diag.cooldown_level,
+        upstream_call_price,
+        manual_call_price,
+        base_call_price,
+        effective_call_price,
+        call_price_source,
     }
 }
 
@@ -3416,8 +3466,18 @@ fn model_scores(
         round4(value * f64::from(weight) / f64::from(SchedulingWeights::TOTAL))
     };
 
-    let mut values: Vec<(String, Multiplier, bool, bool, bool, i32, Stats)> =
-        Vec::with_capacity(model.targets.len());
+    struct ModelScoreInput {
+        target_id: String,
+        multiplier: Multiplier,
+        call_price: Option<Multiplier>,
+        stale: bool,
+        schedulable: bool,
+        is_backup: bool,
+        priority: i32,
+        stats: Stats,
+    }
+
+    let mut values: Vec<ModelScoreInput> = Vec::with_capacity(model.targets.len());
     for ((target, stats_map), reason) in model
         .targets
         .iter()
@@ -3437,45 +3497,47 @@ fn model_scores(
         };
         // 与调度器同口径：本维度冷启动时借用同目标其它维度的折扣先验。
         let stats = crate::routing::score::blend_dimension_stats(stats_map, pool_dimension, now);
-        values.push((
-            target.target.id.clone(),
-            effective.value,
-            effective.status == crate::multiplier::Status::Stale,
+        values.push(ModelScoreInput {
+            target_id: target.target.id.clone(),
+            multiplier: effective.value,
+            call_price: target.effective_call_price(effective.value),
+            stale: effective.status == crate::multiplier::Status::Stale,
             schedulable,
-            target.account.is_backup,
-            target.priority,
+            is_backup: target.account.is_backup,
+            priority: target.priority,
             stats,
-        ));
+        });
     }
 
-    let candidate = |value: &(String, Multiplier, bool, bool, bool, i32, Stats)| {
-        crate::routing::score::Candidate {
-            target_id: value.0.clone(),
-            multiplier: value.1,
-            multiplier_stale: value.2,
-            stats: value.6,
-        }
+    let candidate = |value: &ModelScoreInput| crate::routing::score::Candidate {
+        target_id: value.target_id.clone(),
+        multiplier: value.multiplier,
+        call_price: value.call_price,
+        multiplier_stale: value.stale,
+        stats: value.stats,
     };
     let candidates: Vec<_> = values.iter().map(candidate).collect();
     // 正常池与备用池严格分池建立参照系：与调度器 `routing::plan` 一致，
     // 防止备用账号压缩正常账号的倍率/延迟评分区分度。
     let normal_frame: Vec<_> = values
         .iter()
-        .filter(|value| value.3 && !value.4)
+        .filter(|value| value.schedulable && !value.is_backup)
         .map(candidate)
         .collect();
     let backup_frame: Vec<_> = values
         .iter()
-        .filter(|value| value.3 && value.4)
+        .filter(|value| value.schedulable && value.is_backup)
         .map(candidate)
         .collect();
     let normal_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
+        cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
         streaming: Some(normal_dimension.streaming),
     };
     let backup_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
+        cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
         streaming: Some(backup_dimension.streaming),
     };
@@ -3504,7 +3566,7 @@ fn model_scores(
         let pool_indices: Vec<usize> = values
             .iter()
             .enumerate()
-            .filter(|(_, value)| value.4 == is_backup)
+            .filter(|(_, value)| value.is_backup == is_backup)
             .map(|(idx, _)| idx)
             .collect();
         if pool_indices.is_empty() {
@@ -3531,8 +3593,11 @@ fn model_scores(
     // 单候选层沿用同角色池参照系；并逐层重算 Softmax 探索权重。
     let mut by_layer: HashMap<(bool, i32), Vec<usize>> = HashMap::new();
     for (index, value) in values.iter().enumerate() {
-        if value.3 {
-            by_layer.entry((value.4, value.5)).or_default().push(index);
+        if value.schedulable {
+            by_layer
+                .entry((value.is_backup, value.priority))
+                .or_default()
+                .push(index);
         }
     }
     for ((is_backup, _), indices) in by_layer {
@@ -3556,7 +3621,7 @@ fn model_scores(
             pool_options,
             now,
         );
-        let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].6).collect();
+        let layer_stats: Vec<_> = indices.iter().map(|&i| values[i].stats).collect();
         crate::routing::score::recompute_layer_exploration(&mut layer_scores, &layer_stats, now);
         for (&index, updated) in indices.iter().zip(layer_scores) {
             scores[index] = updated;
@@ -3582,7 +3647,7 @@ fn model_scores(
                     core_weight: 0.0,
                 });
             let summary = summaries[index];
-            let stats = value.6;
+            let stats = value.stats;
             let latency_active = summary.latency_mode != "none";
             let active_weight = f64::from(weights.multiplier + weights.reliability)
                 + if latency_active {
@@ -3608,7 +3673,7 @@ fn model_scores(
                 }
             };
             let gate = crate::routing::score::reliability_gate(score.reliability, &stats, now);
-            let stale_pen = if value.2 {
+            let stale_pen = if value.stale {
                 crate::routing::score::STALE_PENALTY_FACTOR
             } else {
                 1.0
@@ -3616,6 +3681,11 @@ fn model_scores(
             let degraded = crate::routing::score::is_degraded(&stats, now);
             let eff_ft = stats.effective_first_token_ms();
             let eff_tot = stats.effective_total_ms();
+            let pricing_basis = if value.call_price.is_some() && summary.has_call_price {
+                "per_call"
+            } else {
+                "multiplier"
+            };
             ScoreDto {
                 total: round4(score.total),
                 multiplier: round4(score.multiplier),
@@ -3643,6 +3713,7 @@ fn model_scores(
                 effective_first_token_ms: (eff_ft > 0.0).then(|| round4(eff_ft)),
                 effective_total_ms: (eff_tot > 0.0).then(|| round4(eff_tot)),
                 latency_mode: summary.latency_mode,
+                pricing_basis,
                 active_dimensions: ActiveDimensionsDto {
                     latency: latency_active,
                     throughput: summary.has_throughput_dim,
@@ -3901,6 +3972,14 @@ pub struct AccountModelDto {
     /// 所以托管下 \`selected\` 返回的是**有效状态**（= 没有消失），而库里那份
     /// 手动选择集标记原封不动，关闭托管后立即恢复（2026-10-15 修订）。
     pub managed: bool,
+    /// 上游 API 拉取的按次基准单价（未乘有效倍率）。
+    pub upstream_call_price: Option<Multiplier>,
+    /// 管理员手动设定的按次基准单价（优先于 `upstream_call_price`）。
+    pub manual_call_price: Option<Multiplier>,
+    /// 结合账号当前有效倍率计算出的有效按次单价（`基准按次价 × 有效倍率`）。
+    pub effective_call_price: Option<Multiplier>,
+    /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
+    pub call_price_source: Option<&'static str>,
 }
 
 /// 计算一行模型在账号级隐藏开关下的“下游可用名称”。
@@ -3929,12 +4008,33 @@ fn effective_selected(selected: bool, missing: bool, managed: bool) -> bool {
     if managed { !missing } else { selected }
 }
 
+fn account_current_multiplier(state: &SharedState, account: &Account) -> Multiplier {
+    let config = state.config.current();
+    let limit = account
+        .group_id
+        .as_deref()
+        .and_then(|id| config.group_by_id(id))
+        .map(|group| group.group.multiplier_limit)
+        .unwrap_or(Multiplier::ONE);
+    state
+        .runtime
+        .multipliers
+        .view()
+        .effective(account, limit, crate::storage::now_unix())
+        .value
+}
+
 fn account_model_dto(
     row: &crate::storage::store::AccountModelRow,
     is_new: bool,
     hide_original: bool,
     managed: bool,
+    effective_multiplier: Multiplier,
 ) -> AccountModelDto {
+    let (effective_call_price, call_price_source) = match row.configured_call_price() {
+        Some((base, source)) => (Some(base.mul_ceil(effective_multiplier)), Some(source)),
+        None => (None, None),
+    };
     AccountModelDto {
         upstream_model: row.upstream_model.clone(),
         public_name: row.public_name.clone(),
@@ -3946,6 +4046,10 @@ fn account_model_dto(
         // 托管下没有"排除"这回事：所有模型都在调度。
         excluded: !managed && row.excluded,
         managed,
+        upstream_call_price: row.upstream_call_price,
+        manual_call_price: row.manual_call_price,
+        effective_call_price,
+        call_price_source,
     }
 }
 
@@ -3965,6 +4069,7 @@ async fn account_models_json(
     account_id: &str,
 ) -> AdminResult<Json<Vec<AccountModelDto>>> {
     let account = find_account(state, account_id).await?;
+    let eff_mult = account_current_multiplier(state, &account);
     let rows = state
         .store
         .list_account_models(account_id)
@@ -3972,7 +4077,15 @@ async fn account_models_json(
         .map_err(AdminError::internal)?;
     Ok(Json(
         rows.iter()
-            .map(|row| account_model_dto(row, false, account.hide_original, account.auto_sync))
+            .map(|row| {
+                account_model_dto(
+                    row,
+                    false,
+                    account.hide_original,
+                    account.auto_sync,
+                    eff_mult,
+                )
+            })
             .collect(),
     ))
 }
@@ -4007,6 +4120,7 @@ pub async fn refresh_account_models(
         }
     };
     audit(&state, &admin, "refresh_account_models", &id).await;
+    let eff_mult = account_current_multiplier(&state, &account);
     Ok(Json(
         entries
             .iter()
@@ -4016,10 +4130,96 @@ pub async fn refresh_account_models(
                     entry.is_new,
                     account.hide_original,
                     account.auto_sync,
+                    eff_mult,
                 )
             })
             .collect(),
     ))
+}
+
+/// 同步该账号已有模型目录的上游按次基准价格（Sub2API `/v1/models` / New API `/api/pricing`）。
+pub async fn refresh_account_call_prices(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Value>> {
+    let account = find_account(&state, &id).await?;
+    let report = match discovery::refresh_call_prices(&state, &account, admin.revision).await {
+        Ok(report) => report,
+        Err(error) => {
+            audit_result(&state, &admin, "refresh_account_call_prices", &id, "failed").await;
+            return Err(discovery_error(error, |text| {
+                AdminError::new(StatusCode::BAD_GATEWAY, format!("同步按次价格失败：{text}"))
+            }));
+        }
+    };
+    audit(&state, &admin, "refresh_account_call_prices", &id).await;
+    let models = account_models_json(&state, &id).await?.0;
+    let source_label = match report.source {
+        "sub2api_models" => "Sub2API 模型列表",
+        "sub2api_plaza" => "Sub2API 模型广场",
+        "new_api_pricing" => "New API 定价表",
+        other => other,
+    };
+    let notice = if report.total_models == 0 {
+        format!("已连接 {source_label}，但当前账号目录为空，请先点击「获取上游模型」")
+    } else {
+        format!(
+            "已从 {source_label} 同步按次价格：共识别 {} 个按次模型（更新 {} 项）",
+            report.priced_models, report.updated_models
+        )
+    };
+    Ok(Json(json!({
+        "models": models,
+        "total_models": report.total_models,
+        "priced_models": report.priced_models,
+        "updated_models": report.updated_models,
+        "source": report.source,
+        "notice": notice,
+    })))
+}
+
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+fn parse_call_price_patch(
+    raw: Option<&serde_json::Value>,
+) -> AdminResult<Option<Option<Multiplier>>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(Some(None));
+            }
+            let price = Multiplier::parse(trimmed)
+                .map_err(|err| AdminError::bad_request(format!("按次价格格式非法：{err}")))?;
+            if price.raw() > 1_000_000 * crate::domain::fixed::SCALE {
+                return Err(AdminError::bad_request("按次价格不能超过 1,000,000"));
+            }
+            Ok(Some(Some(price)))
+        }
+        serde_json::Value::Number(num) => {
+            let price =
+                crate::multiplier::probe::parse_json_price(&serde_json::Value::Number(num.clone()))
+                    .ok_or_else(|| {
+                        AdminError::bad_request(format!("按次价格格式非法或超出范围：{num}"))
+                    })?;
+            Ok(Some(Some(price)))
+        }
+        other => Err(AdminError::bad_request(format!(
+            "按次价格必须是字符串、数值或 null，实际为 {other}"
+        ))),
+    }
 }
 
 /// 一次批量应用里的单行改动（§16.3）。
@@ -4036,6 +4236,9 @@ pub struct ModelChangePayload {
     /// 启用 / 停用该模型。
     #[serde(default)]
     pub selected: Option<bool>,
+    /// 手动按次基准单价：字段省略表示不改；`null` 或 `""` 表示清空手动覆盖；数值/十进制字符串表示设置按次单价。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_call_price: Option<serde_json::Value>,
     /// 从目录里删除这一行（连同它的调度目标）。
     #[serde(default)]
     pub delete: bool,
@@ -4057,16 +4260,17 @@ pub async fn apply_account_models(
     Json(payload): Json<ApplyAccountModelsPayload>,
 ) -> AdminResult<Response> {
     let account = find_account(&state, &id).await?;
-    let changes: Vec<discovery::ModelChange> = payload
-        .changes
-        .into_iter()
-        .map(|change| discovery::ModelChange {
+    let mut changes: Vec<discovery::ModelChange> = Vec::with_capacity(payload.changes.len());
+    for change in payload.changes {
+        let manual_call_price = parse_call_price_patch(change.manual_call_price.as_ref())?;
+        changes.push(discovery::ModelChange {
             upstream_model: change.upstream_model,
             alias: change.alias,
             selected: change.selected,
+            manual_call_price,
             delete: change.delete,
-        })
-        .collect();
+        });
+    }
     // 托管下"上游有什么就调度什么"是后台的职责（§16.2）：改名照旧放行（别名是
     // 管理员意图，不因托管失效），但勾选与删除必须拒绝——库里改了标记、实际
     // 调度不会变，只会误导管理员（2026-10-15 修订）。
@@ -4154,6 +4358,9 @@ pub struct ManualModelPayload {
     /// 手动指定的下游模型名；留空表示使用上游原名。
     #[serde(default)]
     pub public_name: Option<String>,
+    /// 手动按次基准单价（可选）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_call_price: Option<serde_json::Value>,
 }
 
 /// 手动输入上游模型名并纳入调度（§16.5：模型列表接口不可用时）。
@@ -4164,11 +4371,13 @@ pub async fn add_manual_model(
     Json(payload): Json<ManualModelPayload>,
 ) -> AdminResult<StatusCode> {
     let account = find_account(&state, &id).await?;
+    let manual_call_price = parse_call_price_patch(payload.manual_call_price.as_ref())?;
     discovery::add_manual_model(
         &state,
         &account,
         &payload.upstream_model,
         payload.public_name.as_deref(),
+        manual_call_price,
         admin.revision,
     )
     .await
@@ -4797,25 +5006,26 @@ pub async fn cost(
         Some("month") => "month",
         _ => "day",
     };
-    let (usage, samples) = if retention_off {
+    let (usage, samples, call_samples) = if retention_off {
         let live_cost = state.runtime.live.cost_snapshot(now);
         let live_usage = live_cost.usage;
         let live_samples = live_cost.samples;
         let mut usage: Vec<crate::storage::store::CostUsageRow> = live_usage
             .iter()
             .flat_map(|((group_id, logical_model), entry)| {
-                entry
-                    .per_account
-                    .iter()
-                    .map(move |(account_id, (requests, tokens))| {
+                entry.per_account.iter().map(
+                    move |(account_id, (requests, tokens, call_requests, call_cost_raw))| {
                         crate::storage::store::CostUsageRow {
                             group_id: group_id.clone(),
                             logical_model: logical_model.clone(),
                             account_id: account_id.clone(),
                             requests: *requests,
                             tokens: *tokens,
+                            call_requests: *call_requests,
+                            call_cost_raw: *call_cost_raw,
                         }
-                    })
+                    },
+                )
             })
             .collect();
         usage.sort_by(|a, b| {
@@ -4847,7 +5057,31 @@ pub async fn cost(
                 b.effective_multiplier.raw(),
             ))
         });
-        (usage, samples)
+        let mut call_samples: Vec<crate::storage::store::CostCallSampleRow> = live_samples
+            .iter()
+            .flat_map(|((group_id, logical_model), entry)| {
+                let cheapest = entry.cheapest_call.map(Multiplier::from_raw);
+                let dearest = entry.dearest_call.map(Multiplier::from_raw);
+                entry.by_call_price.iter().map(move |(raw, requests)| {
+                    crate::storage::store::CostCallSampleRow {
+                        group_id: group_id.clone(),
+                        logical_model: logical_model.clone(),
+                        effective_call_price: Multiplier::from_raw(*raw),
+                        requests: *requests,
+                        cheapest_available: cheapest,
+                        dearest_available: dearest,
+                    }
+                })
+            })
+            .collect();
+        call_samples.sort_by(|a, b| {
+            (&a.group_id, &a.logical_model, a.effective_call_price.raw()).cmp(&(
+                &b.group_id,
+                &b.logical_model,
+                b.effective_call_price.raw(),
+            ))
+        });
+        (usage, samples, call_samples)
     } else {
         state
             .cost_cache
@@ -4856,6 +5090,72 @@ pub async fn cost(
             .map_err(AdminError::internal)?
     };
     let config = state.config.current();
+    let multiplier_view = state.runtime.multipliers.view();
+
+    #[derive(Clone, Copy)]
+    struct ConfiguredCallPrice {
+        enabled: bool,
+        base: Multiplier,
+        effective: Multiplier,
+        source: &'static str,
+    }
+
+    // 预索引当前配置下各 `(group_id, logical_model, account_id)` 的实时按次价格
+    //（同账号挂载多个上游别名目标时，启用中的目标优先于已停用目标，同为启用时取较低有效单价），
+    // 以及每个 `(group_id, logical_model)` 当前全部合格目标的最便宜/最贵按次单价。
+    let mut configured_call_by_target: HashMap<(String, String, String), ConfiguredCallPrice> =
+        HashMap::new();
+    let mut configured_call_bounds: HashMap<(String, String), (Multiplier, Multiplier)> =
+        HashMap::new();
+    for group in &config.groups {
+        let limit = group.group.multiplier_limit;
+        for (model_name, model_view) in &group.models {
+            for target in &model_view.targets {
+                let Some((base_price, src)) = target.base_call_price() else {
+                    continue;
+                };
+                let eff_res = multiplier_view.effective(&target.account, limit, now);
+                let eff_call = base_price.mul_ceil(eff_res.value);
+                let enabled = target.account.enabled && target.target.enabled;
+                let key = (
+                    group.group.id.clone(),
+                    model_name.clone(),
+                    target.account.id.clone(),
+                );
+                let replace = match configured_call_by_target.get(&key) {
+                    None => true,
+                    Some(prev) => {
+                        (enabled && !prev.enabled)
+                            || (enabled == prev.enabled && eff_call < prev.effective)
+                    }
+                };
+                if replace {
+                    configured_call_by_target.insert(
+                        key,
+                        ConfiguredCallPrice {
+                            enabled,
+                            base: base_price,
+                            effective: eff_call,
+                            source: src.as_str(),
+                        },
+                    );
+                }
+                if enabled
+                    && !target.account.is_backup
+                    && eff_res.status.is_usable()
+                    && eff_res.value <= limit
+                {
+                    configured_call_bounds
+                        .entry((group.group.id.clone(), model_name.clone()))
+                        .and_modify(|(min_p, max_p)| {
+                            *min_p = (*min_p).min(eff_call);
+                            *max_p = (*max_p).max(eff_call);
+                        })
+                        .or_insert((eff_call, eff_call));
+                }
+            }
+        }
+    }
 
     // 账号名与有效倍率从全量账号表解析：零目标或未分配账号不再被误标为"（已删除账号）"。
     let all_accounts = state
@@ -4868,17 +5168,33 @@ pub async fn cost(
         .map(|account| (account.id.as_str(), account))
         .collect();
 
-    // (group, model) → per-model 视图。请求级倍率样本先折叠成"按请求次数
-    // 加权的平均倍率"，这是 §6.8 要求的口径。
+    struct AccountCostEntry {
+        name: String,
+        account_id: String,
+        requests: i64,
+        tokens: i64,
+        multiplier: Option<Multiplier>,
+        base_call_price: Option<Multiplier>,
+        effective_call_price: Option<Multiplier>,
+        call_price_source: Option<&'static str>,
+        call_requests: i64,
+        call_cost_raw: i128,
+    }
+
+    // (group, model) → per-model 视图。请求级倍率与按次价格样本分别折叠成按请求次数加权的均值。
     #[derive(Default)]
     struct ModelCost {
         requests: i64,
         tokens: i64,
-        per_account: Vec<(String, String, i64, i64, Option<Multiplier>)>,
+        per_account: Vec<AccountCostEntry>,
         weighted_sum: i128,
         weighted_count: i64,
         cheapest: Option<Multiplier>,
         dearest: Option<Multiplier>,
+        call_weighted_sum: i128,
+        call_weighted_count: i64,
+        cheapest_call: Option<Multiplier>,
+        dearest_call: Option<Multiplier>,
     }
     let mut models: std::collections::BTreeMap<(String, String), ModelCost> =
         std::collections::BTreeMap::new();
@@ -4895,23 +5211,41 @@ pub async fn cost(
                     .group_by_id(&row.group_id)
                     .map(|g| g.group.multiplier_limit)
                     .unwrap_or(Multiplier::ONE);
-                let effective = state
-                    .runtime
-                    .multipliers
-                    .view()
-                    .effective(account, limit, now)
-                    .value;
+                let effective = multiplier_view.effective(account, limit, now).value;
                 (account.name.clone(), Some(effective))
             }
             None => ("（已删除账号）".to_string(), None),
         };
-        entry.per_account.push((
+        let (base_call_price, effective_call_price, call_price_source) =
+            match configured_call_by_target
+                .get(&(
+                    row.group_id.clone(),
+                    row.logical_model.clone(),
+                    row.account_id.clone(),
+                ))
+                .copied()
+            {
+                Some(cfg) => (Some(cfg.base), Some(cfg.effective), Some(cfg.source)),
+                None if row.call_requests > 0 => {
+                    let avg_raw = ((row.call_cost_raw + row.call_requests as i128 / 2)
+                        / row.call_requests as i128)
+                        .clamp(0, i64::MAX as i128) as i64;
+                    (None, Some(Multiplier::from_raw(avg_raw)), None)
+                }
+                None => (None, None, None),
+            };
+        entry.per_account.push(AccountCostEntry {
             name,
-            row.account_id.clone(),
-            row.requests,
-            row.tokens,
+            account_id: row.account_id.clone(),
+            requests: row.requests,
+            tokens: row.tokens,
             multiplier,
-        ));
+            base_call_price,
+            effective_call_price,
+            call_price_source,
+            call_requests: row.call_requests,
+            call_cost_raw: row.call_cost_raw,
+        });
     }
 
     for sample in &samples {
@@ -4935,18 +5269,66 @@ pub async fn cost(
         }
     }
 
+    for sample in &call_samples {
+        let entry = models
+            .entry((sample.group_id.clone(), sample.logical_model.clone()))
+            .or_default();
+        let weighted = (sample.effective_call_price.raw() as i128) * (sample.requests as i128);
+        entry.call_weighted_sum += weighted;
+        entry.call_weighted_count += sample.requests;
+        let some = Some(sample.effective_call_price);
+        entry.cheapest_call = entry.cheapest_call.min(some).or(some);
+        entry.dearest_call = entry.dearest_call.max(some).or(some);
+        if let Some(available) = sample.cheapest_available {
+            entry.cheapest_call = entry.cheapest_call.min(Some(available)).or(Some(available));
+        }
+        if let Some(available) = sample.dearest_available {
+            entry.dearest_call = entry.dearest_call.max(Some(available)).or(Some(available));
+        }
+    }
+
     let model_views: Vec<Value> = models
         .into_iter()
-        .map(|((group_id, name), cost)| {
-            let mut cost = cost;
-            // 有 Token 就按 Token 排、按 Token 算占比；整段区间都没有 Token
-            // 时退化为请求数口径，绝不虚构 token 数（§6.8）。
-            let tokens_available = cost.tokens > 0;
-            cost.per_account.sort_by_key(
-                |entry| {
-                    if tokens_available { -entry.3 } else { -entry.2 }
-                },
-            );
+        .map(|((group_id, name), mut cost)| {
+            // 已有请求级按次反事实样本时严格使用请求发生时的候选区间（与倍率口径一致，
+            // 避免事后降价或新接入低价渠道虚增历史请求的「可再省比例」）；仅在尚无按次样本
+            //（如升级前历史记录）时用当前合格配置区间补位展示。
+            if cost.call_weighted_count == 0
+                && let Some(&(cfg_min, cfg_max)) =
+                    configured_call_bounds.get(&(group_id.clone(), name.clone()))
+            {
+                cost.cheapest_call = Some(cfg_min);
+                cost.dearest_call = Some(cfg_max);
+            }
+            let any_account_priced = cost
+                .per_account
+                .iter()
+                .any(|acc| acc.effective_call_price.is_some());
+            let all_accounts_priced = !cost.per_account.is_empty()
+                && cost
+                    .per_account
+                    .iter()
+                    .all(|acc| acc.effective_call_price.is_some());
+            let billing_mode = if (cost.call_weighted_count > 0
+                && cost.call_weighted_count >= cost.weighted_count)
+                || (cost.call_weighted_count == 0 && all_accounts_priced)
+            {
+                "per_call"
+            } else if cost.call_weighted_count > 0 || any_account_priced {
+                "mixed"
+            } else {
+                "multiplier"
+            };
+
+            // 纯按次计费模型天然以请求次数为计费与占比口径；按倍率模型若有 Token 则按 Token，否则按请求数（§6.8）。
+            let tokens_available = billing_mode != "per_call" && cost.tokens > 0;
+            cost.per_account.sort_by_key(|entry| {
+                if tokens_available {
+                    -entry.tokens
+                } else {
+                    -entry.requests
+                }
+            });
             let total = if tokens_available {
                 cost.tokens.max(1)
             } else {
@@ -4958,37 +5340,82 @@ pub async fn cost(
                     / cost.weighted_count as i128;
                 Multiplier::from_raw(scaled as i64)
             });
-            let saving = match (weighted_avg, cost.cheapest) {
+            let mult_saving = match (weighted_avg, cost.cheapest) {
                 (Some(avg), Some(cheapest)) if avg.raw() > 0 && avg > cheapest => {
                     // 全用最便宜目标还能再省多少（§6.8：自我恭维的对立面）。
                     Some(round4(1.0 - cheapest.to_f64() / avg.to_f64()))
                 }
                 _ => None,
             };
-            json!({
+            let weighted_avg_call = (cost.call_weighted_count > 0).then(|| {
+                let scaled = (cost.call_weighted_sum + cost.call_weighted_count as i128 / 2)
+                    / cost.call_weighted_count as i128;
+                Multiplier::from_raw(scaled.clamp(0, i64::MAX as i128) as i64)
+            });
+            let call_saving = match (weighted_avg_call, cost.cheapest_call) {
+                (Some(avg), Some(cheapest)) if avg.raw() > 0 && avg > cheapest => {
+                    Some(round4(1.0 - cheapest.to_f64() / avg.to_f64()))
+                }
+                _ => None,
+            };
+            let primary_saving = if billing_mode == "per_call" {
+                call_saving
+            } else {
+                mult_saving
+            };
+            let total_call_cost =
+                (cost.call_weighted_count > 0).then(|| format_fixed_i128(cost.call_weighted_sum));
+            let accounts_json: Vec<Value> = cost
+                .per_account
+                .iter()
+                .map(|acc| {
+                    let basis = if tokens_available {
+                        acc.tokens as f64
+                    } else {
+                        acc.requests as f64
+                    };
+                    let call_cost =
+                        (acc.call_requests > 0).then(|| format_fixed_i128(acc.call_cost_raw));
+                    json!({
+                        "account_id": acc.account_id,
+                        "name": acc.name,
+                        "requests": acc.requests,
+                        "tokens": acc.tokens,
+                        "share": round4(basis / total as f64),
+                        "effective_multiplier": acc.multiplier,
+                        "base_call_price": acc.base_call_price,
+                        "effective_call_price": acc.effective_call_price,
+                        "call_price_source": acc.call_price_source,
+                        "call_requests": acc.call_requests,
+                        "call_cost": call_cost,
+                    })
+                })
+                .collect();
+            let mut obj = json!({
                 "group_id": group_id,
                 "logical_model": name,
+                "billing_mode": billing_mode,
                 "requests": cost.requests,
                 "tokens": cost.tokens,
                 "share_basis": if tokens_available { "tokens" } else { "requests" },
-                "accounts": cost.per_account.iter().map(|(name, id, requests, tokens, multiplier)| {
-                    let basis = if tokens_available { *tokens as f64 } else { *requests as f64 };
-                    json!({
-                        "account_id": id,
-                        "name": name,
-                        "requests": requests,
-                        "tokens": tokens,
-                        "share": round4(basis / total as f64),
-                        "effective_multiplier": multiplier,
-                    })
-                }).collect::<Vec<_>>(),
+                "accounts": accounts_json,
                 "weighted_avg_multiplier": weighted_avg,
                 "cheapest_multiplier": cost.cheapest,
                 "dearest_multiplier": cost.dearest,
                 // 只用它会更省，但没有备份——省的比例必须看得见（§6.8）。
-                "saving_vs_cheapest": saving,
+                "saving_vs_cheapest": primary_saving,
                 "single_target": cost.per_account.len() == 1,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("call_requests".into(), json!(cost.call_weighted_count));
+                map.insert("weighted_avg_call_price".into(), json!(weighted_avg_call));
+                map.insert("total_call_cost".into(), json!(total_call_cost));
+                map.insert("cheapest_call_price".into(), json!(cost.cheapest_call));
+                map.insert("dearest_call_price".into(), json!(cost.dearest_call));
+                map.insert("call_saving_vs_cheapest".into(), json!(call_saving));
+                map.insert("multiplier_saving_vs_cheapest".into(), json!(mult_saving));
+            }
+            obj
         })
         .collect();
 
@@ -5038,6 +5465,21 @@ pub async fn cost(
         "account_shares": account_shares,
         "models": model_views,
     })))
+}
+
+/// 将放大 `10^6` 倍的 `i128` 定点金额格式化为无精度损失的十进制字符串（与 `Multiplier::Display` 口径一致）。
+fn format_fixed_i128(raw: i128) -> String {
+    let scale = i128::from(crate::domain::fixed::SCALE);
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = raw.unsigned_abs();
+    let units = abs / (scale as u128);
+    let fraction = abs % (scale as u128);
+    if fraction == 0 {
+        format!("{sign}{units}")
+    } else {
+        let text = format!("{fraction:06}");
+        format!("{sign}{units}.{}", text.trim_end_matches('0'))
+    }
 }
 
 #[derive(Deserialize)]
@@ -5509,6 +5951,18 @@ pub async fn list_requests(
             if let Some(map) = obj.as_object_mut() {
                 map.insert("key_id".to_string(), json!(record.key_id));
                 map.insert("key_label".to_string(), json!(record.key_label));
+                map.insert(
+                    "effective_call_price".to_string(),
+                    json!(record.effective_call_price),
+                );
+                map.insert(
+                    "cheapest_call_price".to_string(),
+                    json!(record.cheapest_call_price),
+                );
+                map.insert(
+                    "dearest_call_price".to_string(),
+                    json!(record.dearest_call_price),
+                );
             }
             obj
         })

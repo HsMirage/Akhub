@@ -908,16 +908,32 @@ pub fn models_url_for_protocol(base_url: &str, protocol: Protocol) -> Result<Url
 /// 模型列表响应体大小上限（§16.1 第 2 步：限制响应体大小）。
 const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// 拉取并解析上游模型列表（§16.1 第 1–3 步）。
-///
-/// 校验 HTTP 状态与 JSON 结构，去空、去重后保留真实名称的大小写。顺序保持
-/// 上游返回次序去重前的相对位置，供前端稳定展示。
-pub async fn fetch_model_list(
+/// 上游模型列表中的单条记录：模型 ID 与可选的按次基准单价。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamModelEntry {
+    pub id: String,
+    /// 上游在模型目录中直接声明的按次基准单价（如 Sub2API `/v1/models` 的 `per_request_pricing`）。
+    pub call_price: Option<crate::domain::Multiplier>,
+}
+
+/// 一次上游模型目录拉取结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamModelCatalog {
+    pub entries: Vec<UpstreamModelEntry>,
+    /// 响应中是否携带任何定价元数据字段。
+    ///
+    /// 为 `true` 时，未带 `call_price` 的条目可视作明确非按次计费；
+    /// 为 `false` 时（如纯 `{id}` 列表），说明该端点不返回价格信息。
+    pub has_pricing_metadata: bool,
+}
+
+/// 拉取并解析上游模型目录（含 Sub2API `per_request_pricing` 等按次单价元数据）。
+pub async fn fetch_model_catalog(
     http: &reqwest::Client,
     base_url: &str,
     protocol: Protocol,
     api_key: &str,
-) -> std::result::Result<Vec<String>, UpstreamError> {
+) -> std::result::Result<UpstreamModelCatalog, UpstreamError> {
     let url = models_url_for_protocol(base_url, protocol)?;
     let response = http
         .get(url)
@@ -936,7 +952,21 @@ pub async fn fetch_model_list(
             UpstreamError::Transport(reason)
         })?;
     let bytes = read_json_response(response, MODELS_MAX_BYTES).await?;
-    parse_model_list(&bytes)
+    parse_model_catalog(&bytes)
+}
+
+/// 拉取并解析上游模型列表（§16.1 第 1–3 步）。
+///
+/// 校验 HTTP 状态与 JSON 结构，去空、去重后保留真实名称的大小写。顺序保持
+/// 上游返回次序去重前的相对位置，供前端稳定展示。
+pub async fn fetch_model_list(
+    http: &reqwest::Client,
+    base_url: &str,
+    protocol: Protocol,
+    api_key: &str,
+) -> std::result::Result<Vec<String>, UpstreamError> {
+    let catalog = fetch_model_catalog(http, base_url, protocol, api_key).await?;
+    Ok(catalog.entries.into_iter().map(|entry| entry.id).collect())
 }
 
 /// 读取一个应当是 JSON 的上游响应：校验状态码与 Content-Type，按上限流式读取。
@@ -975,32 +1005,49 @@ pub async fn read_json_response(
     Ok(bytes)
 }
 
-/// 从响应体提取模型 ID 列表：同时兼容 OpenAI/Anthropic 的 `{data:[{id}]}`
-/// 与 Gemini 原生的 `{models:[{name:"models/..."}]}`。
-fn parse_model_list(bytes: &[u8]) -> std::result::Result<Vec<String>, UpstreamError> {
+/// 从响应体提取模型目录（ID + 按次基准单价）：同时兼容 OpenAI/Anthropic 的
+/// `{data:[{id, per_request_pricing, ...}]}` 与 Gemini 原生的 `{models:[{name:"models/..."}]}`。
+pub fn parse_model_catalog(
+    bytes: &[u8],
+) -> std::result::Result<UpstreamModelCatalog, UpstreamError> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| UpstreamError::BadResponse(e.to_string()))?;
-    let mut seen = std::collections::HashSet::new();
-    let mut names = Vec::new();
-    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
-        names.reserve(data.len());
-        for entry in data {
-            let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let trimmed = id.trim();
-            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
-            {
-                continue;
+    let mut index_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut entries: Vec<UpstreamModelEntry> = Vec::new();
+    let mut has_pricing_metadata = false;
+
+    let mut push_entry = |trimmed: &str, raw_entry: &serde_json::Value| {
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256 {
+            return;
+        }
+        let (call_price, has_meta) = extract_entry_call_price(raw_entry);
+        has_pricing_metadata |= has_meta;
+        if let Some(&idx) = index_by_id.get(trimmed) {
+            if entries[idx].call_price.is_none() && call_price.is_some() {
+                entries[idx].call_price = call_price;
             }
-            if seen.insert(trimmed.to_string()) {
-                names.push(trimmed.to_string());
+        } else {
+            index_by_id.insert(trimmed.to_string(), entries.len());
+            entries.push(UpstreamModelEntry {
+                id: trimmed.to_string(),
+                call_price,
+            });
+        }
+    };
+
+    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
+        for entry in data {
+            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                push_entry(id.trim(), entry);
             }
         }
-        return Ok(names);
+        return Ok(UpstreamModelCatalog {
+            entries,
+            has_pricing_metadata,
+        });
     }
     if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
-        names.reserve(models.len());
         for entry in models {
             let raw = entry
                 .get("name")
@@ -1012,22 +1059,91 @@ fn parse_model_list(bytes: &[u8]) -> std::result::Result<Vec<String>, UpstreamEr
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
                 });
-            let Some(trimmed) = raw else {
-                continue;
-            };
-            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256
-            {
-                continue;
-            }
-            if seen.insert(trimmed.to_string()) {
-                names.push(trimmed.to_string());
+            if let Some(trimmed) = raw {
+                push_entry(trimmed, entry);
             }
         }
-        return Ok(names);
+        return Ok(UpstreamModelCatalog {
+            entries,
+            has_pricing_metadata,
+        });
     }
     Err(UpstreamError::BadResponse(
         "缺少 data 或 models 数组".into(),
     ))
+}
+
+fn extract_entry_call_price(
+    entry: &serde_json::Value,
+) -> (Option<crate::domain::Multiplier>, bool) {
+    let Some(obj) = entry.as_object() else {
+        return (None, false);
+    };
+    const PRICING_KEYS: &[&str] = &[
+        "per_request_pricing",
+        "per_request",
+        "per_request_price",
+        "pricing",
+        "reference_pricing",
+        "metadata_source",
+        "input_price",
+        "output_price",
+        "image_pricing",
+        "quota_type",
+        "model_price",
+        "billing_mode",
+        "billing_expr",
+        "estimated_billing_unit",
+    ];
+    let has_meta = PRICING_KEYS.iter().any(|k| obj.contains_key(*k));
+
+    if let Some(prp) = obj.get("per_request_pricing")
+        && !prp.is_null()
+        && let Some(price) = crate::multiplier::probe::extract_per_request_pricing_value(prp)
+    {
+        return (Some(price), true);
+    }
+
+    let explicit_non_call = obj
+        .get("billing_mode")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            obj.get("pricing")
+                .and_then(|p| p.get("billing_mode"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .is_some_and(|m| {
+            matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "token" | "tokens" | "per_token" | "video" | "per_second" | "second" | "seconds"
+            )
+        });
+    if explicit_non_call {
+        return (None, has_meta);
+    }
+
+    if let Some(pricing) = obj.get("pricing")
+        && pricing.is_object()
+        && let Some(price) = crate::multiplier::probe::extract_sub2api_pricing_object(pricing)
+    {
+        return (Some(price), true);
+    }
+
+    if let Some(price) = crate::multiplier::probe::extract_sub2api_pricing_object(entry) {
+        return (Some(price), true);
+    }
+
+    if let Some(price) = crate::multiplier::probe::extract_new_api_item_call_price(entry) {
+        return (Some(price), true);
+    }
+
+    (None, has_meta)
+}
+
+#[cfg(test)]
+fn parse_model_list(bytes: &[u8]) -> std::result::Result<Vec<String>, UpstreamError> {
+    let catalog = parse_model_catalog(bytes)?;
+    Ok(catalog.entries.into_iter().map(|entry| entry.id).collect())
 }
 
 /// 把账号 Base URL 与端点路径拼成最终 URL。
@@ -1784,5 +1900,66 @@ mod tests {
             allowed.resolve(name).await.is_ok(),
             "显式开启内网访问的账号必须能解析"
         );
+    }
+
+    #[test]
+    fn model_catalog_extracts_sub2api_per_request_pricing_and_skips_token_models() {
+        use crate::domain::Multiplier;
+
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "data": [{"id": "gpt-4o"}]
+        }))
+        .unwrap();
+        let plain_cat = parse_model_catalog(&plain).unwrap();
+        assert!(!plain_cat.has_pricing_metadata);
+        assert_eq!(plain_cat.entries[0].call_price, None);
+
+        let sub2api = serde_json::to_vec(&serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "gpt-5.6-sol",
+                    "input_price": 2.5,
+                    "output_price": 10.0,
+                    "metadata_source": "channel"
+                },
+                {
+                    "id": "doubao-seedream-5-0",
+                    "per_request_pricing": {"per_request": 0.45, "unit": "USD/request"},
+                    "metadata_source": "channel"
+                },
+                {
+                    "id": "gemini-3-pro-image",
+                    "pricing": {
+                        "billing_mode": "image",
+                        "intervals": [
+                            {"tier_label": "4K", "per_request_price": 0.24},
+                            {"tier_label": "1K", "per_request_price": 0.12}
+                        ]
+                    }
+                },
+                {
+                    "id": "token-with-zero-field",
+                    "pricing": {
+                        "billing_mode": "token",
+                        "per_request_price": 0
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let cat = parse_model_catalog(&sub2api).unwrap();
+        assert!(cat.has_pricing_metadata);
+        assert_eq!(cat.entries.len(), 4);
+        assert_eq!(cat.entries[0].call_price, None);
+        assert_eq!(
+            cat.entries[1].call_price,
+            Some(Multiplier::parse("0.45").unwrap())
+        );
+        assert_eq!(
+            cat.entries[2].call_price,
+            Some(Multiplier::parse("0.12").unwrap())
+        );
+        assert_eq!(cat.entries[3].call_price, None);
     }
 }

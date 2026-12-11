@@ -229,8 +229,16 @@ async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) 
         let sync_interval = state.settings.get().model_sync;
         let sync_secs = sync_interval.as_secs() as i64;
         let mut due_accounts = Vec::new();
-        for account in accounts.iter().filter(|a| a.auto_sync && a.enabled) {
+        for account in accounts
+            .iter()
+            .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
+        {
             let due = *next_run.entry(account.id.clone()).or_insert_with(|| {
+                if !account.auto_sync {
+                    // 非托管的自动来源账号：启动后错峰 45 秒再做首轮按次价格同步，
+                    // 避开启动瞬间与倍率探针争抢上游连接。
+                    return now + jitter(Duration::from_secs(45));
+                }
                 // 重启后若上次同步仍在间隔内，顺延剩余时间（加抖动），避免
                 // 上百个账号在启动瞬间同时打上游模型列表。
                 if let Some(synced_at) = account.model_synced_at
@@ -259,8 +267,28 @@ async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) 
                 let state = Arc::clone(&state);
                 let gate = Arc::clone(&probe_gate);
                 async move {
-                    let _permit = gate.acquire(&account.base_url).await;
-                    crate::discovery::sync_managed(&state, account).await
+                    if account.auto_sync {
+                        let _permit = gate.acquire(&account.base_url).await;
+                        crate::discovery::sync_managed(&state, account).await
+                    } else {
+                        // 手动选模的自动来源账号：仅当目录已有模型时后台同步上游按次单价，不增删选模。
+                        if state
+                            .store
+                            .list_account_models(&account.id)
+                            .await?
+                            .is_empty()
+                        {
+                            return Ok(0);
+                        }
+                        let _permit = gate.acquire(&account.base_url).await;
+                        crate::discovery::refresh_call_prices(
+                            &state,
+                            account,
+                            crate::config::Revision::Background,
+                        )
+                        .await
+                        .map(|report| report.priced_models)
+                    }
                 }
             }))
             .await;
@@ -318,16 +346,16 @@ async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) 
                 next_run.insert(account.id.clone(), done + jitter(wait));
             }
         }
-        // 已删除或已关闭托管的账号不再保留调度项。
+        // 已删除、已停用或既非托管又非自动来源的账号不再保留调度项。
         next_run.retain(|id, _| {
-            accounts
-                .iter()
-                .any(|a| a.auto_sync && a.enabled && &a.id == id)
+            accounts.iter().any(|a| {
+                a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
+            })
         });
         fail_streaks.retain(|id, _| {
-            accounts
-                .iter()
-                .any(|a| a.auto_sync && a.enabled && &a.id == id)
+            accounts.iter().any(|a| {
+                a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
+            })
         });
     }
 }
