@@ -392,12 +392,13 @@ struct Sub2ApiBilling {
 }
 
 impl Sub2ApiBilling {
-    /// 有效倍率的取值优先级：早期字段 → 现场字段 → 解析后的倍率。
+    /// 有效倍率的取值优先级：早期字段 → 现场字段 → 解析后的倍率 → 分组倍率兜底。
     fn effective(&self) -> Option<&serde_json::Value> {
         self.effective_multiplier
             .as_ref()
             .or(self.effective_rate_multiplier.as_ref())
             .or(self.resolved_rate_multiplier.as_ref())
+            .or(self.group_rate_multiplier.as_ref())
     }
 
     /// 观察时间归一成 Unix 秒（两种现场形状都接受）。

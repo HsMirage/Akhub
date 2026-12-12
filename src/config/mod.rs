@@ -91,9 +91,18 @@ pub struct LogicalModelView {
 }
 
 impl LogicalModelView {
-    /// 是否应当出现在 `/v1/models` 中：启用、有目标且至少有一个暴露名。
+    /// 静态配置口径下是否可列出：逻辑模型启用且至少有一个未停用目标暴露主名。
+    ///
+    /// 运行时动态停用（倍率超限/未知硬停、无可用 Key、Key 失效或额度耗尽硬停）
+    /// 由 `gateway::models::listable_model_names_by_model` 进一步过滤。
     pub fn is_listable(&self) -> bool {
-        self.model.enabled && self.exposed && !self.targets.is_empty()
+        self.model.enabled
+            && self.targets.iter().any(|target| {
+                target.account.enabled
+                    && target.target.enabled
+                    && (!target.account.hide_original
+                        || target.target.upstream_model != self.model.name)
+            })
     }
 
     /// 主名是否可达。零目标或整体被隐藏时返回 false。

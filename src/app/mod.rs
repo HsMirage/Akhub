@@ -549,6 +549,8 @@ pub struct AppState {
     pub runtime: Runtime,
     /// 倍率刷新任务的句柄，供后台的"立即刷新"按钮插队（§11.3）。
     pub refresh: tasks::RefreshHandle,
+    /// 模型同步任务的句柄，供编辑/启用/改间隔/手动同步时立即唤醒或同步排期（§16.2）。
+    pub model_sync: tasks::ModelSyncHandle,
     /// 主密钥来自环境变量，供后台展示密钥状态。
     pub master_key_from_env: bool,
     /// 数据目录：大请求体的临时文件落在这里（§17.3、§19.4）。
@@ -647,6 +649,7 @@ impl AppState {
             response_writer,
             runtime,
             refresh: tasks::RefreshHandle::default(),
+            model_sync: tasks::ModelSyncHandle::default(),
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
             cost_cache: CostCache::default(),

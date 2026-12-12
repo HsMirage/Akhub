@@ -293,6 +293,10 @@ pub fn router() -> Router<SharedState> {
             post(r::refresh_all_multipliers),
         )
         .route(
+            "/admin/api/accounts/sync-models",
+            post(r::sync_all_account_models),
+        )
+        .route(
             "/admin/api/accounts/{id}/refresh-multiplier",
             post(r::refresh_account_multiplier),
         )

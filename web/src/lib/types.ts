@@ -702,6 +702,20 @@ export interface BatchMultiplierRefreshResult {
   notice: string;
 }
 
+/** 批量同步上游模型的结果：逐账号收集，一个失败不影响其余（§16.2）。 */
+export interface BatchModelSyncResult {
+  total: number;
+  synced: number;
+  failed: number;
+  results: {
+    account_id: string;
+    name: string;
+    managed_models: number;
+  }[];
+  errors: { account_id: string; name: string; error: string }[];
+  notice: string;
+}
+
 /** 成本页的一条账号流量行（§6.8）。 */
 export interface CostAccountRow {
   account_id: string;

@@ -38,19 +38,13 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         .flat_map(|g| g.models.values())
         .map(|m| m.targets.len())
         .sum();
-    let listable: usize = config
-        .groups
-        .iter()
-        .flat_map(|g| g.models.values())
-        .filter(|m| m.is_listable())
-        .map(|m| m.exposed_names().len())
-        .sum();
-    let unlisted: usize = config
-        .groups
-        .iter()
-        .flat_map(|g| g.models.values())
-        .filter(|m| !m.is_listable())
-        .count();
+    let mut listable = 0usize;
+    let mut unlisted = 0usize;
+    for group in &config.groups {
+        let listed = crate::gateway::models::listable_model_names_by_model(&state, group);
+        listable += listed.values().map(Vec::len).sum::<usize>();
+        unlisted += group.models.len().saturating_sub(listed.len());
+    }
 
     // 倍率告警（§11.4）：宽限期内黄色，硬停或探针系统性故障红色。
     let now = crate::storage::now_unix();
@@ -60,7 +54,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
     for group in &config.groups {
         let mut seen = std::collections::HashSet::new();
         for target in group.models.values().flat_map(|m| m.targets.iter()) {
-            if !seen.insert(target.account.id.clone()) {
+            if !target.account.enabled || !seen.insert(target.account.id.clone()) {
                 continue;
             }
             let effective =
@@ -348,6 +342,10 @@ pub async fn update_settings(
         })
         .await?;
     let applied = state.settings.replace(next);
+    state
+        .refresh
+        .notify_settings_changed(applied.multiplier_refresh);
+    state.model_sync.notify_settings_changed(applied.model_sync);
     audit(&state, &admin, "update_settings", "system").await;
     Ok(Json(settings_json(&applied)))
 }
@@ -504,7 +502,7 @@ fn group_alerts(
     let mut seen = std::collections::HashSet::new();
     let (mut hard_stopped, mut stale, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     for target in view.models.values().flat_map(|m| m.targets.iter()) {
-        if !seen.insert(target.account.id.clone()) {
+        if !target.account.enabled || !seen.insert(target.account.id.clone()) {
             continue;
         }
         let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
@@ -685,13 +683,14 @@ fn group_alerts(
     }
 
     // 一个可列出的模型都没有：客户端拉 /v1/models 会拿到空列表。
-    if view.models.values().all(|model| !model.is_listable()) {
+    if crate::gateway::models::listable_model_names_by_model(state, view).is_empty() {
         alerts.push(GroupAlertDto {
             level: "warn",
             text: if total == 0 {
                 "该分组还没有任何调度目标，/v1/models 会返回空列表".to_string()
             } else {
-                "所有逻辑模型都被停用或没有目标，/v1/models 会返回空列表".to_string()
+                "所有逻辑模型均因停用、无可用目标或账号停用而未暴露，/v1/models 会返回空列表"
+                    .to_string()
             },
         });
     }
@@ -1661,6 +1660,7 @@ pub async fn create_account(
         .await?;
     audit(&state, &admin, "create_account", &account.id).await;
     kick_multiplier_refresh(&state, &account);
+    kick_model_sync(&state, &account);
 
     let has_token = token.is_some();
     Ok((
@@ -2062,6 +2062,8 @@ pub async fn update_account(
     let mut account = find_account(&state, &id).await?;
     let original_name = account.name.clone();
     let original_group_id = account.group_id.clone();
+    let was_enabled = account.enabled;
+    let was_auto_sync = account.auto_sync;
     let sync_same_name = patch.sync_same_name;
     let sync_expected_name = patch.sync_expected_name;
     let sync_expected_group_id = patch.sync_expected_group_id;
@@ -2301,9 +2303,20 @@ pub async fn update_account(
         audit(&state, &admin, "move_account", &account.id).await;
     }
     audit(&state, &admin, "update_account", &account.id).await;
-    // 改过凭据/分组/来源之后立刻插队探一次：否则列表上会继续显示旧的占位值，
-    // 管理员会以为刚才的修改没生效。
+    // 改过凭据/分组/来源/启停之后立刻插队探一次：否则列表上会继续显示旧值或困在旧退避里。
     kick_multiplier_refresh(&state, &account);
+    let should_kick_models = (!was_enabled && account.enabled)
+        || (!was_auto_sync && account.auto_sync)
+        || credentials_replaced
+        || group_changed
+        || sync_flags.base_url
+        || sync_flags.preferred_protocol
+        || sync_flags.adaptive_protocol
+        || sync_flags.new_api_group
+        || sync_flags.multiplier_mode;
+    if should_kick_models {
+        kick_model_sync(&state, &account);
+    }
 
     let mut synced_accounts = Vec::with_capacity(peer_syncs.len());
     for peer in &peer_syncs {
@@ -2312,6 +2325,16 @@ pub async fn update_account(
         }
         audit(&state, &admin, "sync_account", &peer.account.id).await;
         kick_multiplier_refresh(&state, &peer.account);
+        if peer.credentials_replaced
+            || sync_flags.auto_sync
+            || sync_flags.base_url
+            || sync_flags.preferred_protocol
+            || sync_flags.adaptive_protocol
+            || sync_flags.new_api_group
+            || sync_flags.multiplier_mode
+        {
+            kick_model_sync(&state, &peer.account);
+        }
         if let Some(group_id) = peer.account.group_id.clone() {
             synced_accounts.push(SyncedAccountDto {
                 id: peer.account.id.clone(),
@@ -2344,8 +2367,16 @@ pub async fn refresh_account_multiplier(
     // 与后台定时任务共用同一条探测与落库路径，但同步等待结果：按钮点下去
     // 就是一次真实探测，而不是"排进下一轮"。
     let reading = match crate::multiplier::refresh::refresh_account_now(&state, &account).await {
-        Ok(reading) => reading,
+        Ok(reading) => {
+            state.refresh.record_external(&account.id, true, false);
+            reading
+        }
         Err(error) => {
+            state.refresh.record_external(
+                &account.id,
+                false,
+                crate::multiplier::probe::is_permanent_error(&error),
+            );
             let text = crate::security::redact::text(&error.to_string());
             audit_result(&state, &admin, "refresh_multiplier", &account.id, "failed").await;
             return Err(AdminError::new(
@@ -2354,12 +2385,15 @@ pub async fn refresh_account_multiplier(
             ));
         }
     };
+    let now = crate::storage::now_unix();
+    let effective_value = reading.current(now).mul_ceil(account.calibration);
     audit(&state, &admin, "refresh_multiplier", &account.id).await;
     Ok(Json(json!({
         "refreshed": true,
-        "effective_multiplier": reading.multiplier,
+        "effective_multiplier": effective_value,
+        "upstream_multiplier": reading.multiplier,
         "observed_at": reading.observed_at,
-        "notice": format!("已重新探测：当前有效倍率 {}", reading.multiplier),
+        "notice": format!("已重新探测：当前有效倍率 {effective_value}"),
     })))
 }
 
@@ -2522,6 +2556,8 @@ pub async fn refresh_all_multipliers(
     State(state): State<SharedState>,
     admin: Admin,
 ) -> AdminResult<Json<Value>> {
+    use futures::stream::{self, StreamExt as _};
+
     let accounts: Vec<_> = state
         .store
         .list_accounts()
@@ -2533,31 +2569,57 @@ pub async fn refresh_all_multipliers(
 
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
-    // 有界并发探测（每批 6 个）：把原本纯串行的 N × RTT 缩短到约 (N/6) × RTT，
-    // 同时避免一次性并发打爆出站连接池或触发上游限流。
-    for batch in accounts.chunks(6) {
-        let outcomes = futures::future::join_all(batch.iter().map(|account| {
-            let state = state.clone();
-            async move {
-                let result = crate::multiplier::refresh::refresh_account_now(&state, account).await;
-                (account, result)
-            }
-        }))
-        .await;
-        for (account, outcome) in outcomes {
-            match outcome {
-                Ok(reading) => refreshed.push(json!({
+    // 按站点交错 + 单站点串行闸门：既最大化跨站点并行度（全局 ≤ MAX_CONCURRENT_PROBES），
+    // 又避免同站点几十个账号被并发打成 429/403。
+    let gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
+        crate::multiplier::refresh::MAX_CONCURRENT_PROBES,
+    ));
+    let borrowed: Vec<&Account> = accounts.iter().collect();
+    let interleaved: Vec<Account> =
+        crate::multiplier::refresh::interleave_by_site(&borrowed, borrowed.len())
+            .into_iter()
+            .cloned()
+            .collect();
+    let window = interleaved
+        .len()
+        .clamp(1, crate::multiplier::refresh::MAX_CONCURRENT_PROBES * 4);
+    let mut results = stream::iter(interleaved.into_iter().map(|account| {
+        let state = state.clone();
+        let gate = Arc::clone(&gate);
+        async move {
+            let _permit = gate.acquire(&account.base_url).await;
+            let result = crate::multiplier::refresh::refresh_account_now(&state, &account).await;
+            (account, result)
+        }
+    }))
+    .buffer_unordered(window);
+
+    let now = crate::storage::now_unix();
+    while let Some((account, outcome)) = results.next().await {
+        match outcome {
+            Ok(reading) => {
+                state.refresh.record_external(&account.id, true, false);
+                let effective_value = reading.current(now).mul_ceil(account.calibration);
+                refreshed.push(json!({
                     "account_id": account.id,
                     "name": account.name,
-                    "effective_multiplier": reading.multiplier,
+                    "effective_multiplier": effective_value,
+                    "upstream_multiplier": reading.multiplier,
                     "observed_at": reading.observed_at,
-                })),
-                Err(error) => failed.push(json!({
+                }));
+            }
+            Err(error) => {
+                state.refresh.record_external(
+                    &account.id,
+                    false,
+                    crate::multiplier::probe::is_permanent_error(&error),
+                );
+                failed.push(json!({
                     "account_id": account.id,
                     "name": account.name,
                     // 探测错误可能带上游原文，转发前必须脱敏（§20.2）。
                     "error": crate::security::redact::text(&error.to_string()),
-                })),
+                }));
             }
         }
     }
@@ -2571,6 +2633,84 @@ pub async fn refresh_all_multipliers(
         "results": refreshed,
         "errors": failed,
         "notice": format!("已刷新 {ok}/{total} 个自动倍率账号"),
+    })))
+}
+
+/// 批量同步所有启用中的自动同步（托管）账号的上游模型列表（§16.2）。
+///
+/// 按站点交错并经 `ProbeGate` 限流（跨站点有界并发、单站点串行、写库前释放闸门），
+/// 单个账号失败不影响其他账号，并立即清除成功账号在后台任务里的旧退避状态。
+pub async fn sync_all_account_models(
+    State(state): State<SharedState>,
+    admin: Admin,
+) -> AdminResult<Json<Value>> {
+    use futures::stream::{self, StreamExt as _};
+
+    let accounts: Vec<_> = state
+        .store
+        .list_accounts()
+        .await
+        .map_err(AdminError::internal)?
+        .into_iter()
+        .filter(|account| account.enabled && account.auto_sync)
+        .collect();
+
+    let mut synced = Vec::new();
+    let mut failed = Vec::new();
+    let gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
+        crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS,
+    ));
+    let borrowed: Vec<&Account> = accounts.iter().collect();
+    let interleaved: Vec<Account> =
+        crate::multiplier::refresh::interleave_by_site(&borrowed, borrowed.len())
+            .into_iter()
+            .cloned()
+            .collect();
+    let window = interleaved
+        .len()
+        .clamp(1, crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS * 4);
+    let mut results = stream::iter(interleaved.into_iter().map(|account| {
+        let state = state.clone();
+        let gate = Arc::clone(&gate);
+        async move {
+            let result = discovery::sync_managed_with_gate(&state, &account, &gate).await;
+            (account, result)
+        }
+    }))
+    .buffer_unordered(window);
+
+    let sync_interval = state.settings.get().model_sync;
+    while let Some((account, outcome)) = results.next().await {
+        match outcome {
+            Ok(managed_models) => {
+                state
+                    .model_sync
+                    .record_external(&account.id, true, sync_interval);
+                synced.push(json!({
+                    "account_id": account.id,
+                    "name": account.name,
+                    "managed_models": managed_models,
+                }));
+            }
+            Err(error) => {
+                failed.push(json!({
+                    "account_id": account.id,
+                    "name": account.name,
+                    "error": crate::security::redact::text(&format!("{error:#}")),
+                }));
+            }
+        }
+    }
+    audit(&state, &admin, "sync_all_account_models", "all").await;
+    let total = accounts.len();
+    let ok = synced.len();
+    Ok(Json(json!({
+        "total": total,
+        "synced": ok,
+        "failed": failed.len(),
+        "results": synced,
+        "errors": failed,
+        "notice": format!("已同步 {ok}/{total} 个自动同步账号的模型"),
     })))
 }
 
@@ -2986,19 +3126,32 @@ pub async fn list_logical_models(
         .await
         .map_err(AdminError::internal)?;
     let config = state.config.current();
+    let listed_by_group: HashMap<&str, HashMap<String, Vec<String>>> = config
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.group.id.as_str(),
+                crate::gateway::models::listable_model_names_by_model(&state, group),
+            )
+        })
+        .collect();
     let dtos: Vec<LogicalModelDto> = models
         .iter()
         .map(|model| {
             let view = config
                 .group_by_id(&model.group_id)
                 .and_then(|g| g.models.get(&model.name));
+            let listed = listed_by_group
+                .get(model.group_id.as_str())
+                .is_some_and(|map| map.contains_key(&model.name));
             LogicalModelDto {
                 id: model.id.clone(),
                 group_id: model.group_id.clone(),
                 name: model.name.clone(),
                 enabled: model.enabled,
                 dispatch_targets: view.map(|v| v.targets.len()).unwrap_or(0),
-                listed: view.map(|v| v.is_listable()).unwrap_or(false),
+                listed,
             }
         })
         .collect();
@@ -4119,6 +4272,9 @@ pub async fn refresh_account_models(
             }));
         }
     };
+    state
+        .model_sync
+        .record_external(&account.id, true, state.settings.get().model_sync);
     audit(&state, &admin, "refresh_account_models", &id).await;
     let eff_mult = account_current_multiplier(&state, &account);
     Ok(Json(
@@ -4348,6 +4504,9 @@ pub async fn sync_account_models(
         .map_err(|error| {
             AdminError::new(StatusCode::BAD_GATEWAY, format!("模型同步失败：{error:#}"))
         })?;
+    state
+        .model_sync
+        .record_external(&account.id, true, state.settings.get().model_sync);
     audit(&state, &admin, "sync_account_models", &id).await;
     Ok(Json(json!({ "managed_models": managed })))
 }
@@ -6118,8 +6277,15 @@ fn conflict_or_internal(error: anyhow::Error, message: &str) -> AdminError {
 ///
 /// 手动来源不插队：它不需要探测，插了也只是白跑一轮。
 fn kick_multiplier_refresh(state: &SharedState, account: &Account) {
-    if account.multiplier_mode.is_automatic() {
+    if account.enabled && account.multiplier_mode.is_automatic() {
         state.refresh.force(&account.id);
+    }
+}
+
+/// 把开启自动同步的已启用账号插队到模型同步队列并立刻唤醒后台任务（§16.2）。
+fn kick_model_sync(state: &SharedState, account: &Account) {
+    if account.enabled && account.auto_sync {
+        state.model_sync.force(&account.id);
     }
 }
 

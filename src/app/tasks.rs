@@ -24,47 +24,155 @@ const REFRESH_TICK: Duration = Duration::from_secs(10);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 /// 模型自动同步的检查周期。真正的同步时刻由每个账号自己的间隔决定（§16.2）。
 const MODEL_SYNC_TICK: Duration = Duration::from_secs(30);
-/// 一轮模型自动同步同时请求上游的并发上限，避免单个慢上游阻塞整批同步。
-const MAX_CONCURRENT_MODEL_SYNCS: usize = 4;
+/// 一轮模型自动同步同时请求上游的并发上限（单站点仍严格 ≤ 1）。
+pub(crate) const MAX_CONCURRENT_MODEL_SYNCS: usize = 6;
 /// 性能快照的保鲜期：超过就宁可丢弃（§20.1）。
 const SNAPSHOT_HORIZON: i64 = 24 * 3600;
 /// 单次清理的删除批量，避免长事务阻塞写入。
 const PRUNE_BATCH: i64 = 5_000;
 /// 每轮清理最多归还多少个空闲页（4 KiB 一页，约 40 MB）。
 const VACUUM_PAGES: i64 = 10_000;
+/// 模型同步遇到瞬态故障（429/5xx/超时）时的短退避阶梯，避免一次偶发抖动空等半小时以上。
+const TRANSIENT_MODEL_SYNC_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+];
+/// 模型同步遇到持久鉴权/配置错误（401/403/404/缺 Key）时的退避阶梯（最长 2 小时）。
+const PERSISTENT_MODEL_SYNC_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+    Duration::from_secs(1800),
+    Duration::from_secs(3600),
+    Duration::from_secs(7200),
+];
 
-/// 手动刷新按钮用的句柄：让某个账号在下一轮立即进入刷新（§11.3）。
+/// 手动刷新 / 编辑保存后唤醒倍率刷新任务的句柄（§11.3）。
 #[derive(Clone, Default)]
 pub struct RefreshHandle {
     scheduler: Arc<Mutex<Option<Arc<Mutex<refresh::Scheduler>>>>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl RefreshHandle {
-    /// 把账号插队到下一轮。任务尚未启动时静默忽略。
+    /// 把账号插队到下一轮并立刻唤醒刷新循环。任务尚未启动时静默忽略。
     pub fn force(&self, account_id: &str) {
-        let Ok(slot) = self.scheduler.lock() else {
-            return;
-        };
-        if let Some(scheduler) = slot.as_ref()
+        if let Ok(slot) = self.scheduler.lock()
+            && let Some(scheduler) = slot.as_ref()
             && let Ok(mut scheduler) = scheduler.lock()
         {
             scheduler.force(account_id, Instant::now());
         }
+        self.wake.notify_one();
+    }
+
+    /// 同步一次外部（手动单号/批量）倍率刷新结果，避免后台调度仍困在旧失败退避里。
+    pub fn record_external(&self, account_id: &str, ok: bool, permanent: bool) {
+        if let Ok(slot) = self.scheduler.lock()
+            && let Some(scheduler) = slot.as_ref()
+            && let Ok(mut scheduler) = scheduler.lock()
+        {
+            scheduler.record_with_kind(account_id, ok, permanent, Instant::now());
+        }
+    }
+
+    /// 系统设置里的倍率刷新间隔变更后立即收紧调度表并唤醒任务。
+    pub fn notify_settings_changed(&self, interval: Duration) {
+        if let Ok(slot) = self.scheduler.lock()
+            && let Some(scheduler) = slot.as_ref()
+            && let Ok(mut scheduler) = scheduler.lock()
+        {
+            scheduler.set_interval(interval, Instant::now());
+        }
+        self.wake.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct ModelSyncSchedule {
+    /// 每个账号的下一次同步时刻；不在这里的账号表示尚未排期。
+    next_run: HashMap<String, Instant>,
+    /// 连续同步失败次数，用于瞬态/持久分级退避。
+    fail_streaks: HashMap<String, u32>,
+    /// 记录账号上一次观察时的 `auto_sync` 开关，检测从关闭切到开启并立刻同步。
+    was_auto_sync: HashMap<String, bool>,
+    /// 最近生效的同步间隔，用于在设置缩短间隔时立即收紧已有排期。
+    last_interval: Option<Duration>,
+}
+
+impl ModelSyncSchedule {
+    fn clamp_if_shortened(&mut self, interval: Duration, now: Instant) {
+        let shortened = self.last_interval.is_some_and(|old| interval < old);
+        self.last_interval = Some(interval);
+        if shortened {
+            for (account_id, due_at) in &mut self.next_run {
+                if self.fail_streaks.contains_key(account_id) {
+                    continue;
+                }
+                let cap = now + jitter(interval);
+                if *due_at > cap {
+                    *due_at = cap;
+                }
+            }
+        }
+    }
+}
+
+/// 后台模型同步任务的唤醒与排期同步句柄（§16.2）。
+#[derive(Clone, Default)]
+pub struct ModelSyncHandle {
+    schedule: Arc<Mutex<ModelSyncSchedule>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl ModelSyncHandle {
+    /// 清除失败退避、把账号排期提前到现在并立即唤醒模型同步循环。
+    pub fn force(&self, account_id: &str) {
+        if let Ok(mut schedule) = self.schedule.lock() {
+            schedule.fail_streaks.remove(account_id);
+            schedule
+                .next_run
+                .insert(account_id.to_string(), Instant::now());
+        }
+        self.wake.notify_one();
+    }
+
+    /// 同步一次手动模型拉取/托管同步的结果，清掉旧的失败退避并重排下次同步时刻。
+    pub fn record_external(&self, account_id: &str, ok: bool, interval: Duration) {
+        if !ok {
+            return;
+        }
+        if let Ok(mut schedule) = self.schedule.lock() {
+            schedule.fail_streaks.remove(account_id);
+            schedule
+                .next_run
+                .insert(account_id.to_string(), Instant::now() + jitter(interval));
+        }
+    }
+
+    /// 系统设置里的模型同步间隔变更后，若间隔缩短则立即收紧非退避排期并唤醒任务。
+    pub fn notify_settings_changed(&self, interval: Duration) {
+        if let Ok(mut schedule) = self.schedule.lock() {
+            schedule.clamp_if_shortened(interval, Instant::now());
+        }
+        self.wake.notify_one();
     }
 }
 
 /// 拉起全部后台任务。
 ///
-/// 句柄取自 `state.refresh`：后台接口拿到的是同一个对象，因此"立即刷新"按钮
-/// 在任务启动后自然生效，启动前按下也只是静默忽略。
+/// 句柄取自 `state.refresh` / `state.model_sync`：后台接口拿到的是同一个对象，
+/// 因此编辑保存、改配置间隔与手动刷新按钮都能立即唤醒或同步后台排期。
 ///
 /// 周期任务都在 [`supervise`] 下运行：一次 panic 只会让它稍后重启，不会让
 /// 清理、快照或刷新从此停掉。
 pub fn spawn(state: &SharedState) {
     let weak = Arc::downgrade(state);
-    // 倍率刷新与模型自动同步共享同一把探测闸门：跨两项任务合计仍严格遵守
-    // 「全局 ≤ 4、同一上游站点同时 ≤ 1」，防止多账号站点同时被两类后台任务打超时。
-    let probe_gate = Arc::new(refresh::ProbeGate::new(refresh::MAX_CONCURRENT_PROBES));
+    // 倍率刷新（轻量单请求）与模型同步（可能含分页 + 模型广场下载）各自拥有独立的
+    // 按站点互斥闸门，既保证单站点不被同类任务并发冲击，又防止重量级模型同步阻塞倍率更新。
+    let multiplier_gate = Arc::new(refresh::ProbeGate::new(refresh::MAX_CONCURRENT_PROBES));
+    let model_sync_gate = Arc::new(refresh::ProbeGate::new(MAX_CONCURRENT_MODEL_SYNCS));
     supervise("快照落盘", {
         let weak = weak.clone();
         move || snapshots(weak.clone())
@@ -72,13 +180,14 @@ pub fn spawn(state: &SharedState) {
     supervise("倍率刷新", {
         let weak = weak.clone();
         let handle = state.refresh.clone();
-        let gate = Arc::clone(&probe_gate);
+        let gate = Arc::clone(&multiplier_gate);
         move || multiplier_refresh(weak.clone(), handle.clone(), Arc::clone(&gate))
     });
     supervise("模型同步", {
         let weak = weak.clone();
-        let gate = Arc::clone(&probe_gate);
-        move || model_sync(weak.clone(), Arc::clone(&gate))
+        let handle = state.model_sync.clone();
+        let gate = Arc::clone(&model_sync_gate);
+        move || model_sync(weak.clone(), handle.clone(), Arc::clone(&gate))
     });
     supervise("过期清理", move || cleanup(weak.clone()));
 }
@@ -138,8 +247,15 @@ async fn multiplier_refresh(
 
     let mut ticker = tokio::time::interval(REFRESH_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut drain_immediately = false;
     loop {
-        ticker.tick().await;
+        if !drain_immediately {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = handle.wake.notified() => {}
+            }
+        }
+        drain_immediately = false;
         let Some(state) = state.upgrade() else {
             return;
         };
@@ -150,7 +266,7 @@ async fn multiplier_refresh(
                 continue;
             }
         };
-        // 后台可能刚改过刷新间隔：每一轮都取最新值，不必重启进程。
+        // 后台可能刚改过刷新间隔：每一轮都取最新值，若缩短间隔立即收紧已有排期。
         let interval = state.settings.get().multiplier_refresh;
 
         let now = Instant::now();
@@ -158,7 +274,7 @@ async fn multiplier_refresh(
             let Ok(mut scheduler) = scheduler.lock() else {
                 return;
             };
-            scheduler.set_interval(interval);
+            scheduler.set_interval(interval, now);
             state.runtime.multipliers.set_refresh_interval(interval);
             scheduler.retain(&accounts);
             scheduler.due(&accounts, now).into_iter().cloned().collect()
@@ -191,28 +307,59 @@ async fn multiplier_refresh(
             let done = Instant::now();
             for (account_id, ok) in &stats.outcomes {
                 let permanent = !ok && stats.permanent_failures.contains(account_id);
-                scheduler.record_with_kind(account_id, *ok, permanent, done);
+                scheduler.record_round_outcome(account_id, *ok, permanent, now, done);
             }
+            // 若还有超出单批上限的已到期账号，立刻续跑下一批，不必白等 10 秒 tick。
+            drain_immediately = scheduler.has_due(&accounts, done);
         }
+    }
+}
+
+/// 判定一次模型同步失败是否属于持久鉴权/配置错误（401/403/404/缺 Key）。
+///
+/// 瞬态故障（429/5xx/超时/连接抖动）走短退避（1–10 分钟），持久错误走长退避
+/// （5 分钟–2 小时），避免单次偶发 429/503 把模型同步拖延半小时到数小时。
+fn is_persistent_sync_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("状态码 401")
+        || text.contains("状态码 403")
+        || text.contains("状态码 404")
+        || text.contains("还没有启用的 API Key")
+        || text.contains("缺少 API Key")
+        || text.contains("缺少 New API")
+        || text.contains("环回、内网或云元数据网段")
+}
+
+fn model_sync_backoff(streak: u32, persistent: bool, interval: Duration) -> Duration {
+    let idx = streak.saturating_sub(1) as usize;
+    if persistent {
+        let step = PERSISTENT_MODEL_SYNC_BACKOFF[idx.min(PERSISTENT_MODEL_SYNC_BACKOFF.len() - 1)];
+        step.max(interval.min(Duration::from_secs(300)))
+    } else {
+        let step = TRANSIENT_MODEL_SYNC_BACKOFF[idx.min(TRANSIENT_MODEL_SYNC_BACKOFF.len() - 1)];
+        step.min(interval.min(Duration::from_secs(900)))
     }
 }
 
 /// 模型自动同步（§16.2）。
 ///
 /// 开了 `auto_sync` 的账号按各自的同步间隔全量托管上游模型，间隔带抖动，
-/// 避免所有账号在同一时刻打上游的模型列表接口。刚打开开关的账号在下一轮
-/// 检查（30 秒内）就会得到首次同步。失败只记日志，下个间隔再试。
-async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) {
+/// 避免所有账号在同一时刻打上游的模型列表接口。刚打开开关、改密或缩短间隔的
+/// 账号会通过 `ModelSyncHandle` 立即唤醒执行，不再空等旧周期或旧退避。
+async fn model_sync(
+    state: Weak<AppState>,
+    handle: ModelSyncHandle,
+    probe_gate: Arc<refresh::ProbeGate>,
+) {
+    use futures::stream::{self, StreamExt as _};
+
     let mut ticker = tokio::time::interval(MODEL_SYNC_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // 每个账号的下一次同步时刻；不在这里的账号表示从未同步过，立即执行。
-    let mut next_run: HashMap<String, Instant> = HashMap::new();
-    // 连续同步失败次数：对长期 403/401/429 的账号指数退避（最长 6 小时），
-    // 并在重复失败时降级到 DEBUG，避免每 30 分钟在生产日志里刷屏。
-    let mut fail_streaks: HashMap<String, u32> = HashMap::new();
-    const MAX_SYNC_BACKOFF: Duration = Duration::from_secs(6 * 3600);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = handle.wake.notified() => {}
+        }
         let Some(state) = state.upgrade() else {
             return;
         };
@@ -228,135 +375,176 @@ async fn model_sync(state: Weak<AppState>, probe_gate: Arc<refresh::ProbeGate>) 
         let now_unix = crate::storage::now_unix();
         let sync_interval = state.settings.get().model_sync;
         let sync_secs = sync_interval.as_secs() as i64;
-        let mut due_accounts = Vec::new();
-        for account in accounts
-            .iter()
-            .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
-        {
-            let due = *next_run.entry(account.id.clone()).or_insert_with(|| {
-                if !account.auto_sync {
-                    // 非托管的自动来源账号：启动后错峰 45 秒再做首轮按次价格同步，
-                    // 避开启动瞬间与倍率探针争抢上游连接。
-                    return now + jitter(Duration::from_secs(45));
+        let due_accounts: Vec<_> = {
+            let Ok(mut schedule) = handle.schedule.lock() else {
+                return;
+            };
+            schedule.clamp_if_shortened(sync_interval, now);
+            let mut due_list = Vec::new();
+            for account in accounts
+                .iter()
+                .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
+            {
+                // 从关闭切到开启 `auto_sync` 时（即使此前因自动倍率已在表里），立即同步并清旧退避。
+                let switched_on_auto_sync =
+                    account.auto_sync && schedule.was_auto_sync.get(&account.id) == Some(&false);
+                schedule
+                    .was_auto_sync
+                    .insert(account.id.clone(), account.auto_sync);
+                if switched_on_auto_sync {
+                    schedule.fail_streaks.remove(&account.id);
+                    schedule.next_run.insert(account.id.clone(), now);
                 }
-                // 重启后若上次同步仍在间隔内，顺延剩余时间（加抖动），避免
-                // 上百个账号在启动瞬间同时打上游模型列表。
-                if let Some(synced_at) = account.model_synced_at
-                    && synced_at <= now_unix
-                {
-                    let elapsed = now_unix - synced_at;
-                    if elapsed < sync_secs {
-                        let remaining = Duration::from_secs((sync_secs - elapsed) as u64);
-                        return now + jitter(remaining);
-                    }
+
+                let due = *schedule
+                    .next_run
+                    .entry(account.id.clone())
+                    .or_insert_with(|| {
+                        if !account.auto_sync {
+                            // 非托管的自动来源账号：启动后错峰 45 秒再做首轮按次价格同步，
+                            // 避开启动瞬间与倍率探针争抢上游连接。
+                            return now + jitter(Duration::from_secs(45));
+                        }
+                        // 重启后若上次同步仍在间隔内，顺延剩余时间（加抖动），避免
+                        // 上百个账号在启动瞬间同时打上游模型列表。
+                        if let Some(synced_at) = account.model_synced_at
+                            && synced_at <= now_unix
+                        {
+                            let elapsed = now_unix - synced_at;
+                            if elapsed < sync_secs {
+                                let remaining = Duration::from_secs((sync_secs - elapsed) as u64);
+                                return now + jitter(remaining);
+                            }
+                        }
+                        now
+                    });
+                if due <= now {
+                    due_list.push(account.clone());
                 }
-                now
-            });
-            if due <= now {
-                due_accounts.push(account.clone());
             }
+            // 已删除、已停用或既非托管又非自动来源的账号不再保留调度项。
+            let keep = |id: &String| {
+                accounts.iter().any(|a| {
+                    a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
+                })
+            };
+            schedule.next_run.retain(|id, _| keep(id));
+            schedule.fail_streaks.retain(|id, _| keep(id));
+            schedule.was_auto_sync.retain(|id, _| keep(id));
+            due_list
+        };
+        if due_accounts.is_empty() {
+            continue;
         }
 
-        // 按站点拆成互斥波次，并通过共享 probe_gate 与倍率刷新共同约束
-        // 「跨站点最多 MAX_CONCURRENT_MODEL_SYNCS 并发、同一站点同一时刻最多 1 个后台请求在途」。
+        // 按站点交错排布并通过流式并发池执行（由 `probe_gate` 保证跨站点 ≤ MAX_CONCURRENT_MODEL_SYNCS、
+        // 单站点 ≤ 1，且仅在网络拉取期持锁、写库前释放），彻底消除波次级队头阻塞。
         let borrowed_due: Vec<&crate::domain::Account> = due_accounts.iter().collect();
-        for chunk in
-            refresh::partition_host_disjoint_batches(&borrowed_due, MAX_CONCURRENT_MODEL_SYNCS)
-        {
-            let results = futures::future::join_all(chunk.iter().map(|account| {
-                let state = Arc::clone(&state);
-                let gate = Arc::clone(&probe_gate);
-                async move {
-                    if account.auto_sync {
-                        let _permit = gate.acquire(&account.base_url).await;
-                        crate::discovery::sync_managed(&state, account).await
-                    } else {
-                        // 手动选模的自动来源账号：仅当目录已有模型时后台同步上游按次单价，不增删选模。
-                        if state
-                            .store
-                            .list_account_models(&account.id)
-                            .await?
-                            .is_empty()
-                        {
-                            return Ok(0);
-                        }
-                        let _permit = gate.acquire(&account.base_url).await;
-                        crate::discovery::refresh_call_prices(
+        let interleaved: Vec<crate::domain::Account> =
+            refresh::interleave_by_site(&borrowed_due, borrowed_due.len())
+                .into_iter()
+                .cloned()
+                .collect();
+        let window = interleaved.len().clamp(1, MAX_CONCURRENT_MODEL_SYNCS * 4);
+        let mut results_stream = stream::iter(interleaved.into_iter().map(|account| {
+            let state = Arc::clone(&state);
+            let gate = Arc::clone(&probe_gate);
+            async move {
+                let result = if account.auto_sync {
+                    crate::discovery::sync_managed_with_gate(&state, &account, &gate).await
+                } else {
+                    // 手动选模的自动来源账号：仅当目录已有模型时后台同步上游按次单价，不增删选模。
+                    match state.store.list_account_models(&account.id).await {
+                        Ok(rows) if rows.is_empty() => Ok(0),
+                        Ok(_) => crate::discovery::refresh_call_prices_with_gate(
                             &state,
-                            account,
+                            &account,
                             crate::config::Revision::Background,
+                            &gate,
                         )
                         .await
-                        .map(|report| report.priced_models)
-                    }
-                }
-            }))
-            .await;
-            let done = Instant::now();
-            let interval = state.settings.get().model_sync;
-            for (account, result) in chunk.iter().zip(results) {
-                let wait = match result {
-                    Ok(count) => {
-                        let recovered = fail_streaks.remove(&account.id).is_some_and(|n| n > 0);
-                        if recovered {
-                            tracing::info!(
-                                account = %account.name,
-                                account_id = %account.id,
-                                managed = count,
-                                "模型自动同步已恢复"
-                            );
-                        } else {
-                            tracing::debug!(
-                                account = %account.name,
-                                account_id = %account.id,
-                                managed = count,
-                                "完成一轮模型同步"
-                            );
-                        }
-                        interval
-                    }
-                    Err(error) => {
-                        let streak = fail_streaks
-                            .entry(account.id.clone())
-                            .and_modify(|n| *n = n.saturating_add(1))
-                            .or_insert(1);
-                        let factor = 1u32 << (*streak - 1).min(3);
-                        let backoff = interval.saturating_mul(factor).min(MAX_SYNC_BACKOFF);
-                        if *streak == 1 {
-                            tracing::warn!(
-                                account = %account.name,
-                                account_id = %account.id,
-                                next_retry_secs = backoff.as_secs(),
-                                error = %format!("{error:#}"),
-                                "模型自动同步失败"
-                            );
-                        } else {
-                            tracing::debug!(
-                                account = %account.name,
-                                account_id = %account.id,
-                                streak = *streak,
-                                next_retry_secs = backoff.as_secs(),
-                                error = %format!("{error:#}"),
-                                "模型自动同步持续失败，继续退避"
-                            );
-                        }
-                        backoff
+                        .map(|report| report.priced_models),
+                        Err(err) => Err(err),
                     }
                 };
-                next_run.insert(account.id.clone(), done + jitter(wait));
+                (account, result)
             }
+        }))
+        .buffer_unordered(window);
+
+        while let Some((account, result)) = results_stream.next().await {
+            let done = Instant::now();
+            let interval = state.settings.get().model_sync;
+            let Ok(mut schedule) = handle.schedule.lock() else {
+                return;
+            };
+            // 若本轮在途期间管理员再次触发了 force()（如刚更换 Key），丢弃旧请求结果，
+            // 既不把插队时刻推迟，也不给刚修复的账号误记旧失败退避。
+            if schedule
+                .next_run
+                .get(&account.id)
+                .is_some_and(|existing| *existing > now)
+            {
+                continue;
+            }
+            let wait = match result {
+                Ok(count) => {
+                    let recovered = schedule
+                        .fail_streaks
+                        .remove(&account.id)
+                        .is_some_and(|n| n > 0);
+                    if recovered {
+                        tracing::info!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            managed = count,
+                            "模型自动同步已恢复"
+                        );
+                    } else {
+                        tracing::debug!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            managed = count,
+                            "完成一轮模型同步"
+                        );
+                    }
+                    interval
+                }
+                Err(error) => {
+                    let persistent = is_persistent_sync_error(&error);
+                    let streak = schedule
+                        .fail_streaks
+                        .entry(account.id.clone())
+                        .and_modify(|n| *n = n.saturating_add(1))
+                        .or_insert(1);
+                    let backoff = model_sync_backoff(*streak, persistent, interval);
+                    if *streak == 1 {
+                        tracing::warn!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            persistent,
+                            next_retry_secs = backoff.as_secs(),
+                            error = %format!("{error:#}"),
+                            "模型自动同步失败"
+                        );
+                    } else {
+                        tracing::debug!(
+                            account = %account.name,
+                            account_id = %account.id,
+                            streak = *streak,
+                            persistent,
+                            next_retry_secs = backoff.as_secs(),
+                            error = %format!("{error:#}"),
+                            "模型自动同步持续失败，继续退避"
+                        );
+                    }
+                    backoff
+                }
+            };
+            schedule
+                .next_run
+                .insert(account.id.clone(), done + jitter(wait));
         }
-        // 已删除、已停用或既非托管又非自动来源的账号不再保留调度项。
-        next_run.retain(|id, _| {
-            accounts.iter().any(|a| {
-                a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
-            })
-        });
-        fail_streaks.retain(|id, _| {
-            accounts.iter().any(|a| {
-                a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
-            })
-        });
     }
 }
 
@@ -635,5 +823,75 @@ mod tests {
     async fn the_refresh_handle_is_safe_before_the_task_starts() {
         // 后台任务还没来得及注册 scheduler 时按下刷新按钮不能 panic。
         RefreshHandle::default().force("acc");
+    }
+
+    #[test]
+    fn model_sync_backoff_distinguishes_transient_and_persistent_errors() {
+        let interval = Duration::from_secs(1800);
+        let transient = anyhow::anyhow!("上游模型列表请求失败: 上游返回状态码 429");
+        let persistent = anyhow::anyhow!("上游模型列表请求失败: 上游返回状态码 403");
+        assert!(!is_persistent_sync_error(&transient));
+        assert!(is_persistent_sync_error(&persistent));
+
+        // 瞬态 429 首次只退避 60s，绝不等满 1800s；持久 403 从 300s 起步，上限 2 小时。
+        assert_eq!(
+            model_sync_backoff(1, false, interval),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            model_sync_backoff(2, false, interval),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            model_sync_backoff(5, false, interval),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            model_sync_backoff(1, true, interval),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            model_sync_backoff(9, true, interval),
+            Duration::from_secs(7200)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_sync_handle_clears_backoff_and_clamps_shortened_interval() {
+        let handle = ModelSyncHandle::default();
+        let now = Instant::now();
+        {
+            let mut sched = handle.schedule.lock().unwrap();
+            sched.last_interval = Some(Duration::from_secs(1800));
+            sched
+                .next_run
+                .insert("healthy".into(), now + Duration::from_secs(1800));
+            sched
+                .next_run
+                .insert("broken".into(), now + Duration::from_secs(7200));
+            sched.fail_streaks.insert("broken".into(), 5);
+        }
+
+        // 缩短同步间隔到 60s：健康账号立即收紧排期，退避账号不受误影响。
+        handle.notify_settings_changed(Duration::from_secs(60));
+        {
+            let sched = handle.schedule.lock().unwrap();
+            assert!(
+                sched.next_run["healthy"] <= now + Duration::from_secs(70),
+                "健康账号排期应被立刻收紧"
+            );
+            assert!(
+                sched.next_run["broken"] > now + Duration::from_secs(3600),
+                "失败退避中的账号不应被缩短间隔误重置"
+            );
+        }
+
+        // force 必须立即清掉失败退避并把排期拉回当前时刻。
+        handle.force("broken");
+        {
+            let sched = handle.schedule.lock().unwrap();
+            assert!(!sched.fail_streaks.contains_key("broken"));
+            assert!(sched.next_run["broken"] <= Instant::now());
+        }
     }
 }

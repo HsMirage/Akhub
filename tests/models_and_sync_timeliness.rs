@@ -1,0 +1,484 @@
+//! 回归验证：
+//! 1. 因各种原因停用/硬停的账号，其模型与独占别名不再出现在下游 `/v1/models` 与 `/v1beta/models`；
+//!    瞬时冷却目标仍保留在列表中；恢复后立即重新暴露。
+//! 2. 批量同步模型（`POST /admin/api/accounts/sync-models`）与后台即时唤醒（启用自动同步、换 Key、
+//!    缩短刷新/同步间隔）能够及时更新上游模型与倍率。
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use akhub::domain::{Limits, Protocol};
+use akhub::health::{Caller, Outcome};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use common::{Akhub, FakeUpstream, spawn_akhub_with};
+use serde_json::{Value, json};
+
+async fn spawn_admin() -> (Akhub, reqwest::Client) {
+    let akhub = spawn_akhub_with(akhub::app::Settings::default(), |_| {}).await;
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(akhub.data_dir().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("{}/admin/api/setup", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"username": "admin", "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    (akhub, client)
+}
+
+async fn create_account(
+    akhub: &Akhub,
+    client: &reqwest::Client,
+    base_url: &str,
+    name: &str,
+    extra: Value,
+) -> String {
+    let mut payload = json!({
+        "group_id": akhub.group_id,
+        "name": name,
+        "base_url": base_url,
+        "keys": [{"api_key": format!("sk-{name}")}],
+        "preferred_protocol": Protocol::OpenAiChat.as_str(),
+        "allow_private_network": true,
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let response = client
+        .post(format!("{}/admin/api/accounts", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        201,
+        "建账号失败：{}",
+        response.text().await.unwrap()
+    );
+    let body: Value = response.json().await.unwrap();
+    body["id"].as_str().unwrap().to_string()
+}
+
+async fn patch_account(akhub: &Akhub, client: &reqwest::Client, account_id: &str, patch: Value) {
+    let response = client
+        .patch(format!(
+            "{}/admin/api/accounts/{account_id}",
+            akhub.base_url
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&patch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "更新账号失败：{}",
+        response.text().await.unwrap()
+    );
+}
+
+async fn list_openai_models(akhub: &Akhub) -> Vec<String> {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{}/v1/models", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn list_gemini_models(akhub: &Akhub) -> Vec<String> {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{}/v1beta/models", akhub.base_url))
+        .header("x-goog-api-key", &akhub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("models/")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stopped_accounts_hide_models_and_aliases_from_downstream_lists() {
+    let (akhub, client) = spawn_admin().await;
+    let upstream_a = FakeUpstream::spawn().await;
+    let upstream_b = FakeUpstream::spawn().await;
+    upstream_a.set_models(Some(json!({
+        "data": [{"id": "only-a"}, {"id": "shared-a-raw"}]
+    })));
+    upstream_b.set_models(Some(json!({
+        "data": [{"id": "only-b"}, {"id": "shared-b-raw"}]
+    })));
+
+    let acc_a = create_account(&akhub, &client, &upstream_a.base_url, "acc-a", json!({})).await;
+    let acc_b = create_account(&akhub, &client, &upstream_b.base_url, "acc-b", json!({})).await;
+
+    for (acc, raw) in [(&acc_a, "shared-a-raw"), (&acc_b, "shared-b-raw")] {
+        let r = client
+            .post(format!(
+                "{}/admin/api/accounts/{acc}/models/refresh",
+                akhub.base_url
+            ))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let only = if acc == &acc_a { "only-a" } else { "only-b" };
+        let a = client
+            .post(format!(
+                "{}/admin/api/accounts/{acc}/models/apply",
+                akhub.base_url
+            ))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*")
+            .json(&json!({
+                "changes": [
+                    {"upstream_model": only, "selected": true},
+                    {"upstream_model": raw, "selected": true, "alias": "shared"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(a.status(), 200);
+    }
+
+    assert_eq!(
+        list_openai_models(&akhub).await,
+        vec!["only-a", "only-b", "shared", "shared-a-raw", "shared-b-raw"]
+    );
+
+    // 1) 管理员手动停用 acc-a：only-a 与 acc-a 的别名 shared-a-raw 立即消失，shared 仍由 acc-b 支撑。
+    patch_account(&akhub, &client, &acc_a, json!({"enabled": false})).await;
+    assert_eq!(
+        list_openai_models(&akhub).await,
+        vec!["only-b", "shared", "shared-b-raw"]
+    );
+    assert_eq!(
+        list_gemini_models(&akhub).await,
+        vec!["only-b", "shared", "shared-b-raw"]
+    );
+    let get_disabled = reqwest::Client::new()
+        .get(format!("{}/v1/models/only-a", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_disabled.status(), 404, "停用账号独占模型单查应返回 404");
+
+    // 重新启用 acc-a：立即恢复可见。
+    patch_account(&akhub, &client, &acc_a, json!({"enabled": true})).await;
+    assert_eq!(
+        list_openai_models(&akhub).await,
+        vec!["only-a", "only-b", "shared", "shared-a-raw", "shared-b-raw"]
+    );
+
+    // 2) 倍率超过分组上限（分组默认上限 1.0，改为 1.5）：only-a 与 shared-a-raw 立即隐藏。
+    patch_account(&akhub, &client, &acc_a, json!({"manual_multiplier": "1.5"})).await;
+    assert_eq!(
+        list_openai_models(&akhub).await,
+        vec!["only-b", "shared", "shared-b-raw"]
+    );
+    // 调回上限内后立刻恢复。
+    patch_account(&akhub, &client, &acc_a, json!({"manual_multiplier": "1.0"})).await;
+    assert!(
+        list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string())
+    );
+
+    // 3) 账号移除全部启用 Key（no_key）：立即隐藏；恢复 Key 后立即恢复。
+    patch_account(&akhub, &client, &acc_a, json!({"keys": []})).await;
+    assert!(
+        !list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string())
+    );
+    patch_account(
+        &akhub,
+        &client,
+        &acc_a,
+        json!({"keys": [{"api_key": "sk-acc-a-new"}]}),
+    )
+    .await;
+    assert!(
+        list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string())
+    );
+
+    // 4) Key 连续两次判定失效硬停（key_invalid）与额度耗尽硬停（quota_exhausted）：立即隐藏；清除后恢复。
+    let (target_id, key_digest) = {
+        let cfg = akhub.state.config.current();
+        let group = cfg.group_by_id(&akhub.group_id).unwrap();
+        let tid = group.models["only-a"].targets[0].target.id.clone();
+        let cred = akhub.state.runtime.credentials.current();
+        let digest = cred.keys_of(&acc_a)[0].credential_digest.clone();
+        (tid, digest)
+    };
+    let caller = Caller {
+        account_id: &acc_a,
+        key_id: Some(&key_digest),
+        target_id: &target_id,
+    };
+    let settle_outcome = |outcome: Outcome| {
+        akhub
+            .state
+            .runtime
+            .health
+            .try_admit(caller, Limits::default(), 0)
+            .unwrap()
+            .settle(outcome, None);
+    };
+    settle_outcome(Outcome::KeyInvalid);
+    settle_outcome(Outcome::KeyInvalid);
+    assert!(
+        !list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string()),
+        "全部启用 Key 失效硬停时模型不应出现在下游列表中"
+    );
+    akhub.state.runtime.health.clear_account_faults(&acc_a);
+    assert!(
+        list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string())
+    );
+
+    settle_outcome(Outcome::QuotaExhausted {
+        retry_after: Some(Duration::from_secs(600)),
+    });
+    assert!(
+        !list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string()),
+        "额度耗尽硬停时模型不应出现在下游列表中"
+    );
+    akhub.state.runtime.health.clear_account_faults(&acc_a);
+    assert!(
+        list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string())
+    );
+
+    // 5) 瞬时故障冷却（cooldown）：保留在列表中，防止下游因短暂抖动缓存缺模型列表（§7.3）。
+    for _ in 0..5 {
+        settle_outcome(Outcome::Fault);
+    }
+    assert!(
+        list_openai_models(&akhub)
+            .await
+            .contains(&"only-a".to_string()),
+        "瞬时冷却不应把模型从下游列表中移除"
+    );
+}
+
+#[tokio::test]
+async fn batch_sync_models_and_auto_wake_update_models_and_multipliers_promptly() {
+    let (akhub, client) = spawn_admin().await;
+    // 启动后台任务，验证编辑/改密/开托管能立刻唤醒而不是等待 30 分钟或 10 秒 tick。
+    akhub::app::tasks::spawn(&akhub.state);
+
+    let billing_mult = Arc::new(Mutex::new("0.5".to_string()));
+    let model_list = Arc::new(Mutex::new(vec!["model-v1".to_string()]));
+    let expected_key = Arc::new(Mutex::new("sk-valid".to_string()));
+
+    let bm = Arc::clone(&billing_mult);
+    let ml = Arc::clone(&model_list);
+    let ek = Arc::clone(&expected_key);
+    let app = Router::new()
+        .route(
+            "/v1/sub2api/billing",
+            get({
+                let bm = Arc::clone(&bm);
+                let ek = Arc::clone(&ek);
+                move |headers: axum::http::HeaderMap| {
+                    let bm = Arc::clone(&bm);
+                    let ek = Arc::clone(&ek);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        let want = format!("Bearer {}", ek.lock().unwrap());
+                        if auth != want {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key"})));
+                        }
+                        let rate = bm.lock().unwrap().clone();
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "object": "sub2api.key_billing",
+                                "schema_version": 1,
+                                "billing_scope": "token",
+                                "effective_rate_multiplier": rate,
+                                "observed_at": "2026-12-12T00:00:00Z"
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get({
+                let ml = Arc::clone(&ml);
+                let ek = Arc::clone(&ek);
+                move |headers: axum::http::HeaderMap| {
+                    let ml = Arc::clone(&ml);
+                    let ek = Arc::clone(&ek);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        let want = format!("Bearer {}", ek.lock().unwrap());
+                        if auth != want {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key"})));
+                        }
+                        let data: Vec<Value> = ml
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|id| json!({"id": id}))
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            Json(json!({"object": "list", "data": data})),
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstream_url = format!("http://{addr}");
+
+    // 先建一个带坏 Key 的自动倍率 + 自动同步账号，让它失败并进入退避。
+    let acc_id = create_account(
+        &akhub,
+        &client,
+        &upstream_url,
+        "sub2-auto",
+        json!({
+            "keys": [{"api_key": "sk-wrong"}],
+            "multiplier_mode": "sub2api",
+            "manual_multiplier": "0.9",
+            "auto_sync": true
+        }),
+    )
+    .await;
+
+    // 稍等片刻让首次失败发生，再把 Key 换成正确的：应立即唤醒倍率刷新与模型同步（远快于 30 分钟退避）。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    patch_account(
+        &akhub,
+        &client,
+        &acc_id,
+        json!({"keys": [{"api_key": "sk-valid"}]}),
+    )
+    .await;
+
+    let synced_ok = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let models = list_openai_models(&akhub).await;
+            let mult = akhub.state.runtime.multipliers.view();
+            let entry = mult.get(&acc_id);
+            if models.contains(&"model-v1".to_string())
+                && entry.is_some_and(|e| e.stale_since.is_none() && e.upstream.to_string() == "0.5")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        synced_ok.is_ok(),
+        "更换有效 Key 后应在数秒内同时完成倍率刷新与模型自动同步"
+    );
+
+    // 上游新增 model-v2、下架 model-v1，同时倍率变为 0.7：验证批量同步模型与批量刷新倍率接口。
+    *model_list.lock().unwrap() = vec!["model-v2".to_string()];
+    *billing_mult.lock().unwrap() = "0.7".to_string();
+
+    let sync_res = client
+        .post(format!("{}/admin/api/accounts/sync-models", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_res.status(), 200);
+    let sync_body: Value = sync_res.json().await.unwrap();
+    assert_eq!(sync_body["total"], 1);
+    assert_eq!(sync_body["synced"], 1);
+    assert_eq!(sync_body["failed"], 0);
+    assert_eq!(list_openai_models(&akhub).await, vec!["model-v2"]);
+
+    let mult_res = client
+        .post(format!(
+            "{}/admin/api/accounts/refresh-multipliers",
+            akhub.base_url
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mult_res.status(), 200);
+    let mult_body: Value = mult_res.json().await.unwrap();
+    assert_eq!(mult_body["refreshed"], 1);
+    assert_eq!(mult_body["results"][0]["effective_multiplier"], "0.7");
+
+    srv.abort();
+}
