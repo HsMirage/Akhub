@@ -30,6 +30,7 @@ import type {
   DetectMultiplierResult,
   MultiplierRefreshResult,
   BatchMultiplierRefreshResult,
+  BatchModelSyncResult,
   UpdateStatus,
   UpdateOutcome,
 } from "./types";
@@ -326,6 +327,8 @@ export const api = {
   /** 批量刷新所有自动倍率账号（§11.3、§27 阶段5）。 */
   refreshAllMultipliers: () =>
     post<BatchMultiplierRefreshResult>("/accounts/refresh-multipliers"),
+  /** 批量同步所有已启用且开启自动同步账号的上游模型（§16.2）。 */
+  syncAllModels: () => post<BatchModelSyncResult>("/accounts/sync-models"),
   /** 拉取该账号可用的 New API 分组（只读，不落库）。 */
   multiplierGroups: (id: string) =>
     request<{ groups: NewApiGroupOption[] }>(`/accounts/${id}/multiplier-groups`),

@@ -1141,7 +1141,7 @@ impl Store {
              WHERE action NOT IN ('test_account', 'refresh_multiplier',
                                   'refresh_all_multipliers', 'refresh_account_models',
                                   'refresh_account_call_prices', 'sync_account_models',
-                                  'reveal_account_key')
+                                  'sync_all_account_models', 'reveal_account_key')
              ORDER BY occurred_at DESC LIMIT ?",
         )
         .bind(limit.clamp(1, 50))

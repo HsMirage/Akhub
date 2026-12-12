@@ -1517,7 +1517,7 @@ async fn one_click_removes_vanished_models_and_their_targets() {
         .map(|e| e["upstream_model"].as_str().unwrap())
         .collect();
     assert_eq!(missing, vec!["m2", "m3"], "下架的模型保留 missing 标记");
-    // 目标停用、名字却还在下游列表里——正是一键清理要解决的脏状态（§16.5）。
+    // 目标已因上游消失被停用：目录里仍保留 missing 占位，但下游 /v1/models 不再暴露它们。
     let listed: Value = client
         .get(format!("{}/v1/models", akhub.base_url))
         .bearer_auth(&akhub.key)
@@ -1529,8 +1529,8 @@ async fn one_click_removes_vanished_models_and_their_targets() {
         .unwrap();
     assert_eq!(
         listed["data"].as_array().map(Vec::len),
-        Some(3),
-        "停用的目标仍然把名字留在下游列表里：{listed}"
+        Some(1),
+        "停用的目标不能继续出现在下游列表里：{listed}"
     );
 
     // 一键移除。

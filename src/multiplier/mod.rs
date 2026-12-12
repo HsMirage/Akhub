@@ -297,36 +297,67 @@ impl Registry {
             .iter()
             .map(|row| (row.account_id.as_str(), row))
             .collect();
-        let live = self.current.load_full();
         let interval = self.refresh_interval.load(Ordering::Acquire);
 
-        let mut entries = HashMap::with_capacity(accounts.len());
-        for account in accounts {
-            let entry = if account.multiplier_mode == MultiplierMode::Manual {
-                Entry::manual(account, now)
-            } else {
-                // 来源改过之后旧快照与旧条目都不再可信，按未刷新处理。
-                let row = persisted
-                    .get(account.id.as_str())
-                    .filter(|row| row.source == account.multiplier_mode);
-                let live = live
-                    .get(&account.id)
-                    .filter(|entry| entry.source == account.multiplier_mode);
-                match (row, live) {
-                    (Some(row), Some(live))
-                        if live.refreshed_at == row.refreshed_at
-                            && live.stale_since == row.stale_since =>
-                    {
-                        live.clone()
+        // 与 `put` 一样走比较交换：配置写入后触发 `reseed_multipliers` 与后台刷新并发时，
+        // 不能用读库前的旧快照覆盖掉刚刚探测写入的新倍率与峰值时段。
+        let mut current = self.current.load_full();
+        loop {
+            let mut entries = HashMap::with_capacity(accounts.len());
+            for account in accounts {
+                let entry = if account.multiplier_mode == MultiplierMode::Manual {
+                    Entry::manual(account, now)
+                } else {
+                    // 来源改过之后旧快照与旧条目都不再可信，按未刷新处理。
+                    let row = persisted
+                        .get(account.id.as_str())
+                        .filter(|row| row.source == account.multiplier_mode);
+                    let live = current
+                        .get(&account.id)
+                        .filter(|entry| entry.source == account.multiplier_mode);
+                    // 管理员显式切换了 New API 分组时，旧分组的倍率与快照立刻作废，
+                    // 避免在下一轮探测完成前继续把旧分组倍率当成 Known 使用。
+                    let configured_group = (account.multiplier_mode == MultiplierMode::NewApi)
+                        .then(|| {
+                            account
+                                .new_api_group
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|group| !group.is_empty())
+                        })
+                        .flatten();
+                    let live_group_mismatch = configured_group.is_some_and(|configured| {
+                        live.and_then(|entry| entry.group.as_deref())
+                            .is_some_and(|seen| seen != configured)
+                    });
+                    if live_group_mismatch {
+                        Entry::pending(account, now)
+                    } else {
+                        match (row, live) {
+                            (Some(row), Some(live))
+                                if live.refreshed_at > row.refreshed_at
+                                    || (live.refreshed_at == row.refreshed_at
+                                        && (live.stale_since == row.stale_since
+                                            || (live.stale_since.is_none()
+                                                && row.stale_since.is_some()))) =>
+                            {
+                                live.clone()
+                            }
+                            (None, Some(live)) => live.clone(),
+                            (Some(row), _) => restored(row, interval, now),
+                            (None, None) => Entry::pending(account, now),
+                        }
                     }
-                    (None, Some(live)) => live.clone(),
-                    (Some(row), _) => restored(row, interval, now),
-                    (None, None) => Entry::pending(account, now),
+                };
+                entries.insert(account.id.clone(), entry);
+            }
+            match self.current.compare_and_swap(&current, Arc::new(entries)) {
+                previous if Arc::ptr_eq(&previous, &current) => break,
+                fresh => {
+                    current = Arc::clone(&fresh);
                 }
-            };
-            entries.insert(account.id.clone(), entry);
+            }
         }
-        self.current.store(Arc::new(entries));
 
         // 已删除、已停用或改回手动的账号不再计入系统性故障的分母。
         if let Ok(mut outcomes) = self.outcomes.lock() {
@@ -813,5 +844,67 @@ mod tests {
         assert_eq!(registry.view().entries.len(), 1);
         registry.seed(&[], &[], 0);
         assert_eq!(registry.view().entries.len(), 0);
+    }
+
+    #[test]
+    fn reseeding_with_an_older_db_snapshot_never_rolls_back_a_fresher_live_entry() {
+        let registry = Registry::new();
+        let account = account(MultiplierMode::Sub2Api, "1");
+        let t_old = 100_000;
+        let t_new = 100_010;
+        // 并发写入刚把内存里的倍率更新到了 0.8x（t_new），而 reseed 拿到的是早一步读出的 0.5x（t_old）。
+        registry.put(
+            "acc",
+            Entry {
+                upstream: multiplier("0.8"),
+                refreshed_at: t_new,
+                stale_since: None,
+                last_error: None,
+                ..stale_entry("0.8", t_new)
+            },
+        );
+        let old_row = known_row(MultiplierMode::Sub2Api, t_old);
+        registry.seed(std::slice::from_ref(&account), &[old_row], t_new);
+
+        let effective = registry.view().effective(&account, Multiplier::ONE, t_new);
+        assert_eq!(effective.value, multiplier("0.8"), "旧快照不能回滚新倍率");
+        assert_eq!(
+            effective.status,
+            Status::Known,
+            "旧快照不能把刚刷新好的条目降级成 Stale"
+        );
+    }
+
+    #[test]
+    fn switching_new_api_group_invalidates_the_previous_groups_cached_multiplier() {
+        let registry = Registry::new();
+        let mut account = account(MultiplierMode::NewApi, "1");
+        account.new_api_group = Some("group_a".into());
+        let now = 100_000;
+        registry.put(
+            "acc",
+            Entry {
+                upstream: multiplier("0.5"),
+                source: MultiplierMode::NewApi,
+                observed_at: None,
+                refreshed_at: now,
+                stale_since: None,
+                last_error: None,
+                peak: None,
+                group: Some("group_a".into()),
+                group_source: Some(probe::GroupSource::Configured),
+            },
+        );
+        let row = known_row(MultiplierMode::NewApi, now);
+
+        // 管理员把账号切换到 group_b：旧 group_a 的 0.5x 不能继续被当作 Known 使用。
+        account.new_api_group = Some("group_b".into());
+        registry.seed(std::slice::from_ref(&account), &[row], now);
+        let effective = registry.view().effective(&account, Multiplier::ONE, now);
+        assert_eq!(
+            effective.status,
+            Status::Unknown,
+            "切换分组后旧缓存应作废并等待重新探测"
+        );
     }
 }

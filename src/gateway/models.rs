@@ -1,6 +1,8 @@
 //! `/v1/models`、`/v1/models/{*model}` 与 `/v1beta/models`、`/v1beta/models/{*model}`：
 //! 响应形状按入口与鉴权头判定（§7.3）。
 
+use std::collections::{HashMap, HashSet};
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Uri};
@@ -9,8 +11,9 @@ use serde_json::{Value, json};
 
 use crate::app::SharedState;
 use crate::auth::{self, Credential};
-use crate::config::GroupView;
-use crate::domain::Protocol;
+use crate::config::{GroupView, TargetView};
+use crate::credential::CredentialPool;
+use crate::domain::{Multiplier, Protocol};
 use crate::gateway::error::{ErrorCode, GatewayError};
 
 /// 逻辑模型列表。使用 `x-api-key` 的客户端拿到 Anthropic 形状，
@@ -21,7 +24,7 @@ pub async fn list(State(state): State<SharedState>, headers: HeaderMap) -> Respo
         Err(error) => return error.into_response(),
     };
 
-    let mut names = listable_models(&group);
+    let mut names = listable_models_for_state(&state, &group);
     names.sort();
 
     let body = if credential.is_anthropic() {
@@ -44,7 +47,7 @@ pub async fn get(
     };
 
     let model = normalize_model_path(&model);
-    if !listable_models(&group).contains(&model) {
+    if !listable_models_for_state(&state, &group).contains(&model) {
         // 未知逻辑模型直接报错，绝不跨组搜索（§7.3）。
         return GatewayError::new(
             ErrorCode::ModelNotFound,
@@ -78,7 +81,7 @@ pub async fn list_gemini_models(
         Err(error) => return error.into_response(),
     };
 
-    let mut names = listable_models(&group);
+    let mut names = listable_models_for_state(&state, &group);
     names.sort();
     Json(gemini_list(&names)).into_response()
 }
@@ -96,7 +99,7 @@ pub async fn get_gemini_model(
     };
 
     let model = normalize_gemini_model_path(&model);
-    if !listable_models(&group).contains(&model) {
+    if !listable_models_for_state(&state, &group).contains(&model) {
         return GatewayError::new(
             ErrorCode::ModelNotFound,
             format!("分组「{}」中不存在逻辑模型 {model}", group.group.name),
@@ -146,10 +149,140 @@ fn resolve_gemini(
     Ok((std::sync::Arc::clone(group), credential))
 }
 
-/// 该分组中应当对外可见的逻辑模型名。
+/// 判定单个调度目标是否未因配置或硬停原因被停用，从而允许其模型对下游可见。
 ///
-/// 目标全部不健康时模型仍然保留：否则客户端会因为一次瞬时故障缓存下一份
-/// 缺模型的列表（§7.3）。真正被排除的只有"零目标"。
+/// 排除全部停用 / 硬停状态（与路由资格门限和后台状态判定同源）：
+/// - 账号手动停用（`!account.enabled`）
+/// - 目标停用（`!target.enabled`，如上游已下架 `missing_model`）
+/// - 倍率未知且超宽限期硬停（`Status::Unknown`）
+/// - 有效倍率高于分组上限（`effective.value > multiplier_limit`）
+/// - 账号无启用中的 API Key（`no_key`）
+/// - 账号额度耗尽 / 全部启用 Key 失效或额度耗尽硬停（`key_invalid` / `quota_exhausted`）
+///
+/// 瞬时故障冷却（`cooldown` / `half_open`）与宽限期内的过期倍率（`multiplier_stale`）
+/// 仍保持可见，防止偶发抖动导致客户端缓存缺模型的列表（§7.3）。
+pub fn is_target_listable(
+    state: &SharedState,
+    multiplier_limit: Multiplier,
+    target: &TargetView,
+    multipliers: &crate::multiplier::View,
+    credentials: &CredentialPool,
+    now_unix: i64,
+) -> bool {
+    if !target.account.enabled || !target.target.enabled {
+        return false;
+    }
+    let effective = multipliers.effective(&target.account, multiplier_limit, now_unix);
+    if !effective.status.is_usable() || effective.value > multiplier_limit {
+        return false;
+    }
+    if state
+        .runtime
+        .health
+        .account(&target.account.id)
+        .quota_exhausted()
+    {
+        return false;
+    }
+    credentials
+        .keys_of(&target.account.id)
+        .iter()
+        .filter(|key| key.enabled)
+        .any(|key| {
+            let key_state = state.runtime.health.key(&crate::credential::credential_id(
+                &key.account_id,
+                &key.credential_digest,
+            ));
+            !key_state.key_invalid() && !key_state.quota_exhausted()
+        })
+}
+
+/// 按逻辑模型主名汇总该分组此刻实际对下游暴露的模型名列表（主名 + 有效别名）。
+///
+/// 网关 `/v1/models`、`/v1beta/models` 与管理台概览/逻辑模型/分组告警共用此函数，
+/// 保证"后台显示已列出"与"下游实际拉到的列表"严格一致。
+pub fn listable_model_names_by_model(
+    state: &SharedState,
+    group: &GroupView,
+) -> HashMap<String, Vec<String>> {
+    let multipliers = state.runtime.multipliers.view();
+    let credentials = state.runtime.credentials.current();
+    let now_unix = crate::storage::now_unix();
+    let limit = group.group.multiplier_limit;
+
+    let mut ordered_models: Vec<_> = group.models.values().collect();
+    ordered_models.sort_by(|a, b| a.model.name.cmp(&b.model.name));
+
+    let mut active_by_model: Vec<(&crate::config::LogicalModelView, Vec<&TargetView>)> =
+        Vec::with_capacity(ordered_models.len());
+    // 预置分组内全部逻辑模型主名：与 `GroupView::find_model` 的主名优先规则保持严格一致，
+    // 防止某模型的上游别名撞上另一条已停用逻辑模型的主名导致“列表可见但调用落到停用模型”。
+    let mut claimed: HashSet<String> = group.models.keys().cloned().collect();
+    let mut result: HashMap<String, Vec<String>> = HashMap::new();
+
+    // 第一遍：先确定所有可暴露的主名并占位，避免别名反向覆盖主名。
+    for model in ordered_models {
+        if !model.model.enabled {
+            continue;
+        }
+        let active_targets: Vec<&TargetView> = model
+            .targets
+            .iter()
+            .map(std::sync::Arc::as_ref)
+            .filter(|target| {
+                is_target_listable(state, limit, target, &multipliers, &credentials, now_unix)
+            })
+            .collect();
+        if active_targets.is_empty() {
+            continue;
+        }
+        let main_exposed = active_targets.iter().any(|target| {
+            !target.account.hide_original || target.target.upstream_model != model.model.name
+        });
+        if !main_exposed {
+            continue;
+        }
+        claimed.insert(model.model.name.clone());
+        result.insert(model.model.name.clone(), vec![model.model.name.clone()]);
+        active_by_model.push((model.as_ref(), active_targets));
+    }
+
+    // 第二遍：仅由未停用且未隐藏原始名的目标补充额外上游别名。
+    for (model, active_targets) in active_by_model {
+        let mut aliases: Vec<String> = active_targets
+            .iter()
+            .filter(|target| {
+                !target.account.hide_original && target.target.upstream_model != model.model.name
+            })
+            .map(|target| target.target.upstream_model.clone())
+            .collect();
+        aliases.sort();
+        aliases.dedup();
+        if let Some(exposed) = result.get_mut(&model.model.name) {
+            for alias in aliases {
+                if claimed.insert(alias.clone()) {
+                    exposed.push(alias);
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// 该分组此刻应当对下游 `/v1/models` 与 `/v1beta/models` 可见的全部模型名。
+pub fn listable_models_for_state(state: &SharedState, group: &GroupView) -> Vec<String> {
+    let mut names: Vec<String> = listable_model_names_by_model(state, group)
+        .into_values()
+        .flatten()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 静态配置口径下的可列出模型名（供脱离完整 `AppState` 的纯配置单元测试使用）。
+#[cfg(test)]
 fn listable_models(group: &GroupView) -> Vec<String> {
     let mut names: Vec<String> = group
         .models

@@ -500,14 +500,16 @@ pub async fn refresh_catalog(
     if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
-    state
+    let entries = state
         .write_config(revision, async |tx| -> Result<Vec<CatalogEntry>> {
             let account = current_account(tx, &account.id).await?;
             let entries = merge_catalog_in_tx(tx, &account, &fetched).await?;
             reconcile_in_tx(tx, &account, account.auto_sync).await?;
             Ok(entries)
         })
-        .await
+        .await?;
+    let _ = state.store.touch_model_sync(&account.id, now_unix()).await;
+    Ok(entries)
 }
 
 /// 事务开始前读到的账号可能已经过期；事务里以库为准。
@@ -647,13 +649,35 @@ pub async fn default_select_in_tx(tx: &mut ConfigTx, account: &Account) -> Resul
 /// 之前启用的那几个模型。这是后台行为，不推进配置修订号（§7.4）。
 pub async fn sync_managed(state: &SharedState, account: &Account) -> Result<usize> {
     let fetched = fetch_upstream_models(state, account).await?;
+    apply_managed_catalog(state, account, &fetched).await
+}
+
+/// 带站点并发闸门的托管模型同步：仅在网络拉取阶段持有 `ProbeGate`，进入写库与
+/// 配置切换前立即释放，避免本地落盘阻塞同站点的其他探测与同步任务。
+pub(crate) async fn sync_managed_with_gate(
+    state: &SharedState,
+    account: &Account,
+    gate: &crate::multiplier::refresh::ProbeGate,
+) -> Result<usize> {
+    let fetched = {
+        let _permit = gate.acquire(&account.base_url).await;
+        fetch_upstream_models(state, account).await?
+    };
+    apply_managed_catalog(state, account, &fetched).await
+}
+
+async fn apply_managed_catalog(
+    state: &SharedState,
+    account: &Account,
+    fetched: &FetchedCatalog,
+) -> Result<usize> {
     if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
     let managed = state
         .write_config(Revision::Background, async |tx| -> Result<usize> {
             let account = current_account(tx, &account.id).await?;
-            merge_catalog_in_tx(tx, &account, &fetched).await?;
+            merge_catalog_in_tx(tx, &account, fetched).await?;
             // 托管无视选择集：所有未消失的目录行都纳入调度。
             reconcile_in_tx(tx, &account, true).await?;
             let catalog = tx.list_account_models(&account.id).await?;
@@ -684,6 +708,30 @@ pub async fn refresh_call_prices(
     revision: Revision,
 ) -> Result<CallPriceSyncReport> {
     let (resolution, source) = fetch_call_price_resolution(state, account).await?;
+    apply_call_price_resolution(state, account, revision, resolution, source).await
+}
+
+/// 带站点并发闸门的按次价格同步：仅在网络请求期间持有闸门，写库前立即释放。
+pub(crate) async fn refresh_call_prices_with_gate(
+    state: &SharedState,
+    account: &Account,
+    revision: Revision,
+    gate: &crate::multiplier::refresh::ProbeGate,
+) -> Result<CallPriceSyncReport> {
+    let (resolution, source) = {
+        let _permit = gate.acquire(&account.base_url).await;
+        fetch_call_price_resolution(state, account).await?
+    };
+    apply_call_price_resolution(state, account, revision, resolution, source).await
+}
+
+async fn apply_call_price_resolution(
+    state: &SharedState,
+    account: &Account,
+    revision: Revision,
+    resolution: PricingResolution,
+    source: &'static str,
+) -> Result<CallPriceSyncReport> {
     state
         .write_config(revision, async |tx| -> Result<CallPriceSyncReport> {
             let account = current_account(tx, &account.id).await?;

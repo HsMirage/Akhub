@@ -29,8 +29,8 @@ const BACKOFF: [Duration; 6] = [
 ];
 /// 抖动幅度：在计划间隔上叠加 0–25%。
 const JITTER_RATIO: f64 = 0.25;
-/// 一轮里同时打向上游的探针上限（§22：有界并发）。
-pub const MAX_CONCURRENT_PROBES: usize = 4;
+/// 一轮里同时打向上游的探针上限（§22：有界并发；单站点仍严格 ≤ 1）。
+pub const MAX_CONCURRENT_PROBES: usize = 8;
 
 /// 每个账号的下一次刷新时刻与连续失败次数。
 ///
@@ -50,9 +50,30 @@ impl Scheduler {
         }
     }
 
-    /// 后台改了刷新间隔后热更新，下一轮 tick 生效。
-    pub fn set_interval(&mut self, interval: Duration) {
+    /// 后台改了刷新间隔后热更新；若间隔被缩短，立即收紧所有非退避账号的下次到期时刻，
+    /// 避免仍按旧的大间隔空等。
+    pub fn set_interval(&mut self, interval: Duration, now: Instant) {
+        let shortened = interval < self.interval;
         self.interval = interval;
+        if shortened {
+            for (account_id, due_at) in &mut self.due {
+                if self.failures.contains_key(account_id) {
+                    continue;
+                }
+                let cap = now + jitter(account_id, interval);
+                if *due_at > cap {
+                    *due_at = cap;
+                }
+            }
+        }
+    }
+
+    /// 检查是否仍有已到期、等待下一批刷新的自动来源账号。
+    pub fn has_due(&self, accounts: &[Account], now: Instant) -> bool {
+        accounts
+            .iter()
+            .filter(|a| a.enabled && a.multiplier_mode.is_automatic())
+            .any(|a| self.due.get(&a.id).is_none_or(|at| *at <= now))
     }
 
     /// 挑出这一轮该刷新的已启用自动来源账号。
@@ -103,8 +124,29 @@ impl Scheduler {
             .insert(account_id.to_string(), now + jitter(account_id, wait));
     }
 
-    /// 手动刷新按钮：让账号在下一轮立即进入刷新（§11.3）。
+    /// 记录一次后台轮次的刷新结果：若探针在途期间管理员触发了 `force()`（`due > round_started`），
+    /// 说明账号配置/凭据刚刚更新，丢弃旧在途结果以免覆盖插队排期或误增失败退避。
+    pub fn record_round_outcome(
+        &mut self,
+        account_id: &str,
+        ok: bool,
+        permanent: bool,
+        round_started: Instant,
+        now: Instant,
+    ) {
+        if self
+            .due
+            .get(account_id)
+            .is_some_and(|existing| *existing > round_started)
+        {
+            return;
+        }
+        self.record_with_kind(account_id, ok, permanent, now);
+    }
+
+    /// 手动刷新 / 编辑保存后插队：清除旧失败退避并让账号立即进入刷新（§11.3）。
     pub fn force(&mut self, account_id: &str, now: Instant) {
+        self.failures.remove(account_id);
         self.due.insert(account_id.to_string(), now);
     }
 
@@ -166,7 +208,7 @@ pub(crate) fn site_key(base_url: &str) -> String {
 }
 
 /// 按站点轮询交错选取至多 `limit` 个账号（保持每个站点内部的原有顺序）。
-fn interleave_by_site<'a>(accounts: &[&'a Account], limit: usize) -> Vec<&'a Account> {
+pub(crate) fn interleave_by_site<'a>(accounts: &[&'a Account], limit: usize) -> Vec<&'a Account> {
     if accounts.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -192,6 +234,7 @@ fn interleave_by_site<'a>(accounts: &[&'a Account], limit: usize) -> Vec<&'a Acc
 
 /// 将账号切分为若干并发波次：每波最多 `max_batch` 个，且**同一波内不含相同站点**，
 /// 同时通过轮转游标保证超过 `max_batch` 个站点时公平轮询，避免尾部站点饥饿。
+#[allow(dead_code)]
 pub(crate) fn partition_host_disjoint_batches<'a>(
     accounts: &[&'a Account],
     max_batch: usize,
@@ -304,55 +347,65 @@ pub async fn run_round(context: &Context, accounts: &[&Account], now_unix: i64) 
     run_round_with_gate(context, accounts, now_unix, &gate).await
 }
 
-/// 使用跨任务共享的 [`ProbeGate`] 刷新一批账号，确保倍率刷新与模型同步合计仍严格遵守
-/// 「全局 ≤ MAX_CONCURRENT_PROBES、单站点 ≤ 1」。
-pub(crate) async fn run_round_with_gate(
+/// 按站点互斥并发刷新一批账号（通过 `ProbeGate` 严格遵守「全局 ≤ MAX_CONCURRENT_PROBES、
+/// 单站点 ≤ 1」），采用无队头阻塞的流式并发池，避免单个慢站点拖慢其余所有站点。
+pub(crate) async fn run_round_with_gate<'a>(
     context: &Context,
-    accounts: &[&Account],
+    accounts: &[&'a Account],
     now_unix: i64,
     gate: &ProbeGate,
 ) -> RoundStats {
+    use futures::stream::{FuturesUnordered, StreamExt as _};
+
     let mut stats = RoundStats::default();
+    if accounts.is_empty() {
+        return stats;
+    }
     let round_started = Instant::now();
-    // 有界并发 + 单站点串行：跨站点最多 MAX_CONCURRENT_PROBES 并发，且通过共享 ProbeGate
-    // 与模型同步任务共同约束同一上游站点同一时刻最多 1 个后台请求在途（§22）。
-    for chunk in partition_host_disjoint_batches(accounts, MAX_CONCURRENT_PROBES) {
-        let prev_errors: Vec<Option<String>> = chunk
-            .iter()
-            .map(|account| {
-                context
-                    .registry
-                    .get(&account.id)
-                    .and_then(|entry| entry.last_error)
-            })
-            .collect();
-        let results = futures::future::join_all(chunk.iter().map(|account| async move {
-            let _permit = gate.acquire(&account.base_url).await;
-            refresh_one(context, account, now_unix, round_started).await
-        }))
-        .await;
-        for ((account, prev_error), result) in chunk.iter().zip(prev_errors).zip(results) {
-            stats.attempted += 1;
-            stats.outcomes.push((account.id.clone(), result.is_ok()));
-            if let Err(error) = result {
-                stats.failed += 1;
-                if probe::is_permanent_error(&error) {
-                    stats.permanent_failures.insert(account.id.clone());
-                }
-                let sanitized = sanitize(&error);
-                if prev_error.as_deref() == Some(sanitized.as_str()) {
-                    tracing::debug!(
-                        account = account.name,
-                        error = %sanitized,
-                        "倍率刷新仍失败（与上次相同），继续退避"
-                    );
-                } else {
-                    tracing::warn!(
-                        account = account.name,
-                        error = %sanitized,
-                        "倍率刷新失败，保留最后已知值并进入宽限期"
-                    );
-                }
+    // 先按站点轮询交错排布，再通过滑动窗口放入 `FuturesUnordered`（由 ProbeGate 真正限流为
+    // 全局 ≤ MAX_CONCURRENT_PROBES、单站点 ≤ 1），既最大化跨站点并行度，又彻底消除
+    // 波次级 `join_all` 队头阻塞。
+    let interleaved = interleave_by_site(accounts, accounts.len());
+    let window = interleaved.len().clamp(1, MAX_CONCURRENT_PROBES * 4);
+    let mut pending = interleaved.into_iter();
+    let mut in_flight = FuturesUnordered::new();
+    let enqueue = |account: &'a Account| async move {
+        let prev_error = context
+            .registry
+            .get(&account.id)
+            .and_then(|entry| entry.last_error);
+        let _permit = gate.acquire(&account.base_url).await;
+        let result = refresh_one(context, account, now_unix, round_started).await;
+        (account, prev_error, result)
+    };
+    for account in pending.by_ref().take(window) {
+        in_flight.push(enqueue(account));
+    }
+
+    while let Some((account, prev_error, result)) = in_flight.next().await {
+        if let Some(next_account) = pending.next() {
+            in_flight.push(enqueue(next_account));
+        }
+        stats.attempted += 1;
+        stats.outcomes.push((account.id.clone(), result.is_ok()));
+        if let Err(error) = result {
+            stats.failed += 1;
+            if probe::is_permanent_error(&error) {
+                stats.permanent_failures.insert(account.id.clone());
+            }
+            let sanitized = sanitize(&error);
+            if prev_error.as_deref() == Some(sanitized.as_str()) {
+                tracing::debug!(
+                    account = account.name,
+                    error = %sanitized,
+                    "倍率刷新仍失败（与上次相同），继续退避"
+                );
+            } else {
+                tracing::warn!(
+                    account = account.name,
+                    error = %sanitized,
+                    "倍率刷新失败，保留最后已知值并进入宽限期"
+                );
             }
         }
     }
@@ -810,7 +863,7 @@ mod tests {
     async fn due_interleaves_across_sites_so_large_site_cannot_starve_others() {
         let mut scheduler = Scheduler::new(Duration::from_secs(300));
         let mut accounts = Vec::new();
-        for i in 0..20 {
+        for i in 0..(MAX_CONCURRENT_PROBES * 4 + 4) {
             let mut acc = account(&format!("k{i}"), MultiplierMode::Sub2Api);
             acc.base_url = "https://kedaya.ai".into();
             accounts.push(acc);
@@ -916,5 +969,35 @@ mod tests {
             1,
             "同一规范化站点并发峰值必须严格为 1"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shortening_interval_clamps_existing_due_times_immediately() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(600));
+        let accounts = vec![account("auto", MultiplierMode::Sub2Api)];
+        let start = Instant::now();
+        scheduler.record("auto", true, start);
+        assert!(scheduler.due(&accounts, Instant::now()).is_empty());
+
+        // 把刷新间隔从 600s 缩短到 30s：已有排期必须立刻收紧，不再傻等 600s。
+        scheduler.set_interval(Duration::from_secs(30), Instant::now());
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(scheduler.due(&accounts, Instant::now()).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn force_clears_previous_backoff_level() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let accounts = vec![account("auto", MultiplierMode::Sub2Api)];
+        // 连续永久失败推到长退避档。
+        for _ in 0..4 {
+            scheduler.record_with_kind("auto", false, true, Instant::now());
+        }
+        // force 之后再遇到一次普通瞬态失败，应回到最短 30s 退避而不是留在 1800s。
+        scheduler.force("auto", Instant::now());
+        assert_eq!(scheduler.due(&accounts, Instant::now()).len(), 1);
+        scheduler.record("auto", false, Instant::now());
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(scheduler.due(&accounts, Instant::now()).len(), 1);
     }
 }

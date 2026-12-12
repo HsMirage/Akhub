@@ -4,6 +4,7 @@ import { ApiError, api, type AccountInput } from "../lib/api";
 import type {
   Account,
   AccountHealth,
+  BatchModelSyncResult,
   BatchMultiplierRefreshResult,
   Limits,
   MultiplierMode,
@@ -137,6 +138,8 @@ export function Accounts({
   const [refreshingMultiplierId, setRefreshingMultiplierId] = useState<string | null>(null);
   /** 批量刷新倍率进行中（§11.3）。 */
   const [refreshingAll, setRefreshingAll] = useState(false);
+  /** 批量同步模型进行中（§16.2）。 */
+  const [syncingAllModels, setSyncingAllModels] = useState(false);
   const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState("all");
   const [protocolFilter, setProtocolFilter] = useState<"all" | Protocol>("all");
@@ -147,6 +150,8 @@ export function Accounts({
   const [refreshReport, setRefreshReport] = useState<BatchMultiplierRefreshResult | null>(
     null,
   );
+  /** 批量同步模型的结果面板；null 表示未展示。 */
+  const [syncModelsReport, setSyncModelsReport] = useState<BatchModelSyncResult | null>(null);
 
   const groupNames = useMemo(
     () => new Map(data.groups.map((group) => [group.id, group.name])),
@@ -296,6 +301,26 @@ export function Accounts({
     }
   };
 
+  const syncAllModels = async () => {
+    if (syncingAllModels) return;
+    setSyncingAllModels(true);
+    try {
+      const result = await api.syncAllModels();
+      refreshSoon();
+      setSyncModelsReport(result);
+      if (result.failed > 0) {
+        const names = result.errors.map((item) => item.name).join("、");
+        toast.error(`${result.synced}/${result.total} 成功；失败：${names}`);
+      } else {
+        toast.success(result.notice);
+      }
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "批量同步模型失败");
+    } finally {
+      setSyncingAllModels(false);
+    }
+  };
+
   const syncModels = async (account: Account) => {
     if (syncingModelId === account.id) return;
     setSyncingModelId(account.id);
@@ -386,6 +411,16 @@ export function Accounts({
             {latestSyncedAt === null ? "从未" : formatRelative(latestSyncedAt)}
           </span>
           <div className="section-actions">
+            {/* 批量同步：一次拉取所有启用且开启自动同步账号的上游模型（§16.2）。 */}
+            <Button
+              size="sm"
+              icon={<IconRefresh size={13} />}
+              onClick={() => void syncAllModels()}
+              disabled={syncingAllModels || data.accounts.length === 0}
+              title="重新同步所有已启用且开启自动同步账号的上游模型"
+            >
+              {syncingAllModels ? "同步中…" : "同步全部模型"}
+            </Button>
             {/* 批量刷新：一次探测所有自动倍率账号（§11.3）。 */}
             <Button
               size="sm"
@@ -767,7 +802,7 @@ export function Accounts({
                 </thead>
                 <tbody>
                   {refreshReport.errors.map((item) => (
-                    <tr key={item.name}>
+                    <tr key={item.account_id}>
                       <td className="cell-strong">{item.name}</td>
                       <td className="cell-dim">{item.error}</td>
                     </tr>
@@ -777,6 +812,46 @@ export function Accounts({
             </div>
           ) : (
             <div className="callout callout-info">全部账号刷新成功。</div>
+          )}
+        </div>
+      </Modal>
+
+      <Modal
+        open={syncModelsReport !== null}
+        onClose={() => setSyncModelsReport(null)}
+        title="批量同步模型结果"
+        footer={
+          <Button variant="primary" onClick={() => setSyncModelsReport(null)}>
+            知道了
+          </Button>
+        }
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          <p style={{ margin: 0 }}>
+            共 {syncModelsReport?.total ?? 0} 个自动同步账号，成功{" "}
+            {syncModelsReport?.synced ?? 0} 个，失败 {syncModelsReport?.failed ?? 0} 个。
+          </p>
+          {syncModelsReport && syncModelsReport.errors.length > 0 ? (
+            <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>失败原因</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {syncModelsReport.errors.map((item) => (
+                    <tr key={item.account_id}>
+                      <td className="cell-strong">{item.name}</td>
+                      <td className="cell-dim">{item.error}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="callout callout-info">全部账号模型同步成功。</div>
           )}
         </div>
       </Modal>
