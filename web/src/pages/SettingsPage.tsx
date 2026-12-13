@@ -667,7 +667,7 @@ export function Settings({
           </div>
           <form className="form-grid" style={{ marginTop: 12 }} onSubmit={saveSite}>
             <div className="form-row-2">
-              <Field label="Base URL" hint="例如 https://ai.hsnb.fun">
+              <Field label="Base URL" hint="例如 https://mirageai.vip">
                 {(id) => (
                   <input
                     id={id}

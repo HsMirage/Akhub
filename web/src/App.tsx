@@ -440,7 +440,7 @@ function Console({
         <div className="sidebar-footer">
           <a
             className="repo-link"
-            href="https://ai.hsnb.fun/"
+            href="https://mirageai.vip/"
             target="_blank"
             rel="noreferrer"
           >

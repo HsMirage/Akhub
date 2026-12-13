@@ -2530,7 +2530,7 @@ mod tests {
 
     /// 管理接口是站点级的：Base URL 末尾的 `/v1` 属于推理端点，必须剥掉。
     ///
-    /// 现场症状就是这条规则缺失：Base URL 填成 `https://ai.hsnb.fun/v1` 的账号，
+    /// 现场症状就是这条规则缺失：Base URL 填成 `https://mirageai.vip/v1` 的账号，
     /// New API 探针每天都在打 `/v1/api/user/self/groups`，拿回推理网关的 404，
     /// 探针报"倍率探测失败：探针返回 HTTP 404"，而真正该打的是
     /// `/api/user/self/groups`。

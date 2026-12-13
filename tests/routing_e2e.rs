@@ -1746,7 +1746,7 @@ async fn new_api_probe_uses_the_groups_endpoint_with_both_credentials() {
 /// 管理接口是**站点级**的：Base URL 末尾的 `/v1` 属于推理端点，必须剥掉。
 ///
 /// 现场症状（2026-09-21 迁移后的实测）：账号 Base URL 按面板约定填成
-/// `https://ai.hsnb.fun/v1`，New API 探针于是每一轮都在打
+/// `https://mirageai.vip/v1`，New API 探针于是每一轮都在打
 /// `/v1/api/user/self/groups` —— 那是上游**推理网关**的 404，不是"这个站不认
 /// 这个接口"。探针如实报"倍率探测失败：探针返回 HTTP 404"，识别动作也会因为
 /// 两个候选都 404 而误判成"两种接口都不认"。真正该打的是 `/api/user/self/groups`。
