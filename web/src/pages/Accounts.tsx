@@ -764,8 +764,6 @@ export function Accounts({
         title="删除账号"
         danger
         confirmLabel="删除"
-        requireText={confirm?.name}
-        requireLabel={`请输入账号名「${confirm?.name ?? ""}」以确认删除`}
         message={
           <>
             删除「{confirm?.name}」会同时移除它承担的全部调度目标；
