@@ -1071,3 +1071,388 @@ async fn slash_model_id_cors_preflight_isolation_and_unknown_route_404() {
     let missing_body: Value = missing.json().await.unwrap();
     assert_eq!(missing_body["error"]["code"], "route_not_found");
 }
+
+#[tokio::test]
+async fn deepseek_tools_search_fetch_asr_tts_ocr_end_to_end() {
+    let asr_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ocr_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asr_calls_for_mock = Arc::clone(&asr_calls);
+    let ocr_calls_for_mock = Arc::clone(&ocr_calls);
+
+    let wav_payload: Vec<u8> = vec![
+        b'R', b'I', b'F', b'F', 0x24, 0x00, 0x00, 0x00, b'W', b'A', b'V', b'E', 0x00, 0xFF, 0x10,
+        0x20,
+    ];
+    let wav_for_mock = wav_payload.clone();
+
+    let (upstream_url, seen) = MockUpstream::spawn(move |req| match req.path.as_str() {
+        "/v1/tools/search" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({
+                "results": [
+                    {"title": "Rust Tokio", "url": "https://tokio.rs", "snippet": "Async runtime"}
+                ]
+            })
+            .to_string(),
+        )
+            .into_response(),
+        "/v1/tools/fetch" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({
+                "title": "Tokio Docs",
+                "content": "# Tokio\nGraceful shutdown"
+            })
+            .to_string(),
+        )
+            .into_response(),
+        "/v1/tools/tts" => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .header(header::CONTENT_LENGTH, wav_for_mock.len())
+            .body(Body::from(wav_for_mock.clone()))
+            .unwrap(),
+        "/v1/tools/asr" => {
+            let n = asr_calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = if n == 0 {
+                json!({"request_id": "asr-1", "text": "hello world", "duration_ms": 2400})
+            } else {
+                // DeepSeek ASR 允许 HTTP 200 返回内嵌 error，网关须原样透传而非改写 502。
+                json!({"error": {"code": "silent_audio", "message": "no speech detected"}})
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                body.to_string(),
+            )
+                .into_response()
+        }
+        "/v1/tools/ocr" => {
+            let n = ocr_calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let payload = if n == 0 {
+                format!(
+                    "\n\n{}",
+                    json!({
+                        "id": "ocr-1",
+                        "object": "ocr.result",
+                        "page_count": 2,
+                        "pages": [{"index": 0, "markdown": "Page 1"}]
+                    })
+                )
+            } else {
+                format!(
+                    "\n{}",
+                    json!({"error": {"code": "corrupt_pdf", "message": "failed to parse pdf"}})
+                )
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                payload,
+            )
+                .into_response()
+        }
+        other => (StatusCode::NOT_FOUND, format!("unexpected {other}")).into_response(),
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "deepseek-official",
+            &upstream_url,
+            Protocol::OpenAiChat,
+            "deepseek-chat",
+            "deepseek-chat",
+            100,
+        ),
+    )
+    .await;
+
+    // 1. POST /v1/tools/search（无 model 字段，原样透传）
+    let search_resp = client()
+        .post(format!("{}/v1/tools/search", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"query": "Rust tokio graceful shutdown", "count": 5, "need_content": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_json: Value = search_resp.json().await.unwrap();
+    assert_eq!(search_json["results"][0]["title"], "Rust Tokio");
+    let _ = wait_for_record(&hub, "tools_search").await;
+
+    // 2. POST /v1/tools/fetch（无 model 字段，原样透传）
+    let fetch_resp = client()
+        .post(format!("{}/v1/tools/fetch", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"url": "https://tokio.rs"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch_resp.status(), StatusCode::OK);
+    let fetch_json: Value = fetch_resp.json().await.unwrap();
+    assert_eq!(fetch_json["title"], "Tokio Docs");
+    let _ = wait_for_record(&hub, "tools_fetch").await;
+
+    // 3. POST /v1/tools/tts（无 model 字段，二进制音频流直通）
+    let tts_resp = client()
+        .post(format!("{}/v1/tools/tts", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"text": "你好 DeepSeek", "voice_id": "stella", "format": "wav"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tts_resp.status(), StatusCode::OK);
+    assert_eq!(
+        tts_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/wav")
+    );
+    let tts_bytes = tts_resp.bytes().await.unwrap();
+    assert_eq!(tts_bytes.as_ref(), wav_payload.as_slice());
+    let _ = wait_for_record(&hub, "tools_tts").await;
+
+    // 4. POST /v1/tools/asr（multipart 音频上传，覆盖正常 200 与 200 内嵌 error）
+    let asr_boundary = "----AkhubAsrBoundary";
+    let asr_body = format!(
+        "--{asr_boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n--{asr_boundary}--\r\n"
+    );
+    let asr_ok = client()
+        .post(format!("{}/v1/tools/asr", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={asr_boundary}"),
+        )
+        .body(asr_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asr_ok.status(), StatusCode::OK);
+    let asr_ok_json: Value = asr_ok.json().await.unwrap();
+    assert_eq!(asr_ok_json["text"], "hello world");
+    let _ = wait_for_record(&hub, "tools_asr").await;
+
+    let asr_embedded_err = client()
+        .post(format!("{}/v1/tools/asr", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={asr_boundary}"),
+        )
+        .body(asr_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asr_embedded_err.status(), StatusCode::OK);
+    let asr_err_json: Value = asr_embedded_err.json().await.unwrap();
+    assert_eq!(asr_err_json["error"]["code"], "silent_audio");
+
+    // 5. POST /v1/tools/ocr（multipart 文档上传，覆盖前导 \n 保活与 200 内嵌 error 原样透传）
+    let ocr_boundary = "----AkhubOcrBoundary";
+    let ocr_body = format!(
+        "--{ocr_boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7\r\n--{ocr_boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nrich_layout_recognition\r\n--{ocr_boundary}--\r\n"
+    );
+    let ocr_ok = client()
+        .post(format!("{}/v1/tools/ocr", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={ocr_boundary}"),
+        )
+        .body(ocr_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ocr_ok.status(), StatusCode::OK);
+    let ocr_raw = ocr_ok.text().await.unwrap();
+    assert!(
+        ocr_raw.starts_with("\n\n{"),
+        "OCR 前导 keepalive 换行应零缓冲原样透传，实际={ocr_raw:?}"
+    );
+    let ocr_json: Value = serde_json::from_str(ocr_raw.trim()).unwrap();
+    assert_eq!(ocr_json["page_count"], 2);
+    let _ = wait_for_record(&hub, "tools_ocr").await;
+
+    let ocr_embedded_err = client()
+        .post(format!("{}/v1/tools/ocr", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={ocr_boundary}"),
+        )
+        .body(ocr_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ocr_embedded_err.status(), StatusCode::OK);
+    let ocr_err_raw = ocr_embedded_err.text().await.unwrap();
+    let ocr_err_json: Value = serde_json::from_str(ocr_err_raw.trim()).unwrap();
+    assert_eq!(ocr_err_json["error"]["code"], "corrupt_pdf");
+
+    // 校验发往上游的所有请求：均替换成上游凭据，无 model 注入，multipart 保留 boundary。
+    let records = seen.lock().unwrap();
+    assert_eq!(
+        records.len(),
+        7,
+        "五个工具端点共 7 次上游请求，不应多发重试"
+    );
+    for rec in records.iter() {
+        assert_eq!(
+            api_key_of(&rec.headers).as_deref(),
+            Some(wired.api_key.as_str())
+        );
+    }
+    for json_path in ["/v1/tools/search", "/v1/tools/fetch", "/v1/tools/tts"] {
+        let req = records.iter().find(|r| r.path == json_path).unwrap();
+        let sent: Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(
+            sent.get("model").is_none(),
+            "{json_path} 无 model 请求不得被注入 model 字段：{sent}"
+        );
+        assert!(
+            sent.get("stream_options").is_none(),
+            "{json_path} 不得被注入 stream_options：{sent}"
+        );
+    }
+    for (mp_path, expected_boundary) in [
+        ("/v1/tools/asr", asr_boundary),
+        ("/v1/tools/ocr", ocr_boundary),
+    ] {
+        let req = records.iter().find(|r| r.path == mp_path).unwrap();
+        let ct = req
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains(expected_boundary),
+            "{mp_path} 应保留原始 multipart boundary，实际 Content-Type={ct}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deepseek_tools_search_failover_on_404_and_optional_model_routing() {
+    let (unsupported_url, seen_unsupported) = MockUpstream::spawn(|req| {
+        if req.path == "/v1/tools/search" {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({"error": {"message": "not found"}}).to_string(),
+            )
+                .into_response();
+        }
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({
+                "id": "chatcmpl-a",
+                "object": "chat.completion",
+                "model": "gpt-5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+            })
+            .to_string(),
+        )
+            .into_response()
+    })
+    .await;
+
+    let (deepseek_url, seen_deepseek) = MockUpstream::spawn(|req| {
+        if req.path == "/v1/tools/search" {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({"results": [{"title": "From DeepSeek"}]}).to_string(),
+            )
+                .into_response();
+        }
+        (StatusCode::NOT_FOUND, "not found").into_response()
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    // 高优先级账号 A（普通 OpenAI 渠道，无 /v1/tools/search 返回 404）
+    let acc_a = wire_target(
+        &hub,
+        TargetSpec::new(
+            "openai-no-tools",
+            &unsupported_url,
+            Protocol::OpenAiChat,
+            "gpt-5",
+            "gpt-5",
+            100,
+        ),
+    )
+    .await;
+    // 低优先级账号 B（DeepSeek 官号，提供 /v1/tools/search）
+    let _acc_b = wire_target(
+        &hub,
+        TargetSpec::new(
+            "deepseek-tools-capable",
+            &deepseek_url,
+            Protocol::OpenAiChat,
+            "deepseek-chat",
+            "deepseek-v3-upstream",
+            50,
+        ),
+    )
+    .await;
+
+    // 1. 无 model 请求：先命中高优先级 A（404），自动故障切换到 B 并成功返回。
+    let failover_resp = client()
+        .post(format!("{}/v1/tools/search", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"query": "akhub deepseek search"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failover_resp.status(), StatusCode::OK);
+    let body: Value = failover_resp.json().await.unwrap();
+    assert_eq!(body["results"][0]["title"], "From DeepSeek");
+    assert_eq!(seen_unsupported.lock().unwrap().len(), 1);
+    assert_eq!(seen_deepseek.lock().unwrap().len(), 1);
+    let acc_a_target = hub.state.runtime.health.target(&acc_a.target_id);
+    let acc_a_account = hub.state.runtime.health.account(&acc_a.account_id);
+    assert_eq!(
+        acc_a_target.status(&acc_a_account, None),
+        akhub::health::TargetStatus::Active,
+        "工具端点 404 切号不得触发原账号熔断，以免影响常规推理流量"
+    );
+
+    // 2. 携带可选 model 请求：直接精准路由到 deepseek-chat 对应账号 B，不再打到 A。
+    let targeted_resp = client()
+        .post(format!("{}/v1/tools/search", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model": "deepseek-chat", "query": "direct route"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(targeted_resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_unsupported.lock().unwrap().len(),
+        1,
+        "指定 model 后不应再访问无关账号 A"
+    );
+    {
+        let deepseek_reqs = seen_deepseek.lock().unwrap();
+        assert_eq!(deepseek_reqs.len(), 2);
+        let sent: Value = serde_json::from_slice(&deepseek_reqs[1].body).unwrap();
+        assert_eq!(sent["model"], "deepseek-v3-upstream");
+    }
+
+    // 3. 账号 A 的常规推理流量未受工具 404 影响，继续 200 成功。
+    let chat_resp = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+}
