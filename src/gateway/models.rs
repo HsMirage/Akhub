@@ -403,6 +403,7 @@ mod tests {
             group_id: Some("g1".into()),
             name: "账号A".into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
             default_priority: 50,

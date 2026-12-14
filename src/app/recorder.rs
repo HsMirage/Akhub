@@ -324,6 +324,29 @@ pub(crate) mod tests {
         assert_eq!(snapshot.buckets.len(), 2, "小时桶要保留，趋势才连续");
     }
 
+    #[test]
+    fn late_streams_merge_into_the_original_hour_without_duplicate_buckets() {
+        let live = crate::app::live_stats::LiveStats::new();
+        let base = 86_400;
+        for (start, duration, error) in [
+            (10, 100, None),
+            (3700, 20, None),
+            (20, 60, Some("client_gone")),
+        ] {
+            let mut row = record(&start.to_string());
+            row.started_at = base + start;
+            row.duration_ms = duration;
+            row.error_code = error.map(String::from);
+            live.record(&row);
+        }
+        let snapshot = live.snapshot(base + 4000);
+        assert_eq!(snapshot.buckets, [(base, 2, 1, 1), (base + 3600, 1, 1, 0)]);
+        assert_eq!(snapshot.disconnected, 1);
+        assert_eq!(snapshot.avg_latency_ms, Some(60));
+        assert_eq!(snapshot.p50_latency_ms, Some(60));
+        assert_eq!(snapshot.latency_samples, 3);
+    }
+
     /// 没有目标 ID 的记录不进目标维度，但会计入总量（与读库口径一致）。
     #[tokio::test]
     async fn live_stats_keep_per_model_usage_for_the_cost_page() {

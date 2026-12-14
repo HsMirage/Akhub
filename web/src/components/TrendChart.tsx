@@ -127,7 +127,8 @@ const MODE_OPTIONS: { value: ChartMode; label: React.ReactNode; title: string }[
   },
 ];
 
-export function TrendChart({ points }: { points: TrendPoint[] }) {
+export function TrendChart({ points, windowSecs }: { points: TrendPoint[]; windowSecs: number }) {
+  const hours = windowSecs / 3600;
   const [active, setActive] = useState<number | null>(null);
   const [mode, setMode] = useState<ChartMode>("bar");
   const containerRef = useRef<HTMLDivElement>(null);
@@ -153,17 +154,19 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
     let peakIndex = -1;
     let totalRequests = 0;
     let totalSuccess = 0;
+    let disconnected = 0;
     for (let i = 0; i < points.length; i++) {
       const p = points[i]!;
       totalRequests += p.requests;
       totalSuccess += p.success;
+      disconnected += p.disconnected;
       if (p.requests > peak) {
         peak = p.requests;
         peakIndex = i;
       }
     }
-    const totalFailure = totalRequests - totalSuccess;
-    const avg = points.length > 0 ? totalRequests / points.length : 0;
+    const totalFailure = totalRequests - totalSuccess - disconnected;
+    const avg = hours > 0 ? totalRequests / hours : 0;
     const successRate = totalRequests > 0 ? (totalSuccess / totalRequests) * 100 : null;
     return {
       peak,
@@ -171,10 +174,11 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
       totalRequests,
       totalSuccess,
       totalFailure,
+      disconnected,
       avg,
       successRate,
     };
-  }, [points]);
+  }, [points, hours]);
 
   if (points.length === 0) {
     return <div className="trend-empty text-faint">窗口内没有请求数据</div>;
@@ -183,7 +187,7 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
   if (stats.peak === 0) {
     return (
       <div className="trend-empty text-faint">
-        近 {points.length} 小时没有请求进来
+        近 {hours} 小时没有请求进来
       </div>
     );
   }
@@ -257,6 +261,10 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
             <i className="trend-swatch is-failure" aria-hidden="true" />
             失败 <span className="mono trend-legend-num">{stats.totalFailure.toLocaleString()}</span>
           </span>
+          <span className="trend-legend-item">
+            <i className="trend-swatch is-disconnected" aria-hidden="true" />
+            客户端断开 <span className="mono trend-legend-num">{stats.disconnected.toLocaleString()}</span>
+          </span>
           {stats.successRate !== null && (
             <span className="trend-pill tabular">
               成功率{" "}
@@ -290,12 +298,12 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
           height={svgHeight}
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           role="img"
-          aria-label={`近 ${points.length} 小时请求趋势，共 ${stats.totalRequests} 次请求、${stats.totalSuccess} 次成功、${stats.totalFailure} 次失败，峰值 ${stats.peak} 次/小时`}
+          aria-label={`近 ${hours} 小时请求趋势，共 ${stats.totalRequests} 次请求、${stats.totalSuccess} 次成功、${stats.totalFailure} 次失败、${stats.disconnected} 次断开，峰值 ${stats.peak} 次/小时`}
         >
           <defs>
             <linearGradient id={gradSuccessId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--accent-hover)" stopOpacity="0.98" />
-              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.58" />
+              <stop offset="0%" stopColor="var(--success)" stopOpacity="0.94" />
+              <stop offset="100%" stopColor="var(--success)" stopOpacity="0.56" />
             </linearGradient>
             <linearGradient id={gradAreaId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.32" />
@@ -351,7 +359,7 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
               <path d={linePath} className="trend-area-line" />
               {/* 失败时段在底部叠加柔和红色小柱，避免被总流量曲线掩盖 */}
               {points.map((point, index) => {
-                const failures = point.requests - point.success;
+                const failures = point.requests - point.success - point.disconnected;
                 if (failures <= 0) return null;
                 const failH = Math.max(3, (failures / axisMax) * chartHeight);
                 const cx = xCenterOf(index);
@@ -398,14 +406,15 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
               {points.map((point, index) => {
                 const cx = xCenterOf(index);
                 const x = cx - barWidth / 2;
-                const failures = point.requests - point.success;
+                const failures = point.requests - point.success - point.disconnected;
                 const totalH =
                   point.requests === 0
                     ? 0
                     : Math.max(3, (point.requests / axisMax) * chartHeight);
                 const successH =
                   point.requests === 0 ? 0 : (point.success / point.requests) * totalH;
-                const failH = totalH - successH;
+                const failH = point.requests > 0 ? totalH * failures / point.requests : 0;
+                const disconnectedH = point.requests > 0 ? totalH * point.disconnected / point.requests : 0;
                 const isFocused = active === index;
                 const isDimmed = active !== null && !isFocused;
                 const topY = padTop + chartHeight - totalH;
@@ -433,10 +442,14 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
                             y={padTop + chartHeight - successH}
                             width={barWidth}
                             height={successH}
-                            rx={failures === 0 ? barRadius : 1}
+                            rx={failures + point.disconnected === 0 ? barRadius : 1}
                             fill={`url(#${gradSuccessId})`}
                             className="trend-bar-success"
                           />
+                        )}
+                        {disconnectedH > 0 && (
+                          <rect x={x} y={topY + failH} width={barWidth}
+                            height={Math.max(1, disconnectedH)} rx={1} fill="var(--warn)" />
                         )}
                         {/* 失败叠顶，醒目但不刺眼 */}
                         {failH > 0 && (
@@ -508,8 +521,8 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
 
           {/* 透明命中区：鼠标悬停、键盘聚焦与触屏点按一致触发 */}
           {points.map((point, index) => {
-            const failures = point.requests - point.success;
-            const label = `${hourRangeLabel(point.bucket_start)} · ${point.requests} 次请求 / ${point.success} 成功 / ${failures} 失败`;
+            const failures = point.requests - point.success - point.disconnected;
+            const label = `${hourRangeLabel(point.bucket_start)} · ${point.requests} 次请求 / ${point.success} 成功 / ${failures} 失败 / ${point.disconnected} 断开`;
             return (
               <rect
                 key={`hit-${point.bucket_start}`}
@@ -571,8 +584,12 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
                   失败
                 </span>
                 <span className="mono">
-                  {(activePoint.requests - activePoint.success).toLocaleString()}
+                  {(activePoint.requests - activePoint.success - activePoint.disconnected).toLocaleString()}
                 </span>
+              </span>
+              <span className="trend-tooltip-row">
+                <span className="trend-legend-item"><i className="trend-swatch is-disconnected" />客户端断开</span>
+                <span className="mono">{activePoint.disconnected.toLocaleString()}</span>
               </span>
             </div>
           </div>
@@ -581,9 +598,8 @@ export function TrendChart({ points }: { points: TrendPoint[] }) {
 
       <div className="trend-foot text-faint">
         <span>
-          近 {points.length} 小时合计 <b className="mono">{stats.totalRequests.toLocaleString()}</b>{" "}
-          次请求（成功 {stats.totalSuccess.toLocaleString()} / 失败{" "}
-          {stats.totalFailure.toLocaleString()}）
+          近 {hours} 小时合计 <b className="mono">{stats.totalRequests.toLocaleString()}</b>{" "}
+          次请求 · 首尾按实际时段统计
         </span>
         {stats.peakPoint && (
           <span className="mono">

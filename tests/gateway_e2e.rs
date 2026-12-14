@@ -146,6 +146,7 @@ async fn wire_target(
         group_id: Some(group_id.clone()),
         name: name.into(),
         base_url: base_url.into(),
+        management_url: None,
         preferred_protocol: protocol,
         adaptive_protocol: true,
         default_priority: priority,

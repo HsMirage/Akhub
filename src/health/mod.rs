@@ -360,6 +360,11 @@ impl Registry {
                 .is_none_or(|t| now.saturating_duration_since(t) >= ALL_COOLING_PROBE_INTERVAL)
     }
 
+    /// 删除模型或更换分组后释放不再使用的探活状态。
+    pub(crate) fn retain_probe_pools(&self, live: &HashSet<&str>) {
+        crate::sync::write(&self.emergency_pools).retain(|id, _| live.contains(id.as_str()));
+    }
+
     /// 丢弃已经不在配置里的账号、Key 与目标状态，避免内存随改配置无限增长。
     ///
     /// Key 的存活集合来自凭据快照而不是配置快照：摘要变了（换了真正的凭据）

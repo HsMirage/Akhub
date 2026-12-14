@@ -316,7 +316,7 @@ impl ConfigService {
     pub async fn reload(&self) -> Result<Arc<RuntimeConfig>> {
         let _switch = self.switch.lock().await;
         let mut tx = self.store.begin_config().await?;
-        let candidate = assemble(&mut tx).await?;
+        let candidate = assemble(&mut tx, false).await?;
         let revision = tx.revision().await?;
         tx.commit().await?;
         Ok(self.install(revision, candidate))
@@ -330,12 +330,15 @@ impl ConfigService {
     }
 }
 
-/// 在事务内读五张表并装配（尚未校验、版本号未定）。
-async fn assemble(tx: &mut ConfigTx) -> Result<RuntimeConfig> {
+/// 保存时直接校验待装配的数据，避免同一事务重复读取账号、模型与目标。
+async fn assemble(tx: &mut ConfigTx, validate_groups: bool) -> Result<RuntimeConfig> {
     let groups = tx.list_groups().await?;
     let accounts = tx.list_accounts().await?;
     let models = tx.list_logical_models().await?;
     let targets = tx.list_targets().await?;
+    if validate_groups {
+        validate(&accounts, &models, &targets)?;
+    }
     let account_models = tx.list_all_account_models().await?;
     Ok(build_with_account_models(
         0,
@@ -349,9 +352,11 @@ async fn assemble(tx: &mut ConfigTx) -> Result<RuntimeConfig> {
 
 /// 候选配置校验：目标必须与账号同组。[`build`] 对这类行是静默丢弃（保护热
 /// 路径），写路径则要拒绝——否则一次保存会悄悄丢掉一批目标。
-async fn validate(tx: &mut ConfigTx) -> Result<()> {
-    let accounts = tx.list_accounts().await?;
-    let models = tx.list_logical_models().await?;
+fn validate(
+    accounts: &[Account],
+    models: &[LogicalModel],
+    targets: &[DispatchTarget],
+) -> Result<()> {
     let groups_of_models: HashMap<&str, &str> = models
         .iter()
         .map(|model| (model.id.as_str(), model.group_id.as_str()))
@@ -360,7 +365,7 @@ async fn validate(tx: &mut ConfigTx) -> Result<()> {
         .iter()
         .map(|account| (account.id.as_str(), account.group_id.as_deref()))
         .collect();
-    for target in tx.list_targets().await? {
+    for target in targets {
         let account_group = groups_of_accounts
             .get(target.account_id.as_str())
             .copied()
@@ -406,12 +411,10 @@ impl AppState {
                 current + 1
             }
         };
-        validate(&mut tx).await.map_err(internal)?;
-        let candidate = assemble(&mut tx).await.map_err(internal)?;
+        let candidate = assemble(&mut tx, true).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         let config = self.config.install(next, candidate);
-        drop(_switch);
-        // 这几步都读提交后的最新状态，不怕乱序；已提交的写入不能因此报失败。
+        // 快照与凭据按同一顺序安装，避免较早的异步重载覆盖下一次保存。已提交的写入不报告失败。
         if let Err(error) = self.after_config_switch(&config).await {
             tracing::error!(error = %format!("{error:#}"), "配置已保存，但同步运行时状态失败");
         }
@@ -603,6 +606,7 @@ mod tests {
             group_id: Some(group_id.into()),
             name: id.into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
             default_priority: priority,

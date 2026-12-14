@@ -237,7 +237,10 @@ pub struct Account {
     /// 把模型迁过去，与 §4.2.2 的搬家是同一条路径。
     pub group_id: Option<String>,
     pub name: String,
+    /// 模型目录与推理调用地址。
     pub base_url: String,
+    /// 管理接口单独部署时使用的地址。未配置时跟随调用地址。
+    pub management_url: Option<String>,
     pub preferred_protocol: Protocol,
     pub adaptive_protocol: bool,
     pub default_priority: i32,
@@ -271,6 +274,17 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn management_url(&self) -> &str {
+        self.management_url.as_deref().unwrap_or(&self.base_url)
+    }
+
+    pub fn same_pricing_source(&self, other: &Self) -> bool {
+        self.management_url() == other.management_url()
+            && self.multiplier_mode == other.multiplier_mode
+            && self.new_api_user_id == other.new_api_user_id
+            && self.new_api_group == other.new_api_group
+    }
+
     /// 由手动倍率算出的有效倍率。
     ///
     /// 自动来源的账号必须改用 [`crate::multiplier`] 中的动态状态：倍率是动态

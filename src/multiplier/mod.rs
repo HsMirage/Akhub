@@ -72,6 +72,8 @@ impl Status {
 /// 一个账号的倍率状态。
 #[derive(Debug, Clone)]
 pub struct Entry {
+    /// 管理地址控制倍率的来源。保存新地址后旧站点的内存读数不再参与计算。
+    source_url: String,
     /// 最后已知的**上游**倍率，尚未乘校准系数。
     pub upstream: Multiplier,
     pub source: MultiplierMode,
@@ -97,6 +99,7 @@ impl Entry {
     /// 手动来源的初值：状态永远是"已知"。
     fn manual(account: &Account, now: i64) -> Self {
         Self {
+            source_url: account.management_url().to_string(),
             upstream: account.manual_multiplier,
             source: MultiplierMode::Manual,
             observed_at: None,
@@ -112,6 +115,7 @@ impl Entry {
     /// 自动来源尚未成功刷新过时的初值：用手填值顶着，并立刻开始计宽限期。
     fn pending(account: &Account, now: i64) -> Self {
         Self {
+            source_url: account.management_url().to_string(),
             upstream: account.manual_multiplier,
             source: account.multiplier_mode,
             observed_at: None,
@@ -166,7 +170,9 @@ impl View {
             };
         }
 
-        match self.entries.get(&account.id) {
+        match self.entries.get(&account.id).filter(|entry| {
+            entry.source_url == account.management_url() && entry.source == account.multiplier_mode
+        }) {
             Some(entry) => self.evaluate(entry, account, limit, now),
             // 表里还没有这个账号（刚创建、尚未进入刷新轮次）：按待刷新处理。
             None => self.evaluate(&Entry::pending(account, now), account, limit, now),
@@ -309,12 +315,14 @@ impl Registry {
                     Entry::manual(account, now)
                 } else {
                     // 来源改过之后旧快照与旧条目都不再可信，按未刷新处理。
+                    // 地址或分组变更与旧快照删除在同一事务。内存里的旧读数仍须核对来源。
                     let row = persisted
                         .get(account.id.as_str())
                         .filter(|row| row.source == account.multiplier_mode);
-                    let live = current
-                        .get(&account.id)
-                        .filter(|entry| entry.source == account.multiplier_mode);
+                    let live = current.get(&account.id).filter(|entry| {
+                        entry.source == account.multiplier_mode
+                            && entry.source_url == account.management_url()
+                    });
                     // 管理员显式切换了 New API 分组时，旧分组的倍率与快照立刻作废，
                     // 避免在下一轮探测完成前继续把旧分组倍率当成 Known 使用。
                     let configured_group = (account.multiplier_mode == MultiplierMode::NewApi)
@@ -344,7 +352,9 @@ impl Registry {
                                 live.clone()
                             }
                             (None, Some(live)) => live.clone(),
-                            (Some(row), _) => restored(row, interval, now),
+                            (Some(row), _) => {
+                                restored(row, account.management_url(), interval, now)
+                            }
                             (None, None) => Entry::pending(account, now),
                         }
                     }
@@ -439,7 +449,7 @@ impl Registry {
 /// - Sub2API 快照不含峰值时段（快照表没有这一列）：按平峰价计价会亏本，
 ///   所以在重新刷新之前一律视为过期；
 /// - 本来就是过期/未知状态但没有记录起点的旧数据：从重启时刻起算。
-fn restored(row: &MultiplierSnapshotRow, interval: i64, now: i64) -> Entry {
+fn restored(row: &MultiplierSnapshotRow, source_url: &str, interval: i64, now: i64) -> Entry {
     let due_at = row.refreshed_at.saturating_add(interval);
     let (stale_since, reason) = match row.stale_since {
         Some(since) => (Some(since), None),
@@ -454,6 +464,7 @@ fn restored(row: &MultiplierSnapshotRow, interval: i64, now: i64) -> Entry {
         None => (None, None),
     };
     Entry {
+        source_url: source_url.to_owned(),
         upstream: row.multiplier,
         source: row.source,
         observed_at: row.observed_at,
@@ -485,6 +496,7 @@ mod tests {
             group_id: Some("g1".into()),
             name: "账号A".into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
             default_priority: 50,
@@ -517,6 +529,7 @@ mod tests {
 
     fn stale_entry(upstream: &str, since: i64) -> Entry {
         Entry {
+            source_url: "https://api.example.com".into(),
             upstream: multiplier(upstream),
             source: MultiplierMode::Sub2Api,
             observed_at: Some(since),
@@ -884,6 +897,7 @@ mod tests {
         registry.put(
             "acc",
             Entry {
+                source_url: account.management_url().into(),
                 upstream: multiplier("0.5"),
                 source: MultiplierMode::NewApi,
                 observed_at: None,

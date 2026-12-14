@@ -394,7 +394,7 @@ export function Settings({
       );
       setSiteToken("");
       await loadSites();
-      toast.success("站点凭据已保存；该 Base URL 下的账号会自动使用它");
+      toast.success("已保存站点凭据，管理地址匹配的账号可自动使用");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "保存站点凭据失败");
     } finally {
@@ -611,7 +611,7 @@ export function Settings({
         <header className="section-head">
           <h2 className="section-title">New API 站点凭据</h2>
           <span className="section-desc">
-            一个 Base URL 配一次，站点下账号自动继承；账号自填的优先
+            按管理地址共享，账号自填的令牌优先。账号未填管理地址时按 API 地址匹配。
           </span>
         </header>
         <div className="section-body">
@@ -619,7 +619,7 @@ export function Settings({
             <table className="data">
               <thead>
                 <tr>
-                  <th>Base URL</th>
+                  <th>管理地址</th>
                   <th>用户 ID</th>
                   <th style={{ width: 150 }} />
                 </tr>
@@ -667,7 +667,7 @@ export function Settings({
           </div>
           <form className="form-grid" style={{ marginTop: 12 }} onSubmit={saveSite}>
             <div className="form-row-2">
-              <Field label="Base URL" hint="例如 https://mirageai.vip">
+              <Field label="管理地址" hint="填写上游管理站点的地址">
                 {(id) => (
                   <input
                     id={id}

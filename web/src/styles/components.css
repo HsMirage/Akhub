@@ -489,7 +489,7 @@
   min-width: 0;
 }
 
-.section + .section {
+.content-inner > .section + .section {
   padding-top: var(--space-5);
   border-top: 1px solid var(--border);
 }
@@ -853,7 +853,7 @@
 }
 
 .request-filters .table-filter-fields {
-  grid-template-columns: repeat(6, minmax(110px, 1fr));
+  grid-template-columns: repeat(4, minmax(140px, 1fr));
 }
 
 .account-filters .table-filter-fields {
@@ -939,12 +939,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
   border: none;
   border-radius: 50%;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   cursor: pointer;
 }
 
@@ -981,12 +982,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
   border: none;
   border-radius: 50%;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   cursor: pointer;
 }
 
@@ -3293,7 +3295,11 @@ table.data tbody tr.is-highlighted {
 }
 
 .trend-swatch.is-success {
-  background: var(--accent);
+  background: var(--success);
+}
+
+.trend-swatch.is-disconnected {
+  background: var(--warn);
 }
 
 .trend-swatch.is-failure {
@@ -3564,8 +3570,90 @@ table.data tbody tr.is-highlighted {
   gap: var(--space-5);
 }
 
-.overview-list-grid > .card {
+.traffic-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(360px, 1fr);
+  gap: var(--space-5);
+}
+
+.traffic-grid > .section,
+.overview-list-grid > .section {
   min-width: 0;
+}
+
+.section.failure-breakdown {
+  gap: 0;
+}
+
+.failure-breakdown .section-head {
+  margin-bottom: 10px;
+  align-items: center;
+}
+
+.failure-breakdown .section-head + .failure-row {
+  border-top: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.failure-row, .disconnect-link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 7px var(--space-3);
+  border: none;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.failure-row:hover, .disconnect-link:hover {
+  background: var(--surface-hover);
+  color: var(--accent-hover);
+}
+
+.failure-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.failure-info > * {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.failure-info strong, .failure-count {
+  color: var(--text);
+  font-weight: 590;
+}
+
+.failure-count {
+  text-align: right;
+  min-width: 55px;
+}
+
+.failure-track, .failure-track > i {
+  display: block;
+  height: 3px;
+  border-radius: var(--radius-full);
+  background: var(--border-strong);
+}
+
+.failure-track { margin-top: 5px; }
+.failure-track > i { background: var(--danger); min-width: 2px; }
+.failure-breakdown .failure-row, .failure-breakdown .disconnect-link { background: var(--surface); }
+.failure-breakdown .failure-row:hover, .failure-breakdown .disconnect-link:hover { background: var(--surface-hover); }
+.disconnect-link { border-radius: 0 0 var(--radius) var(--radius); }
+.disconnect-link b { margin-left: auto; color: var(--warn); }
+
+@media (max-width: 1180px) {
+  .traffic-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ------------------------------------------------------------ 成本视图 */
@@ -5448,3 +5536,51 @@ table.data tbody tr:focus-within {
   }
 }
 
+
+
+/* 诊断信息优先放在窄屏也能看到的地方，完整 ID 始终可复制。 */
+.request-id {
+  display: inline-block;
+  max-width: 116px;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.request-page .chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.request-page .chip button { flex: none; }
+.request-table .request-details-row > td { position: static; }
+.overview-metrics .stat-value { font-size: clamp(19px, 1.75vw, 26px); }
+
+@media (max-width: 720px) {
+  .metrics.overview-metrics,
+  .request-filters .table-filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-metrics .stat { padding: 11px; }
+  .overview-metrics .stat-value { font-size: clamp(15px, 4.4vw, 21px); }
+  .overview-metrics .stat-label { gap: 4px; }
+  .overview-metrics .stat-hint { white-space: normal; font-size: 11px; }
+  .overview-metrics .stat-arrow { display: none; }
+  .overview-scale-pills .scale-pill { padding: 3px 6px; }
+  .request-page .section-desc { display: none; }
+  .request-filters .field:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .request-filters .table-filter-actions { justify-content: flex-end; }
+  .request-page .table-toolbar { flex-wrap: wrap; }
+  .request-page .table-toolbar > span { font-size: 11px; }
+  .section.failure-breakdown .section-head { flex-direction: row; flex-wrap: nowrap; }
+  .section.failure-breakdown .section-desc { flex: 1; white-space: nowrap; overflow: hidden; }
+  .section.failure-breakdown .section-actions { flex: none; }
+  .failure-row, .disconnect-link { gap: 8px; padding: 10px; }
+  .trend-legend-group { gap: 7px 10px; }
+  .trend-legend .trend-pill { display: none; }
+  .trend-foot > span:last-child { display: none; }
+}
+
+@media (max-width: 360px) {
+  .overview-metrics .stat-icon { display: none; }
+  .overview-metrics .stat-label { font-size: 11px; }
+}

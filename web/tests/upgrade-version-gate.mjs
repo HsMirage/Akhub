@@ -11,11 +11,13 @@ import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium } from "playwright-core";
+import { setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-vergate-"));
 
 // 新二进制：一个极小的 HTTP 服务，只应答 /health/version 与 /health/ready。
 const NEW = `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("akhub 9.9.9"); process.exit(0); }
 const http = require("http");
 const port = Number(process.env.AKHUB_LISTEN.split(":")[1]);
 http.createServer((req, res) => {
@@ -63,7 +65,7 @@ const base = "http://127.0.0.1:" + port;
 const installDir = join(directory, "install");
 await mkdir(installDir, { recursive: true });
 const installed = join(installDir, "akhub");
-await copyFile(resolve("../target/debug/akhub"), installed);
+await copyFile(resolve(process.env.AKHUB_BINARY ?? "../target/debug/akhub"), installed);
 await chmod(installed, 0o755);
 
 const env = {
@@ -110,9 +112,7 @@ try {
   });
 
   await page.goto(base + "/admin");
-  await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
-  await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
+  await setupAdmin(page, directory);
   navigations.length = 0;
 
   await page.locator(".brand-version").click();

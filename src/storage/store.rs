@@ -921,210 +921,133 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<RequestRecord>, i64)> {
+        // 列表、尝试和总数共用一个只读快照。用于排序的列名和方向均来自枚举。
+        let mut tx = self.reader.begin().await?;
+        let column = match filter.sort_by {
+            RequestSort::StartedAt => "started_at",
+            RequestSort::DurationMs => "duration_ms",
+            RequestSort::HttpStatus => "http_status",
+        };
+        let order = match filter.sort_dir {
+            SortDirection::Asc => " ASC",
+            SortDirection::Desc => " DESC",
+        };
+        let limit = limit.clamp(1, 500);
+        let offset = offset.max(0);
         let mut query = sqlx::QueryBuilder::new("SELECT * FROM request_records");
         push_request_filter(&mut query, filter);
+        query.push(" ORDER BY ").push(column).push(order);
+        if filter.sort_by != RequestSort::StartedAt {
+            query.push(", started_at DESC");
+        }
         query
-            .push(" ORDER BY started_at DESC, rowid DESC LIMIT ")
-            .push_bind(limit.clamp(1, 500))
+            .push(", rowid")
+            .push(order)
+            .push(" LIMIT ")
+            .push_bind(limit)
             .push(" OFFSET ")
-            .push_bind(offset.max(0));
-        let rows = query.build().fetch_all(&self.reader).await?;
+            .push_bind(offset);
+        let rows = query.build().fetch_all(&mut *tx).await?;
         let mut records: Vec<RequestRecord> =
             rows.iter().map(row_to_record).collect::<Result<_>>()?;
-        self.attach_attempts(&mut records).await?;
-
-        let mut counter = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM request_records");
-        push_request_filter(&mut counter, filter);
-        let total: i64 = counter.build_query_scalar().fetch_one(&self.reader).await?;
+        Self::attach_attempts(&mut tx, &mut records).await?;
+        // 单页或最后一个非空页已经知道准确总数。越界空页仍要查总数供界面纠正页码。
+        let total = if records.len() < limit as usize && (offset == 0 || !records.is_empty()) {
+            offset + records.len() as i64
+        } else {
+            let mut counter = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM request_records");
+            push_request_filter(&mut counter, filter);
+            counter.build_query_scalar().fetch_one(&mut *tx).await?
+        };
+        tx.commit().await?;
         Ok((records, total))
     }
 
-    /// 一次窗口扫描同时产出概览统计与按小时趋势，避免对 24h 数据做两遍全范围回表。
-    pub async fn request_stats_and_trend(
+    /// 同一个只读快照提供总数、趋势、近期记录和故障分布。仅失败分布需要回表，
+    /// 利用失败部分索引，不扫描成功请求的模型、分组或尝试明细。
+    pub async fn overview_stats(
         &self,
         since: i64,
-        bucket_secs: i64,
         now: i64,
-        samples: i64,
-    ) -> Result<(RequestStats, Vec<TrendPoint>)> {
+        bucket_secs: i64,
+    ) -> Result<OverviewStats> {
         let bucket = bucket_secs.max(1);
+        let mut tx = self.reader.begin().await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT (started_at / ?) * ? AS bucket,
-                    COUNT(*) AS requests,
+            "SELECT (started_at / ?) * ? AS bucket, COUNT(*) AS requests,
                     SUM(CASE WHEN {SUCCESS} THEN 1 ELSE 0 END) AS success,
-                    SUM(CASE WHEN error_code = 'queue_timeout' THEN 1 ELSE 0 END) AS queue_timeouts
-             FROM request_records
-             WHERE started_at >= ?
-             GROUP BY bucket ORDER BY bucket"
-        )))
-        .bind(bucket)
-        .bind(bucket)
-        .bind(since)
-        .fetch_all(&self.reader)
-        .await?;
-
-        let mut total = 0i64;
-        let mut success = 0i64;
-        let mut queue_timeouts = 0i64;
-        let mut by_bucket: std::collections::BTreeMap<i64, (i64, i64)> =
-            std::collections::BTreeMap::new();
-        for row in &rows {
-            let bucket_start: i64 = row.try_get("bucket")?;
-            let reqs = row.try_get::<Option<i64>, _>("requests")?.unwrap_or(0);
-            let ok = row.try_get::<Option<i64>, _>("success")?.unwrap_or(0);
-            let qto = row
-                .try_get::<Option<i64>, _>("queue_timeouts")?
-                .unwrap_or(0);
-            total += reqs;
-            success += ok;
-            queue_timeouts += qto;
-            if bucket_start <= now {
-                by_bucket.insert(bucket_start, (reqs, ok));
-            }
-        }
-
-        let durations: Vec<i64> = if total > 0 {
-            sqlx::query_scalar(
-                "SELECT duration_ms FROM request_records
-                 WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?",
-            )
-            .bind(since)
-            .bind(samples.clamp(1, 5000))
-            .fetch_all(&self.reader)
-            .await?
-        } else {
-            Vec::new()
-        };
-
-        let first = (since / bucket) * bucket;
-        let mut points = Vec::new();
-        let mut cursor = first;
-        while cursor <= now {
-            let (reqs, ok) = by_bucket.get(&cursor).copied().unwrap_or((0, 0));
-            points.push(TrendPoint {
-                bucket_start: cursor,
-                requests: reqs,
-                success: ok,
-            });
-            cursor += bucket;
-        }
-
-        Ok((
-            RequestStats {
-                total,
-                success,
-                queue_timeouts,
-                durations,
-            },
-            points,
-        ))
-    }
-
-    /// 概览统计（§6.2）：窗口内的请求数、成功数、队列超时数与耗时样本。
-    pub async fn request_stats(&self, since: i64, samples: i64) -> Result<RequestStats> {
-        let (total, success, queue_timeouts): (i64, i64, i64) =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*),
-                    SUM(CASE WHEN {SUCCESS} THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN error_code = 'queue_timeout' THEN 1 ELSE 0 END)
-             FROM request_records WHERE started_at >= ?"
-            )))
-            .bind(since)
-            .fetch_one(&self.pool)
-            .await?;
-        let durations: Vec<i64> = sqlx::query_scalar(
-            "SELECT duration_ms FROM request_records
-             WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?",
-        )
-        .bind(since)
-        .bind(samples.clamp(1, 5000))
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(RequestStats {
-            total,
-            success,
-            queue_timeouts,
-            durations,
-        })
-    }
-
-    /// 请求量趋势（§6.2）：按时间桶聚合请求数与成功数，供概览的迷你图。
-    ///
-    /// `bucket_secs` 是每根柱子的秒数，`since` 到 `now` 之间补齐空桶——
-    /// 前端不用自己对齐时间轴，也不用把"没有请求的小时"误画成断线。
-    pub async fn request_trend(
-        &self,
-        since: i64,
-        bucket_secs: i64,
-        now: i64,
-    ) -> Result<Vec<TrendPoint>> {
-        let bucket = bucket_secs.max(1);
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT (started_at / ?) * ? AS bucket,
-                    COUNT(*) AS requests,
-                    SUM(CASE WHEN {SUCCESS} THEN 1 ELSE 0 END) AS success
-             FROM request_records
-             WHERE started_at >= ? AND started_at <= ?
-             GROUP BY bucket ORDER BY bucket"
+                    SUM(CASE WHEN error_code = 'queue_timeout' THEN 1 ELSE 0 END) AS queue_timeouts,
+                    SUM(CASE WHEN error_code = 'client_gone' THEN 1 ELSE 0 END) AS disconnected,
+                    SUM(duration_ms) AS elapsed
+             FROM request_records WHERE started_at BETWEEN ? AND ? GROUP BY bucket"
         )))
         .bind(bucket)
         .bind(bucket)
         .bind(since)
         .bind(now)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        let mut by_bucket: std::collections::BTreeMap<i64, (i64, i64)> =
-            std::collections::BTreeMap::new();
-        for row in &rows {
-            by_bucket.insert(
-                row.try_get("bucket")?,
-                (
-                    row.try_get::<Option<i64>, _>("requests")?.unwrap_or(0),
-                    row.try_get::<Option<i64>, _>("success")?.unwrap_or(0),
-                ),
+        let mut stats = OverviewStats::default();
+        let mut elapsed = 0_i64;
+        let mut buckets = std::collections::BTreeMap::new();
+        for row in rows {
+            let requests = row.try_get::<i64, _>("requests")?;
+            let success = row.try_get::<i64, _>("success")?;
+            stats.total += requests;
+            stats.success += success;
+            stats.queue_timeouts += row.try_get::<i64, _>("queue_timeouts")?;
+            let disconnected = row.try_get::<i64, _>("disconnected")?;
+            stats.disconnected += disconnected;
+            elapsed += row.try_get::<i64, _>("elapsed")?;
+            buckets.insert(
+                row.try_get::<i64, _>("bucket")?,
+                (requests, success, disconnected),
             );
         }
-        // 补齐空桶：从 since 对齐到桶边界的第一个桶，一直排到 now。
-        let first = (since / bucket) * bucket;
-        let mut points = Vec::new();
-        let mut cursor = first;
-        while cursor <= now {
-            let (requests, success) = by_bucket.get(&cursor).copied().unwrap_or((0, 0));
-            points.push(TrendPoint {
-                bucket_start: cursor,
-                requests,
-                success,
-            });
-            cursor += bucket;
+        stats.trend = fill_trend(since, now, bucket, &buckets);
+        if stats.total > 0 {
+            stats.avg_latency_ms = Some(elapsed / stats.total);
+            let mut durations: Vec<i64> = sqlx::query_scalar(
+                "SELECT duration_ms FROM request_records WHERE started_at BETWEEN ? AND ?
+                 ORDER BY started_at DESC, rowid DESC LIMIT 2000",
+            )
+            .bind(since)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+            durations.sort_unstable();
+            stats.latency_samples = durations.len();
+            stats.p50_latency_ms = percentile(&durations, 0.5);
+            stats.p95_latency_ms = percentile(&durations, 0.95);
+            stats.recent_requests = sqlx::query_as(
+                "SELECT request_id, started_at, logical_model, protocol, streaming, duration_ms, http_status, error_code, attempts
+                 FROM request_records WHERE started_at BETWEEN ? AND ?
+                 ORDER BY started_at DESC, rowid DESC LIMIT 6",
+            ).bind(since).bind(now).fetch_all(&mut *tx).await?;
         }
-        Ok(points)
-    }
-
-    /// 最近错误（§6.2）：窗口内非 2xx 或带错误码的记录。
-    pub async fn recent_errors(&self, since: i64, limit: i64) -> Result<Vec<RecentError>> {
-        let rows = sqlx::query(
-            "SELECT request_id, started_at, logical_model, target_id, http_status, error_code
-             FROM request_records
-             WHERE started_at >= ?
-               AND (http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL)
-             ORDER BY started_at DESC LIMIT ?",
-        )
-        .bind(since)
-        .bind(limit.clamp(1, 50))
-        .fetch_all(&self.reader)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(RecentError {
-                    request_id: row.try_get("request_id")?,
-                    started_at: row.try_get("started_at")?,
-                    logical_model: row.try_get("logical_model")?,
-                    target_id: row.try_get("target_id")?,
-                    http_status: row.try_get("http_status")?,
-                    error_code: row.try_get("error_code")?,
-                })
-            })
-            .collect()
+        if stats.total > stats.success {
+            stats.recent_errors = sqlx::query_as(
+                "SELECT request_id, started_at, logical_model, target_id, http_status, error_code
+                 FROM request_records WHERE started_at BETWEEN ? AND ?
+                   AND (http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL)
+                 ORDER BY started_at DESC, rowid DESC LIMIT 5",
+            )
+            .bind(since)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+            stats.failure_groups = sqlx::query_as(
+                "SELECT group_id, logical_model, http_status, error_code,
+                        COUNT(*) AS failures, MAX(started_at) AS last_at
+                 FROM request_records WHERE started_at BETWEEN ? AND ?
+                   AND (http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL)
+                   AND error_code IS NOT 'client_gone'
+                 GROUP BY group_id, logical_model, http_status, error_code
+                 ORDER BY failures DESC, last_at DESC, group_id, logical_model, http_status, error_code LIMIT 5",
+            ).bind(since).bind(now).fetch_all(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(stats)
     }
 
     /// 最近配置变化（§6.2）：来源是管理员审计日志。
@@ -1161,7 +1084,10 @@ impl Store {
     }
 
     /// 把这一页请求的尝试明细一次性查出来并挂回去（避免逐行 N+1 查询）。
-    async fn attach_attempts(&self, records: &mut [RequestRecord]) -> Result<()> {
+    async fn attach_attempts(
+        conn: &mut sqlx::SqliteConnection,
+        records: &mut [RequestRecord],
+    ) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1176,7 +1102,7 @@ impl Store {
         for record in records.iter() {
             query = query.bind(&record.request_id);
         }
-        let rows = query.fetch_all(&self.reader).await?;
+        let rows = query.fetch_all(conn).await?;
         let mut by_request: std::collections::HashMap<String, Vec<AttemptRecord>> =
             std::collections::HashMap::new();
         for row in &rows {
@@ -1473,7 +1399,11 @@ impl Store {
     fn backup_row(row: &sqlx::sqlite::SqliteRow, columns: &[&str]) -> Result<Value> {
         let mut object = serde_json::Map::new();
         for column in columns {
-            // 备份列的取值顺序：文本 → 整数 → 布尔 → 可空文本 → NULL。
+            // SQLite 的可空列要先区分 NULL，避免被解码成空字符串或 0。
+            if sqlx::ValueRef::is_null(&row.try_get_raw(column)?) {
+                object.insert((*column).to_string(), Value::Null);
+                continue;
+            }
             // SQLite 里布尔就是整数，所以 i64 分支先命中时按 0/1 写出，
             // 恢复端 bool_field 会把它读回布尔。
             if let Ok(text) = row.try_get::<String, _>(column) {
@@ -1524,7 +1454,7 @@ impl Store {
     }
 
     pub async fn backup_accounts(&self) -> Result<Vec<Value>> {
-        let rows = sqlx::query("SELECT * FROM upstream_accounts ORDER BY created_at")
+        let rows = sqlx::query("SELECT a.*, m.management_url FROM upstream_accounts a LEFT JOIN account_management_urls m ON m.account_id = a.id ORDER BY a.created_at, a.id")
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
@@ -1536,6 +1466,7 @@ impl Store {
                         "group_id",
                         "name",
                         "base_url",
+                        "management_url",
                         "preferred_protocol",
                         "adaptive_protocol",
                         "default_priority",
@@ -1812,6 +1743,12 @@ impl Store {
             .bind(int_field(account, "created_at"))
             .execute(&mut *tx)
             .await?;
+            if let Some(url) =
+                str_opt_field(account, "management_url").filter(|u| !u.trim().is_empty())
+            {
+                sqlx::query("INSERT INTO account_management_urls (account_id, management_url) VALUES (?, ?)")
+                    .bind(str_field(account, "id")).bind(url).execute(&mut *tx).await?;
+            }
         }
         for secret in &data.secrets {
             // 本机主密钥重新加密：备份里的明文 Key 只在内存停留一瞬（§23.5）。
@@ -1990,23 +1927,9 @@ impl Store {
 
     /// 覆盖写入一个账号的倍率状态（§11.4）。
     pub async fn upsert_multiplier_snapshot(&self, snapshot: &MultiplierSnapshotRow) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO multiplier_snapshots (account_id, multiplier, source, status,
-                observed_at, refreshed_at, stale_since, last_error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&snapshot.account_id)
-        .bind(snapshot.multiplier.raw())
-        .bind(snapshot.source.as_str())
-        .bind(&snapshot.status)
-        .bind(snapshot.observed_at)
-        .bind(snapshot.refreshed_at)
-        .bind(snapshot.stale_since)
-        .bind(&snapshot.last_error)
-        .execute(&self.pool)
-        .await
-        .context("写入倍率状态失败")?;
-        Ok(())
+        let mut tx = self.begin_config().await?;
+        tx.upsert_multiplier_snapshot(snapshot).await?;
+        tx.commit().await
     }
 
     pub async fn list_multiplier_snapshots(&self) -> Result<Vec<MultiplierSnapshotRow>> {
@@ -2571,6 +2494,23 @@ fn background_task_row(row: &sqlx::sqlite::SqliteRow) -> Result<BackgroundTaskRo
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestSort {
+    #[default]
+    StartedAt,
+    DurationMs,
+    HttpStatus,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
 /// 请求记录筛选条件（§6.6）。全部字段可选，空表示不限。
 #[derive(Debug, Clone, Default)]
 pub struct RequestFilter {
@@ -2579,6 +2519,10 @@ pub struct RequestFilter {
     pub request_id: Option<String>,
     pub group_id: Option<String>,
     pub logical_model: Option<String>,
+    pub upstream_model: Option<String>,
+    pub http_status: Option<u16>,
+    pub sort_by: RequestSort,
+    pub sort_dir: SortDirection,
     pub target_id: Option<String>,
     pub account_id: Option<String>,
     /// `ok` 只保留 2xx；`error` 只保留非 2xx 或带错误码的记录。
@@ -2618,6 +2562,14 @@ fn push_request_filter(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &
         clause(builder, &mut first, "logical_model = ");
         builder.push_bind(value);
     }
+    if let Some(value) = filter.upstream_model.as_deref() {
+        clause(builder, &mut first, "upstream_model = ");
+        builder.push_bind(value);
+    }
+    if let Some(value) = filter.http_status {
+        clause(builder, &mut first, "http_status = ");
+        builder.push_bind(i64::from(value));
+    }
     if let Some(value) = filter.target_id.as_deref() {
         clause(builder, &mut first, "target_id = ");
         builder.push_bind(value);
@@ -2635,6 +2587,16 @@ fn push_request_filter(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &
             builder,
             &mut first,
             "(http_status >= 200 AND http_status < 300 AND error_code IS NULL)",
+        ),
+        Some("failed") => clause(
+            builder,
+            &mut first,
+            "(http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL) AND error_code IS NOT 'client_gone'",
+        ),
+        Some("recovered") => clause(
+            builder,
+            &mut first,
+            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL AND attempts > 1)",
         ),
         Some("error") => clause(
             builder,
@@ -2679,27 +2641,60 @@ pub struct MaintenanceResult {
     pub detail: String,
 }
 
-/// 趋势图的一个时间桶（§6.2）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 统一填充整点时间桶，首尾两桶可能不足一小时。
+pub(crate) fn fill_trend(
+    since: i64,
+    now: i64,
+    bucket: i64,
+    buckets: &std::collections::BTreeMap<i64, (i64, i64, i64)>,
+) -> Vec<TrendPoint> {
+    ((since / bucket)..=(now / bucket))
+        .map(|i| {
+            let bucket_start = i * bucket;
+            let (requests, success, disconnected) =
+                buckets.get(&bucket_start).copied().unwrap_or_default();
+            TrendPoint {
+                bucket_start,
+                requests,
+                success,
+                disconnected,
+            }
+        })
+        .collect()
+}
+
+/// 最近邻分位，输入已排序，空样本不虚构 0ms。
+pub(crate) fn percentile(sorted: &[i64], quantile: f64) -> Option<i64> {
+    let index = (sorted.len().checked_sub(1)? as f64 * quantile).round() as usize;
+    sorted.get(index).copied()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct TrendPoint {
-    /// 桶起始时间（Unix 秒，已对齐到桶边界）。
     pub bucket_start: i64,
     pub requests: i64,
     pub success: i64,
+    pub disconnected: i64,
 }
 
-/// 概览统计（§6.2）。
+/// 只缓存最终统计值，不重复复制、排序延迟样本。
 #[derive(Debug, Clone, Default)]
-pub struct RequestStats {
+pub struct OverviewStats {
     pub total: i64,
     pub success: i64,
+    pub disconnected: i64,
     pub queue_timeouts: i64,
-    /// 最近的耗时样本（毫秒），用于算均值与高位延迟。
-    pub durations: Vec<i64>,
+    pub avg_latency_ms: Option<i64>,
+    pub p50_latency_ms: Option<i64>,
+    pub p95_latency_ms: Option<i64>,
+    pub latency_samples: usize,
+    pub trend: Vec<TrendPoint>,
+    pub recent_errors: Vec<RecentError>,
+    pub recent_requests: Vec<RecentRequest>,
+    pub failure_groups: Vec<FailureGroup>,
 }
 
-/// 最近一条错误（§6.2）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct RecentError {
     pub request_id: String,
     pub started_at: i64,
@@ -2707,6 +2702,29 @@ pub struct RecentError {
     pub target_id: Option<String>,
     pub http_status: i64,
     pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct RecentRequest {
+    pub request_id: String,
+    pub started_at: i64,
+    pub logical_model: Option<String>,
+    pub protocol: String,
+    pub streaming: bool,
+    pub duration_ms: i64,
+    pub http_status: i64,
+    pub error_code: Option<String>,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct FailureGroup {
+    pub group_id: Option<String>,
+    pub logical_model: Option<String>,
+    pub http_status: i64,
+    pub error_code: Option<String>,
+    pub failures: i64,
+    pub last_at: i64,
 }
 
 /// 最近一条配置变化（§6.2）。
@@ -3085,6 +3103,7 @@ mod tests {
             group_id: Some(group_id.into()),
             name: "账号A".into(),
             base_url: "https://api.anthropic.com".into(),
+            management_url: None,
             preferred_protocol: Protocol::AnthropicMessages,
             adaptive_protocol: true,
             default_priority: 50,
@@ -3359,11 +3378,22 @@ mod tests {
         store.insert_request_records(&records).await.unwrap();
 
         // 只有第一条（2xx 且无错误码）算成功。
-        let stats = store.request_stats(0, 10).await.unwrap();
+        let stats = store.overview_stats(0, 2_000, 3_600).await.unwrap();
         assert_eq!(stats.total, 4);
         assert_eq!(stats.success, 1, "带错误码的 200 不是成功");
 
-        let trend = store.request_trend(0, 3_600, 2_000).await.unwrap();
+        assert_eq!(stats.disconnected, 1);
+        assert_eq!(stats.failure_groups.len(), 2);
+        assert_eq!(stats.recent_requests.len(), 4);
+        assert_eq!(stats.latency_samples, 4);
+        let bounded = store.overview_stats(1_001, 1_002, 3600).await.unwrap();
+        assert_eq!(
+            (bounded.total, bounded.success, bounded.disconnected),
+            (2, 0, 1)
+        );
+        assert_eq!(bounded.failure_groups.len(), 1);
+        assert_eq!(bounded.recent_requests.len(), 2);
+        let trend = stats.trend;
         assert_eq!(trend.iter().map(|p| p.success).sum::<i64>(), 1);
 
         // 成本口径：中断的请求没有产生可归因的消耗，不得进流量占比。

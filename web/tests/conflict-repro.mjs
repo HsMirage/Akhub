@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
+import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-conflict-"));
 const upstream = createServer((req, res) => {
@@ -21,7 +22,7 @@ await new Promise((d) => allocator.listen(0, "127.0.0.1", d));
 const port = allocator.address().port;
 await new Promise((d) => allocator.close(d));
 const base = "http://127.0.0.1:" + port;
-const child = spawn(resolve("../target/debug/akhub"), [], {
+const child = spawn(resolve(process.env.AKHUB_BINARY ?? "../target/debug/akhub"), [], {
   env: { ...process.env, AKHUB_DATA_DIR: join(directory, "data"), AKHUB_LISTEN: "127.0.0.1:" + port },
   stdio: "ignore",
 });
@@ -39,25 +40,17 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(base + "/admin");
-  await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
-  await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
+  await setupAdmin(page, directory);
 
-  const post = async (path, data) => {
-    const response = await context.request.post(base + "/admin/api" + path, { headers: { "x-akhub-csrf": "1" }, data });
-    assert(response.ok(), path + ": " + response.status() + " " + (await response.text()));
-    return response.json();
-  };
+  const post = adminWriter(context, base);
   const group = await post("/groups", { name: "验收分组", multiplier_limit: "2" });
   const account = await post("/accounts", {
     group_id: group.group.id, name: "验收账号", base_url: "http://127.0.0.1:" + upstream.address().port,
-    api_key: "review-fake-key", preferred_protocol: "openai_chat", allow_private_network: true,
+    keys: [{ api_key: "review-fake-key" }], preferred_protocol: "openai_chat", allow_private_network: true,
     multiplier_mode: "manual", manual_multiplier: "1",
   });
   // 开托管，让后台同步成为"会重建配置快照"的那条路径（正是误报的来源）。
-  await context.request.patch(base + "/admin/api/accounts/" + account.id, {
-    headers: { "x-akhub-csrf": "1" }, data: { auto_sync: true },
-  });
+  await post("/accounts/" + account.id, { auto_sync: true }, "PATCH");
   // 先跑一轮同步让目录与目标收敛。这一轮**确实**会改配置（从无到有建出
   // 目标），版本前进是应该的；现场症状发生在收敛之后的稳态里。
   await post("/accounts/" + account.id + "/models/sync");

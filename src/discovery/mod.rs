@@ -23,7 +23,7 @@ use crate::domain::{
 use crate::multiplier::probe::{self, PricingCatalog};
 use crate::storage::ConfigTx;
 use crate::storage::now_unix;
-use crate::storage::store::{AccountModelRow, ids};
+use crate::storage::store::{AccountKeyRow, AccountModelRow, ids};
 use crate::upstream::{UpstreamError, UpstreamModelCatalog, UpstreamModelEntry};
 
 /// 取消勾选前的二次确认信息（§16.3）：该模型最近 24 小时的调用次数。
@@ -56,17 +56,6 @@ pub struct CatalogEntry {
     pub is_new: bool,
 }
 
-/// 调和一行目录记录时希望达到的状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowIntent {
-    /// 确保存在启用中的目标，并跟随当前别名。
-    Ensure,
-    /// 保留目标但停用（上游已消失，等待重现）。
-    Disable,
-    /// 移除目标（已经从选择集里撤下）。
-    Remove,
-}
-
 /// "最近有流量"的判定窗口（§16.3）。
 const TRAFFIC_WINDOW_SECS: i64 = 24 * 3600;
 
@@ -85,6 +74,8 @@ pub struct CallPriceSyncReport {
 
 /// 一次上游模型目录拉取与按次定价补全的合并输入。
 struct FetchedCatalog {
+    /// 只跨网络等待保留密文，提交前核对当时可用的账号凭据与顺序。
+    source_keys: Vec<AccountKeyRow>,
     entries: Vec<UpstreamModelEntry>,
     /// 本次是否拿到了权威定价元数据（来自 `/v1/models` 内嵌定价或站点定价表）。
     /// 为 `false` 时，若某行此前已存有 `upstream_call_price`，不会因纯 `{id}` 列表刷新而误抹掉。
@@ -128,7 +119,7 @@ const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 只有"这把 Key 不被接受"才换：超时与 5xx 是站点的问题，换 Key 只会把同一个
 /// 故障重放一遍。
 async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result<FetchedCatalog> {
-    let (mut catalog, working_key) = fetch_upstream_catalog_raw(
+    let (mut catalog, working_key, source_keys) = fetch_upstream_catalog_raw(
         state,
         account,
         account.preferred_protocol,
@@ -139,6 +130,7 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
         enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key)).await;
     let authoritative_pricing = catalog.has_pricing_metadata || site_pricing.is_some();
     Ok(FetchedCatalog {
+        source_keys,
         entries: catalog.entries,
         authoritative_pricing,
         site_pricing,
@@ -150,7 +142,7 @@ async fn fetch_upstream_catalog_raw(
     account: &Account,
     preferred_protocol: Protocol,
     adaptive_protocol: bool,
-) -> Result<(UpstreamModelCatalog, String)> {
+) -> Result<(UpstreamModelCatalog, String, Vec<AccountKeyRow>)> {
     let keys = state.store.list_account_key_rows(&account.id).await?;
     let mut last_error = None;
     for row in keys.iter().filter(|row| row.enabled) {
@@ -169,7 +161,7 @@ async fn fetch_upstream_catalog_raw(
         )
         .await;
         match result {
-            Ok(catalog) => return Ok((catalog, api_key)),
+            Ok(catalog) => return Ok((catalog, api_key, keys)),
             Err(error @ UpstreamError::BadStatus(401 | 403)) => last_error = Some(error),
             Err(error) => return Err(error).context("上游模型列表请求失败"),
         }
@@ -245,7 +237,7 @@ async fn enrich_catalog_call_prices(
         }
         MultiplierMode::NewApi => probe::new_api_pricing(
             &state.upstream,
-            &account.base_url,
+            account.management_url(),
             new_api_creds
                 .as_ref()
                 .map(|(t, u)| (t.as_str(), u.as_str())),
@@ -261,7 +253,7 @@ async fn enrich_catalog_call_prices(
             if let Some((token, user_id)) = new_api_creds.as_ref() {
                 return probe::new_api_pricing(
                     &state.upstream,
-                    &account.base_url,
+                    account.management_url(),
                     Some((token.as_str(), user_id.as_str())),
                     working_key,
                     account.allow_private_network,
@@ -500,16 +492,44 @@ pub async fn refresh_catalog(
     if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
-    let entries = state
+    state
         .write_config(revision, async |tx| -> Result<Vec<CatalogEntry>> {
-            let account = current_account(tx, &account.id).await?;
+            let account = verified_catalog_account(tx, account, &fetched).await?;
             let entries = merge_catalog_in_tx(tx, &account, &fetched).await?;
             reconcile_in_tx(tx, &account, account.auto_sync).await?;
+            tx.touch_model_sync(&account.id, now_unix()).await?;
             Ok(entries)
         })
-        .await?;
-    let _ = state.store.touch_model_sync(&account.id, now_unix()).await;
-    Ok(entries)
+        .await
+}
+
+fn catalog_keys(keys: &[AccountKeyRow]) -> impl Iterator<Item = (&str, &[u8])> {
+    keys.iter()
+        .filter(|k| k.enabled)
+        .map(|k| (k.id.as_str(), k.sealed_key.as_slice()))
+}
+
+/// 只比较决定上游目录来源的配置，避免其他账号的编辑中断同步。
+async fn verified_catalog_account(
+    tx: &mut ConfigTx,
+    account: &Account,
+    fetched: &FetchedCatalog,
+) -> Result<Account> {
+    let current = current_account(tx, &account.id).await?;
+    if account.auto_sync != current.auto_sync
+        || account.enabled != current.enabled
+        || account.base_url != current.base_url
+        || account.preferred_protocol != current.preferred_protocol
+        || account.adaptive_protocol != current.adaptive_protocol
+        || account.allow_private_network != current.allow_private_network
+        || account.group_id != current.group_id
+        || !account.same_pricing_source(&current)
+        || !catalog_keys(&fetched.source_keys)
+            .eq(catalog_keys(&tx.list_account_key_rows(&account.id).await?))
+    {
+        bail!("同步期间账号配置或凭据已改变，已丢弃旧目录");
+    }
+    Ok(current)
 }
 
 /// 事务开始前读到的账号可能已经过期；事务里以库为准。
@@ -603,8 +623,28 @@ async fn merge_catalog_in_tx(
             is_new: false,
         });
     }
-    let rows: Vec<AccountModelRow> = entries.iter().map(|entry| entry.row.clone()).collect();
-    tx.replace_account_models(&account.id, &rows).await?;
+    // 同步只写新增、价格变化、消失或重新出现的行，不重写未变化的整个目录。
+    let changed: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            previous_by_name
+                .get(entry.row.upstream_model.as_str())
+                .copied()
+                != Some(&entry.row)
+        })
+        .map(|entry| entry.row.clone())
+        .collect();
+    let retained: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.row.upstream_model.as_str())
+        .collect();
+    let removed: Vec<_> = previous
+        .iter()
+        .filter(|row| !retained.contains(row.upstream_model.as_str()))
+        .map(|row| row.upstream_model.clone())
+        .collect();
+    tx.upsert_account_models(&account.id, &changed).await?;
+    tx.delete_account_models(&account.id, &removed).await?;
     Ok(entries)
 }
 
@@ -674,21 +714,17 @@ async fn apply_managed_catalog(
     if fetched.is_empty() {
         bail!("上游返回 0 个有效模型，已保留原目录");
     }
-    let managed = state
-        .write_config(Revision::Background, async |tx| -> Result<usize> {
-            let account = current_account(tx, &account.id).await?;
-            merge_catalog_in_tx(tx, &account, fetched).await?;
-            // 托管无视选择集：所有未消失的目录行都纳入调度。
-            reconcile_in_tx(tx, &account, true).await?;
-            let catalog = tx.list_account_models(&account.id).await?;
-            Ok(catalog.iter().filter(|row| !row.missing).count())
-        })
-        .await?;
     state
-        .store
-        .touch_model_sync(&account.id, now_unix())
-        .await?;
-    Ok(managed)
+        .write_config(Revision::Background, async |tx| -> Result<usize> {
+            let current = verified_catalog_account(tx, account, fetched).await?;
+            let entries = merge_catalog_in_tx(tx, &current, fetched).await?;
+            let count = entries.iter().filter(|entry| !entry.row.missing).count();
+            let catalog = entries.into_iter().map(|entry| entry.row).collect();
+            reconcile_catalogs(tx, &[(&current, true, catalog)]).await?;
+            tx.touch_model_sync(&account.id, now_unix()).await?;
+            Ok(count)
+        })
+        .await
 }
 
 enum PricingResolution {
@@ -719,7 +755,7 @@ pub(crate) async fn refresh_call_prices_with_gate(
     gate: &crate::multiplier::refresh::ProbeGate,
 ) -> Result<CallPriceSyncReport> {
     let (resolution, source) = {
-        let _permit = gate.acquire(&account.base_url).await;
+        let _permit = gate.acquire(account.management_url()).await;
         fetch_call_price_resolution(state, account).await?
     };
     apply_call_price_resolution(state, account, revision, resolution, source).await
@@ -734,7 +770,11 @@ async fn apply_call_price_resolution(
 ) -> Result<CallPriceSyncReport> {
     state
         .write_config(revision, async |tx| -> Result<CallPriceSyncReport> {
-            let account = current_account(tx, &account.id).await?;
+            let current = current_account(tx, &account.id).await?;
+            if current.base_url != account.base_url || !current.same_pricing_source(account) {
+                bail!("账号定价来源已改变，已丢弃旧价格");
+            }
+            let account = current;
             let catalog = tx.list_account_models(&account.id).await?;
             let mut writes: Vec<AccountModelRow> = Vec::new();
             let mut priced_models = 0usize;
@@ -798,7 +838,7 @@ async fn fetch_call_price_resolution(
         MultiplierMode::NewApi => {
             match probe::new_api_pricing(
                 &state.upstream,
-                &account.base_url,
+                account.management_url(),
                 new_api_creds
                     .as_ref()
                     .map(|(t, u)| (t.as_str(), u.as_str())),
@@ -812,7 +852,7 @@ async fn fetch_call_price_resolution(
                 }
                 Ok(_) => bail!("New API 定价接口返回的模型价格表为空"),
                 Err(primary_err) => {
-                    if let Ok((cat, _)) =
+                    if let Ok((cat, _, _)) =
                         fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
                         && cat.has_pricing_metadata
                     {
@@ -838,7 +878,7 @@ async fn fetch_call_price_resolution(
                 .map(|row| row.upstream_model)
                 .collect();
 
-            if let Ok((cat, _)) =
+            if let Ok((cat, _, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
             {
                 if account_models.is_empty() {
@@ -895,7 +935,7 @@ async fn fetch_call_price_resolution(
             }
         }
         MultiplierMode::Manual => {
-            if let Ok((cat, _)) =
+            if let Ok((cat, _, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
                 && cat.has_pricing_metadata
                 && cat.entries.iter().any(|e| e.call_price.is_some())
@@ -909,7 +949,7 @@ async fn fetch_call_price_resolution(
             }
             if let Ok(site) = probe::new_api_pricing(
                 &state.upstream,
-                &account.base_url,
+                account.management_url(),
                 new_api_creds
                     .as_ref()
                     .map(|(t, u)| (t.as_str(), u.as_str())),
@@ -967,7 +1007,7 @@ async fn fetch_sub2api_plaza_with_hints(
     {
         probe::sub2api_billing_hint(
             &state.upstream,
-            &account.base_url,
+            account.management_url(),
             key,
             account.allow_private_network,
         )
@@ -991,7 +1031,7 @@ async fn fetch_sub2api_plaza_with_hints(
     };
     probe::sub2api_plaza_call_prices(
         &state.upstream,
-        &account.base_url,
+        account.management_url(),
         api_key,
         &hint,
         account.allow_private_network,
@@ -1186,7 +1226,34 @@ pub async fn apply_changes(
 
 // -------------------------------------------------------------- 目标调和核心
 
-/// 启动时把账号目录与目标收敛一次。后台行为，不推进修订号。
+/// 启动时一次读取全部目录、模型和目标，统一核对后只切换一次配置快照。
+pub(crate) async fn reconcile_all(state: &SharedState) -> Result<()> {
+    state
+        .write_config(Revision::Background, async |tx| -> Result<()> {
+            let accounts = tx.list_accounts().await?;
+            if accounts.is_empty() {
+                return Ok(());
+            }
+            let mut catalogs: HashMap<String, Vec<AccountModelRow>> = HashMap::new();
+            for (id, row) in tx.list_all_account_models().await? {
+                catalogs.entry(id).or_default().push(row);
+            }
+            let batch: Vec<_> = accounts
+                .iter()
+                .map(|account| {
+                    (
+                        account,
+                        account.auto_sync,
+                        catalogs.remove(&account.id).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            reconcile_catalogs(tx, &batch).await
+        })
+        .await
+}
+
+/// 单账号目录调和，不推进管理员配置修订号。
 pub async fn reconcile_account(
     state: &SharedState,
     account: &Account,
@@ -1210,103 +1277,85 @@ pub async fn reconcile_in_tx(
     account: &Account,
     include_all: bool,
 ) -> Result<()> {
-    // 未分配账号不参与调度（§4.2.3）：目录为空集的效果就是撤下全部目标，
-    // 目录行与选择集原封不动，重新分配时按目录重建。
-    let catalog = match account.group_id {
-        Some(_) => tx.list_account_models(&account.id).await?,
-        None => Vec::new(),
-    };
-    let mut targets = tx.list_targets().await?;
+    let catalog = tx.list_account_models(&account.id).await?;
+    reconcile_catalogs(tx, &[(account, include_all, catalog)]).await
+}
+
+/// 以 (账号, 上游名) 匹配已有目标，以 (分组, 下游名) 归并模型。
+/// 同批内最后一个账号也可能使用前面账号刚撤下的模型，必须等全批核对完才清孤儿。
+async fn reconcile_catalogs(
+    tx: &mut ConfigTx,
+    batch: &[(&Account, bool, Vec<AccountModelRow>)],
+) -> Result<()> {
+    let targets = tx.list_targets().await?;
     let mut models = tx.list_logical_models().await?;
-
-    let intents: HashMap<&str, RowIntent> = catalog
-        .iter()
-        .map(|row| {
-            let intent = if !(include_all || row.selected) {
-                RowIntent::Remove
-            } else if row.missing {
-                RowIntent::Disable
-            } else {
-                RowIntent::Ensure
-            };
-            (row.upstream_model.as_str(), intent)
-        })
-        .collect();
-
-    // 本账号的目标按上游模型名建索引。逐行扫全表是 O(目录行数 × 目标数)，
-    // 几百个模型的账号上一次勾选就会明显卡住。
-    let mut owned: HashMap<String, usize> = HashMap::with_capacity(catalog.len());
-    for (index, target) in targets.iter().enumerate() {
-        if target.account_id == account.id {
-            owned.insert(target.upstream_model.clone(), index);
-        }
-    }
-
     let mut model_index: HashMap<(String, String), usize> = models
         .iter()
         .enumerate()
         .map(|(index, model)| ((model.group_id.clone(), model.name.clone()), index))
         .collect();
-
-    let mut target_writes: Vec<DispatchTarget> = Vec::new();
-    let mut target_deletes: Vec<String> = Vec::new();
-    let mut model_writes: Vec<LogicalModel> = Vec::new();
-
-    // 还有目标的逻辑模型：先算别的账号的；本账号要保留的目标在下面逐行补上。
-    // 不能把本账号现有目标所在的模型直接算进来：换组或改名时目标会搬走，
-    // 旧模型得跟着被清理。
-    let mut live: HashSet<String> = HashSet::new();
+    let scope: HashSet<_> = batch
+        .iter()
+        .map(|(account, _, _)| account.id.as_str())
+        .collect();
+    let mut live = HashSet::new();
+    let mut owned = HashMap::new();
     for target in &targets {
-        if target.account_id != account.id {
+        if scope.contains(target.account_id.as_str()) {
+            owned.insert(
+                (target.account_id.as_str(), target.upstream_model.as_str()),
+                target,
+            );
+        } else {
             live.insert(target.logical_model_id.clone());
-        } else if matches!(
-            intents.get(target.upstream_model.as_str()),
-            None | Some(RowIntent::Remove)
-        ) {
-            target_deletes.push(target.id.clone());
         }
     }
-
-    for row in &catalog {
-        let intent = intents[row.upstream_model.as_str()];
-        let position = owned.get(&row.upstream_model).copied();
-        if intent == RowIntent::Remove || (intent == RowIntent::Disable && position.is_none()) {
+    let mut target_writes = Vec::new();
+    let mut model_writes = Vec::new();
+    for (account, include_all, catalog) in batch {
+        // 未分配账号只撤下目标，保留目录和勾选状态。
+        let Some(group_id) = account.group_id.as_deref() else {
             continue;
-        }
-        // 能走到这里说明目录非空，而未分配账号的目录视为空。
-        let group_id = account.group_id.as_deref().context("账号没有分组")?;
-        let model = ensure_logical_model(
-            &mut models,
-            &mut model_writes,
-            &mut model_index,
-            group_id,
-            &row.public_name,
-        );
-        let desired_id = models[model].id.clone();
-        live.insert(desired_id.clone());
-        let enabled = intent == RowIntent::Ensure;
-        match position {
-            // 原地改写而不是删了重建：目标 ID 不变，健康与性能状态才接得上。
-            Some(index) => {
-                let target = &mut targets[index];
-                if target.logical_model_id != desired_id || target.enabled != enabled {
-                    target.logical_model_id = desired_id;
-                    target.enabled = enabled;
-                    target_writes.push(target.clone());
-                }
+        };
+        for row in catalog.iter().filter(|row| *include_all || row.selected) {
+            let existing = owned.remove(&(account.id.as_str(), row.upstream_model.as_str()));
+            if existing.is_none() && row.missing {
+                continue;
             }
-            None => target_writes.push(DispatchTarget {
-                id: ids::target(),
-                logical_model_id: desired_id,
-                account_id: account.id.clone(),
-                upstream_model: row.upstream_model.clone(),
-                limits: Limits::default(),
-                enabled,
-                created_at: OffsetDateTime::now_utc(),
-            }),
+            let index = ensure_logical_model(
+                &mut models,
+                &mut model_writes,
+                &mut model_index,
+                group_id,
+                &row.public_name,
+            );
+            let desired_id = &models[index].id;
+            live.insert(desired_id.clone());
+            let enabled = !row.missing;
+            match existing {
+                Some(target)
+                    if target.logical_model_id == *desired_id && target.enabled == enabled => {}
+                Some(target) => target_writes.push(DispatchTarget {
+                    logical_model_id: desired_id.clone(),
+                    enabled,
+                    ..target.clone()
+                }),
+                None => target_writes.push(DispatchTarget {
+                    id: ids::target(),
+                    logical_model_id: desired_id.clone(),
+                    account_id: account.id.clone(),
+                    upstream_model: row.upstream_model.clone(),
+                    limits: Limits::default(),
+                    enabled,
+                    created_at: OffsetDateTime::now_utc(),
+                }),
+            }
         }
     }
-
+    let target_deletes: Vec<_> = owned
+        .into_values()
+        .map(|target| target.id.clone())
+        .collect();
     // 零目标的逻辑模型随最后一个目标一起清理（§16.3）。
     let model_deletes: Vec<String> = models
         .iter()

@@ -1063,6 +1063,7 @@ pub async fn wire_target(akhub: &Akhub, spec: TargetSpec<'_>) -> Wired {
         group_id: Some(akhub.group_id.clone()),
         name: spec.name.into(),
         base_url: spec.base_url.into(),
+        management_url: None,
         preferred_protocol: spec.protocol,
         adaptive_protocol: spec.adaptive,
         default_priority: spec.priority,

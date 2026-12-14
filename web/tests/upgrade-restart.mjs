@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium } from "playwright-core";
+import { setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-restart-"));
 
@@ -65,7 +66,7 @@ const base = "http://127.0.0.1:" + port;
 const installDir = join(directory, "install");
 await mkdir(installDir, { recursive: true });
 const installed = join(installDir, "akhub");
-await copyFile(resolve("../target/debug/akhub"), installed);
+await copyFile(resolve(process.env.AKHUB_BINARY ?? "../target/debug/akhub"), installed);
 await chmod(installed, 0o755);
 
 const env = {
@@ -107,9 +108,7 @@ try {
   const page = await context.newPage();
   page.setDefaultTimeout(30000);
   await page.goto(base + "/admin");
-  await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
-  await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
+  await setupAdmin(page, directory);
 
   await page.locator(".brand-version").click();
   const dialog = page.getByRole("dialog", { name: "版本与更新", exact: true });

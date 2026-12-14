@@ -89,87 +89,57 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         }
     }
 
-    // 运行指标（§6.2）：窗口内的请求量/成功率/延迟分位、队列超时、最近错误
-    // 与最近配置变化。窗口固定 24 小时，响应里带上窗口长度供前端标注。
     let window_secs: i64 = 24 * 3600;
-    // 趋势图：24 小时分 24 个桶（每小时一根柱），空桶补齐。
     let trend_bucket_secs: i64 = 3600;
-    // 保留期为 0 时明细不落库，运行指标改从内存汇总读（§24.2）。两种模式
-    // 对外形状完全一致，前端不需要知道数据是从哪来的。
     let retention_off = state.settings.get().retention_days == 0;
-    let live = retention_off.then(|| state.runtime.live.snapshot(now));
-    // 下面聚合查询是这个接口的全部成本，而且管理端**每次写操作之后**都会
-    // 重拉一遍概览。先看短命缓存：命中时一条 SQL 都不发（见 OverviewCache）。
-    // 保留期为 0 时读的是内存汇总，本来就不贵，也就不进缓存。
-    let cached = if retention_off {
-        None
-    } else {
-        state.overview.get()
-    };
-    let (stats, trend, recent_errors) = match cached {
-        Some(hit) => hit,
-        None => {
-            if let Some(live) = live.as_ref() {
-                let stats = crate::storage::store::RequestStats {
-                    total: live.requests,
-                    success: live.success,
-                    queue_timeouts: live.queue_timeouts,
-                    durations: Vec::new(),
-                };
-                // 内存里只有小时桶，直接补零成 24 根柱子。
-                let mut by_bucket: std::collections::BTreeMap<i64, (i64, i64)> =
-                    std::collections::BTreeMap::new();
-                for (start, requests, success) in &live.buckets {
-                    by_bucket.insert(*start, (*requests, *success));
-                }
-                let mut points = Vec::with_capacity(24);
-                let mut cursor = ((now - window_secs) / trend_bucket_secs) * trend_bucket_secs;
-                let last = (now / trend_bucket_secs) * trend_bucket_secs;
-                while cursor <= last {
-                    let (requests, success) = by_bucket.get(&cursor).copied().unwrap_or((0, 0));
-                    points.push(crate::storage::store::TrendPoint {
-                        bucket_start: cursor,
-                        requests,
-                        success,
-                    });
-                    cursor += trend_bucket_secs;
-                }
-                let recent_errors = live
-                    .recent_errors
-                    .iter()
-                    .rev()
-                    .take(5)
-                    .map(|error| crate::storage::store::RecentError {
-                        request_id: error.request_id.clone(),
-                        started_at: error.started_at,
-                        logical_model: error.logical_model.clone(),
-                        target_id: error.target_id.clone(),
-                        http_status: error.http_status,
-                        error_code: error.error_code.clone(),
-                    })
-                    .collect();
-                (stats, points, recent_errors)
-            } else {
-                // 单飞合并并发缓存失效，并走专用只读连接池 + 覆盖索引。
-                state
-                    .overview
-                    .get_or_load(|| async {
-                        let (stats_and_trend, recent_errors) = tokio::try_join!(
-                            state.store.request_stats_and_trend(
-                                now - window_secs,
-                                trend_bucket_secs,
-                                now,
-                                2000
-                            ),
-                            state.store.recent_errors(now - window_secs, 5),
-                        )?;
-                        let (stats, trend) = stats_and_trend;
-                        Ok((stats, trend, recent_errors))
-                    })
-                    .await
-                    .map_err(AdminError::internal)?
-            }
+    let stats = if retention_off {
+        let live = state.runtime.live.snapshot(now);
+        let buckets = live
+            .buckets
+            .into_iter()
+            .map(|(at, requests, success, disconnected)| (at, (requests, success, disconnected)))
+            .collect();
+        crate::storage::store::OverviewStats {
+            total: live.requests,
+            success: live.success,
+            disconnected: live.disconnected,
+            queue_timeouts: live.queue_timeouts,
+            avg_latency_ms: live.avg_latency_ms,
+            latency_samples: live.latency_samples,
+            p50_latency_ms: live.p50_latency_ms,
+            p95_latency_ms: live.p95_latency_ms,
+            trend: crate::storage::store::fill_trend(
+                now - window_secs,
+                now,
+                trend_bucket_secs,
+                &buckets,
+            ),
+            recent_errors: live
+                .recent_errors
+                .into_iter()
+                .rev()
+                .take(5)
+                .map(|error| crate::storage::store::RecentError {
+                    request_id: error.request_id,
+                    started_at: error.started_at,
+                    logical_model: error.logical_model,
+                    target_id: error.target_id,
+                    http_status: error.http_status,
+                    error_code: error.error_code,
+                })
+                .collect(),
+            ..Default::default()
         }
+    } else {
+        state
+            .overview
+            .get_or_load(|| {
+                state
+                    .store
+                    .overview_stats(now - window_secs, now, trend_bucket_secs)
+            })
+            .await
+            .map_err(AdminError::internal)?
     };
     let recent_changes = state
         .store
@@ -187,31 +157,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                 .waiting(&group.group.id, group.group.queue_capacity)
         })
         .sum();
-    // 保留期为 0 时用内存汇总覆盖统计量；字段名与读库路径完全一致。
-    let (total_requests, total_success, queue_timeouts, avg_latency, p50, p95) = if let Some(live) =
-        live.as_ref()
-    {
-        (
-            live.requests,
-            live.success,
-            live.queue_timeouts,
-            live.avg_latency_ms,
-            live.p50_latency_ms,
-            live.p95_latency_ms,
-        )
-    } else {
-        let mut durations = stats.durations.clone();
-        durations.sort_unstable();
-        (
-            stats.total,
-            stats.success,
-            stats.queue_timeouts,
-            (!durations.is_empty()).then(|| durations.iter().sum::<i64>() / durations.len() as i64),
-            percentile(&durations, 0.50),
-            percentile(&durations, 0.95),
-        )
-    };
-    let success_rate = (total_requests > 0).then(|| total_success as f64 / total_requests as f64);
+    let success_rate = (stats.total > 0).then(|| stats.success as f64 / stats.total as f64);
 
     Ok(Json(json!({
         "config_version": config.version,
@@ -231,24 +177,22 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         "data_dir": state.data_dir.display().to_string(),
         // 运行指标（§6.2）。
         "window_secs": window_secs,
-        "requests": total_requests,
+        "requests": stats.total,
+        "successful": stats.success,
+        "disconnected": stats.disconnected,
+        "latency_samples": stats.latency_samples,
+        "failure_groups": stats.failure_groups,
+        "recent_requests": stats.recent_requests,
         "success_rate": success_rate,
-        "avg_latency_ms": avg_latency,
-        "p50_latency_ms": p50,
-        "p95_latency_ms": p95,
+        "avg_latency_ms": stats.avg_latency_ms,
+        "p50_latency_ms": stats.p50_latency_ms,
+        "p95_latency_ms": stats.p95_latency_ms,
         // 保留期为 0 时明细不落库，这里明确告诉前端"数据只在内存里、只覆盖当日"。
         "retention_off": retention_off,
         "in_flight": in_flight,
         "queued": queued,
-        "queue_timeouts": queue_timeouts,
-        "recent_errors": recent_errors.iter().map(|error| json!({
-            "request_id": error.request_id,
-            "started_at": error.started_at,
-            "logical_model": error.logical_model,
-            "target_id": error.target_id,
-            "http_status": error.http_status,
-            "error_code": error.error_code,
-        })).collect::<Vec<_>>(),
+        "queue_timeouts": stats.queue_timeouts,
+        "recent_errors": stats.recent_errors,
         "recent_changes": recent_changes.iter().map(|entry| json!({
             "occurred_at": entry.occurred_at,
             "actor": entry.actor,
@@ -258,21 +202,8 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         })).collect::<Vec<_>>(),
         // 趋势迷你图：按小时聚合的请求量与成功量（§6.2）。
         "trend_bucket_secs": trend_bucket_secs,
-        "trend": trend.iter().map(|point| json!({
-            "bucket_start": point.bucket_start,
-            "requests": point.requests,
-            "success": point.success,
-        })).collect::<Vec<_>>(),
+        "trend": stats.trend,
     })))
-}
-
-/// 取已排序样本的百分位（最近邻，样本为空返回 None）。
-fn percentile(sorted: &[i64], quantile: f64) -> Option<i64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let index = ((sorted.len() - 1) as f64 * quantile).round() as usize;
-    sorted.get(index).copied()
 }
 
 /// 系统设置的可改范围；前端用它做输入校验，后端保存时再校验一次。
@@ -882,6 +813,7 @@ pub struct AccountPayload {
     pub group_id: Option<Option<String>>,
     pub name: String,
     pub base_url: String,
+    pub management_url: Option<String>,
     /// Key 池。为空数组表示"这个账号暂时没有凭据"，是合法状态（§4.2.1）。
     #[serde(default)]
     pub keys: Vec<AccountKeyInput>,
@@ -916,6 +848,8 @@ pub struct AccountPatch {
     pub group_id: Option<Option<String>>,
     pub name: Option<String>,
     pub base_url: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub management_url: Option<Option<String>>,
     /// Key 池整体替换（§4.2.1）。缺省表示"不动 Key 池"。
     pub keys: Option<Vec<AccountKeyInput>>,
     pub preferred_protocol: Option<Protocol>,
@@ -972,6 +906,7 @@ pub struct AccountDto {
     pub group_id: Option<String>,
     pub name: String,
     pub base_url: String,
+    pub management_url: Option<String>,
     pub preferred_protocol: Protocol,
     pub adaptive_protocol: bool,
     pub default_priority: i32,
@@ -1199,14 +1134,19 @@ async fn account_dto(state: &SharedState, account: &Account, has_token: bool) ->
         && !has_token
         && state
             .store
-            .new_api_site(&account.base_url)
+            .new_api_site(account.management_url())
             .await
             .ok()
             .flatten()
             .is_some();
     let mut site_urls = std::collections::HashSet::new();
     if uses_site {
-        site_urls.insert(account.base_url.trim_end_matches('/').to_string());
+        site_urls.insert(
+            account
+                .management_url()
+                .trim_end_matches('/')
+                .to_ascii_lowercase(),
+        );
     }
     let ctx = AccountListContext::build(state, &config, site_urls);
     account_dto_in_context(state, &ctx, account, has_token)
@@ -1244,10 +1184,13 @@ fn account_dto_in_context(
         }
         _ => None,
     };
-    let normalized_url = account.base_url.trim_end_matches('/');
+    let normalized_url = account
+        .management_url()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     let uses_site_credentials = account.multiplier_mode == MultiplierMode::NewApi
         && !has_token
-        && ctx.site_urls.contains(normalized_url);
+        && ctx.site_urls.contains(&normalized_url);
 
     // Key 池的元数据与逐把健康状态一次算好，直接复用给 `account_health`，不再重算第二遍。
     let raw_keys = ctx.credentials.keys_of(&account.id);
@@ -1301,6 +1244,7 @@ fn account_dto_in_context(
         group_id: account.group_id.clone(),
         name: account.name.clone(),
         base_url: account.base_url.clone(),
+        management_url: account.management_url.clone(),
         preferred_protocol: account.preferred_protocol,
         adaptive_protocol: account.adaptive_protocol,
         default_priority: account.default_priority,
@@ -1602,6 +1546,7 @@ pub async fn create_account(
     let key_writes = resolve_keys(&state, &payload.keys, &[])?;
     let allow_private = payload.allow_private_network.unwrap_or(false);
     let base_url = validate_base_url(&payload.base_url, allow_private)?;
+    let management_url = validate_management_url(payload.management_url, allow_private)?;
     // 人工优先级默认 0：默认所有账号同层，由综合评分决定分配；只有在
     // 需要"硬保底顺序"时才手动调高某几个账号（§9.2 修订）。
     let priority = validate_priority(payload.default_priority.unwrap_or(0))?;
@@ -1613,7 +1558,7 @@ pub async fn create_account(
         .filter(|t| !t.is_empty());
     let site_available = state
         .store
-        .new_api_site(&base_url)
+        .new_api_site(management_url.as_deref().unwrap_or(&base_url))
         .await
         .map_err(AdminError::internal)?
         .is_some();
@@ -1629,6 +1574,7 @@ pub async fn create_account(
         group_id,
         name,
         base_url,
+        management_url,
         preferred_protocol: payload.preferred_protocol,
         adaptive_protocol: payload.adaptive_protocol.unwrap_or(true),
         default_priority: priority,
@@ -1674,6 +1620,7 @@ struct SyncPatchFlags {
     name: bool,
     allow_private_network: bool,
     base_url: bool,
+    management_url: bool,
     preferred_protocol: bool,
     adaptive_protocol: bool,
     calibration: bool,
@@ -1907,6 +1854,14 @@ async fn sync_same_name_in_tx(
                     )
                 })?;
         }
+        if flags.management_url || flags.allow_private_network {
+            let url = if flags.management_url {
+                source.management_url.clone()
+            } else {
+                peer.management_url.clone()
+            };
+            peer.management_url = validate_management_url(url, peer.allow_private_network)?;
+        }
         if flags.preferred_protocol {
             peer.preferred_protocol = source.preferred_protocol;
         }
@@ -1957,14 +1912,14 @@ async fn sync_same_name_in_tx(
             .await
             .map_err(AdminError::internal)?;
         let peer_site_available = tx
-            .new_api_site(&peer.base_url)
+            .new_api_site(peer.management_url())
             .await
             .map_err(AdminError::internal)?
             .is_some();
-        let on_same_site = same_site(&peer.base_url, &source.base_url);
+        let on_same_site = same_site(peer.management_url(), source.management_url());
 
         // New API 令牌与用户 ID 的同步规则：
-        // 1. 仅在目标与源指向同一上游站点（normalized base_url 一致）时才同步站点凭据，
+        // 1. 仅在目标与源指向同一上游站点（管理地址一致）时才同步站点凭据，
         //    绝不把源站点的 New API 令牌泄漏到指向不同站点的同名账号；
         // 2. 不把缺 user_id 的半截账号令牌写入已能用站点级凭据正常工作的目标账号；
         // 3. 只要替换了目标的独立令牌，就无条件写入与之配对的源 user_id，防止 401 失配；
@@ -2072,6 +2027,7 @@ pub async fn update_account(
         name: patch.name.is_some(),
         allow_private_network: patch.allow_private_network.is_some(),
         base_url: patch.base_url.is_some(),
+        management_url: patch.management_url.is_some(),
         preferred_protocol: patch.preferred_protocol.is_some(),
         adaptive_protocol: patch.adaptive_protocol.is_some(),
         calibration: patch.calibration.is_some(),
@@ -2144,6 +2100,15 @@ pub async fn update_account(
     if let Some(base_url) = patch.base_url {
         account.base_url = validate_base_url(&base_url, account.allow_private_network)?;
     }
+    if sync_flags.allow_private_network && !sync_flags.base_url {
+        account.base_url = validate_base_url(&account.base_url, account.allow_private_network)?;
+    }
+    if sync_flags.management_url || sync_flags.allow_private_network {
+        account.management_url = validate_management_url(
+            patch.management_url.unwrap_or(account.management_url),
+            account.allow_private_network,
+        )?;
+    }
     if let Some(protocol) = patch.preferred_protocol {
         account.preferred_protocol = protocol;
     }
@@ -2192,7 +2157,7 @@ pub async fn update_account(
         .filter(|t| !t.is_empty());
     let site_available = state
         .store
-        .new_api_site(&account.base_url)
+        .new_api_site(account.management_url())
         .await
         .map_err(AdminError::internal)?
         .is_some();
@@ -2310,6 +2275,7 @@ pub async fn update_account(
         || credentials_replaced
         || group_changed
         || sync_flags.base_url
+        || sync_flags.management_url
         || sync_flags.preferred_protocol
         || sync_flags.adaptive_protocol
         || sync_flags.new_api_group
@@ -2328,6 +2294,7 @@ pub async fn update_account(
         if peer.credentials_replaced
             || sync_flags.auto_sync
             || sync_flags.base_url
+            || sync_flags.management_url
             || sync_flags.preferred_protocol
             || sync_flags.adaptive_protocol
             || sync_flags.new_api_group
@@ -2463,7 +2430,7 @@ async fn detect_account_source(
 
     let detected = crate::multiplier::probe::detect(
         &state.upstream,
-        &account.base_url,
+        account.management_url(),
         &api_key,
         credentials,
         account.allow_private_network,
@@ -2484,7 +2451,7 @@ async fn detect_account_source(
     // is_backup / enabled 等字段（尤其在通配 revision 下）被旧快照静默覆写；
     // 若探测依赖的上游地址或识别配置已发生并发变更，则拒绝应用旧探测结果。
     let account_id = account.id.clone();
-    let probed_base_url = account.base_url.clone();
+    let probed_base_url = account.management_url().to_string();
     let probed_allow_private_network = account.allow_private_network;
     let probed_new_api_user_id = account.new_api_user_id.clone();
     let probed_new_api_group = account.new_api_group.clone();
@@ -2496,7 +2463,7 @@ async fn detect_account_source(
                 .await
                 .map_err(AdminError::internal)?
                 .ok_or_else(|| AdminError::not_found("账号不存在"))?;
-            if latest.base_url != probed_base_url
+            if latest.management_url() != probed_base_url
                 || latest.allow_private_network != probed_allow_private_network
                 || latest.new_api_user_id != probed_new_api_user_id
                 || latest.new_api_group != probed_new_api_group
@@ -2587,7 +2554,7 @@ pub async fn refresh_all_multipliers(
         let state = state.clone();
         let gate = Arc::clone(&gate);
         async move {
-            let _permit = gate.acquire(&account.base_url).await;
+            let _permit = gate.acquire(account.management_url()).await;
             let result = crate::multiplier::refresh::refresh_account_now(&state, &account).await;
             (account, result)
         }
@@ -2745,7 +2712,7 @@ pub async fn account_multiplier_groups(
 
     let groups = crate::multiplier::probe::new_api_groups(
         &state.upstream,
-        &account.base_url,
+        account.management_url(),
         &token,
         &user_id,
         account.allow_private_network,
@@ -2785,7 +2752,9 @@ pub async fn preview_new_api_groups(
     _: Admin,
     Json(payload): Json<NewApiPreviewPayload>,
 ) -> AdminResult<Json<Value>> {
-    let base_url = validate_base_url(&payload.base_url, payload.allow_private_network)?;
+    let api_url = validate_base_url(&payload.base_url, payload.allow_private_network)?;
+    let base_url = validate_management_url(payload.management_url, payload.allow_private_network)?
+        .unwrap_or(api_url);
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
         cipher: state.cipher.clone(),
@@ -2883,7 +2852,9 @@ pub async fn preview_new_api_groups(
 #[derive(Deserialize)]
 pub struct NewApiPreviewPayload {
     pub base_url: String,
-    /// 留空则回落到该 Base URL 已保存的站点级令牌。
+    /// 留空则管理地址跟随 API 地址。
+    pub management_url: Option<String>,
+    /// 留空则使用该管理地址已保存的站点令牌。
     pub access_token: Option<String>,
     pub user_id: Option<String>,
     /// Key 池的第一把（或表单里现填的 Key），用于反查它绑定的分组。
@@ -3083,8 +3054,17 @@ pub struct LogicalModelDto {
     pub name: String,
     pub enabled: bool,
     pub dispatch_targets: usize,
+    /// 搜索、筛选和模型管理只需要映射关系，不必加载评分和全部动态状态。
+    pub targets: Vec<TargetRef>,
     /// 是否会出现在 `/v1/models` 中。
     pub listed: bool,
+}
+
+#[derive(Serialize)]
+pub struct TargetRef {
+    id: String,
+    account_id: String,
+    upstream_model: String,
 }
 
 /// 分组内可以从上游目录里挑的模型名（§6.5，创建逻辑模型时的下拉选择）。
@@ -3120,42 +3100,53 @@ pub async fn list_logical_models(
     _: Admin,
     Query(page): Query<Pagination>,
 ) -> AdminResult<Json<Value>> {
-    let models = state
-        .store
-        .list_logical_models()
-        .await
-        .map_err(AdminError::internal)?;
     let config = state.config.current();
-    let listed_by_group: HashMap<&str, HashMap<String, Vec<String>>> = config
+    let mut models: Vec<_> = config
         .groups
         .iter()
-        .map(|group| {
-            (
-                group.group.id.as_str(),
-                crate::gateway::models::listable_model_names_by_model(&state, group),
-            )
-        })
+        .flat_map(|group| group.models.values())
         .collect();
-    let dtos: Vec<LogicalModelDto> = models
-        .iter()
-        .map(|model| {
-            let view = config
-                .group_by_id(&model.group_id)
-                .and_then(|g| g.models.get(&model.name));
+    models.sort_unstable_by_key(|view| (view.model.created_at, &view.model.id));
+    let total = models.len();
+    let (limit, offset) = page.resolve();
+    let mut listed_by_group = HashMap::new();
+    let data: Vec<_> = models
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|view| {
+            let model = &view.model;
             let listed = listed_by_group
-                .get(model.group_id.as_str())
-                .is_some_and(|map| map.contains_key(&model.name));
+                .entry(&model.group_id)
+                .or_insert_with(|| {
+                    config
+                        .group_by_id(&model.group_id)
+                        .map(|g| crate::gateway::models::listable_model_names_by_model(&state, g))
+                        .unwrap_or_default()
+                })
+                .contains_key(&model.name);
             LogicalModelDto {
                 id: model.id.clone(),
                 group_id: model.group_id.clone(),
                 name: model.name.clone(),
                 enabled: model.enabled,
-                dispatch_targets: view.map(|v| v.targets.len()).unwrap_or(0),
+                dispatch_targets: view.targets.len(),
                 listed,
+                targets: view
+                    .targets
+                    .iter()
+                    .map(|t| TargetRef {
+                        id: t.target.id.clone(),
+                        account_id: t.account.id.clone(),
+                        upstream_model: t.target.upstream_model.clone(),
+                    })
+                    .collect(),
             }
         })
         .collect();
-    Ok(paged(dtos, &page))
+    Ok(Json(
+        json!({"data": data, "total": total, "limit": limit, "offset": offset}),
+    ))
 }
 
 // -------------------------------------------------------------- 调度目标
@@ -3546,7 +3537,7 @@ const DISPLAY_DIMENSIONS: [Dimension; 8] = [
 ///
 /// 注意它只管评分：首字 / 速度这两列是原始测量值，走 `target_display_stats`
 /// 逐目标挑维度，否则模型里只有跑到这一维的账号才看得见数字。
-fn model_dimension_from_maps(target_stats: &[HashMap<Dimension, Stats>], now: i64) -> Dimension {
+fn model_dimension_from_maps(target_stats: &[&HashMap<Dimension, Stats>], now: i64) -> Dimension {
     // 复用单次加锁取出的各目标维度快照，先算出 8 个维度的有效样本总和再取最大，
     // 彻底消除对 perf 注册表的重复加锁。
     DISPLAY_DIMENSIONS
@@ -3915,17 +3906,22 @@ struct TargetRow<'a> {
     pause_reason: Option<String>,
 }
 
-/// 一次性把全部目标行的预计算结果建好，键是目标 ID。
+/// 只计算本页涉及的模型。即使模型跨页，评分参照系仍覆盖该模型的整层。
 fn target_rows<'a>(
     state: &SharedState,
     config: &'a crate::config::RuntimeConfig,
+    model_ids: &HashSet<&str>,
 ) -> HashMap<&'a str, TargetRow<'a>> {
     let mut rows = HashMap::new();
     let multipliers = state.runtime.multipliers.view();
     let now = crate::storage::now_unix();
 
     for group in &config.groups {
-        for model in group.models.values() {
+        for model in group
+            .models
+            .values()
+            .filter(|model| model_ids.contains(model.model.id.as_str()))
+        {
             // 每个目标只加一次锁取出全部维度快照，供 dimension / score / display 三处复用。
             let target_stats: Vec<HashMap<Dimension, Stats>> = model
                 .targets
@@ -3933,19 +3929,19 @@ fn target_rows<'a>(
                 .map(|target| state.runtime.perf.stats_map(&target.target.id))
                 .collect();
             // 正常池与备用池各自独立选择代表维度，避免备用样本影响正常池的维度与延迟口径。
-            let normal_stats: Vec<HashMap<Dimension, Stats>> = model
+            let normal_stats: Vec<_> = model
                 .targets
                 .iter()
                 .zip(target_stats.iter())
                 .filter(|(target, _)| !target.account.is_backup)
-                .map(|(_, stats)| stats.clone())
+                .map(|(_, stats)| stats)
                 .collect();
-            let backup_stats: Vec<HashMap<Dimension, Stats>> = model
+            let backup_stats: Vec<_> = model
                 .targets
                 .iter()
                 .zip(target_stats.iter())
                 .filter(|(target, _)| target.account.is_backup)
-                .map(|(_, stats)| stats.clone())
+                .map(|(_, stats)| stats)
                 .collect();
             let normal_dimension = model_dimension_from_maps(&normal_stats, now);
             let backup_dimension = model_dimension_from_maps(&backup_stats, now);
@@ -4079,24 +4075,27 @@ pub async fn list_targets(
     _: Admin,
     Query(page): Query<Pagination>,
 ) -> AdminResult<Json<Value>> {
-    let targets = state
-        .store
-        .list_targets()
-        .await
-        .map_err(AdminError::internal)?;
-    // 目标视图是按"目标 ID → (分组视图, 逻辑模型视图)"一次性建索引的。
-    //
-    // 逐个目标去扫整棵配置树是 O(目标 × 目标)：500 个目标时这个接口要
-    // 140 ms 以上，而写操作之后界面会立刻重拉它——这就是"改完卡一下"。
-    // 现在是 O(目标)。
     let config = state.config.current();
-    let rows = target_rows(&state, &config);
-
-    let dtos: Vec<TargetDto> = targets
+    let mut targets: Vec<_> = config
+        .groups
+        .iter()
+        .flat_map(|g| g.models.values())
+        .flat_map(|model| model.targets.iter().map(|t| &t.target))
+        .collect();
+    // 同秒创建的目标也必须有稳定顺序。先分页再做评分与响应序列化。
+    targets.sort_unstable_by_key(|t| (t.created_at, &t.id));
+    let (limit, offset) = page.resolve();
+    let total = targets.len();
+    let slice = &targets[offset.min(total)..offset.saturating_add(limit).min(total)];
+    let model_ids: HashSet<_> = slice.iter().map(|t| t.logical_model_id.as_str()).collect();
+    let rows = target_rows(&state, &config, &model_ids);
+    let data: Vec<_> = slice
         .iter()
         .map(|target| target_dto(&state, &config, &rows, target))
         .collect();
-    Ok(paged(dtos, &page))
+    Ok(Json(
+        json!({"data": data, "total": total, "limit": limit, "offset": offset}),
+    ))
 }
 
 // ------------------------------------------------- 模型目录与选择集（§16）
@@ -4578,6 +4577,7 @@ pub async fn copy_account(
         name: format!("{} - 副本", account.name),
         // 静态配置原样复制；停用状态让管理员检查完再启用（§6.4）。
         base_url: account.base_url.clone(),
+        management_url: account.management_url.clone(),
         preferred_protocol: account.preferred_protocol,
         adaptive_protocol: account.adaptive_protocol,
         default_priority: account.default_priority,
@@ -5985,6 +5985,12 @@ pub struct RequestQuery {
     pub request_id: Option<String>,
     pub group_id: Option<String>,
     pub logical_model: Option<String>,
+    pub upstream_model: Option<String>,
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub sort_by: crate::storage::store::RequestSort,
+    #[serde(default)]
+    pub sort_dir: crate::storage::store::SortDirection,
     pub target_id: Option<String>,
     pub account_id: Option<String>,
     /// `ok` 只看 2xx；`error` 只看失败。
@@ -6014,6 +6020,18 @@ pub async fn list_requests(
             crate::gateway::error::ErrorCode::record_codes().join("、")
         )));
     }
+    if query
+        .http_status
+        .is_some_and(|status| !(100..=599).contains(&status))
+    {
+        return Err(AdminError::bad_request("HTTP 状态码应在 100 至 599 之间"));
+    }
+    if !matches!(
+        trimmed_opt(&query.status),
+        None | Some("ok" | "error" | "failed" | "recovered")
+    ) {
+        return Err(AdminError::bad_request("未知的请求状态"));
+    }
     let filter = crate::storage::store::RequestFilter {
         since: query.since,
         until: query.until,
@@ -6021,6 +6039,10 @@ pub async fn list_requests(
         group_id: trimmed_opt(&query.group_id).map(str::to_string),
         logical_model: trimmed_opt(&query.logical_model).map(str::to_string),
         target_id: trimmed_opt(&query.target_id).map(str::to_string),
+        upstream_model: trimmed_opt(&query.upstream_model).map(str::to_string),
+        http_status: query.http_status,
+        sort_by: query.sort_by,
+        sort_dir: query.sort_dir,
         account_id: trimmed_opt(&query.account_id).map(str::to_string),
         status: trimmed_opt(&query.status).map(str::to_string),
         error_code,
@@ -6237,6 +6259,19 @@ fn validate_max_wait(value: Option<u32>) -> AdminResult<u32> {
         return Err(AdminError::bad_request("队列最长等待不能超过 3600 秒"));
     }
     Ok(value)
+}
+
+fn validate_management_url(
+    raw: Option<String>,
+    allow_private: bool,
+) -> AdminResult<Option<String>> {
+    trimmed(raw)
+        .map(|url| {
+            validate_base_url(&url, allow_private).map_err(|err| {
+                AdminError::new(err.status, format!("管理地址不可用：{}", err.message))
+            })
+        })
+        .transpose()
 }
 
 /// 校验 Base URL；未开启内网访问时同时执行 SSRF 网段检查（§23.3）。

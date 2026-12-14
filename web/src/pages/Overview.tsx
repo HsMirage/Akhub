@@ -5,12 +5,10 @@
  * 都无法对外服务，而错误只会在真实调用时以 503 的形式暴露。所以配置未完成时，
  * 这一页的主体是一份引导清单：直接告诉你缺哪一步、点哪里补。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
-import { api } from "../lib/api";
 import type { Data } from "../lib/store";
 import { useNow } from "../lib/store";
-import type { RequestRecord } from "../lib/types";
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
 import type { Route } from "../routes";
 import { Badge, Button, CopyButton, EmptyState, InfoTip } from "../components/ui";
@@ -42,13 +40,11 @@ import { errorCodeInfo } from "../lib/error-codes";
 export function Overview({
   data,
   navigate,
-  refreshTick = 0,
 }: {
   data: Data;
   navigate: (route: Route, params?: Record<string, string>) => void;
-  refreshTick?: number;
 }) {
-  const { overview, groups, accounts, models, targets } = data;
+  const { overview, groups, accounts, models } = data;
   const now = useNow(15_000);
   const [guideOpen, setGuideOpen] = useState(false);
   /** 未分配账号不参与调度（§4.2.3）：概览必须把它和"已接入"区分开。 */
@@ -57,22 +53,10 @@ export function Overview({
     [accounts],
   );
 
-  // "最近请求"自己拉一小片：与顶部全局刷新 / 自动刷新联动。
-  const [requests, setRequests] = useState<RequestRecord[]>([]);
-  useEffect(() => {
-    let alive = true;
-    void api
-      .requests({ limit: 6 })
-      .then((result) => {
-        if (alive) setRequests(result.data);
-      })
-      .catch(() => {
-        // 保留已有列表，避免临时抖动把最近请求清空。
-      });
-    return () => {
-      alive = false;
-    };
-  }, [overview, refreshTick]);
+  const requests = overview.recent_requests;
+  const failures = overview.requests - overview.successful - overview.disconnected;
+  const groupNames = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
+  const details = !overview.retention_off;
 
   const steps = [
     {
@@ -96,16 +80,16 @@ export function Overview({
     {
       title: "启用调度",
       desc: "启用模型后自动生成调度目标，按账号评分与可用性自动分配",
-      done: targets.length > 0,
+      done: overview.dispatch_targets > 0,
       route: "targets" as const,
     },
   ];
   const currentStep = steps.findIndex((step) => !step.done);
   const ready = currentStep === -1;
-  const windowLabel = formatWindow(overview.window_secs);
+  const windowLabel = details ? `近 ${formatWindow(overview.window_secs)}` : "当日";
 
   const unhealthy = (Object.entries(overview.target_status) as [TargetStatus, number][]).filter(
-    ([status, count]) => status !== "active" && count > 0,
+    ([status, count]) => !["active", "disabled", "missing_model"].includes(status) && count > 0,
   );
 
   return (
@@ -133,7 +117,7 @@ export function Overview({
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">运行态势</h2>
-          <span className="section-desc">{windowLabel}窗口 · 实时并发与调度规模</span>
+          <span className="section-desc">{windowLabel} · 并发与排队为当前值</span>
           <div className="section-actions overview-scale-pills">
             <button
               type="button"
@@ -177,14 +161,14 @@ export function Overview({
           </div>
         </header>
         <div className="section-body">
-          <div className="metrics">
+          <div className="metrics overview-metrics">
             <Stat
               icon={<IconInbox size={13} />}
               label={`${windowLabel}请求`}
               value={formatMetricNumber(overview.requests)}
               hint={
                 overview.success_rate === null
-                  ? "点击查看请求明细"
+                  ? "暂无请求"
                   : `成功率 ${formatSuccessRate(overview.success_rate)}`
               }
               tone={
@@ -198,13 +182,13 @@ export function Overview({
                         ? "success"
                         : undefined
               }
-              onClick={() => navigate("requests")}
+              onClick={details ? () => navigate("requests") : undefined}
             />
             <Stat
               icon={<IconGauge size={13} />}
               label="延迟 P50 / P95"
               value={`${formatMetricDuration(overview.p50_latency_ms)} / ${formatMetricDuration(overview.p95_latency_ms)}`}
-              hint={`平均 ${formatMetricDuration(overview.avg_latency_ms)}`}
+              hint={`平均 ${formatMetricDuration(overview.avg_latency_ms)} · 分位数取最近 ${formatMetricNumber(overview.latency_samples)} 条`}
             />
             <Stat
               icon={<IconRoute size={13} />}
@@ -220,17 +204,11 @@ export function Overview({
             />
             <Stat
               icon={<IconCheck size={13} />}
-              label="调度目标"
-              value={overview.dispatch_targets}
-              hint={
-                unhealthy.length === 0
-                  ? overview.dispatch_targets > 0
-                    ? "全部正常活跃"
-                    : "还没有目标"
-                  : unhealthy
-                      .map(([status, count]) => `${count} 个${TARGET_STATUS_LABELS[status]}`)
-                      .join("，")
-              }
+              label="活跃调度目标"
+              value={`${formatMetricNumber(overview.target_status.active ?? 0)} / ${formatMetricNumber(overview.dispatch_targets)}`}
+              hint={unhealthy.length > 0
+                ? unhealthy.map(([status, count]) => `${count} 个${TARGET_STATUS_LABELS[status]}`).join("，")
+                : `${formatMetricNumber(overview.target_status.disabled ?? 0)} 个已停用`}
               tone={unhealthy.length > 0 ? "warn" : undefined}
               onClick={() => navigate("targets")}
             />
@@ -240,15 +218,65 @@ export function Overview({
 
       {ready && guideOpen && <ReadyPanel data={data} navigate={navigate} />}
 
-      <section className="section">
-        <header className="section-head">
-          <h2 className="section-title">请求趋势</h2>
-          <span className="section-desc">{windowLabel}窗口 · 按小时聚合</span>
-        </header>
-        <div className="section-body">
-          <TrendChart points={overview.trend} />
-        </div>
-      </section>
+      <div className={details ? "traffic-grid" : undefined}>
+        <section className="section">
+          <header className="section-head">
+            <h2 className="section-title">请求趋势</h2>
+            <span className="section-desc">近 {formatWindow(overview.window_secs)} · 按小时统计</span>
+          </header>
+          <div className="section-body">
+            <TrendChart points={overview.trend} windowSecs={overview.window_secs} />
+          </div>
+        </section>
+        {details && (
+          <section className="section failure-breakdown">
+            <header className="section-head">
+              <h2 className="section-title">主要失败</h2>
+              <span className="section-desc">{windowLabel} · 按次数</span>
+              <div className="section-actions">
+                <Button size="sm" onClick={() => navigate("requests", { status: "failed" })}>
+                  全部 {formatMetricNumber(failures)} 次
+                </Button>
+              </div>
+            </header>
+            {overview.failure_groups.length === 0 ? (
+              <div className="table-empty">没有失败请求</div>
+            ) : overview.failure_groups.map((item) => {
+              const group = item.group_id ? groupNames.get(item.group_id) ?? item.group_id : "未识别分组";
+              const reason = errorCodeInfo(item.error_code)?.label ?? item.error_code ?? "上游返回异常";
+              return (
+                <button type="button" className="failure-row"
+                  key={JSON.stringify([item.group_id, item.logical_model, item.http_status, item.error_code])}
+                  title={`${group} · ${item.logical_model ?? "未识别模型"} · ${reason} · 最近 ${formatTime(item.last_at)}`}
+                  onClick={() => navigate("requests", {
+                    status: "failed", http_status: String(item.http_status),
+                    ...(item.group_id && { group_id: item.group_id }),
+                    ...(item.logical_model && { logical_model: item.logical_model }),
+                    ...(item.error_code && { error_code: item.error_code }),
+                  })}>
+                  <Badge tone={statusTone(item.http_status, item.error_code)}>{item.http_status}</Badge>
+                  <span className="failure-info">
+                    <strong>{item.logical_model ?? "未识别模型"}</strong>
+                    <span>{group} · {reason}</span>
+                  </span>
+                  <span className="failure-count tabular">
+                    {formatMetricNumber(item.failures)} 次
+                    <span className="failure-track" aria-hidden="true">
+                      <i style={{ width: `${100 * item.failures / Math.max(1, failures)}%` }} />
+                    </span>
+                  </span>
+                  <IconArrowRight size={13} />
+                </button>
+              );
+            })}
+            <button type="button" className="disconnect-link" onClick={() => navigate("requests", { error_code: "client_gone" })}>
+              <span>客户端断开 · 单独统计</span>
+              <b className="tabular">{formatMetricNumber(overview.disconnected)} 次</b>
+              <IconArrowRight size={13} />
+            </button>
+          </section>
+        )}
+      </div>
 
       {!ready && (
         <section className="section">
@@ -309,9 +337,9 @@ export function Overview({
           <header className="section-head">
             <h2 className="section-title">最近错误</h2>
             <span className="section-desc">
-              {windowLabel}窗口内最近 5 条失败请求
+              {windowLabel} · 含客户端断开
             </span>
-            {overview.recent_errors.length > 0 && (
+            {details && overview.recent_errors.length > 0 && (
               <div className="section-actions">
                 <Button size="sm" onClick={() => navigate("requests", { status: "error" })}>
                   查看全部
@@ -337,18 +365,16 @@ export function Overview({
                   {overview.recent_errors.slice(0, 5).map((error) => (
                     <tr
                       key={error.request_id}
-                      className="is-clickable"
-                      title="点击查看该请求的调度明细"
-                      onClick={() =>
-                        navigate("requests", { request_id: error.request_id })
-                      }
+                      className={details ? "is-clickable" : undefined}
+                      title={details ? "点击查看该请求的调度明细" : undefined}
+                      onClick={details ? () => navigate("requests", { request_id: error.request_id }) : undefined}
                     >
                       <td className="cell-dim">{formatTime(error.started_at)}</td>
                       <td>
                         <div className="row" style={{ gap: 6 }}>
                           <div
                             className="mono cell-dim cell-truncate"
-                            style={{ maxWidth: 150 }}
+                            style={{ maxWidth: 82 }}
                             title={error.request_id}
                           >
                             {error.request_id}
@@ -364,13 +390,13 @@ export function Overview({
                       </td>
                       <td className="mono">{error.logical_model ?? "—"}</td>
                       <td>
-                        <Badge tone={statusTone(error.http_status)}>
+                        <Badge tone={statusTone(error.http_status, error.error_code)}>
                           {error.http_status}
                         </Badge>
                       </td>
-                      <td className="mono text-faint" title={error.error_code ?? undefined}>
+                      <td className="text-faint" title={error.error_code ?? undefined}>
                         <span className="row" style={{ gap: 4 }}>
-                          {error.error_code ?? "—"}
+                          {errorCodeInfo(error.error_code)?.label ?? error.error_code ?? "—"}
                           {errorCodeInfo(error.error_code) && (
                             <InfoTip
                               label={`错误码说明：${errorCodeInfo(error.error_code)?.label ?? ""}`}
@@ -439,7 +465,7 @@ export function Overview({
         </section>
       </div>
 
-      <section className="section">
+      {details && <section className="section">
         <header className="section-head">
           <h2 className="section-title">最近请求</h2>
           <span className="section-desc">只记元数据，不保存正文、图片、工具参数与思考内容</span>
@@ -454,7 +480,7 @@ export function Overview({
         {requests.length === 0 ? (
           <EmptyState
             icon={<IconInbox size={19} />}
-            title="还没有请求经过网关"
+            title={`${windowLabel}没有请求记录`}
             description={
               ready
                 ? "配置已就绪。用分组 Key 向 /v1/messages 或 /v1/chat/completions 发一次请求，这里就会出现记录。"
@@ -491,7 +517,7 @@ export function Overview({
                     </td>
                     <td className="cell-dim">{formatDuration(record.duration_ms)}</td>
                     <td>
-                      <Badge tone={statusTone(record.http_status)}>
+                      <Badge tone={statusTone(record.http_status, record.error_code)}>
                         {record.http_status}
                         {record.error_code ? ` ${record.error_code}` : ""}
                       </Badge>
@@ -502,7 +528,7 @@ export function Overview({
             </table>
           </div>
         )}
-      </section>
+      </section>}
     </>
   );
 }
@@ -533,16 +559,14 @@ function Alerts({
   if (overview.multiplier_unknown.length > 0) {
     items.push({
       tone: "danger",
-      text: `${overview.multiplier_unknown.map((a) => `「${a.name}」`).join("")} 的倍率未知且已超过宽限期，已被硬停。刷新成功后会自动恢复。`,
+      text: `${overview.multiplier_unknown.length} 个账号倍率未知，已暂停调度。刷新成功后自动恢复。`,
       route: "accounts",
     });
   }
   if (overview.multiplier_stale.length > 0) {
     items.push({
       tone: "warn",
-      text: `${overview.multiplier_stale
-        .map((a) => `「${a.name}」已过期 ${formatStaleFor(a.stale_for ?? 0)}`)
-        .join("，")}。宽限期内仍参与调度，但层内评分已降权。`,
+      text: `${overview.multiplier_stale.length} 个账号倍率已过期，最长 ${formatStaleFor(Math.max(...overview.multiplier_stale.map((a) => a.stale_for ?? 0)))}。宽限期内仍参与调度，评分已降低。`,
       route: "accounts",
     });
   }
@@ -582,7 +606,7 @@ function ReadyPanel({
   navigate: (route: Route, params?: Record<string, string>) => void;
 }) {
   const firstGroup = data.groups[0];
-  const sample = data.models.find((model) => model.listed);
+  const sample = data.models.find((model) => model.listed && model.group_id === firstGroup?.id);
   const origin = window.location.origin;
   const keyPlaceholder = "<YOUR_GROUP_KEY>";
   const modelName = sample?.name ?? "你的下游模型名";
@@ -702,7 +726,7 @@ function Stat({
         )}
       </div>
       <div className="stat-value tabular">{value}</div>
-      {hint && <div className="stat-hint">{hint}</div>}
+      {hint && <div className="stat-hint" title={hint}>{hint}</div>}
     </>
   );
   if (onClick) {

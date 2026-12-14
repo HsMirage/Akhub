@@ -141,8 +141,8 @@ enum Picked {
 enum Attempted {
     /// 已经有最终结果（成功、终止性错误或可切换失败）。
     Done(Flow),
-    /// 凭据被上游拒绝。带着准入一并返回，由调用方结算到**那一把** Key 上。
-    CredentialFailed(health::Admission),
+    /// 已按实际凭据结算，可以尝试同一账号内的其他可用凭据。
+    CredentialFailed,
 }
 
 /// 上游的 403 响应体里有没有**明确说凭据本身不对**（§12.3）。
@@ -528,11 +528,8 @@ struct Walk<'a> {
         String,
         Option<crate::security::redact::PublicMessage>,
     )>,
-    /// 最后一次凭据级失败的**最终健康判定**，由 `run()` 结算到那把 Key 上。
-    ///
-    /// 判定只做一次：换 Key 重试时若重新推导，就会丢掉"到底是 401 还是 403"
-    /// 这个前提，把 401 也按"正文没提凭据"降级成普通故障（§12.3）。
-    last_credential_outcome: Option<health::Outcome>,
+    /// 本次调用已经被明确拒绝的（账号、凭据）。别名指向不同目标时也不重复提交。
+    rejected_keys: Vec<(String, String)>,
     /// 本次请求最终的 (输入, 输出) Token，成功时写入（§6.6）。
     usage_parts: (Option<u64>, Option<u64>),
     /// 非流式成功时拿到的完整 Token 细分（§11.6）。
@@ -556,7 +553,7 @@ struct Walk<'a> {
     /// 会话键（第 4 级）对应的"同一项目"前缀键：会话键成功时一并绑定，
     /// 下一条新会话没有自己的绑定时，靠它软亲和到项目常用的账号上。
     project_key: Option<sticky::Key>,
-    /// 最近一次发起上游尝试的目标，供客户端提前断开（Drop）补记 `client_gone` 时归因。
+    /// 最近一次发起上游尝试的目标，供候选耗尽、客户端提前断开时归因。
     active_target: Option<Arc<TargetView>>,
     /// 是否已经落盘（或已移交 `settle::settle_stream` 负责落盘）；未置位而 Drop 说明
     /// 客户端在首个语义内容到达前断开，需要补记 `client_gone`。
@@ -923,7 +920,7 @@ async fn forward_inner(
         effort_exhausted_retries: 0,
         last_opaque: None,
         last_filtered: None,
-        last_credential_outcome: None,
+        rejected_keys: Vec::new(),
         usage_parts: (None, None),
         usage_detail: None,
         attempt_log: Vec::new(),
@@ -1375,6 +1372,69 @@ async fn forward_inner(
         }
     }
 
+    // 请求在上游停留期间，被排除的渠道可能已恢复。只在推理入口、尚未提交内容、
+    // 没有引用链且整份普通计划都确实尝试过时复查，最多再试一次，仍受总预算约束。
+    if !plan.filtered.is_empty()
+        && !forward.endpoint.is_native_only()
+        && !forward.chain.meta.model_less
+        && forward.chain.reference.is_none()
+        && walk.last_opaque.is_none()
+        && matches!(
+            walk.last,
+            Some((
+                ErrorCode::UpstreamExhausted
+                    | ErrorCode::RateLimited
+                    | ErrorCode::UpstreamProtocolError,
+                _
+            ))
+        )
+        && walk.distinct_attempted_targets() < routing::MAX_TARGET_ATTEMPTS
+        && plan
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.candidates)
+            .all(|c| !c.fallback_probe && walk.already_tried(c, None))
+        && Instant::now() < walk.deadline
+        && !forward.state.runtime.is_shutting_down()
+        // 管理员在途修改分组或价格时，不能按旧配置增加一次调度。
+        && forward.state.config.current().version as i64 == forward.config_version
+        && let Some((candidate, bounds)) = routing::recovery_candidate(
+            &forward.group, &forward.logical_model,
+            &routing::Context {
+                multipliers: &forward.state.runtime.multipliers.view(),
+                now: Instant::now(),
+                now_unix: crate::storage::now_unix(),
+                ..context
+            }, &plan,
+        )
+        && let Picked::Ready(key) = walk.select_credential(&candidate, None, None, None)
+        && let Ok(admission) = walk.try_admit(&candidate, Some(&key))
+    {
+        // 已经失败的首轮渠道不再是恢复池的价格参照。
+        walk.telemetry.cheapest = bounds.cheapest;
+        walk.telemetry.dearest = bounds.dearest;
+        walk.telemetry.cheapest_call_price = bounds.cheapest_call_price;
+        walk.telemetry.dearest_call_price = bounds.dearest_call_price;
+        let detail = walk
+            .telemetry
+            .filter_details
+            .get_or_insert_with(String::new);
+        if !detail.is_empty() {
+            detail.push('；');
+        }
+        detail.push_str(if candidate.emergency_probe_pool.is_some() {
+            "候选耗尽后单次探活"
+        } else {
+            "候选耗尽后复查已恢复渠道"
+        });
+        if let Flow::Done(response) = walk
+            .run(&candidate, admission, &sticky_key, Some(key))
+            .await
+        {
+            return response;
+        }
+    }
+
     // 候选全部用尽。最后一次失败是内容审核拒绝时按它报，别掉进下面那句泛化的
     // "目标都失败了"：用户需要知道内容被拦了，而不是以为网关挂了（§13.3）。
     // 记录里的 `upstream_status` 记上游真实给的那个（可能是 400，也可能是 403），
@@ -1506,8 +1566,7 @@ impl Walk<'_> {
                 Picked::Busy | Picked::BoundBusy(_) => busy.push(candidate),
                 // 没有可用 Key 是"坏"：这个候选本次彻底不可用。
                 Picked::Unavailable(message) => {
-                    self.last = Some((ErrorCode::NoEligibleTarget, message));
-                    self.last_public = None;
+                    self.note_missing_credential(message);
                 }
             }
         }
@@ -1565,8 +1624,7 @@ impl Walk<'_> {
                         continue;
                     }
                     Picked::Unavailable(message) => {
-                        self.last = Some((ErrorCode::NoEligibleTarget, message));
-                        self.last_public = None;
+                        self.note_missing_credential(message);
                         pending.remove(index);
                         continue;
                     }
@@ -1702,8 +1760,7 @@ impl Walk<'_> {
                     // 一样——唤醒的是**它的**名额，拿到手就能直接用它。
                     Picked::Busy | Picked::BoundBusy(_) => continue,
                     Picked::Unavailable(message) => {
-                        self.last = Some((ErrorCode::NoEligibleTarget, message));
-                        self.last_public = None;
+                        self.note_missing_credential(message);
                         pending.remove(index);
                         continue;
                     }
@@ -1832,13 +1889,19 @@ impl Walk<'_> {
         // 软亲和在这里统一生效：调用方不必各自传递。它只是一条**偏好**，
         // 排在响应链钉住之后、随机抽签之前（§4.2.1、§10.1 修订）。
         let sticky = sticky.or(self.soft_affinity.as_deref());
+        let tried = |key: &crate::credential::Credential| {
+            self.already_tried(candidate, Some(&key.credential_digest))
+                || self.rejected_keys.iter().any(|(account_id, digest)| {
+                    account_id == &key.account_id && digest == &key.credential_digest
+                })
+        };
         let choice = crate::credential::select_key(
             keys,
             pinned,
             sticky,
             excluded,
             |key| {
-                if self.already_tried(candidate, Some(&key.credential_digest)) {
+                if tried(key) {
                     return Ok(false);
                 }
                 let state = health.key(&crate::credential::credential_id(
@@ -1864,7 +1927,7 @@ impl Walk<'_> {
                 sticky,
                 excluded,
                 |key| {
-                    if self.already_tried(candidate, Some(&key.credential_digest)) {
+                    if tried(key) {
                         return Ok(false);
                     }
                     let state = health.key(&crate::credential::credential_id(
@@ -1914,24 +1977,6 @@ impl Walk<'_> {
         sticky_key: &Option<(sticky::Key, sticky::Origin)>,
         mut credential: Option<Arc<crate::credential::Credential>>,
     ) -> Flow {
-        if let Err((code, message)) = self.recheck_multiplier(candidate) {
-            // 倍率终检发生在准入之后；终检失败时本次请求从未发给上游，
-            // 预扣的 RPM/TPM 必须完整退回，且不能留下半开试运行占用。
-            admission.cancel_before_upstream();
-            self.last = Some((code, message));
-            self.last_public = None;
-            // 同 `run_attempt`：这次根本没发出去，"最后一次失败"已被改写。
-            self.last_opaque = None;
-            return Flow::Continue;
-        }
-        // 记录"绑定目标到底有没有被用上"（§24.1）：过了倍率终检就一定会发上游，
-        // 这是判断粘性是否真的保住的唯一可靠时点。`sticky_hit` 只说明找到过绑定，
-        // 软亲和下它在抽签之前就置位，所以会高估粘性。
-        // 放在终检之后：终检失败意味着这次根本没发出去，不该记成"做了选择"。
-        if self.telemetry.sticky_hit {
-            self.telemetry.sticky_kept =
-                Some(self.bound_target_id.as_deref() == Some(candidate.target.target.id.as_str()));
-        }
         // 粘性/钉住命中的那把要跨重试保留：换 Key 只发生在凭据真的被拒绝之后。
         let mut digest = credential.as_ref().map(|key| key.credential_digest.clone());
         let mut admission = Some(admission);
@@ -1941,6 +1986,34 @@ impl Walk<'_> {
             let Some(current_admission) = admission.take() else {
                 break;
             };
+            // 每次实际投递（含同账号换 Key）都复核价格，失败时退回准入预扣。
+            let effective = match self.recheck_multiplier(candidate) {
+                Ok(value) => value,
+                Err((code, message)) => {
+                    current_admission.cancel_before_upstream();
+                    self.last = Some((code, message));
+                    self.last_public = None;
+                    self.last_opaque = None;
+                    return Flow::Continue;
+                }
+            };
+            let refreshed;
+            let candidate = if candidate.multiplier == effective {
+                candidate
+            } else {
+                // 跨过价格时段或刷新倍率后，记录使用终检时实际允许的价格。
+                refreshed = routing::Candidate {
+                    multiplier: effective,
+                    call_price: candidate.target.effective_call_price(effective),
+                    ..candidate.clone()
+                };
+                &refreshed
+            };
+            if self.telemetry.sticky_hit {
+                self.telemetry.sticky_kept = Some(
+                    self.bound_target_id.as_deref() == Some(candidate.target.target.id.as_str()),
+                );
+            }
             match self
                 .run_attempt(
                     candidate,
@@ -1952,16 +2025,7 @@ impl Walk<'_> {
                 .await
             {
                 Attempted::Done(flow) => return flow,
-                Attempted::CredentialFailed(failed) => {
-                    // 先把这次失败结算到**那一把** Key 上，否则下一轮抽签会
-                    // 再次选中它，换 Key 就变成了空转。
-                    // 用这次尝试已经定下来的判定，而不是在这里重新推导：只有
-                    // 那一刻还知道上游给的是 401 还是 403（§12.3）。
-                    failed.settle(
-                        self.last_credential_outcome
-                            .unwrap_or(health::Outcome::KeyInvalid),
-                        None,
-                    );
+                Attempted::CredentialFailed => {
                     if switches >= MAX_KEY_SWITCHES_PER_TARGET || self.pinned_key_digest.is_some() {
                         // 换 Key 次数用尽或请求强钉原凭据（资源关联）：不切换其他 Key。
                         return Flow::Continue;
@@ -2018,6 +2082,9 @@ impl Walk<'_> {
         self.attempted
             .push((candidate.target.target.id.clone(), digest.clone()));
         self.telemetry.attempts += 1;
+        self.telemetry.selected_layer = Some(i64::from(candidate.target.priority));
+        self.telemetry.multiplier_source = Some(candidate.target.account.multiplier_mode.as_str());
+        self.last_retry_after = None;
         self.telemetry.effective = Some(candidate.multiplier);
         self.telemetry.effective_call_price = candidate.call_price;
         self.telemetry.key_id = credential.as_ref().map(|key| key.id.clone());
@@ -2574,15 +2641,23 @@ impl Walk<'_> {
                         upstream_body.as_deref().unwrap_or(&[]),
                     );
                 }
-                // 凭据级失败：账号内还有别的 Key 时应当换一把重试，而不是
-                // 立刻放弃这个账号（§4.2.1）。这时的 admission 原样交回调用方，
-                // 由它把失败结算到**那一把** Key 上——在这里结算会把状态记到
-                // 一个已经失败、即将被丢弃的准入上。
+                // 同账号的多个别名可能共用被拒的凭据。只在明确凭据失效或额度耗尽时
+                // 跨目标去重，模型权限、缺模型及传输错误仍应独立尝试。
                 if matches!(outcome, health::Outcome::KeyInvalid)
                     || matches!(outcome, health::Outcome::QuotaExhausted { .. })
                 {
                     self.last_retry_after = retry_after;
-                    self.last_credential_outcome = Some(outcome);
+                    if let Some(key) = &credential {
+                        self.rejected_keys
+                            .push((key.account_id.clone(), key.credential_digest.clone()));
+                    }
+                    admission.settle_with_diag(
+                        outcome,
+                        None,
+                        Some(code.as_str()),
+                        upstream_status.map(|s| s.as_u16()),
+                    );
+                    self.last_opaque = None;
                     self.last = Some((code, message));
                     self.telemetry.upstream_status = upstream_status;
                     self.note_attempt(candidate, started, "failed", Some(code), false);
@@ -2593,9 +2668,9 @@ impl Walk<'_> {
                         key = self.telemetry.key_label.as_deref().unwrap_or("-"),
                         upstream_status = upstream_status.map(|s| s.as_u16()),
                         error_code = code.as_str(),
-                        "凭据被上游拒绝，尝试账号内换一把 Key"
+                        "本次请求已排除被上游拒绝的凭据"
                     );
-                    return Attempted::CredentialFailed(admission);
+                    return Attempted::CredentialFailed;
                 }
                 admission.settle_with_diag(
                     outcome,
@@ -2951,12 +3026,10 @@ impl Walk<'_> {
             )
         };
 
-        let mut body = if native_continuation {
+        let mut prepared_body = if native_continuation {
             let pinned = chain.pinned.as_ref().expect("native_continuation 已判定");
-            // 要改写引用，必须脱离共享（`Arc::make_mut` 只在还有别人持有时
-            // 才复制，正常情况下这份会被原地改）。
-            let mut body = std::sync::Arc::clone(&self.forward.body);
-            responses::rewrite_reference(std::sync::Arc::make_mut(&mut body), &pinned.upstream_id);
+            let mut body = (*self.forward.body).clone();
+            responses::rewrite_reference(&mut body, &pinned.upstream_id);
             body
         } else if chain.reference.is_some() && chain.merged.is_none() {
             // 带着引用却既不能原生续链也没有正文：不能装作新对话。
@@ -2982,12 +3055,12 @@ impl Walk<'_> {
                     None,
                 )
             })?;
-            degraded = emitted.degraded.clone();
-            std::sync::Arc::new(emitted.body.clone())
+            // 原生透传的发射结果是独占的，直接移动大正文。只有共享的跨协议缓存才复制。
+            let emitted = Arc::unwrap_or_clone(emitted);
+            degraded = emitted.degraded;
+            emitted.body
         };
-        // 从这里开始这份正文一定要被改写（摘状态、换模型名、对齐思考契约），
-        // 所以脱离共享：独占时 `make_mut` 原地改，只有仍被别人持有时才复制。
-        let body = std::sync::Arc::make_mut(&mut body);
+        let body = &mut prepared_body;
         // 同协议透传不经过转换器，别的渠道留下的不可重放状态要在这里摘掉。
         // 摘的是**历史**思考块，不是思考档位：记成 `thinking_history`，免得和
         // `effort`（档位被折/被换）在记录页上混成同一个"降级"（§14.8）。
@@ -3036,8 +3109,7 @@ impl Walk<'_> {
         }
         Ok(Prepared {
             endpoint: choice.endpoint,
-            // `body` 是这次尝试独占的一份（`make_mut` 已确保），直接交出所有权。
-            body: std::mem::take(body),
+            body: prepared_body,
             multipart_model: None,
             degraded,
         })
@@ -3118,7 +3190,10 @@ impl Walk<'_> {
 
     /// 最后一次失败若是带 `Retry-After` 的 429，且等得起，就返回要等多久。
     fn retry_after_within(&mut self, budget: Duration, started: Instant) -> Option<Duration> {
-        let wait = self.last_retry_after.take()?;
+        if !matches!(self.last, Some((ErrorCode::RateLimited, _))) {
+            return None;
+        }
+        let wait = self.last_retry_after?;
         let remaining = routing::clamp_wait(
             budget.saturating_sub(started.elapsed()),
             self.deadline.saturating_duration_since(Instant::now()),
@@ -3276,6 +3351,14 @@ impl Walk<'_> {
         }
     }
 
+    fn note_missing_credential(&mut self, message: String) {
+        // 后续别名没有剩余凭据时，保留刚才真实发出那一跳的错误。
+        if self.attempt_log.is_empty() {
+            self.last = Some((ErrorCode::NoEligibleTarget, message));
+            self.last_public = None;
+        }
+    }
+
     fn note_unavailable(&mut self, candidate: &routing::Candidate, reason: health::Unavailable) {
         self.last_public = None;
         // 同 `run_attempt` 里那条注释：这个目标根本没能发出去，"最后一次失败"
@@ -3295,7 +3378,7 @@ impl Walk<'_> {
     fn recheck_multiplier(
         &self,
         candidate: &routing::Candidate,
-    ) -> Result<(), (ErrorCode, String)> {
+    ) -> Result<Multiplier, (ErrorCode, String)> {
         let limit = self.forward.group.group.multiplier_limit;
         let effective = self.forward.state.runtime.multipliers.view().effective(
             &candidate.target.account,
@@ -3320,7 +3403,7 @@ impl Walk<'_> {
                 ),
             ));
         }
-        Ok(())
+        Ok(effective.value)
     }
 
     fn queue_full(&self) -> Response {
@@ -3386,6 +3469,11 @@ impl Walk<'_> {
         {
             error = error.with_public_message(detail);
         }
+        if code == ErrorCode::RateLimited
+            && let Some(wait) = self.last_retry_after
+        {
+            error = error.with_retry_after(wait.as_secs().max(1));
+        }
         let status = error.code.status();
         self.finish(None, status, Some(code), None, error.into_response())
     }
@@ -3420,7 +3508,13 @@ impl Walk<'_> {
         upstream_status: Option<StatusCode>,
     ) -> RequestRecord {
         let forward = self.forward;
-        let target = candidate.map(|c| &c.target);
+        // 耗尽候选时不再丢掉最后一次真实尝试。尚未尝试的本地失败始终留空。
+        let last = self.attempt_log.last();
+        let target = candidate.map(|c| &c.target).or_else(|| {
+            self.active_target
+                .as_ref()
+                .filter(|t| last.and_then(|a| a.target_id.as_deref()) == Some(t.target.id.as_str()))
+        });
         RequestRecord {
             request_id: forward.request_id.to_string(),
             started_at: forward.started_unix,
@@ -3433,7 +3527,13 @@ impl Walk<'_> {
             account_id: target.map(|t| t.account.id.clone()),
             upstream_model: target.map(|t| t.target.upstream_model.clone()),
             request_bytes: forward.request_bytes as i64,
-            upstream_status: upstream_status.map(|s| s.as_u16() as i64),
+            upstream_status: upstream_status.map(|s| s.as_u16() as i64).or_else(|| {
+                if candidate.is_none() && error_code.is_some() {
+                    last.and_then(|a| a.upstream_status)
+                } else {
+                    None
+                }
+            }),
             http_status: status.as_u16() as i64,
             error_code: error_code.map(|c| c.as_str().to_string()),
             endpoint: self.telemetry.endpoint.map(|e| e.as_str().to_string()),
@@ -3474,7 +3574,7 @@ impl Walk<'_> {
                 .map(|value| value as i64),
             multiplier_source: self.telemetry.multiplier_source.map(str::to_string),
             // 额度状态直接读当时的健康注册表：它解释"这次为什么被拦或放行"（§24.1）。
-            quota_status: self.quota_status(candidate),
+            quota_status: self.quota_status(target.map(Arc::as_ref)),
             filter_summary: self.telemetry.filter_summary.clone(),
             filter_details: self.telemetry.filter_details.clone(),
             selected_layer: self.telemetry.selected_layer,
@@ -3489,8 +3589,8 @@ impl Walk<'_> {
     /// 本次请求涉及的账号/目标在记录时刻的额度状态（§24.1）。
     ///
     /// 没有候选（例如在鉴权或模型解析阶段就失败）时给 `None`，不编造状态。
-    fn quota_status(&self, candidate: Option<&routing::Candidate>) -> Option<String> {
-        let target = candidate?.target.as_ref();
+    fn quota_status(&self, target: Option<&TargetView>) -> Option<String> {
+        let target = target?;
         let account = self
             .forward
             .state
@@ -3549,7 +3649,10 @@ impl Walk<'_> {
             account_id: Some(candidate.target.account.id.clone()),
             upstream_model: Some(candidate.target.target.upstream_model.clone()),
             endpoint: self.telemetry.endpoint.map(|e| e.as_str().to_string()),
-            started_at: crate::storage::now_unix(),
+            started_at: self.forward.started_unix
+                + started
+                    .saturating_duration_since(self.forward.started_at)
+                    .as_secs() as i64,
             duration_ms: started.elapsed().as_millis() as i64,
             outcome: outcome.to_string(),
             error_code: error_code.map(|code| code.as_str().to_string()),
@@ -3818,19 +3921,19 @@ async fn attempt_inner(
             format!("账号「{}」没有选定可用的 API Key", account.name),
         ));
     };
-    let api_key = credential.secret.to_string();
+    let api_key = credential.secret.as_ref();
     // 请求头按**上游端点**的协议构造，与下游用哪个协议进来无关（§14.7）。
     // 原始 multipart 路径必须保留客户端的 Content-Type（尤其是 boundary），
     // 不能让普通 JSON 头覆盖它。
     let mut headers = if let Some(raw) = forward.raw.as_ref() {
         upstream::build_headers_with_content_type(
             prepared.endpoint,
-            &api_key,
+            api_key,
             &forward.downstream_headers,
             raw.content_type.clone(),
         )
     } else {
-        upstream::build_headers(prepared.endpoint, &api_key, &forward.downstream_headers)
+        upstream::build_headers(prepared.endpoint, api_key, &forward.downstream_headers)
     }
     .map_err(|error| {
         AttemptFailure::switchable(
@@ -3958,14 +4061,13 @@ async fn attempt_inner(
                 body: body.to_vec(),
             });
         }
-        return classify_upstream_error(forward, target, prepared, response, status, &api_key)
-            .await;
+        return classify_upstream_error(forward, target, prepared, response, status, api_key).await;
     }
     if status == StatusCode::ACCEPTED && spec.is_image && !forward.endpoint.submits_image_task() {
         let parsed = crate::gateway::images::complete_job(
             &forward.state,
             target,
-            &api_key,
+            api_key,
             response,
             timeout.saturating_sub(sent_at.elapsed()),
             forward.request_id.as_str(),
@@ -4052,7 +4154,7 @@ async fn attempt_inner(
             status,
             headers_wait,
             timeout.saturating_sub(headers_wait),
-            crate::security::redact::ErrorRedactor::new(&account.name, &account.base_url, &api_key),
+            crate::security::redact::ErrorRedactor::new(&account.name, &account.base_url, api_key),
             Some(credential),
         )
         .await

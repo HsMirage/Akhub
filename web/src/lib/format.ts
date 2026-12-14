@@ -51,8 +51,9 @@ export function formatRelative(unixSeconds: number, nowMs: number = Date.now()):
 }
 
 /** HTTP 状态码对应的语义色。 */
-export function statusTone(status: number): "success" | "warn" | "danger" | "neutral" {
-  if (status < 300) return "success";
+export function statusTone(status: number, code: string | null): "success" | "warn" | "danger" | "neutral" {
+  if (code === "client_gone") return "warn";
+  if (status >= 200 && status < 300) return code === null ? "success" : "danger";
   if (status < 400) return "neutral";
   if (status < 500) return "warn";
   return "danger";

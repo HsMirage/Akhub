@@ -33,7 +33,7 @@ import { computeEffectiveCallPrice, validateOptionalCallPrice } from "../lib/for
 import type {
   Account,
   AccountModel,
-  DispatchTarget,
+  TargetRef,
   SelectionWarning,
   TestResult,
 } from "../lib/types";
@@ -50,7 +50,7 @@ import {
 } from "./Icons";
 
 interface ModelManagerData {
-  targets: DispatchTarget[];
+  targets: TargetRef[];
 }
 
 /** 一次待提交的单行改动。同一行的多次改动会合并成一条。 */

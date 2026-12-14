@@ -45,13 +45,20 @@ interface RequestFilterForm {
   logicalModel: string;
   /** 实际目标账号（对应 API 的 account_id）。 */
   accountId: string;
-  /** 上游模型名（对应 API 的 target_id 过滤）。 */
+  targetId: string;
+  httpStatus: string;
   upstreamModel: string;
   status: "" | RequestStatus;
   errorCode: string;
   requestId: string;
 }
 
+const STATUS_LABELS: Record<RequestStatus, string> = {
+  ok: "成功",
+  recovered: "重试后成功",
+  failed: "失败（不含断开）",
+  error: "全部异常（含断开）",
+};
 const PAGE_SIZES = [20, 50, 100];
 const EMPTY_FILTERS: RequestFilterForm = {
   timeRange: "24h",
@@ -59,6 +66,8 @@ const EMPTY_FILTERS: RequestFilterForm = {
   logicalModel: "",
   accountId: "",
   upstreamModel: "",
+  targetId: "",
+  httpStatus: "",
   status: "",
   errorCode: "",
   requestId: "",
@@ -88,7 +97,9 @@ function toRequestFilters(form: RequestFilterForm): RequestFilters {
   if (form.groupId) filters.group_id = form.groupId;
   if (form.logicalModel) filters.logical_model = form.logicalModel;
   if (form.accountId) filters.account_id = form.accountId;
-  if (form.upstreamModel.trim()) filters.target_id = form.upstreamModel.trim();
+  if (form.upstreamModel.trim()) filters.upstream_model = form.upstreamModel.trim();
+  if (form.targetId.trim()) filters.target_id = form.targetId.trim();
+  if (form.httpStatus.trim()) filters.http_status = Number(form.httpStatus);
   if (form.status) filters.status = form.status;
   if (form.errorCode.trim()) filters.error_code = form.errorCode.trim();
   if (form.requestId.trim()) filters.request_id = form.requestId.trim();
@@ -172,19 +183,34 @@ function formFromParams(initialParams?: URLSearchParams): RequestFilterForm {
   const requestId = initialParams.get("request_id");
   if (requestId) next.requestId = requestId;
   const status = initialParams.get("status");
-  if (status === "ok" || status === "error") next.status = status;
+  if (status && Object.hasOwn(STATUS_LABELS, status)) next.status = status as RequestStatus;
   const groupId = initialParams.get("group_id");
   if (groupId) next.groupId = groupId;
   const accountId = initialParams.get("account");
   if (accountId) next.accountId = accountId;
   const model = initialParams.get("logical_model");
   if (model) next.logicalModel = model;
-  const targetId = initialParams.get("target_id") ?? initialParams.get("upstream_model");
-  if (targetId) next.upstreamModel = targetId;
+  next.targetId = initialParams.get("target_id") ?? "";
+  next.upstreamModel = initialParams.get("upstream_model") ?? "";
+  const httpStatus = initialParams.get("http_status");
+  if (httpStatus && /^[1-5]\d{2}$/.test(httpStatus)) next.httpStatus = httpStatus;
   const errorCode = initialParams.get("error_code");
   if (errorCode) next.errorCode = errorCode;
-  if (requestId) next.timeRange = "all";
+  const range = initialParams.get("range");
+  next.timeRange = QUICK_RANGES.find((r) => r.value === range)?.value ?? (requestId ? "all" : "24h");
   return next;
+}
+
+function sortFromParams(params?: URLSearchParams): { key: SortKey; dir: SortDir } {
+  const key = params?.get("sort_by");
+  return {
+    key: key === "duration_ms" || key === "http_status" ? key : "started_at",
+    dir: params?.get("sort_dir") === "asc" ? "asc" : "desc",
+  };
+}
+
+function needsMoreFilters(form: RequestFilterForm) {
+  return Boolean(form.targetId || form.httpStatus || form.upstreamModel || form.errorCode || form.requestId);
 }
 
 export function Requests({
@@ -200,13 +226,11 @@ export function Requests({
 }) {
   const toast = useToast();
   const [filters, setFilters] = useState<RequestFilterForm>(() => formFromParams(initialParams));
-  const [appliedFilters, setAppliedFilters] = useState<RequestFilters>(() =>
-    toRequestFilters(formFromParams(initialParams)),
-  );
-  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => {
-    const f = formFromParams(initialParams);
-    return Boolean(f.upstreamModel || f.errorCode || f.requestId);
-  });
+  const [applied, setApplied] = useState(filters);
+  // 只保留相对时段，每次刷新重新计算起止时间。
+  const appliedFilters = useMemo(() => toRequestFilters(applied), [applied, refreshTick]);
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => needsMoreFilters(filters));
+  const [queryError, setQueryError] = useState<string | null>(null);
   // 请求记录不再进全局刷新（它对其他页面毫无用处，却是全量刷新里最贵的一项），
   // 所以这里从空开始，由下面的 effect 按当前筛选与页码拉取。
   const [records, setRecords] = useState<RequestRecord[]>([]);
@@ -217,10 +241,7 @@ export function Requests({
   const [expandedRequestIds, setExpandedRequestIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({
-    key: "started_at",
-    dir: "desc",
-  });
+  const [sort, setSort] = useState(() => sortFromParams(initialParams));
   const [pageInput, setPageInput] = useState("1");
   /** 查询条件指纹：只有筛选/翻页变化才清空展开行，后台刷新不打扰阅读。 */
   const lastQueryKey = useRef("");
@@ -251,10 +272,9 @@ export function Requests({
     const next = formFromParams(initialParams);
     setFilters(next);
     setPage(1);
-    setAppliedFilters(toRequestFilters(next));
-    if (next.upstreamModel || next.errorCode || next.requestId) {
-      setMoreFiltersOpen(true);
-    }
+    setApplied(next);
+    setSort(sortFromParams(initialParams));
+    setMoreFiltersOpen(needsMoreFilters(next));
   }, [initialParams]);
 
   useEffect(() => {
@@ -263,6 +283,8 @@ export function Requests({
     void api
       .requests({
         ...appliedFilters,
+        sort_by: sort.key,
+        sort_dir: sort.dir,
         limit: pageSize,
         offset: (page - 1) * pageSize,
       })
@@ -275,7 +297,8 @@ export function Requests({
           return;
         }
         setRecords(result.data);
-        const queryKey = JSON.stringify(appliedFilters) + `|${page}|${pageSize}`;
+        setQueryError(null);
+        const queryKey = JSON.stringify([applied, sort, page, pageSize]);
         if (lastQueryKey.current !== queryKey) {
           lastQueryKey.current = queryKey;
           setExpandedRequestIds(new Set());
@@ -283,7 +306,9 @@ export function Requests({
       })
       .catch((cause: unknown) => {
         if (!active) return;
-        toast.error(cause instanceof Error ? cause.message : "查询请求记录失败");
+        setRecords([]);
+        setTotal(0);
+        setQueryError(cause instanceof Error ? cause.message : "查询请求记录失败");
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -291,7 +316,7 @@ export function Requests({
     return () => {
       active = false;
     };
-  }, [appliedFilters, page, pageSize, refreshTick, toast]);
+  }, [appliedFilters, applied, page, pageSize, sort]);
 
   useEffect(() => {
     setPageInput(String(page));
@@ -301,34 +326,26 @@ export function Requests({
   // 刷新页面或分享链接后仍能回到同一批筛选结果。
   useEffect(() => {
     const params = new URLSearchParams();
-    if (appliedFilters.request_id) params.set("request_id", appliedFilters.request_id);
-    if (appliedFilters.status) params.set("status", appliedFilters.status);
-    if (appliedFilters.group_id) params.set("group_id", appliedFilters.group_id);
-    if (appliedFilters.account_id) params.set("account", appliedFilters.account_id);
-    if (appliedFilters.logical_model) params.set("logical_model", appliedFilters.logical_model);
-    if (appliedFilters.target_id) params.set("target_id", appliedFilters.target_id);
-    if (appliedFilters.error_code) params.set("error_code", appliedFilters.error_code);
+    for (const [key, value] of Object.entries(appliedFilters)) {
+      if (key !== "since" && key !== "until") {
+        params.set(key === "account_id" ? "account" : key, String(value));
+      }
+    }
+    if (applied.timeRange !== "24h" || applied.requestId) params.set("range", applied.timeRange);
+    if (sort.key !== "started_at") params.set("sort_by", sort.key);
+    if (sort.dir !== "desc") params.set("sort_dir", sort.dir);
     const query = params.toString();
     const nextHash = `#/requests${query ? `?${query}` : ""}`;
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, "", nextHash);
     }
-  }, [appliedFilters]);
+  }, [appliedFilters, applied, sort]);
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const hasFilters = Object.keys(appliedFilters).length > 0;
-
-  const sortedRecords = useMemo(() => {
-    const list = [...records];
-    const direction = sort.dir === "asc" ? 1 : -1;
-    list.sort((left, right) => {
-      const a = left[sort.key];
-      const b = right[sort.key];
-      if (typeof a === "number" && typeof b === "number") return (a - b) * direction;
-      return 0;
-    });
-    return list;
-  }, [records, sort]);
+  const isDefault = Object.entries(EMPTY_FILTERS).every(([key, value]) =>
+    filters[key as keyof RequestFilterForm] === value && applied[key as keyof RequestFilterForm] === value,
+  ) && sort.key === "started_at" && sort.dir === "desc";
 
   const updateFilter = <K extends keyof RequestFilterForm>(
     key: K,
@@ -342,30 +359,28 @@ export function Requests({
     key: K,
     value: RequestFilterForm[K],
   ) => {
-    const next = { ...filters, [key]: value };
-    setFilters(next);
+    updateFilter(key, value);
     setPage(1);
-    setAppliedFilters(toRequestFilters(next));
+    setApplied({ ...applied, [key]: value });
   };
 
   const query = () => {
     setPage(1);
-    setAppliedFilters(toRequestFilters(filters));
+    setApplied({ ...filters });
   };
 
   const reset = () => {
     const next: RequestFilterForm = { ...EMPTY_FILTERS };
     setFilters(next);
     setPage(1);
-    setAppliedFilters(toRequestFilters(next));
+    setApplied(next);
+    setSort(sortFromParams());
   };
 
   const removeFilter = (key: keyof RequestFilterForm) => {
-    const cleared = key === "timeRange" ? ("all" as TimeRange) : EMPTY_FILTERS[key];
-    const next = { ...filters, [key]: cleared };
-    setFilters(next);
+    setFilters({ ...filters, [key]: EMPTY_FILTERS[key] });
     setPage(1);
-    setAppliedFilters(toRequestFilters(next));
+    setApplied({ ...applied, [key]: EMPTY_FILTERS[key] });
   };
 
   const accountNames = useMemo(
@@ -385,10 +400,7 @@ export function Requests({
     id ? (groupNames.get(id) ?? id) : "—";
 
   const quickSelectRange = (range: TimeRange) => {
-    const next = { ...filters, timeRange: range };
-    setFilters(next);
-    setPage(1);
-    setAppliedFilters(toRequestFilters(next));
+    applySelectFilter("timeRange", range);
   };
 
   /**
@@ -413,6 +425,7 @@ export function Requests({
   };
 
   const toggleSort = (key: SortKey) => {
+    setPage(1);
     setSort((current) =>
       current.key === key
         ? { key, dir: current.dir === "asc" ? "desc" : "asc" }
@@ -445,7 +458,7 @@ export function Requests({
       "错误码",
       "降级",
     ];
-    const rows = sortedRecords.map((record) => [
+    const rows = records.map((record) => [
       formatTime(record.started_at),
       record.request_id,
       record.logical_model ?? "",
@@ -489,7 +502,7 @@ export function Requests({
   }
   if (appliedFilters.status) {
     chips.push({
-      label: `状态：${appliedFilters.status === "ok" ? "成功" : "失败"}`,
+      label: `状态：${STATUS_LABELS[appliedFilters.status]}`,
       clear: () => removeFilter("status"),
     });
   }
@@ -505,11 +518,17 @@ export function Requests({
       clear: () => removeFilter("accountId"),
     });
   }
+  if (appliedFilters.group_id) {
+    chips.push({ label: `分组：${groupName(appliedFilters.group_id)}`, clear: () => removeFilter("groupId") });
+  }
   if (appliedFilters.target_id) {
-    chips.push({
-      label: `上游模型名：${appliedFilters.target_id}`,
-      clear: () => removeFilter("upstreamModel"),
-    });
+    chips.push({ label: `目标 ID：${appliedFilters.target_id}`, clear: () => removeFilter("targetId") });
+  }
+  if (appliedFilters.upstream_model) {
+    chips.push({ label: `上游模型名：${appliedFilters.upstream_model}`, clear: () => removeFilter("upstreamModel") });
+  }
+  if (appliedFilters.http_status) {
+    chips.push({ label: `HTTP ${appliedFilters.http_status}`, clear: () => removeFilter("httpStatus") });
   }
   if (appliedFilters.error_code) {
     chips.push({
@@ -517,25 +536,23 @@ export function Requests({
       clear: () => removeFilter("errorCode"),
     });
   }
-  if (appliedFilters.since !== undefined) {
+  if (appliedFilters.since !== undefined && applied.timeRange !== "24h") {
     chips.push({
       label:
-        filters.timeRange === "1h"
+        applied.timeRange === "1h"
           ? "时间：近 1 小时"
-          : filters.timeRange === "24h"
-            ? "时间：近 24 小时"
-            : "时间：近 7 天",
+          : "时间：近 7 天",
       clear: () => removeFilter("timeRange"),
     });
   }
 
   const retentionText =
     data.settings.retention_days === 0
-      ? "当前未开启历史明细（保留天数为 0），这里只能看到内存汇总周期内的记录。"
+      ? "当前不记录新请求明细，运行汇总请查看概览。"
       : `当前保留最近 ${data.settings.retention_days} 天；默认查询近 24 小时。`;
 
   return (
-    <section className="section">
+    <section className="section request-page">
       <header className="section-head">
         <span className="section-desc">只记元数据，不保存正文与图片 · {retentionText}</span>
         <div className="section-actions">
@@ -590,6 +607,9 @@ export function Requests({
                 onChange={(event) => applySelectFilter("logicalModel", event.target.value)}
               >
                 <option value="">全部模型</option>
+                {filters.logicalModel && !logicalModels.includes(filters.logicalModel) && (
+                  <option value={filters.logicalModel}>{filters.logicalModel}</option>
+                )}
                 {logicalModels.map((model) => (
                   <option key={model} value={model}>
                     {model}
@@ -626,14 +646,28 @@ export function Requests({
                 }
               >
                 <option value="">全部</option>
-                <option value="ok">只有成功</option>
-                <option value="error">只有失败</option>
+                {Object.entries(STATUS_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
               </select>
             )}
           </Field>
           {moreFiltersOpen && (
             <>
-              <Field label="目标 ID / 上游模型">
+              <Field label="HTTP 状态码">
+                {(id) => (
+                  <input id={id} className="input mono" inputMode="numeric" pattern="[1-5][0-9]{2}"
+                    title="输入 100 到 599 之间的三位数字" placeholder="例如 503" maxLength={3}
+                    value={filters.httpStatus} onChange={(event) => updateFilter("httpStatus", event.target.value)} />
+                )}
+              </Field>
+              <Field label="目标 ID">
+                {(id) => (
+                  <input id={id} className="input mono" placeholder="完整目标 ID"
+                    value={filters.targetId} onChange={(event) => updateFilter("targetId", event.target.value)} />
+                )}
+              </Field>
+              <Field label="上游模型名">
                 {(id) => (
                   <>
                     <input
@@ -641,7 +675,7 @@ export function Requests({
                       className="input mono"
                       list="request-upstream-models"
                       value={filters.upstreamModel}
-                      placeholder="输入目标 ID 或上游模型"
+                      placeholder="输入完整上游模型名"
                       onChange={(event) => updateFilter("upstreamModel", event.target.value)}
                     />
                     <datalist id="request-upstream-models">
@@ -692,7 +726,7 @@ export function Requests({
           <Button
             type="button"
             onClick={reset}
-            disabled={!hasFilters && filters.timeRange === "24h"}
+            disabled={isDefault}
           >
             重置
           </Button>
@@ -713,25 +747,28 @@ export function Requests({
               </button>
             </span>
           ))}
-          <button type="button" className="link-button" onClick={reset}>
-            清空全部
-          </button>
+
         </div>
       )}
 
       <div className="table-toolbar">
         <span className="text-faint">
           共 {total.toLocaleString()} 条 · 第 {page}/{totalPages} 页
-          {records.length > 1 && " · 点击表头可按当前页排序"}
+          {records.length > 1 && " · 表头排序适用于全部结果"}
         </span>
         <div className="row" style={{ gap: 8 }}>
-          <Button size="sm" icon={<IconDownload size={13} />} onClick={exportCsv} disabled={records.length === 0}>
+          <Button size="sm" icon={<IconDownload size={13} />} onClick={exportCsv} disabled={loading || records.length === 0}>
             导出当前页
           </Button>
         </div>
       </div>
 
-      {records.length === 0 ? (
+      {queryError ? (
+        <div className="callout callout-warn" role="alert">
+          {queryError}
+          <Button size="sm" onClick={() => setApplied({ ...applied })}>重新查询</Button>
+        </div>
+      ) : records.length === 0 ? (
         <EmptyState
           icon={<IconInbox size={19} />}
           title={loading ? "正在查询请求记录" : hasFilters ? "没有符合条件的记录" : "还没有请求记录"}
@@ -752,10 +789,19 @@ export function Requests({
         />
       ) : (
         <div className="table-wrap">
-          <table className="data">
+          <table className="data request-table">
             <thead>
               <tr>
-                <th>时间 / 请求 ID</th>
+                <th aria-sort={sort.key === "started_at" ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
+                  <button type="button" className="th-sort" onClick={() => toggleSort("started_at")}>
+                    时间 / 请求 ID {sort.key === "started_at" ? (sort.dir === "asc" ? "↑" : "↓") : ""}
+                  </button>
+                </th>
+                <th aria-sort={sort.key === "http_status" ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
+                  <button type="button" className="th-sort" onClick={() => toggleSort("http_status")}>
+                    状态 {sort.key === "http_status" ? (sort.dir === "asc" ? "↑" : "↓") : ""}
+                  </button>
+                </th>
                 <th>下游模型名</th>
                 <th>分组</th>
                 <th>实际目标</th>
@@ -769,15 +815,10 @@ export function Requests({
                 </th>
                 <th>调度</th>
                 <th>倍率 / 单价</th>
-                <th aria-sort={sort.key === "http_status" ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
-                  <button type="button" className="th-sort" onClick={() => toggleSort("http_status")}>
-                    状态 {sort.key === "http_status" ? (sort.dir === "asc" ? "↑" : "↓") : ""}
-                  </button>
-                </th>
               </tr>
             </thead>
             <tbody>
-              {sortedRecords.map((record) => {
+              {records.map((record) => {
                 const expanded = expandedRequestIds.has(record.request_id);
                 const cacheTokens = formatCacheTokens(
                   record.cache_read_tokens,
@@ -795,6 +836,7 @@ export function Requests({
                         toggleExpanded(record.request_id);
                       }}
                       onKeyDown={(event) => {
+                        if (event.currentTarget !== event.target) return;
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
                           toggleExpanded(record.request_id);
@@ -819,8 +861,8 @@ export function Requests({
                             {formatTime(record.started_at)}
                             <span className="row" style={{ gap: 4, marginTop: 2 }}>
                               <span
-                                className="mono text-faint"
-                                style={{ fontSize: 11 }}
+                                className="mono text-faint request-id"
+                                title={record.request_id}
                               >
                                 {record.request_id}
                               </span>
@@ -834,6 +876,28 @@ export function Requests({
                             </span>
                           </span>
                         </span>
+                      </td>
+                      <td>
+                        <Badge tone={statusTone(record.http_status, record.error_code)}>
+                          {record.http_status}
+                        </Badge>
+                        {record.error_code && (
+                          <div
+                            className="text-faint row" title={record.error_code}
+                            style={{ fontSize: 11, marginTop: 2, gap: 4 }}
+                          >
+                            {errorCodeInfo(record.error_code)?.label ?? record.error_code}
+                            {errorCodeInfo(record.error_code) && (
+                              <InfoTip
+                                label={`错误码说明：${errorCodeInfo(record.error_code)?.label ?? ""}`}
+                              >
+                                <b>{errorCodeInfo(record.error_code)?.label}</b>
+                                <br />
+                                {errorCodeInfo(record.error_code)?.hint}
+                              </InfoTip>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <div className="mono">{record.logical_model ?? "—"}</div>
@@ -989,28 +1053,6 @@ export function Requests({
                           </>
                         )}
                       </td>
-                      <td>
-                        <Badge tone={statusTone(record.http_status)}>
-                          {record.http_status}
-                        </Badge>
-                        {record.error_code && (
-                          <div
-                            className="mono text-faint row"
-                            style={{ fontSize: 11, marginTop: 2, gap: 4 }}
-                          >
-                            {record.error_code}
-                            {errorCodeInfo(record.error_code) && (
-                              <InfoTip
-                                label={`错误码说明：${errorCodeInfo(record.error_code)?.label ?? ""}`}
-                              >
-                                <b>{errorCodeInfo(record.error_code)?.label}</b>
-                                <br />
-                                {errorCodeInfo(record.error_code)?.hint}
-                              </InfoTip>
-                            )}
-                          </div>
-                        )}
-                      </td>
                     </tr>
                     {expanded && (
                       <tr key={`${record.request_id}-details`} className="request-details-row">
@@ -1019,6 +1061,7 @@ export function Requests({
                             {/* 调度诊断：解释"这次为什么这么选"（§24.1）。 */}
                             <div className="request-diagnostics">
                               <span>
+                                {record.error_code && <><b>错误码</b> <span className="mono">{record.error_code}</span> · </>}
                                 <b>选中层</b>{" "}
                                 <span className="mono">
                                   {record.selected_layer ?? "—"}

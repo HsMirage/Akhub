@@ -6,9 +6,25 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
+import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
+const modelPaths = [];
+const adminPaths = [];
+const management = createServer((req, res) => {
+  const path = new URL(req.url, "http://localhost").pathname;
+  adminPaths.push(path);
+  res.setHeader("content-type", "application/json");
+  if (path === "/api/user/self/groups") {
+    res.end(JSON.stringify({ success: true, data: { review: { ratio: 0.5 } } }));
+  } else {
+    res.end(JSON.stringify({ success: true, data: { group: "review" } }));
+  }
+});
+await new Promise((done) => management.listen(0, "127.0.0.1", done));
+const site = `http://127.0.0.1:${management.address().port}`;
 const upstream = createServer((req, res) => {
+  modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify(req.url === "/v1/models"
     ? { data: [{ id: "review-model" }] }
@@ -38,20 +54,12 @@ try {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(`${base}/admin`);
-  await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
-  await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
-  const post = async (path, data) => {
-    const response = await context.request.post(`${base}/admin/api${path}`, {
-      headers: { "x-akhub-csrf": "1" }, data,
-    });
-    assert(response.ok(), `${path}: ${response.status()} ${await response.text()}`);
-    return response.json();
-  };
+  await setupAdmin(page, directory);
+  const post = adminWriter(context, base);
   const group = await post("/groups", { name: "验收分组", multiplier_limit: "2" });
   const account = await post("/accounts", {
     group_id: group.group.id, name: "验收账号", base_url: `http://127.0.0.1:${upstream.address().port}`,
-    api_key: "review-fake-key", preferred_protocol: "openai_chat", allow_private_network: true,
+    keys: [{ api_key: "review-fake-key" }], preferred_protocol: "openai_chat", allow_private_network: true,
     multiplier_mode: "manual", manual_multiplier: "1",
   });
   await post(`/accounts/${account.id}/models/refresh`);
@@ -80,6 +88,52 @@ try {
   await page.getByRole("button", { name: "放弃修改", exact: true }).click();
   await drawer.waitFor({ state: "hidden" });
   await page.goto(`${base}/admin#/accounts`);
+  // 修改管理地址后先预览，再确认保存、重开和清空均没有改变模型调用地址。
+  const accountRow = page.locator(`tr[data-account-id="${account.id}"]`);
+  const edit = async () => {
+    await accountRow.getByRole("button", { name: "编辑", exact: true }).first().click();
+    const form = page.locator(".drawer").first();
+    await form.waitFor();
+    return form;
+  };
+  const saveEdit = async (form) => {
+    const saved = page.waitForResponse((response) => response.request().method() === "PATCH" &&
+      response.url().endsWith(`/accounts/${account.id}`));
+    await form.getByRole("button", { name: "保存", exact: true }).click();
+    const result = await saved;
+    assert(result.ok(), `保存账号失败 ${result.status()}`);
+    await form.waitFor({ state: "hidden" });
+    return result.json();
+  };
+  const form = await edit();
+  const address = form.getByLabel("管理地址（可选）", { exact: true });
+  assert.equal(await address.inputValue(), "");
+  assert.equal(await address.getAttribute("placeholder"), account.base_url);
+  await address.fill(`${site}/`);
+  await form.getByLabel("倍率来源", { exact: true }).selectOption("new_api");
+  await form.getByLabel("访问令牌", { exact: true }).fill("temporary-management-token");
+  await form.getByLabel("用户 ID", { exact: true }).fill("42");
+  await form.getByRole("button", { name: "拉取分组", exact: true }).click();
+  await form.locator('select option[value="review"]').waitFor({ state: "attached" });
+  assert.equal(await form.getByLabel("分组名", { exact: true }).inputValue(), "review");
+  const split = await saveEdit(form);
+  assert.equal(split.base_url, account.base_url);
+  assert.equal(split.management_url, site);
+  const refreshed = await post(`/accounts/${account.id}/refresh-multiplier`);
+  assert.equal(refreshed.effective_multiplier, "0.5");
+  await accountRow.getByTitle(`管理地址 · ${site}`).waitFor();
+  await edit();
+  assert.equal(await address.inputValue(), site);
+  await form.getByRole("button", { name: "拉取分组", exact: true }).click();
+  await form.locator('select option[value="review"]').waitFor({ state: "attached" });
+  assert(adminPaths.includes("/api/user/self/groups"));
+  assert(!modelPaths.some((path) => path.startsWith("/api/")));
+  assert(!adminPaths.some((path) => path.startsWith("/v1/")));
+  await address.fill("");
+  await form.getByLabel("倍率来源", { exact: true }).selectOption("manual");
+  const restored = await saveEdit(form);
+  assert.equal(restored.management_url, null);
+  assert.equal(restored.base_url, account.base_url);
   await page.getByRole("button", { name: "模型管理", exact: true }).first().click();
   const manager = page.getByRole("dialog", { name: "模型管理 · 验收账号", exact: true });
   await manager.getByText("review-model", { exact: true }).first().waitFor();
@@ -125,5 +179,5 @@ try {
 } finally {
   await browser?.close();
   child.kill("SIGTERM");
-  await new Promise(done => upstream.close(done));
+  await Promise.all([upstream, management].map((server) => new Promise(done => server.close(done))));
 }

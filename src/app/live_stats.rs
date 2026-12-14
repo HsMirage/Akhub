@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use crate::storage::store::RequestRecord;
+use crate::storage::store::{RequestRecord, percentile};
 
 /// 用于分位数的延迟样本上限。
 const LATENCY_SAMPLES: usize = 4_096;
@@ -66,14 +66,16 @@ struct Inner {
     day_start: i64,
     requests: i64,
     success: i64,
+    disconnected: i64,
+    elapsed: i128,
     queue_timeouts: i64,
     tokens: i64,
     latencies: VecDeque<i64>,
     recent_errors: VecDeque<LiveError>,
     usage: HashMap<(String, String), LiveModelUsage>,
     samples: HashMap<(String, String), LiveMultiplierSample>,
-    /// 小时桶：(bucket_start, 请求数, 成功数)。
-    buckets: VecDeque<(i64, i64, i64)>,
+    /// 小时桶：(bucket_start, 请求数, 成功数, 客户端断开数)。
+    buckets: VecDeque<(i64, i64, i64, i64)>,
 }
 
 /// 保留期为 0 时的内存汇总表。
@@ -88,14 +90,16 @@ pub struct LiveSnapshot {
     pub day_start: i64,
     pub requests: i64,
     pub success: i64,
+    pub disconnected: i64,
+    pub latency_samples: usize,
     pub queue_timeouts: i64,
     pub tokens: i64,
     pub p50_latency_ms: Option<i64>,
     pub p95_latency_ms: Option<i64>,
     pub avg_latency_ms: Option<i64>,
     pub recent_errors: Vec<LiveError>,
-    /// （bucket_start, 请求数, 成功数）
-    pub buckets: Vec<(i64, i64, i64)>,
+    /// （bucket_start, 请求数, 成功数, 客户端断开数）
+    pub buckets: Vec<(i64, i64, i64, i64)>,
 }
 
 impl LiveStats {
@@ -117,12 +121,13 @@ impl LiveStats {
         }
         let tokens = record.input_tokens.unwrap_or(0) + record.output_tokens.unwrap_or(0);
         inner.tokens += tokens;
-        if record.duration_ms > 0 {
-            if inner.latencies.len() == LATENCY_SAMPLES {
-                inner.latencies.pop_front();
-            }
-            inner.latencies.push_back(record.duration_ms);
+        let disconnected = i64::from(record.error_code.as_deref() == Some("client_gone"));
+        inner.disconnected += disconnected;
+        inner.elapsed += i128::from(record.duration_ms);
+        if inner.latencies.len() == LATENCY_SAMPLES {
+            inner.latencies.pop_front();
         }
+        inner.latencies.push_back(record.duration_ms);
         if !success {
             if inner.recent_errors.len() == RECENT_ERRORS {
                 inner.recent_errors.pop_front();
@@ -137,18 +142,23 @@ impl LiveStats {
             });
         }
         let bucket = (record.started_at / HOUR) * HOUR;
-        match inner.buckets.back_mut() {
-            Some(last) if last.0 == bucket => {
-                last.1 += 1;
-                if success {
-                    last.2 += 1;
-                }
-            }
-            _ => {
-                if inner.buckets.len() == BUCKETS {
-                    inner.buckets.pop_front();
-                }
-                inner.buckets.push_back((bucket, 1, i64::from(success)));
+        // 流式请求的结算顺序可能与开始顺序不同。相同小时只能有一个桶。
+        if let Some(entry) = inner
+            .buckets
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.0 == bucket)
+        {
+            entry.1 += 1;
+            entry.2 += i64::from(success);
+            entry.3 += disconnected;
+        } else {
+            let index = inner.buckets.partition_point(|entry| entry.0 < bucket);
+            inner
+                .buckets
+                .insert(index, (bucket, 1, i64::from(success), disconnected));
+            if inner.buckets.len() > BUCKETS {
+                inner.buckets.pop_front();
             }
         }
         if let (Some(group), Some(model)) = (&record.group_id, &record.logical_model) {
@@ -214,6 +224,8 @@ impl LiveStats {
             success,
             queue_timeouts,
             tokens,
+            disconnected,
+            elapsed,
             mut latencies,
             recent_errors,
             buckets,
@@ -226,6 +238,8 @@ impl LiveStats {
                 inner.success,
                 inner.queue_timeouts,
                 inner.tokens,
+                inner.disconnected,
+                inner.elapsed,
                 inner.latencies.iter().copied().collect::<Vec<i64>>(),
                 inner.recent_errors.iter().cloned().collect::<Vec<_>>(),
                 inner.buckets.iter().copied().collect::<Vec<_>>(),
@@ -238,10 +252,11 @@ impl LiveStats {
             success,
             queue_timeouts,
             tokens,
+            disconnected,
+            latency_samples: latencies.len(),
             p50_latency_ms: percentile(&latencies, 0.50),
             p95_latency_ms: percentile(&latencies, 0.95),
-            avg_latency_ms: (!latencies.is_empty())
-                .then(|| latencies.iter().sum::<i64>() / latencies.len() as i64),
+            avg_latency_ms: (requests > 0).then(|| (elapsed / i128::from(requests)) as i64),
             recent_errors,
             buckets,
         }
@@ -297,13 +312,4 @@ impl Inner {
             ..Inner::default()
         };
     }
-}
-
-/// 最近邻分位，与 SQL 版本的口径一致（§6.2）。
-fn percentile(sorted: &[i64], ratio: f64) -> Option<i64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let index = ((sorted.len() as f64 - 1.0) * ratio).round() as usize;
-    sorted.get(index).copied()
 }

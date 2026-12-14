@@ -249,6 +249,7 @@ mod tests {
             group_id: Some("g".into()),
             name: "账号A".into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: preferred,
             adaptive_protocol: adaptive,
             default_priority: 50,

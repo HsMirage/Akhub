@@ -59,6 +59,7 @@ async fn wire_account_with_keys(
         group_id: Some(group_id),
         name: name.into(),
         base_url: base_url.into(),
+        management_url: None,
         preferred_protocol: CHAT,
         adaptive_protocol: true,
         default_priority: priority,
@@ -1363,4 +1364,70 @@ async fn rotating_a_key_drops_its_stale_health_state() {
         after < before,
         "轮换掉的 Key 状态必须被清掉：before={before} after={after}"
     );
+}
+
+#[tokio::test]
+async fn rejected_key_is_not_replayed_across_aliases_and_failure_is_attributed() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account = wire_account_with_keys(
+        &akhub,
+        "同一账号",
+        &upstream.base_url,
+        &[KeySpec::new("k1", "sk-bad")],
+        50,
+    )
+    .await;
+    common::wire_extra_target(&akhub, &account, MODEL, "alternate").await;
+    upstream.fallback(Behavior::Status(401, None));
+    for n in 1..=3 {
+        assert_eq!(chat(&akhub, plain_body("hi")).await.status(), 503);
+        assert_eq!(
+            upstream.requests(),
+            n,
+            "同一请求不得向同一账号的另一别名重发被拒的凭据"
+        );
+        let state = akhub
+            .state
+            .runtime
+            .health
+            .key(&akhub::credential::credential_id(
+                &account,
+                &key_digest(&akhub, &account, "sk-bad"),
+            ));
+        assert_eq!(state.key_invalid(), n >= 2);
+        assert_eq!(state.diagnostics().last_upstream_status, Some(401));
+    }
+    akhub.state.recorder.flush().await;
+    let records = akhub.state.store.list_request_records(10, 0).await.unwrap();
+    assert_eq!(records.len(), 3);
+    for record in records {
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.account_id.as_deref(), Some(account.as_str()));
+        assert_eq!(record.error_code.as_deref(), Some("upstream_exhausted"));
+        assert_eq!(record.upstream_status, Some(401));
+        assert_eq!(record.target_id, record.attempts_detail[0].target_id);
+        assert_eq!(
+            record.upstream_model,
+            record.attempts_detail[0].upstream_model
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_scoped_denial_keeps_another_alias_eligible() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account = wire_account_with_keys(
+        &akhub,
+        "同一账号",
+        &upstream.base_url,
+        &[KeySpec::new("k1", "sk-live")],
+        50,
+    )
+    .await;
+    common::wire_extra_target(&akhub, &account, MODEL, "alternate").await;
+    upstream.script([Behavior::Status(403, None)]);
+    assert_eq!(chat(&akhub, plain_body("hi")).await.status(), 200);
+    assert_eq!(upstream.requests(), 2);
 }
