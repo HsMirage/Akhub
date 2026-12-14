@@ -200,3 +200,6 @@ jobs:
           [[ "$got" == akhub\ * ]] || { echo "::error::docker run --version 没有返回版本号：$got"; exit 1; }
 
           echo "全部通过"
+
+      - name: 容器升级备份与回滚集成验证
+        run: ./scripts/test-upgrade-fast.sh

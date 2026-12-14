@@ -331,7 +331,22 @@ docker compose pull && docker compose up -d
 AKHUB_IMAGE=ghcr.io/hsmirage/akhub:1.1.17 docker compose up -d
 ```
 
-回滚就是换回旧 tag。数据卷不动，SQLite 结构会在需要时自动迁移。
+回滚前先确认旧版能打开当前 SQLite 结构，再切回旧镜像。跨数据库版本恢复时先保留当前数据卷，以免覆盖升级后的配置和请求记录。
+
+#### 单实例快速升级
+
+`scripts/upgrade-fast.sh` 适用于 Linux 上独立的 `akhub` 服务。它要求 `docker-compose.yml` 中的 `image` 单独一行，直接写入项目镜像和数字版本号。服务使用 `/data/akhub.sqlite` 和 `/data/master.key`。脚本需要 Docker Compose、Python 3、curl、flock 和 GNU coreutils，执行用户需要有权读取本机数据卷。
+
+在部署目录中执行，按实际情况替换目标版本和就绪地址。
+
+```bash
+export COMPOSE_DIR="$PWD" HEALTH=http://127.0.0.1:8080/health/ready
+setsid nohup env DRAIN_SECS=10 ./upgrade-fast.sh 1.2.3 >upgrade.log 2>&1 </dev/null &
+```
+
+脚本先比对运行版本和镜像，预先拉取目标镜像。在 `db-backups/` 下保存 SQLite 在线快照、主密钥、原 Compose 文件、旧镜像编号和校验清单。备份通过完整性与外键检查后才切换。请为快照预留空间并妥善保管备份目录。
+
+`DRAIN_SECS` 默认 5 秒。单实例切换会短暂影响新请求，超过等待时间的长请求可能中断。查看 `upgrade.log` 确认最终结果。脚本检查镜像编号、版本、就绪接口和容器健康状态。验收失败时自动切回旧镜像并检查恢复结果，保留当前数据卷。若旧版本也无法启动，需根据日志检查数据库版本和备份。
 
 ### 4.4 后台一键升级
 

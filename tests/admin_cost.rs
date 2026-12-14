@@ -694,6 +694,7 @@ async fn backup_import_rejects_cross_group_targets_without_changing_configuratio
 async fn backup_roundtrip_restores_the_full_configuration() {
     let (akhub, client) = spawn_admin().await;
     let upstream = FakeUpstream::spawn().await;
+    let management = FakeUpstream::spawn().await;
     upstream.set_models(Some(json!({"data": [{"id": "glm-4.6"}]})));
 
     let wired = wire_target(
@@ -710,6 +711,22 @@ async fn backup_roundtrip_restores_the_full_configuration() {
     )
     .await;
     let account_id = wired.account_id.clone();
+    let set_management_url = |url: Option<&str>| {
+        client
+            .patch(format!(
+                "{}/admin/api/accounts/{account_id}",
+                akhub.base_url
+            ))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*")
+            .json(&json!({"management_url": url}))
+            .send()
+    };
+    set_management_url(Some(&management.base_url))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
     // 建选择集，随后导出。
     client
@@ -763,8 +780,22 @@ async fn backup_roundtrip_restores_the_full_configuration() {
         !backup_text.contains("key-站点A"),
         "明文 Key 不得出现在备份文件里"
     );
+    assert!(!backup_text.contains(&management.base_url));
 
-    // 改坏当前配置（删光分组），再恢复。
+    // 清掉覆盖地址，确保恢复时必须从备份取回，不能误用残留配置。
+    set_management_url(None)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let reset = akhub
+        .state
+        .store
+        .account(&account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset.management_url(), upstream.base_url);
     for group in akhub.state.store.list_groups().await.unwrap() {
         akhub.state.store.delete_group(&group.id).await.unwrap();
     }
@@ -806,6 +837,8 @@ async fn backup_roundtrip_restores_the_full_configuration() {
     let accounts = akhub.state.store.list_accounts().await.unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].name, "站点A");
+    assert_eq!(accounts[0].base_url, upstream.base_url);
+    assert_eq!(accounts[0].management_url(), management.base_url);
     // Key 用本机主密钥重新加密：解出的明文必须与原来一致。
     let sealed = akhub
         .state

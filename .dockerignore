@@ -8,6 +8,10 @@ target/
 
 # 运行时数据（SQLite、主密钥、临时文件）绝不能进镜像。
 data/
+db-backups/
+.upgrade.lock
+.akhub-compose-*
+upgrade.log
 
 # 版本控制与工具目录。
 .git/
