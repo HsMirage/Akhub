@@ -78,11 +78,12 @@ impl CredentialPool {
         accounts: &[Account],
     ) -> Result<Self> {
         let mut pool = Self::default();
+        let mut grouped = store
+            .account_keys_by_account()
+            .await
+            .context("读取账号 Key 池失败")?;
         for account in accounts {
-            let rows = store
-                .list_account_key_rows(&account.id)
-                .await
-                .with_context(|| format!("读取账号「{}」的 Key 池失败", account.name))?;
+            let rows = grouped.remove(&account.id).unwrap_or_default();
             let mut keys = Vec::with_capacity(rows.len());
             for row in rows {
                 // 单把 Key 解不开只丢这一把，绝不让整个网关起不来：密文损坏、
@@ -281,13 +282,10 @@ where
     F: FnMut(&Arc<Credential>) -> Result<bool, ()>,
 {
     let mut available: Vec<&Arc<Credential>> = Vec::with_capacity(keys.len());
-    let mut enabled = 0usize;
-    let mut busy = 0usize;
     // 只是"忙"的那些 Key 留一份索引：绑定的那把落在其中时要**为它等待**，
     // 而不是换一把别的（见 `KeyChoice::BoundBusy`）。
     let mut busy_keys: Vec<&Arc<Credential>> = Vec::new();
     for key in keys.iter().filter(|key| key.enabled) {
-        enabled += 1;
         // 已经试过的这把不参与抽签，也不计入 busy：它是"这次不行"，
         // 不是"整个账号在忙"。
         if excluded.is_some_and(|digest| digest == key.credential_digest) {
@@ -297,7 +295,6 @@ where
             Ok(true) => available.push(key),
             Ok(false) => continue,
             Err(()) => {
-                busy += 1;
                 busy_keys.push(key);
             }
         }
@@ -327,7 +324,7 @@ where
     if available.is_empty() {
         // 没有任何一把在忙 → 全是坏 Key，或者账号根本一把启用的 Key 都没有，
         // 这时应该报"账号不可用"而不是让调用方去排队等一个不会好的账号。
-        return if busy > 0 && busy == enabled {
+        return if !busy_keys.is_empty() {
             KeyChoice::Busy
         } else {
             KeyChoice::Ready(None)
@@ -511,6 +508,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn busy_and_unusable_keys_still_wait_for_the_usable_one() {
+        let keys = pool_of(&["d1", "d2"]);
+        for excluded in [None, Some("d1")] {
+            assert!(matches!(
+                select_key(
+                    &keys,
+                    None,
+                    None,
+                    excluded,
+                    |key| {
+                        if key.credential_digest == "d1" {
+                            Ok(false)
+                        } else {
+                            Err(())
+                        }
+                    },
+                    &mut fixed(&[0.5])
+                ),
+                KeyChoice::Busy
+            ));
+        }
+    }
+
     /// 全坏与全忙是两回事：全坏要报账号不可用，不能去排队。
     #[test]
     fn all_broken_keys_are_unavailable_not_busy() {
@@ -591,6 +612,7 @@ mod tests {
             name: "测试账号".into(),
 
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: crate::domain::Protocol::OpenAiChat,
             adaptive_protocol: true,
             default_priority: 0,

@@ -423,14 +423,20 @@ async fn model_sync(
                 }
             }
             // 已删除、已停用或既非托管又非自动来源的账号不再保留调度项。
-            let keep = |id: &String| {
-                accounts.iter().any(|a| {
-                    a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()) && &a.id == id
-                })
-            };
-            schedule.next_run.retain(|id, _| keep(id));
-            schedule.fail_streaks.retain(|id, _| keep(id));
-            schedule.was_auto_sync.retain(|id, _| keep(id));
+            let active: std::collections::HashSet<_> = accounts
+                .iter()
+                .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
+                .map(|a| a.id.as_str())
+                .collect();
+            schedule
+                .next_run
+                .retain(|id, _| active.contains(id.as_str()));
+            schedule
+                .fail_streaks
+                .retain(|id, _| active.contains(id.as_str()));
+            schedule
+                .was_auto_sync
+                .retain(|id, _| active.contains(id.as_str()));
             due_list
         };
         if due_accounts.is_empty() {

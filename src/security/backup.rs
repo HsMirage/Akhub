@@ -156,15 +156,22 @@ pub fn validate_restorable(data: &BackupData) -> Result<()> {
             Some(Value::Number(value)) => value.as_i64().unwrap_or(0) != 0,
             _ => false,
         };
-        match validate_base_url(raw) {
-            Ok(_) | Err(UrlGuardError::BlockedAddress(_)) if allow_private => {}
-            Ok(_) => {}
-            Err(error) => {
-                let name = account
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                bail!("备份里的账号「{name}」Base URL 不可用：{error}");
+        let management = account
+            .get("management_url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty());
+        for (label, address) in [("Base URL", Some(raw)), ("管理地址", management)] {
+            let Some(address) = address else { continue };
+            match validate_base_url(address) {
+                Ok(_) => {}
+                Err(UrlGuardError::BlockedAddress(_)) if allow_private => {}
+                Err(error) => {
+                    let name = account
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    bail!("备份里的账号「{name}」{label} 不可用：{error}");
+                }
             }
         }
     }

@@ -947,3 +947,103 @@ async fn backup_restores_settings_and_every_group_column() {
         "恢复没有带回系统设置：{settings}"
     );
 }
+
+#[tokio::test]
+async fn request_diagnostics_match_overview_and_sort_before_pagination() {
+    let akhub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let cookie = admin_cookie(&akhub).await;
+    for (id, status, code, duration) in [
+        ("a", 503, Some("upstream_exhausted"), 100),
+        ("b", 503, Some("upstream_exhausted"), 300),
+        ("c", 200, Some("upstream_protocol_error"), 150),
+        ("d", 200, Some("client_gone"), 20),
+        ("e", 200, None, 10),
+    ] {
+        insert_record(
+            &akhub,
+            id,
+            "public-model",
+            Some("t1"),
+            status,
+            code,
+            duration,
+            None,
+            None,
+        )
+        .await;
+    }
+    sqlx::query("UPDATE request_records SET upstream_model = 'real-model', attempts = 2 WHERE request_id IN ('a','e')")
+        .execute(akhub.state.store.pool()).await.unwrap();
+    let http = client();
+    let get = |path: &str| {
+        http.get(format!("{}/admin/api/{path}", akhub.base_url))
+            .header("cookie", &cookie)
+            .send()
+    };
+    let view: Value = get("overview").await.unwrap().json().await.unwrap();
+    assert_eq!(view["requests"], 5);
+    assert_eq!(view["successful"], 1);
+    assert_eq!(view["disconnected"], 1);
+    assert_eq!(view["latency_samples"], 5);
+    assert_eq!(view["avg_latency_ms"], 116);
+    assert_eq!(view["failure_groups"].as_array().unwrap().len(), 2);
+    assert_eq!(view["failure_groups"][0]["http_status"], 503);
+    assert_eq!(view["failure_groups"][0]["failures"], 2);
+    assert_eq!(view["recent_requests"].as_array().unwrap().len(), 5);
+    let trend = view["trend"].as_array().unwrap();
+    assert_eq!(
+        trend
+            .iter()
+            .map(|p| p["disconnected"].as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
+    for (query, total, first) in [
+        ("status=failed&sort_by=duration_ms&limit=1", 3, "b"),
+        ("status=failed&sort_by=duration_ms&limit=1&offset=1", 3, "c"),
+        (
+            "status=failed&sort_by=duration_ms&sort_dir=asc&offset=2",
+            3,
+            "b",
+        ),
+        (
+            "status=failed&http_status=503&logical_model=public-model&sort_by=duration_ms",
+            2,
+            "b",
+        ),
+        ("status=failed&http_status=200", 1, "c"),
+        ("status=recovered&upstream_model=real-model", 1, "e"),
+        (
+            "target_id=t1&upstream_model=real-model&sort_by=http_status",
+            2,
+            "a",
+        ),
+        (
+            "target_id=t1&upstream_model=real-model&sort_by=http_status&sort_dir=asc",
+            2,
+            "e",
+        ),
+    ] {
+        let result: Value = get(&format!("requests?{query}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["total"], total, "{query}: {result}");
+        assert_eq!(result["data"][0]["request_id"], first, "{query}: {result}");
+    }
+    for query in [
+        "sort_by=other",
+        "sort_dir=random",
+        "http_status=600",
+        "http_status=99",
+        "status=oops",
+    ] {
+        assert_eq!(
+            get(&format!("requests?{query}")).await.unwrap().status(),
+            400,
+            "{query}"
+        );
+    }
+}

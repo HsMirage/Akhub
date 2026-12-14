@@ -120,14 +120,14 @@ async fn read_groups<'e>(e: impl SqliteExecutor<'e>) -> Result<Vec<Group>> {
 }
 
 async fn read_accounts<'e>(e: impl SqliteExecutor<'e>) -> Result<Vec<Account>> {
-    let rows = sqlx::query("SELECT * FROM upstream_accounts ORDER BY created_at")
+    let rows = sqlx::query("SELECT a.*, m.management_url FROM upstream_accounts a LEFT JOIN account_management_urls m ON m.account_id = a.id ORDER BY a.created_at, a.id")
         .fetch_all(e)
         .await?;
     rows.iter().map(row_to_account).collect()
 }
 
 async fn read_account<'e>(e: impl SqliteExecutor<'e>, id: &str) -> Result<Option<Account>> {
-    sqlx::query("SELECT * FROM upstream_accounts WHERE id = ?")
+    sqlx::query("SELECT a.*, m.management_url FROM upstream_accounts a LEFT JOIN account_management_urls m ON m.account_id = a.id WHERE a.id = ?")
         .bind(id)
         .fetch_optional(e)
         .await?
@@ -152,17 +152,17 @@ async fn read_account_keys<'e>(
     .fetch_all(e)
     .await
     .context("读取账号 Key 池失败")?;
-    rows.iter()
-        .map(|row| {
-            Ok(AccountKeyRow {
-                id: row.try_get("id")?,
-                label: row.try_get("label")?,
-                sealed_key: row.try_get("sealed_key")?,
-                limits: row_to_limits(row)?,
-                enabled: row.try_get::<i64, _>("enabled")? != 0,
-            })
-        })
-        .collect()
+    rows.iter().map(row_to_account_key).collect()
+}
+
+fn row_to_account_key(row: &sqlx::sqlite::SqliteRow) -> Result<AccountKeyRow> {
+    Ok(AccountKeyRow {
+        id: row.try_get("id")?,
+        label: row.try_get("label")?,
+        sealed_key: row.try_get("sealed_key")?,
+        limits: row_to_limits(row)?,
+        enabled: row.try_get::<i64, _>("enabled")? != 0,
+    })
 }
 
 fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow> {
@@ -260,6 +260,24 @@ impl Store {
         read_account_keys(self.pool(), account_id).await
     }
 
+    /// 加载整份运行时快照只需一次查询。每个账号内的顺序与单账号接口一致。
+    pub(crate) async fn account_keys_by_account(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<AccountKeyRow>>> {
+        let rows = sqlx::query(
+            "SELECT account_id, id, label, sealed_key, limit_rpm, limit_tpm, limit_concurrency, enabled
+             FROM upstream_account_keys ORDER BY account_id, created_at, id",
+        ).fetch_all(self.pool()).await?;
+        let mut grouped = std::collections::HashMap::<String, Vec<AccountKeyRow>>::new();
+        for row in rows {
+            grouped
+                .entry(row.try_get("account_id")?)
+                .or_default()
+                .push(row_to_account_key(&row)?);
+        }
+        Ok(grouped)
+    }
+
     /// 读取 New API 倍率探针的访问令牌信封。
     pub async fn account_sealed_new_api_token(&self, account_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(
@@ -328,16 +346,6 @@ impl Store {
         .fetch_all(self.pool())
         .await?;
         Ok(ids.into_iter().collect())
-    }
-
-    /// 记录账号上次完成模型同步的时间。与调度无关，不走配置事务。
-    pub async fn touch_model_sync(&self, account_id: &str, at: i64) -> Result<()> {
-        sqlx::query("UPDATE upstream_accounts SET model_synced_at = ? WHERE id = ?")
-            .bind(at)
-            .bind(account_id)
-            .execute(self.pool())
-            .await?;
-        Ok(())
     }
 
     /// 校准助手的样本（§6.8）：这个账号自己在这个模型上的成功请求，按当时的
@@ -525,6 +533,16 @@ impl ConfigTx {
         read_account_keys(self.conn(), account_id).await
     }
 
+    /// 记录账号上次完成模型同步的时间。与目录更新一起提交。
+    pub(crate) async fn touch_model_sync(&mut self, account_id: &str, at: i64) -> Result<()> {
+        sqlx::query("UPDATE upstream_accounts SET model_synced_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(account_id)
+            .execute(self.conn())
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_account_models(&mut self, account_id: &str) -> Result<Vec<AccountModelRow>> {
         read_account_models(self.conn(), account_id).await
     }
@@ -624,6 +642,49 @@ impl ConfigTx {
 
     // ---------------------------------------------------------------- 账号
 
+    /// 在核对管理地址和分组的同一事务内写回，防止旧站点的慢响应覆盖新价格。
+    pub(crate) async fn upsert_multiplier_snapshot(
+        &mut self,
+        snapshot: &super::store::MultiplierSnapshotRow,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO multiplier_snapshots (account_id, multiplier, source, status,
+                observed_at, refreshed_at, stale_since, last_error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&snapshot.account_id)
+        .bind(snapshot.multiplier.raw())
+        .bind(snapshot.source.as_str())
+        .bind(&snapshot.status)
+        .bind(snapshot.observed_at)
+        .bind(snapshot.refreshed_at)
+        .bind(snapshot.stale_since)
+        .bind(&snapshot.last_error)
+        .execute(self.conn())
+        .await
+        .context("写入倍率状态失败")?;
+        Ok(())
+    }
+
+    async fn save_management_url(&mut self, account: &Account) -> Result<()> {
+        if let Some(url) = &account.management_url {
+            sqlx::query(
+                "INSERT INTO account_management_urls (account_id, management_url) VALUES (?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET management_url = excluded.management_url",
+            )
+            .bind(&account.id)
+            .bind(url)
+            .execute(self.conn())
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM account_management_urls WHERE account_id = ?")
+                .bind(&account.id)
+                .execute(self.conn())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 写入账号行与账号级凭据行。Key 池由 [`Self::replace_account_keys`] 另写。
     ///
     /// **同组内账号名唯一**由部分唯一索引 `idx_accounts_group_name` 兜底（见
@@ -665,6 +726,7 @@ impl ConfigTx {
         .execute(self.conn())
         .await
         .context("写入账号失败")?;
+        self.save_management_url(account).await?;
         sqlx::query(
             "INSERT INTO upstream_secrets (account_id, new_api_token, updated_at) VALUES (?, ?, ?)",
         )
@@ -683,6 +745,7 @@ impl ConfigTx {
         account: &Account,
         new_api_token: Option<&[u8]>,
     ) -> Result<()> {
+        let previous = self.account(&account.id).await?.context("账号不存在")?;
         sqlx::query(
             "UPDATE upstream_accounts SET group_id = ?, name = ?, base_url = ?,
                 preferred_protocol = ?, adaptive_protocol = ?, default_priority = ?,
@@ -714,6 +777,15 @@ impl ConfigTx {
         .execute(self.conn())
         .await
         .context("更新账号失败")?;
+        if account.management_url != previous.management_url {
+            self.save_management_url(account).await?;
+        }
+        if !account.same_pricing_source(&previous) {
+            sqlx::query("DELETE FROM multiplier_snapshots WHERE account_id = ?")
+                .bind(&account.id)
+                .execute(self.conn())
+                .await?;
+        }
         if let Some(token) = new_api_token {
             sqlx::query(
                 "UPDATE upstream_secrets SET new_api_token = ?, updated_at = ? WHERE account_id = ?",
@@ -1077,6 +1149,7 @@ fn row_to_account(row: &sqlx::sqlite::SqliteRow) -> Result<Account> {
         group_id: row.try_get("group_id")?,
         name: row.try_get("name")?,
         base_url: row.try_get("base_url")?,
+        management_url: row.try_get("management_url")?,
         preferred_protocol: Protocol::parse(&protocol)
             .with_context(|| format!("数据库中的协议无法识别：{protocol}"))?,
         adaptive_protocol: row.try_get("adaptive_protocol")?,

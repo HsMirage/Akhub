@@ -731,7 +731,18 @@ pub fn plan(
 
     // 正常池与备用池完全隔离打分与建层：备用账号绝不进入正常账号的评分参照系，
     // 也不影响正常请求的最便宜/最贵倍率反事实基准；正常层始终排在所有备用层之前。
-    let requested = context.translation.requested_capabilities();
+    // 目录里没有这些模型时，任何能力都不会改变排序。原生请求跳过整份中间格式解析，
+    // 避免逐条复制多 MB 的历史消息和图片。跨协议转换仍由端点资格检查负责。
+    let catalog = crate::capability::builtin();
+    let requested = if normal_entries
+        .iter()
+        .chain(&backup_entries)
+        .any(|(target, ..)| catalog.get(&target.target.upstream_model).is_some())
+    {
+        context.translation.requested_capabilities()
+    } else {
+        Vec::new()
+    };
     let has_normal = !normal_entries.is_empty();
     let (mut layers, normal_bounds) = build_pool_layers(
         normal_entries,
@@ -768,6 +779,87 @@ pub fn plan(
     })
 }
 
+/// 仅在原计划已用尽时复查先前冷却的目标。优先使用已恢复的渠道，
+/// 确无可用渠道时才允许一次深度瞬时冷却探活。这里不等待，也不扩大可选分组。
+pub(crate) fn recovery_candidate(
+    group: &GroupView,
+    model_name: &str,
+    context: &Context<'_>,
+    previous: &Plan,
+) -> Option<(Candidate, PoolPriceBounds)> {
+    let model = group.find_model(model_name)?;
+    let now = tokio::time::Instant::now();
+    let mut ready = Vec::new();
+    let mut probes = Vec::new();
+    for target in &model.targets {
+        if previous.find(&target.target.id).is_some() {
+            continue;
+        }
+        match check_eligibility(group, target, context) {
+            Ok((multiplier, choices)) => {
+                ready.push((Arc::clone(target), multiplier, choices, None, false, 0))
+            }
+            Err(Ineligible::Unavailable(health::Unavailable::Cooling, _))
+                if context
+                    .health
+                    .target(&target.target.id)
+                    .can_emergency_probe(now)
+                    && context
+                        .health
+                        .can_emergency_probe_pool(&model.model.id, now) =>
+            {
+                // eligibility 已检查启停和倍率，实际准入仍将原子检查半开名额、Key 和三级限额。
+                let Ok(choices) = endpoints::choices(
+                    &target.account,
+                    context.endpoint,
+                    context.translation,
+                    context.evidence,
+                    context.allow_degrade,
+                    context.now,
+                    &[],
+                ) else {
+                    continue;
+                };
+                let multiplier = context
+                    .multipliers
+                    .effective(
+                        &target.account,
+                        group.group.multiplier_limit,
+                        context.now_unix,
+                    )
+                    .value;
+                probes.push((
+                    Arc::clone(target),
+                    multiplier,
+                    choices,
+                    Some(model.model.id.clone()),
+                    false,
+                    0,
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut entries = if ready.is_empty() { probes } else { ready };
+    if entries.is_empty() {
+        return None;
+    }
+    let is_backup = entries.iter().all(|(target, ..)| target.account.is_backup);
+    entries.retain(|(target, ..)| target.account.is_backup == is_backup);
+    let requested = context.translation.requested_capabilities();
+    let (layers, bounds) = build_pool_layers(
+        entries,
+        is_backup,
+        group,
+        context,
+        &requested,
+        None,
+        &mut score::random_unit,
+    );
+    let candidate = layers.into_iter().next()?.candidates.into_iter().next()?;
+    Some((candidate, bounds))
+}
+
 type EligibleEntry = (
     Arc<TargetView>,
     Multiplier,
@@ -778,11 +870,11 @@ type EligibleEntry = (
 );
 
 #[derive(Default, Clone, Copy)]
-struct PoolPriceBounds {
-    cheapest: Option<Multiplier>,
-    dearest: Option<Multiplier>,
-    cheapest_call_price: Option<Multiplier>,
-    dearest_call_price: Option<Multiplier>,
+pub(crate) struct PoolPriceBounds {
+    pub(crate) cheapest: Option<Multiplier>,
+    pub(crate) dearest: Option<Multiplier>,
+    pub(crate) cheapest_call_price: Option<Multiplier>,
+    pub(crate) dearest_call_price: Option<Multiplier>,
 }
 
 /// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率与按次单价区间。
@@ -1356,6 +1448,7 @@ mod tests {
             group_id: Some("g1".into()),
             name: id.into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: protocol,
             adaptive_protocol: true,
             default_priority: 50,

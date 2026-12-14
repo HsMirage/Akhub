@@ -44,7 +44,7 @@ const CONFIG_VERSION_HEADER = "x-akhub-config-version";
 /**
  * 最近一次从服务端读到的配置版本。
  *
- * 每次响应都会刷新它，写操作把它带回去；服务端发现版本对不上就返回 409，
+ * 配置快照和写入成功时刷新，写操作把它带回去。服务端发现版本对不上就返回 409，
  * 从而把"打开两个标签页各改一半、后保存的覆盖先保存的"挡在门外（§7.4）。
  * 写操作一律带上它；0 表示"还没读到过"，服务端会判成冲突，让界面先重新加载。
  */
@@ -147,26 +147,6 @@ async function sendOnce<T>(
     throw new ApiError("无法连接到 Akhub 服务", 0);
   }
 
-  // 服务端在**每次**响应里回带最新版本：写成功之后版本已经 bump，
-  // 不跟着更新的话下一次写必然 409。
-  //
-  // 只在**成功**响应上采纳版本号。失败时一律保持旧版本：写失败说明配置没
-  // 被这次改过，旧版本仍然有效；而版本冲突时更不能采纳，否则用户直接再点一次
-  // 保存就会成功并悄悄覆盖别人的修改——"请重新加载"必须真的靠一次 GET 才能
-  // 拿到新版本（§7.4）。
-  const returned = response.headers.get(CONFIG_VERSION_HEADER);
-  if (returned && response.ok) {
-    const parsed = Number.parseInt(returned, 10);
-    // 并发 GET 可以晚于保存完成；不能让旧响应把新版本倒退。
-    // 若在途期间版本未变则接受较小值：服务重启会将版本重置为 1。
-    if (Number.isSafeInteger(parsed) && parsed > 0 &&
-        (parsed >= configVersion || configVersion === versionAtSend)) {
-      configVersion = parsed;
-    }
-  }
-
-  if (response.status === 204) return undefined as T;
-
   const text = await response.text();
   const body = text ? safeParse(text) : null;
 
@@ -186,10 +166,21 @@ async function sendOnce<T>(
     }
     throw new ApiError(message, response.status, body);
   }
-  if (body === null) {
+  if (response.status !== 204 && body === null) {
     throw new ApiError("服务返回了无效数据，请刷新重试；若仍失败，请检查反向代理", response.status);
   }
-  return body as T;
+  // 后台版本检查、记录查询和调度评分不能替正在编辑的旧表单确认版本。
+  // 概览随配置整批拉取。目录对话框则在冲突后显式重读自己的编辑基线。
+  const readsConfig = path === "/overview" || /^\/accounts\/[^/]+\/models$/.test(path);
+  if ((method !== "GET" && path !== "/new-api/preview-groups") || readsConfig) {
+    const parsed = Number(response.headers.get(CONFIG_VERSION_HEADER));
+    // 允许重启后版本重置，但不能让在途旧响应倒退已保存的版本。
+    if (Number.isSafeInteger(parsed) && parsed > 0 &&
+        (parsed >= configVersion || configVersion === versionAtSend)) {
+      configVersion = parsed;
+    }
+  }
+  return response.status === 204 ? undefined as T : body as T;
 }
 
 function safeParse(text: string): unknown {
@@ -221,6 +212,7 @@ export interface AccountInput {
   group_id?: string | null;
   name: string;
   base_url: string;
+  management_url?: string | null;
   /** 账号内 Key 池（§4.2.1）。整体替换；缺省时后台不动 Key 池。 */
   keys?: AccountKeyInput[];
   preferred_protocol: Account["preferred_protocol"];
@@ -486,6 +478,10 @@ export const api = {
     setString("group_id", filters.group_id);
     setString("logical_model", filters.logical_model);
     setString("target_id", filters.target_id);
+    setString("upstream_model", filters.upstream_model);
+    setNumber("http_status", filters.http_status);
+    setString("sort_by", filters.sort_by);
+    setString("sort_dir", filters.sort_dir);
     setString("account_id", filters.account_id);
     setString("status", filters.status);
     setString("error_code", filters.error_code);

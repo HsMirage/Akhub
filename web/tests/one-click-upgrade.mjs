@@ -19,6 +19,7 @@ import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium } from "playwright-core";
+import { setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-oneclick-"));
 
@@ -81,7 +82,7 @@ const site = base + port;
 const installDir = join(directory, "install");
 await (await import("node:fs/promises")).mkdir(installDir, { recursive: true });
 const installed = join(installDir, "akhub");
-await copyFile(resolve("../target/debug/akhub"), installed);
+await copyFile(resolve(process.env.AKHUB_BINARY ?? "../target/debug/akhub"), installed);
 await chmod(installed, 0o755);
 const before = await readFile(installed);
 
@@ -115,9 +116,7 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(site + "/admin");
-  await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
-  await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
+  await setupAdmin(page, directory);
 
   const status = await (await context.request.get(site + "/admin/api/system/update?refresh=1")).json();
   console.log("deploy =", status.deploy, "| latest =", status.latest, "| can_one_click =", status.can_one_click);

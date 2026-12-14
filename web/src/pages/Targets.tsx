@@ -59,15 +59,49 @@ interface ModelEntry {
   aliases: string[];
 }
 
-export function Targets({
-  data,
-  navigate,
-  refreshSoon,
-}: {
+interface TargetProps {
   data: Data;
   navigate: (route: Route, params?: Record<string, string>) => void;
   refreshSoon?: () => void;
-}) {
+}
+
+export function Targets(props: TargetProps) {
+  const [targets, setTargets] = useState<DispatchTarget[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setError(null);
+    void api.targets().then((page) => {
+      if (!active) return;
+      if (page.total !== page.data.length || new Set(page.data.map((t) => t.id)).size !== page.total) {
+        throw new Error(`调度目标列表不完整，已收到 ${page.data.length}/${page.total} 条`);
+      }
+      setTargets(page.data);
+    }).catch((cause: unknown) => {
+      if (active) setError(cause instanceof Error ? cause.message : "加载评分失败");
+    });
+    return () => { active = false; };
+  }, [props.data.models, retry]);
+
+  return (
+    <>
+      {error && (
+        <div role="alert" className="callout callout-warn">
+          <span>{error}{targets && "，下方保留上一次的评分"}</span>
+          <Button size="sm" onClick={() => setRetry((n) => n + 1)}>重新加载评分</Button>
+        </div>
+      )}
+      {targets ? <TargetList {...props} targets={targets} /> : !error && (
+        <div role="status" className="table-empty">正在读取调度评分…</div>
+      )}
+    </>
+  );
+}
+
+function TargetList({
+  data, navigate, refreshSoon, targets,
+}: TargetProps & { targets: DispatchTarget[] }) {
   const toast = useToast();
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("all");
@@ -102,7 +136,7 @@ export function Targets({
       setHighlight(null);
       return;
     }
-    const located = data.targets.find((target) => target.id === highlightId);
+    const located = targets.find((target) => target.id === highlightId);
     if (!located) {
       toast.error("这条请求记录里的调度目标已经不存在了");
       setHighlight(null);
@@ -137,14 +171,14 @@ export function Targets({
       window.clearTimeout(clearTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlightId, data.targets.length]);
+  }, [highlightId, targets.length]);
 
   const entries = useMemo<ModelEntry[]>(() => {
     const accounts = new Map(data.accounts.map((account) => [account.id, account]));
     const groupNames = new Map(data.groups.map((group) => [group.id, group.name]));
     // O(T) 预先按 logical_model_id 建桶，避免 O(M × T) 反复扫描全量目标表。
     const targetsByModel = new Map<string, DispatchTarget[]>();
-    for (const target of data.targets) {
+    for (const target of targets) {
       const bucket = targetsByModel.get(target.logical_model_id);
       if (bucket) bucket.push(target);
       else targetsByModel.set(target.logical_model_id, [target]);
@@ -212,7 +246,7 @@ export function Targets({
         };
       })
       .filter((entry) => entry.targets.length > 0);
-  }, [data]);
+  }, [data, targets]);
 
   const handleClearTargetFaults = useCallback(
     async (target: DispatchTarget) => {
@@ -404,9 +438,6 @@ export function Targets({
               )}
               <span className="toolbar-count tabular">
                 {visible.length} / {entries.length} 个模型 · {targetTotal} 个目标
-                {data.targets.length < data.totals.targets
-                  ? ` · 已加载 ${data.targets.length}/${data.totals.targets}`
-                  : ""}
               </span>
               <Button
                 size="sm"

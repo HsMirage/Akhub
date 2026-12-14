@@ -291,6 +291,8 @@ function Console({
     if (autoRefreshSecs <= 0) return;
     const intervalMs = autoRefreshSecs * 1000;
     const tick = () => {
+      // 不在编辑弹窗下方悄悄换掉表单的配置版本。
+      if (document.querySelector('[aria-modal="true"]')) return;
       void refresh();
       setRefreshTick((n) => n + 1);
     };
@@ -335,7 +337,7 @@ function Console({
     ? {
         groups: data.groups.length,
         accounts: data.accounts.length,
-        targets: data.targets.length,
+        targets: data.overview.dispatch_targets,
       }
     : {};
 
@@ -349,13 +351,11 @@ function Console({
               a.multiplier_status === "multiplier_unknown" ||
               a.multiplier_status === "multiplier_stale"),
         ).length,
-        targets: data.targets.filter(
-          (t) =>
-            t.enabled &&
-            t.status !== "active" &&
-            t.status !== "disabled" &&
-            t.status !== "missing_model",
-        ).length,
+        targets: Object.entries(data.overview.target_status).reduce(
+          (sum, [status, count]) => ["active", "disabled", "missing_model"].includes(status)
+            ? sum : sum + count,
+          0,
+        ),
       }
     : {};
 
@@ -581,7 +581,7 @@ function Console({
             {data && (
               <Suspense fallback={<Skeleton rows={4} />}>
                 {route === "overview" && (
-                  <Overview data={data} navigate={navigate} refreshTick={refreshTick} />
+                  <Overview data={data} navigate={navigate} />
                 )}
                 {route === "groups" && (
                   <Groups data={data} refresh={refresh} patch={patch} refreshSoon={refreshSoon} />

@@ -464,3 +464,165 @@ async fn previewing_accepts_site_level_credentials() {
     let payload: Value = response.json().await.unwrap();
     assert_eq!(payload["groups"].as_array().unwrap().len(), 2, "{payload}");
 }
+
+/// 两台独立站点分别接收模型请求与管理查询，两个地址不得混用。
+#[tokio::test]
+async fn separate_management_site_handles_groups_tokens_and_prices_only() {
+    let api = FakeUpstream::spawn().await;
+    let site = FakeUpstream::spawn().await;
+    api.set_models(Some(json!({"data":[{"id":"split-model"}]})));
+    site.set_groups(Some(ccmax_groups()));
+    site.set_token_search(Some(
+        json!({"success":true,"data":{"items":[{"id":7,"group":"ccmax"}]}}),
+    ));
+    site.set_pricing(Some(json!({"success":true,"data":[{"model_name":"split-model","quota_type":1,"model_price":0.2}]})));
+    let (base, client, akhub) = spawn_with_akhub().await;
+    setup_admin(&base, &client).await;
+    let group_id = create_group(&base, &client).await;
+    let post = |path: &str| {
+        write(
+            &client,
+            reqwest::Method::POST,
+            format!("{base}/admin/api/{path}"),
+        )
+    };
+    let saved = post("new-api-sites")
+        .json(&json!({"base_url":site.base_url,"user_id":"42","access_token":"test-site-token"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let preview: Value = post("new-api/preview-groups").json(&json!({
+        "base_url":api.base_url,"management_url":site.base_url,"api_key":"sk-test-split","allow_private_network":true
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(preview["resolved_group"], "ccmax");
+    assert_eq!(preview["resolved_ratio"], "0.85");
+    let created: Value = post("accounts").json(&json!({
+        "name":"split", "group_id":group_id,"base_url":api.base_url,"management_url":format!("{}/",site.base_url),
+        "keys":[{"api_key":"sk-test-split"}],"preferred_protocol":"openai_chat","multiplier_mode":"new_api","allow_private_network":true
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(created["management_url"], site.base_url);
+    assert_eq!(created["base_url"], api.base_url);
+    assert_eq!(created["uses_site_credentials"], true);
+    let id = created["id"].as_str().unwrap();
+    let groups: Value = client
+        .get(format!("{base}/admin/api/accounts/{id}/multiplier-groups"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(groups["groups"][0]["name"], "ccmax");
+    let (status, reading) = refresh(&base, &client, id).await;
+    assert_eq!(status, 200, "{reading}");
+    assert_eq!(reading["effective_multiplier"], "0.85");
+    let catalog: Value = post(&format!("accounts/{id}/models/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog[0]["upstream_model"], "split-model");
+    assert_eq!(catalog[0]["upstream_call_price"], "0.2", "{catalog}");
+    let tested: Value = post(&format!("accounts/{id}/test"))
+        .json(&json!({"model":"split-model"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tested["ok"], true, "{tested}");
+    let paths = |server: &FakeUpstream| {
+        server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let api_calls = paths(&api);
+    let site_calls = paths(&site);
+    assert!(
+        api_calls.iter().any(|p| p == "/v1/chat/completions"),
+        "{api_calls:?}"
+    );
+    assert!(
+        api_calls.iter().all(|path| path.starts_with("/v1/")),
+        "{api_calls:?}"
+    );
+    assert!(
+        site_calls.iter().all(|path| path.starts_with("/api/")),
+        "{site_calls:?}"
+    );
+    assert!(site_calls.iter().any(|p| p == "/api/token/search"));
+    let copy: Value = post(&format!("accounts/{id}/copy"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copy["management_url"], site.base_url);
+    let patch = |body: Value| {
+        write(
+            &client,
+            reqwest::Method::PATCH,
+            format!("{base}/admin/api/accounts/{id}"),
+        )
+        .json(&body)
+        .send()
+    };
+    let renamed: Value = patch(json!({"name":"split-renamed"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["management_url"], site.base_url);
+    let backup = akhub.state.store.backup_accounts().await.unwrap();
+    assert!(backup.iter().all(|a| a["management_url"] == site.base_url));
+    for url in [
+        "ftp://invalid.example",
+        "https://invalid:pass@invalid.example",
+    ] {
+        assert_eq!(
+            patch(json!({"management_url":url})).await.unwrap().status(),
+            400
+        );
+    }
+    let cleared: Value = patch(json!({"management_url":null,"multiplier_mode":"manual"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared["management_url"].is_null());
+    let loaded = akhub.state.store.account(id).await.unwrap().unwrap();
+    assert_eq!(loaded.management_url(), api.base_url);
+    assert!(
+        !akhub
+            .state
+            .store
+            .list_multiplier_snapshots()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.account_id == id)
+    );
+}

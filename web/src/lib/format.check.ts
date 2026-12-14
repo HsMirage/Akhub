@@ -2,6 +2,7 @@ import {
   computeEffectiveCallPrice,
   formatTokenPair,
   outputUsageNote,
+  statusTone,
   validateOptionalCallPrice,
 } from "./format.js";
 
@@ -9,6 +10,9 @@ function equal(actual: unknown, expected: unknown) {
   if (actual !== expected) throw new Error(`expected ${expected}, got ${actual}`);
 }
 
+equal(statusTone(200, "upstream_protocol_error"), "danger");
+equal(statusTone(200, "client_gone"), "warn");
+equal(statusTone(200, null), "success");
 equal(formatTokenPair(123, null), "123 / 未知");
 equal(formatTokenPair(null, 5), "未知 / 5");
 equal(formatTokenPair(null, null), "未知 / 未知");

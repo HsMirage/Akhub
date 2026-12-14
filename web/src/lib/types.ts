@@ -88,6 +88,7 @@ export interface Account {
   group_id: string | null;
   name: string;
   base_url: string;
+  management_url: string | null;
   preferred_protocol: Protocol;
   adaptive_protocol: boolean;
   default_priority: number;
@@ -255,12 +256,15 @@ export interface SelectionWarning {
   calls: number;
 }
 
+export type TargetRef = Pick<DispatchTarget, "id" | "account_id" | "upstream_model">;
+
 export interface LogicalModel {
   id: string;
   group_id: string;
   name: string;
   enabled: boolean;
   dispatch_targets: number;
+  targets: TargetRef[];
   /** 是否会出现在 /v1/models 中。 */
   listed: boolean;
 }
@@ -463,7 +467,7 @@ export interface RequestRecord {
   attempts_detail: AttemptRecord[];
 }
 
-export type RequestStatus = "ok" | "error";
+export type RequestStatus = "ok" | "error" | "failed" | "recovered";
 
 /** 请求记录查询条件。未提供的字段不会出现在查询串中。 */
 export interface RequestFilters {
@@ -475,6 +479,10 @@ export interface RequestFilters {
   group_id?: string;
   logical_model?: string;
   target_id?: string;
+  upstream_model?: string;
+  http_status?: number;
+  sort_by?: "started_at" | "duration_ms" | "http_status";
+  sort_dir?: "asc" | "desc";
   account_id?: string;
   status?: RequestStatus;
   error_code?: string;
@@ -536,6 +544,16 @@ export interface TrendPoint {
   bucket_start: number;
   requests: number;
   success: number;
+  disconnected: number;
+}
+
+export interface FailureGroup {
+  group_id: string | null;
+  logical_model: string | null;
+  http_status: number;
+  error_code: string | null;
+  failures: number;
+  last_at: number;
 }
 
 export interface Overview {
@@ -562,6 +580,12 @@ export interface Overview {
   /** 保留期为 0：明细不落库，这里的数字来自内存汇总，只覆盖当日（§24.2）。 */
   retention_off: boolean;
   requests: number;
+  successful: number;
+  disconnected: number;
+  latency_samples: number;
+  failure_groups: FailureGroup[];
+  recent_requests: Pick<RequestRecord, "request_id" | "started_at" | "logical_model" | "protocol" |
+    "streaming" | "duration_ms" | "http_status" | "error_code" | "attempts">[];
   success_rate: number | null;
   avg_latency_ms: number | null;
   p50_latency_ms: number | null;
@@ -655,6 +679,7 @@ export interface NewApiGroupOption {
 /** 保存前的 New API 分组预览入参（凭据只用于这一次请求，不落库）。 */
 export interface NewApiPreviewInput {
   base_url: string;
+  management_url?: string;
   access_token?: string;
   user_id?: string;
   /** Key 池的第一把或表单里现填的 Key，用于反查它绑定的分组。 */

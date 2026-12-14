@@ -18,6 +18,7 @@ use crate::multiplier;
 use crate::routing::{queue, score, sticky};
 use crate::security::{Cipher, KeyDigest};
 use crate::storage::Store;
+use crate::storage::store::OverviewStats;
 use crate::upstream::UpstreamClient;
 use crate::upstream::evidence::Evidence;
 
@@ -343,7 +344,7 @@ impl Default for Runtime {
 impl Runtime {
     /// 收到停止信号：置位关闭标志，唤醒所有排队中的请求。
     pub fn begin_shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        self.shutdown.send_replace(true);
     }
 
     /// 是否已经进入关闭流程。
@@ -394,6 +395,14 @@ impl Runtime {
         let live_keys = self.credentials.current().live_credential_ids();
         self.health
             .retain_with_keys(&accounts, &targets, Some(&live_keys));
+        self.health.retain_probe_pools(
+            &config
+                .groups
+                .iter()
+                .flat_map(|group| group.models.values())
+                .map(|model| model.model.id.as_str())
+                .collect(),
+        );
         self.perf.retain(&targets);
         self.queues.retain(
             &config
@@ -408,27 +417,12 @@ impl Runtime {
     }
 }
 
-/// 概览页那几条 24 小时窗口聚合的短命缓存。
-///
-/// 管理端**每一次写操作之后**都会把六个接口重新拉一遍，其中 /overview 是唯一
-/// 随记录量增长的：三十万条请求记录时，统计 / 小时趋势 / 最近错误三条查询合计
-/// 200ms 以上，而它服务的是一个 24 小时窗口的看板——几秒钟的陈旧在这个尺度上
-/// 肉眼不可见。把这份贵但不敏感的结果缓存几秒，命中时概览接口一条 SQL 都不发，
-/// 单连接池也不必反复为同一个看板查询让路。
-///
-/// 只在保留期大于 0（走数据库）时使用：保留期为 0 时概览读内存汇总，本来就不贵。
+/// 同一 24 小时窗口的统计和预览共用短缓存，实时在途、排队及配置状态另行读取。
 pub struct OverviewCache {
-    slot: std::sync::Mutex<Option<(std::time::Instant, OverviewAggregates)>>,
+    slot: std::sync::Mutex<Option<(std::time::Instant, OverviewStats)>>,
     /// 异步单飞锁：缓存失效瞬间多个并发请求合并为一次 SQLite 聚合扫描。
     refresh_lock: tokio::sync::Mutex<()>,
 }
-
-/// 概览页缓存的内容：请求统计、小时趋势、最近错误。
-pub type OverviewAggregates = (
-    crate::storage::store::RequestStats,
-    Vec<crate::storage::store::TrendPoint>,
-    Vec<crate::storage::store::RecentError>,
-);
 
 /// 缓存有效期。3 秒：比手动点一次刷新短得多，又短到不会让看板"看着不对"。
 const OVERVIEW_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
@@ -443,9 +437,8 @@ impl Default for OverviewCache {
 }
 
 impl OverviewCache {
-    /// 命中就返回一份克隆。看板数据本身很小（最多 2000 个耗时样本），
-    /// 复制远比重新扫一遍记录表便宜。
-    pub fn get(&self) -> Option<OverviewAggregates> {
+    /// 命中就返回已经计算好的小型快照。
+    pub fn get(&self) -> Option<OverviewStats> {
         let slot = crate::sync::lock(&self.slot);
         match slot.as_ref() {
             Some((at, value)) if at.elapsed() < OVERVIEW_CACHE_TTL => Some(value.clone()),
@@ -454,15 +447,15 @@ impl OverviewCache {
     }
 
     /// 缓存一份刚算出来的结果。
-    pub fn put(&self, value: OverviewAggregates) {
+    pub fn put(&self, value: OverviewStats) {
         *crate::sync::lock(&self.slot) = Some((std::time::Instant::now(), value));
     }
 
     /// 单飞读取或计算概览聚合，防止并发 miss 同时冲垮 SQLite。
-    pub async fn get_or_load<F, Fut>(&self, load: F) -> Result<OverviewAggregates>
+    pub async fn get_or_load<F, Fut>(&self, load: F) -> Result<OverviewStats>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<OverviewAggregates>>,
+        Fut: std::future::Future<Output = Result<OverviewStats>>,
     {
         if let Some(hit) = self.get() {
             return Ok(hit);
@@ -654,24 +647,9 @@ impl AppState {
             overview: OverviewCache::default(),
             cost_cache: CostCache::default(),
         });
-        // 启动时把账号模型目录与调度目标对齐一次：旧版本可能留下"已启用但无目标"
-        // 或"已停用但目标仍在"的不一致；新版以目录行的启用/别名/隐藏设置为唯一真相。
-        match state.store.list_accounts().await {
-            Ok(accounts) => {
-                for account in &accounts {
-                    if let Err(error) =
-                        crate::discovery::reconcile_account(&state, account, account.auto_sync)
-                            .await
-                    {
-                        tracing::warn!(
-                            account = %account.name,
-                            %error,
-                            "启动时调和账号模型目录失败"
-                        );
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(%error, "启动时读取账号列表失败，跳过目录调和"),
+        // 目录、别名和选择集来自同一次读写事务。整批提交前都不替换运行时快照。
+        if let Err(error) = crate::discovery::reconcile_all(&state).await {
+            tracing::warn!(%error, "启动时核对模型目录失败，已保留原有调度配置");
         }
         Ok(state)
     }

@@ -82,6 +82,12 @@ CREATE INDEX IF NOT EXISTS idx_accounts_group ON upstream_accounts(group_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_group_name
     ON upstream_accounts(group_id, name) WHERE group_id IS NOT NULL;
 
+-- 仅为管理站与 API 分开的账号保存覆盖值，账号删除时自动清理。
+CREATE TABLE IF NOT EXISTS account_management_urls (
+    account_id TEXT PRIMARY KEY REFERENCES upstream_accounts(id) ON DELETE CASCADE,
+    management_url TEXT NOT NULL CHECK(length(trim(management_url)) > 0)
+);
+
 -- 账号级的加密凭据（推理用的 Key 在下面的 Key 池里）。与账号一一对应，
 -- 独立成表以便日志与查询默认不触碰密文。
 CREATE TABLE IF NOT EXISTS upstream_secrets (

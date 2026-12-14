@@ -3,11 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "./api";
 import type {
   Account,
-  DispatchTarget,
+  TargetRef,
   Group,
   LogicalModel,
   Overview,
-  RequestRecord,
   Settings,
 } from "./types";
 
@@ -17,21 +16,13 @@ export interface Data {
   groups: Group[];
   accounts: Account[];
   models: LogicalModel[];
-  targets: DispatchTarget[];
-  /**
-   * 服务端各配置列表的总条数。
-   *
-   * 列表本身已经翻页取全（见 `requestAllPages`），所以正常情况下
-   * `targets.length === totals.targets`。把总数一并留下，是为了让页面能
-   * 明确显示"已加载 N / 共 M"，而不是让管理员自己猜这份列表是不是完整的。
-   */
+  /** 搜索、模型管理和校准所需的映射。完整评分只在调度视图读取。 */
+  targets: (TargetRef & { logical_model_id: string })[];
   totals: {
     groups: number;
     accounts: number;
     models: number;
-    targets: number;
   };
-  requests: RequestRecord[];
 }
 
 export interface DataStore {
@@ -60,8 +51,7 @@ export interface DataStore {
   /**
    * 后台刷新：**不 await、不阻塞交互**。
    *
-   * 写操作的卡顿感有一半来自这里——写请求成功之后还要再等一轮全量刷新（6 个
-   * 请求）才解锁按钮、才弹提示。现在写成功即解锁，其余视图在后台追上；与
+   * 写操作的卡顿感有一半来自这里——写请求成功之后还要再等一轮全量刷新才解锁按钮、才弹提示。现在写成功即解锁，其余视图在后台追上；与
    * refresh() 共用同一个 in-flight 请求，并且如果写完成时已经有一轮刷新
    * 在途（它读到的可能是写之前的旧数据），会在它结束后**再补一次**。
    */
@@ -106,30 +96,28 @@ export function useData(
     try {
       const reused = seedOverview.current;
       seedOverview.current = null;
-      const [overview, settings, groups, accounts, models, targets] = await Promise.all([
+      const [overview, settings, groups, accounts, models] = await Promise.all([
         reused ? Promise.resolve(reused) : api.overview(),
         api.settings(),
         api.groups(),
         api.accounts(),
         api.models(),
-        api.targets(),
       ]);
-      setData((current) => ({
+      setData({
         overview,
         settings,
         groups: groups.data,
         accounts: accounts.data,
         models: models.data,
-        targets: targets.data,
+        targets: models.data.flatMap((model) => model.targets.map((target) => ({
+          ...target, logical_model_id: model.id,
+        }))),
         totals: {
           groups: groups.total,
           accounts: accounts.total,
           models: models.total,
-          targets: targets.total,
         },
-        // 请求记录不在这次刷新里：保留上一次的结果，别把页面清空。
-        requests: current?.requests ?? [],
-      }));
+      });
       // 哪个列表被截断了要说出来（§7.4）。
       setTruncated(
         (
@@ -137,7 +125,6 @@ export function useData(
             ["分组", groups],
             ["账号", accounts],
             ["下游模型", models],
-            ["调度目标", targets],
           ] as const
         )
           .filter(([, page]) => page.total > page.data.length)

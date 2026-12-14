@@ -1,5 +1,5 @@
 /** 上游账号：凭据、连接、倍率来源与限制。 */
-import { Suspense, lazy, useDeferredValue, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, type AccountInput } from "../lib/api";
 import type {
   Account,
@@ -22,7 +22,7 @@ import {
   parseLimit,
   validateMultiplier,
 } from "../lib/format";
-import { useRouteParams } from "../lib/store";
+import { useNow, useRouteParams } from "../lib/store";
 import type { Data, DataPatch } from "../lib/store";
 import {
   Badge,
@@ -55,7 +55,7 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy";
+type AccountStatusFilter = "all" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue";
 
 /** 分组筛选的哨兵值：未分配账号不属于任何分组（§4.2.3），不能用一个真实 id 表示。 */
 const UNASSIGNED = "__unassigned__";
@@ -161,25 +161,18 @@ export function Accounts({
     () => data.accounts.filter((account) => account.group_id === null).length,
     [data.accounts],
   );
-  const latestSyncedAt = useMemo(
-    () =>
-      data.accounts.reduce<number | null>(
-        (current, account) =>
-          account.model_synced_at !== null &&
-          (current === null || account.model_synced_at > current)
-            ? account.model_synced_at
-            : current,
-        null,
-      ),
-    [data.accounts],
-  );
+  const now = useNow(60_000);
+  const managed = useMemo(() => data.accounts.filter((a) => a.enabled && a.auto_sync), [data.accounts]);
+  const overdue = useMemo(() => new Set(managed.filter((a) =>
+    a.model_synced_at === null || now / 1000 - a.model_synced_at >= 86400,
+  ).map((a) => a.id)), [managed, now]);
 
   const filteredAccounts = useMemo(
     () =>
       data.accounts.filter((account) => {
         const needle = deferredSearch.trim().toLowerCase();
         if (needle) {
-          const haystack = `${account.name} ${account.base_url}`.toLowerCase();
+          const haystack = `${account.name} ${account.base_url} ${account.management_url ?? ""}`.toLowerCase();
           if (!haystack.includes(needle)) return false;
         }
         if (groupFilter === UNASSIGNED) {
@@ -190,6 +183,7 @@ export function Accounts({
         if (protocolFilter !== "all" && account.preferred_protocol !== protocolFilter) {
           return false;
         }
+        if (statusFilter === "sync_overdue" && !overdue.has(account.id)) return false;
         if (statusFilter === "enabled" && !account.enabled) return false;
         if (statusFilter === "disabled" && account.enabled) return false;
         if (statusFilter === "normal" && account.is_backup) return false;
@@ -207,7 +201,7 @@ export function Accounts({
         }
         return true;
       }),
-    [data.accounts, groupFilter, protocolFilter, statusFilter, deferredSearch],
+    [data.accounts, groupFilter, protocolFilter, statusFilter, deferredSearch, overdue],
   );
 
   /** `null` 是未分配，不是"查不到的 id"——两种"没有分组"必须分开说（§4.2.3）。 */
@@ -407,8 +401,15 @@ export function Accounts({
       <section className="section">
         <header className="section-head">
           <span className="section-desc">
-            一套凭据一个账号 · 同步于{" "}
-            {latestSyncedAt === null ? "从未" : formatRelative(latestSyncedAt)}
+            托管同步 {managed.length} 个账号 · 近 24 小时成功 {managed.length - overdue.size} 个
+            {overdue.size > 0 && <>{" · "}
+              <button type="button" className="link-button text-warn" onClick={() => {
+                setSearch("");
+                setGroupFilter("all");
+                setProtocolFilter("all");
+                setStatusFilter("sync_overdue");
+              }}>{overdue.size} 个未同步成功</button>
+            </>}
           </span>
           <div className="section-actions">
             {/* 批量同步：一次拉取所有启用且开启自动同步账号的上游模型（§16.2）。 */}
@@ -461,7 +462,7 @@ export function Accounts({
                 <input
                   className="input"
                   value={search}
-                  placeholder="按名称或 Base URL 搜索"
+                  placeholder="按名称、API 或管理地址搜索"
                   aria-label="搜索账号"
                   onChange={(event) => setSearch(event.target.value)}
                 />
@@ -510,6 +511,7 @@ export function Accounts({
                 <option value="disabled">已停用</option>
                 <option value="normal">仅正常账号</option>
                 <option value="backup">仅备用账号</option>
+                <option value="sync_overdue">近 24 小时未同步成功</option>
                 <option value="unhealthy">仅异常 / 冷却 / 倍率异常</option>
               </select>
               <span className="toolbar-spacer" />
@@ -542,7 +544,7 @@ export function Accounts({
                     <th>账号</th>
                     <th>Key</th>
                     <th>分组</th>
-                    <th>Base URL</th>
+                    <th>调用 / 管理地址</th>
                     <th>优先级</th>
                     <th>有效倍率</th>
                     <th>限制</th>
@@ -568,6 +570,11 @@ export function Accounts({
                         <td>
                           <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                             <span className="cell-strong">{account.name}</span>
+                            {overdue.has(account.id) && (
+                              <Badge tone="warn" title="启用中的托管账号近 24 小时没有成功同步记录">
+                                {account.model_synced_at === null ? "暂无同步记录" : `上次同步 ${formatRelative(account.model_synced_at, now)}`}
+                              </Badge>
+                            )}
                             {account.is_backup && (
                               <Badge
                                 tone="info"
@@ -605,6 +612,10 @@ export function Accounts({
                           >
                             {account.base_url}
                           </div>
+                          {account.management_url && account.management_url !== account.base_url && (
+                            <div className="text-faint cell-truncate" style={{ maxWidth: 160, fontSize: 11 }}
+                              title={`管理地址 · ${account.management_url}`}>管理 · {account.management_url}</div>
+                          )}
                           {account.allow_private_network && <Badge tone="warn">内网</Badge>}
                         </td>
                         <td className="mono">{account.default_priority}</td>
@@ -1060,31 +1071,25 @@ function AccountDrawer({
     source: string | null;
   } | null>(null);
 
-  /**
-   * 拉取可用分组，并自动选中这把 Key 实际落在的那一档。
-   *
-   * 保存前后走的是两条路，但**结果口径完全一致**：
-   *
-   * * 已保存的账号走账号级接口（凭据在后端，浏览器不接触）；
-   * * 新建账号走无状态预览接口，把表单里现填的凭据发过去验一次。
-   *
-   * 旧版只有第一条路，且按钮在新建态是禁用的——于是新建时 `new_api_group`
-   * 必然为空，后台只能退回"可用分组最高档"的保守估算，界面上就显示成 1X
-   * 而真实档位是 0.85x。
-   */
+  // 已保存的令牌只在对应管理地址使用。新站点在保存前可用新填令牌或该站点自身的凭据预览。
+  const previewGeneration = useRef(0);
   const loadGroups = async () => {
+    const generation = ++previewGeneration.current;
     setGroupsLoading(true);
     try {
       const keyDraft = keyDrafts.find((draft) => draft.api_key.trim())?.api_key.trim();
-      const result = account
+      const result = account && !managementChanged && account.multiplier_mode === "new_api" &&
+          !form.new_api_token.trim() && (hasAccountToken || !keyDraft) && form.new_api_user_id === (account.new_api_user_id ?? "")
         ? await api.multiplierGroups(account.id)
         : await api.previewNewApiGroups({
             base_url: form.base_url.trim(),
+            management_url: form.management_url.trim() || undefined,
             access_token: form.new_api_token.trim() || undefined,
             user_id: form.new_api_user_id.trim() || undefined,
             api_key: keyDraft || undefined,
             allow_private_network: form.allow_private_network,
           });
+      if (generation !== previewGeneration.current) return;
       setGroups(result.groups);
       // 账号级接口只回分组表；无状态预览还会回"这把 Key 落在哪一档"。
       const resolved: NewApiPreviewResult | null =
@@ -1117,9 +1122,9 @@ function AccountDrawer({
         toast.success(`拉到 ${result.groups.length} 个分组，从下拉框里选一个`);
       }
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "拉取分组失败");
+      if (generation === previewGeneration.current) toast.error(cause instanceof Error ? cause.message : "拉取分组失败");
     } finally {
-      setGroupsLoading(false);
+      if (generation === previewGeneration.current) setGroupsLoading(false);
     }
   };
 
@@ -1134,6 +1139,7 @@ function AccountDrawer({
         : "",
     name: account?.name ?? "",
     base_url: account?.base_url ?? "",
+    management_url: account?.management_url ?? "",
     preferred_protocol: account?.preferred_protocol ?? ("openai_chat" as Protocol),
     default_priority: String(account?.default_priority ?? 0),
     // 不预填 1：手动倍率会直接参与"有效倍率 ≤ 分组上限"的门控（§11.1），
@@ -1281,8 +1287,17 @@ function AccountDrawer({
       .catch(() => setSites([]));
   }, [open]);
   const normalizeSite = (value: string) => value.trim().replace(/\/+$/, "").toLowerCase();
+  const managementAddress = form.management_url.trim() || form.base_url.trim();
+  const managementChanged = Boolean(account &&
+    normalizeSite(managementAddress) !== normalizeSite(account.management_url ?? account.base_url));
+  useEffect(() => {
+    previewGeneration.current++;
+    setGroups([]);
+    setResolvedGroup(null);
+    setGroupsLoading(false);
+  }, [managementAddress, form.new_api_user_id, form.new_api_token, form.multiplier_mode, keyDrafts]);
   const siteCredential = sites.find(
-    (site) => normalizeSite(site.base_url) === normalizeSite(form.base_url),
+    (site) => normalizeSite(site.base_url) === normalizeSite(managementAddress),
   );
   const hasAccountToken = account?.has_new_api_token ?? false;
   const usesSiteCredential = Boolean(
@@ -1292,6 +1307,8 @@ function AccountDrawer({
       !hasAccountToken,
   );
 
+  const needsSaveForPreview = Boolean(account && hasAccountToken && !form.new_api_token.trim() &&
+    (managementChanged || form.new_api_user_id !== (account.new_api_user_id ?? "") || account.multiplier_mode !== "new_api"));
   const needsNewApiToken =
     form.multiplier_mode === "new_api" &&
     !form.new_api_token.trim() &&
@@ -1470,6 +1487,7 @@ function AccountDrawer({
       group_id: form.group_id || null,
       name: form.name.trim(),
       base_url: form.base_url.trim(),
+      management_url: form.management_url.trim() || null,
       keys: draftsToInputs(keyDrafts),
       preferred_protocol: form.preferred_protocol,
       default_priority: priority,
@@ -1643,8 +1661,8 @@ function AccountDrawer({
         </div>
 
         <Field
-          label="Base URL"
-          hint="填站点地址；已含 /v1 或 /v1beta 结尾也能识别。"
+          label="API 地址（Base URL）"
+          hint="用于模型调用和目录同步，支持 /v1 或 /v1beta 结尾。"
         >
           {(id) => (
             <input
@@ -1661,6 +1679,26 @@ function AccountDrawer({
           )}
         </Field>
 
+        <Field
+          label="管理地址（可选）"
+          hint="用于令牌、分组、倍率和站点定价查询。留空时跟随上方 API 地址。"
+        >
+          {(id) => (
+            <input
+              id={id}
+              className="input mono"
+              value={form.management_url}
+              onChange={(e) => set("management_url", e.target.value)}
+              placeholder={form.base_url.trim() || "留空时使用 Base URL"}
+            />
+          )}
+        </Field>
+
+        {managementChanged && hasAccountToken && !form.new_api_token.trim() && (
+          <div className="callout callout-warn" role="status">
+            保存后将使用现有访问令牌向新管理地址查询。请核对这是同一服务商的管理站点。
+          </div>
+        )}
         <KeyPoolEditor
           drafts={keyDrafts}
           clearingKeyId={clearingKeyId}
@@ -1719,8 +1757,7 @@ function AccountDrawer({
                     Sub2API 走 /v1/sub2api/billing，New API 走 /api/user/self/groups。
                   </p>
                   <p style={{ margin: "0 0 6px" }}>
-                    两条都是站点级接口，拼在 Base URL 的站点根上：Base URL 末尾的 /v1、/v1beta
-                    属于推理端点，探测时会去掉。
+                    优先使用管理地址。留空时使用 API 地址，探测会去掉末尾的 /v1、/v1beta。
                   </p>
                   <p style={{ margin: 0 }}>探测失败时错误里会回显实际请求的完整地址。</p>
                 </InfoTip>
@@ -1752,7 +1789,8 @@ function AccountDrawer({
                 id={id}
                 type="button"
                 className="btn"
-                disabled={!editing || detecting}
+                disabled={!editing || detecting || managementChanged}
+                title={managementChanged ? "先保存管理地址，再识别倍率来源" : undefined}
                 onClick={() => void detectSource()}
               >
                 {detecting ? "识别中…" : "识别倍率来源"}
@@ -1775,7 +1813,7 @@ function AccountDrawer({
           <>
             {usesSiteCredential && siteCredential && (
               <p className="text-faint" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
-                这个 Base URL 已配置站点凭据（用户 ID {siteCredential.user_id}），将自动使用，无需在本账号重复填写。
+                这个管理地址已配置站点凭据（用户 ID {siteCredential.user_id}），将自动使用，无需在本账号重复填写。
               </p>
             )}
             <div className="form-row-2">
@@ -1816,7 +1854,9 @@ function AccountDrawer({
             </div>
             <Field
               label="分组名"
-              hint="留空时后台自动识别这把 Key 的分组；点「拉取分组」可当场确认。"
+              hint={needsSaveForPreview
+                ? "使用现有令牌时，请先保存管理配置再拉取分组。也可以填写新令牌直接预览。"
+                : "留空时自动识别这把 Key 的分组，点「拉取分组」可查看倍率。"}
             >
               {(id) => (
                 <div className="row" style={{ gap: 8 }}>
@@ -1850,7 +1890,7 @@ function AccountDrawer({
                     onClick={() => void loadGroups()}
                     // 新建时也能拉：走无状态预览接口，不再要求"先保存再点开"。
                     // 只要求"要么填了用户 ID、要么这个站点已配站点凭据"。
-                    disabled={groupsLoading || (!form.new_api_user_id.trim() && !siteCredential)}
+                    disabled={groupsLoading || needsSaveForPreview || !managementAddress || (!form.new_api_user_id.trim() && !siteCredential)}
                   >
                     {groupsLoading && <span className="spinner" aria-hidden="true" />}
                     {groupsLoading ? "拉取中…" : "拉取分组"}

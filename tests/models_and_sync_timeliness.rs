@@ -482,3 +482,59 @@ async fn batch_sync_models_and_auto_wake_update_models_and_multipliers_promptly(
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn delayed_catalog_cannot_overwrite_a_rotated_credential() {
+    let (akhub, client) = spawn_admin().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new().route(
+        "/v1/models",
+        get({
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Json(json!({"data":[{"id":"old-only"}]}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let id = create_account(&akhub, &client, &base, "rotation", json!({})).await;
+    let store = &akhub.state.store;
+    let account = store.account(&id).await.unwrap().unwrap();
+    let key = store.list_account_key_rows(&id).await.unwrap().remove(0);
+    let state = akhub.state.clone();
+    let sync = tokio::spawn(async move { akhub::discovery::sync_managed(&state, &account).await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    patch_account(
+        &akhub,
+        &client,
+        &id,
+        json!({"keys":[{"id":key.id,"api_key":"new-credential"}]}),
+    )
+    .await;
+    release.notify_one();
+    let error = sync.await.unwrap().unwrap_err();
+    assert!(format!("{error:#}").contains("丢弃旧目录"), "{error:#}");
+    assert!(store.list_account_models(&id).await.unwrap().is_empty());
+    assert!(
+        store
+            .account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .model_synced_at
+            .is_none()
+    );
+    server.abort();
+}

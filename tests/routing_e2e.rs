@@ -1802,8 +1802,18 @@ async fn probe_endpoints_do_not_inherit_the_inference_version_segment() {
 
     // 404 也许只是地址拼错了。错误文本里要给出**实际请求的地址**，否则管理员
     // 只能看到一句"探针返回 HTTP 404"，无从判断该改上游还是改 Base URL。
-    let mut stray = accounts[0].clone();
-    stray.base_url = format!("{}/v9", upstream.base_url);
+    let mut stray = accounts
+        .iter()
+        .find(|a| a.multiplier_mode == MultiplierMode::Sub2Api)
+        .unwrap()
+        .clone();
+    stray.management_url = Some(format!("{}/v9", upstream.base_url));
+    akhub
+        .state
+        .store
+        .update_account(&stray, None)
+        .await
+        .unwrap();
     let stats = refresh::run_round(&context, &[&stray], now).await;
     assert_eq!(stats.failed, 1);
     let view = akhub.state.runtime.multipliers.view();
@@ -2639,4 +2649,108 @@ async fn fallback_sweep_never_touches_disabled_or_over_multiplier_accounts() {
     assert_eq!(disabled_up.requests(), 0, "已停用账号绝不可被兜底试探");
     assert_eq!(expensive_up.requests(), 0, "超倍率账号绝不可被兜底试探");
     assert_eq!(cooling_up.requests(), 1, "仅冷却账号应被实际试探 1 次");
+}
+
+/// 首个上游返回前，另一个目标已经恢复，不能仍按旧计划直接返回 503。
+#[tokio::test]
+async fn exhaustion_rechecks_a_recovered_target_once() {
+    let akhub = spawn_akhub().await;
+    let first = FakeUpstream::spawn().await;
+    first.fallback(Behavior::HangThenJson(502, json!({"error":"retry"})));
+    let recovered = FakeUpstream::spawn().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("primary", &first.base_url, CHAT, MODEL, MODEL, 100),
+    )
+    .await;
+    let b = wire_target(
+        &akhub,
+        TargetSpec::new("reserve", &recovered.base_url, CHAT, MODEL, MODEL, 20)
+            .multiplier(MultiplierMode::Manual, "0.5"),
+    )
+    .await;
+    let health = &akhub.state.runtime.health;
+    health
+        .try_admit(
+            Caller {
+                account_id: &b.account_id,
+                target_id: &b.target_id,
+                key_id: None,
+            },
+            Limits::default(),
+            0,
+        )
+        .unwrap()
+        .settle(
+            Outcome::RateLimited {
+                retry_after: Some(Duration::from_secs(60)),
+            },
+            None,
+        );
+    let call = chat(&akhub, small_body("s", "u"));
+    let (result, _) = tokio::join!(call, async {
+        first.wait_for_requests(1).await;
+        assert_eq!(recovered.requests(), 0);
+        health.clear_target_faults(&b.target_id);
+        first.release();
+    });
+    assert_eq!(result.status(), 200);
+    assert_eq!(first.requests(), 1);
+    assert_eq!(recovered.requests(), 1);
+    akhub.state.recorder.flush().await;
+    let record = &akhub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(record.attempts, 2);
+    assert_eq!(record.selected_layer, Some(20));
+    let effective = Some(Multiplier::parse("0.5").unwrap());
+    assert_eq!(record.effective_multiplier, effective);
+    assert_eq!(record.cheapest_multiplier, effective);
+    assert_eq!(record.dearest_multiplier, effective);
+    assert!(
+        record
+            .filter_details
+            .as_deref()
+            .unwrap()
+            .contains("复查已恢复")
+    );
+}
+
+#[tokio::test]
+async fn exhaustion_respects_unexpired_retry_after() {
+    let akhub = spawn_akhub().await;
+    let first = FakeUpstream::spawn().await;
+    first.fallback(Behavior::Status(502, None));
+    let limited = FakeUpstream::spawn().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("primary", &first.base_url, CHAT, MODEL, MODEL, 100),
+    )
+    .await;
+    let b = wire_target(
+        &akhub,
+        TargetSpec::new("limited", &limited.base_url, CHAT, MODEL, MODEL, 90),
+    )
+    .await;
+    akhub
+        .state
+        .runtime
+        .health
+        .try_admit(
+            Caller {
+                account_id: &b.account_id,
+                target_id: &b.target_id,
+                key_id: None,
+            },
+            Limits::default(),
+            0,
+        )
+        .unwrap()
+        .settle(
+            Outcome::RateLimited {
+                retry_after: Some(Duration::from_secs(120)),
+            },
+            None,
+        );
+    assert_eq!(chat(&akhub, small_body("s", "u")).await.status(), 503);
+    assert_eq!(limited.requests(), 0);
+    assert_eq!(first.requests(), 1);
 }

@@ -29,6 +29,13 @@ let invalid: unknown;
 try { await api.overview(); } catch (error) { invalid = error; }
 check(invalid instanceof ApiError, "无效 JSON 不能作为成功的 null 交给页面");
 
+check(knownConfigVersion() === 1, "无效响应不能确认新版本");
+globalThis.fetch = async () => response(2);
+await api.overview();
+globalThis.fetch = async () => response(42);
+await api.updateStatus();
+await api.requests();
+check(knownConfigVersion() === 2, "后台查询不能替旧表单确认其他会话的修改");
 const sentVersions: string[] = [];
 globalThis.fetch = async (_url, init) => {
   sentVersions.push(new Headers(init?.headers).get("x-akhub-config-version") ?? "");

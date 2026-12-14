@@ -273,7 +273,7 @@ fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
     let mut index_by_site: HashMap<String, usize> = HashMap::new();
     let mut queues: Vec<VecDeque<&'a Account>> = Vec::new();
     for &account in accounts {
-        let key = site_key(&account.base_url);
+        let key = site_key(account.management_url());
         let idx = *index_by_site.entry(key).or_insert_with(|| {
             let idx = queues.len();
             queues.push(VecDeque::new());
@@ -374,7 +374,7 @@ pub(crate) async fn run_round_with_gate<'a>(
             .registry
             .get(&account.id)
             .and_then(|entry| entry.last_error);
-        let _permit = gate.acquire(&account.base_url).await;
+        let _permit = gate.acquire(account.management_url()).await;
         let result = refresh_one(context, account, now_unix, round_started).await;
         (account, prev_error, result)
     };
@@ -428,6 +428,7 @@ async fn refresh_one(
     match probed {
         Ok(reading) => {
             let entry = Entry {
+                source_url: account.management_url().into(),
                 upstream: reading.multiplier,
                 source: account.multiplier_mode,
                 observed_at: reading.observed_at,
@@ -438,7 +439,7 @@ async fn refresh_one(
                 group: reading.group.clone(),
                 group_source: reading.group_source,
             };
-            persist(context, account, &entry, Status::Known).await;
+            persist(context, account, &entry, Status::Known).await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -446,8 +447,12 @@ async fn refresh_one(
             Ok(reading)
         }
         Err(error) => {
-            let previous = context.registry.get(&account.id);
+            let previous = context.registry.get(&account.id).filter(|entry| {
+                entry.source_url == account.management_url()
+                    && entry.source == account.multiplier_mode
+            });
             let entry = Entry {
+                source_url: account.management_url().into(),
                 // 保留最后已知值：失败后这个值的信息量和成功时完全相同。
                 upstream: previous
                     .as_ref()
@@ -469,7 +474,7 @@ async fn refresh_one(
                 group: previous.as_ref().and_then(|entry| entry.group.clone()),
                 group_source: previous.as_ref().and_then(|entry| entry.group_source),
             };
-            persist(context, account, &entry, Status::Stale).await;
+            persist(context, account, &entry, Status::Stale).await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -520,7 +525,7 @@ async fn probe_account(context: &Context, account: &Account) -> Result<probe::Re
                 match probe_with_transient_retry(|| {
                     probe::sub2api(
                         &context.upstream,
-                        &account.base_url,
+                        account.management_url(),
                         api_key,
                         account.allow_private_network,
                     )
@@ -548,7 +553,7 @@ async fn probe_account(context: &Context, account: &Account) -> Result<probe::Re
             probe_with_transient_retry(|| {
                 probe::new_api(
                     &context.upstream,
-                    &account.base_url,
+                    account.management_url(),
                     &token,
                     &user_id,
                     account.new_api_group.as_deref(),
@@ -620,7 +625,8 @@ pub(crate) async fn new_api_credentials(
             .ok_or_else(|| anyhow::anyhow!("缺少 New API 用户 ID，无法调用分组接口"))?;
         return Ok(Some((token, user_id)));
     }
-    let Some((site_user_id, sealed)) = context.store.new_api_site(&account.base_url).await? else {
+    let Some((site_user_id, sealed)) = context.store.new_api_site(account.management_url()).await?
+    else {
         return Ok(None);
     };
     let token = decrypt(context, Some(sealed))?;
@@ -646,7 +652,20 @@ fn sanitize(error: &anyhow::Error) -> String {
     text.chars().take(200).collect()
 }
 
-async fn persist(context: &Context, account: &Account, entry: &Entry, status: Status) {
+async fn persist(
+    context: &Context,
+    account: &Account,
+    entry: &Entry,
+    status: Status,
+) -> Result<()> {
+    let mut tx = context.store.begin_config().await?;
+    let current = tx.account(&account.id).await?;
+    if !current
+        .as_ref()
+        .is_some_and(|current| current.same_pricing_source(account))
+    {
+        anyhow::bail!("倍率来源已改变，已丢弃旧探测结果");
+    }
     let row = MultiplierSnapshotRow {
         account_id: account.id.clone(),
         multiplier: entry.upstream,
@@ -657,9 +676,8 @@ async fn persist(context: &Context, account: &Account, entry: &Entry, status: St
         stale_since: entry.stale_since,
         last_error: entry.last_error.clone(),
     };
-    if let Err(error) = context.store.upsert_multiplier_snapshot(&row).await {
-        tracing::warn!(%error, account = account.name, "倍率状态落盘失败");
-    }
+    tx.upsert_multiplier_snapshot(&row).await?;
+    tx.commit().await
 }
 
 #[cfg(test)]
@@ -674,6 +692,7 @@ mod tests {
             group_id: Some("g1".into()),
             name: id.into(),
             base_url: "https://api.example.com".into(),
+            management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
             default_priority: 50,
@@ -809,6 +828,7 @@ mod tests {
     fn stale_entries_keep_their_original_expiry_clock() {
         // 反复失败不能让宽限期不断续命，否则永远到不了 multiplier_unknown。
         let first = Entry {
+            source_url: "https://api.example.com".into(),
             upstream: Multiplier::ONE,
             source: MultiplierMode::Sub2Api,
             observed_at: None,
