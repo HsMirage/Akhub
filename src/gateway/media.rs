@@ -1,6 +1,6 @@
 //! 生图与生视频跨协议适配、参数规范化与安全 `b64_json` 回填。
 //!
-//! 覆盖四个核心能力：
+//! 覆盖五个核心能力：
 //! 1. 生图请求参数与参考图别名规范化（`image` / `images` / `reference_images` / `input_image`、
 //!    `size` ↔ `resolution` + `aspect_ratio`）以及 `response_format = "b64_json"` 时的安全拉取回填；
 //! 2. `POST /v1/images/*` → 上游 `POST /v1/chat/completions`（`ImagesToChat`）：将提示词与
@@ -8,7 +8,10 @@
 //! 3. `POST /v1/chat/completions` → 上游 `POST /v1/images/generations`（`ChatToImages`）：针对
 //!    显式配置模型抽取提示词与参考图发起生图，再包装为标准 Chat 非流式 JSON 或 SSE 流；
 //! 4. OpenAI `/v1/videos*` ↔ 火山方舟 Ark `/api/v3/contents/generations/tasks*` 双向适配：
-//!    参数映射、multipart ↔ JSON URL/Base64 多模态输入转换、任务状态翻译与内容下载元数据。
+//!    参数映射、multipart ↔ JSON URL/Base64 多模态输入转换、任务状态翻译与内容下载元数据；
+//! 5. Gemini 生图跨协议双向适配：OpenAI Images / Chat ↔ Gemini `:generateContent`（Nano Banana 等）
+//!    与 Gemini Imagen `:predict`，含参考图 `inlineData` 转换、`imageConfig` 参数映射、
+//!    非思考图片提取以及安全 `b64_json` 回填。
 
 use std::time::Duration;
 
@@ -1937,6 +1940,1020 @@ fn push_mp_file(
 }
 
 // =============================================================================
+// 5. Gemini 生图跨协议双向适配（Images / Chat ↔ Gemini :generateContent / :predict）
+// =============================================================================
+
+/// 判断下游 Gemini `:generateContent` / `:streamGenerateContent` 请求是否明确要求生图输出。
+///
+/// 仅当 `generationConfig.responseModalities` 包含 `"IMAGE"`（忽略大小写），或显式携带
+/// `generationConfig.imageConfig` 对象时返回 `true`，确保普通 Gemini 文本对话不会被误判劫持。
+pub fn request_wants_gemini_image(body: &Value) -> bool {
+    let Some(cfg) = body
+        .get("generationConfig")
+        .or_else(|| body.get("generation_config"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if cfg
+        .get("imageConfig")
+        .or_else(|| cfg.get("image_config"))
+        .is_some_and(Value::is_object)
+    {
+        return true;
+    }
+    cfg.get("responseModalities")
+        .or_else(|| cfg.get("response_modalities"))
+        .and_then(Value::as_array)
+        .is_some_and(|modalities| {
+            modalities.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("image"))
+            })
+        })
+}
+
+/// 判断下游 Gemini 生图请求是否允许在响应中附带文本片段（如 `revised_prompt`）。
+pub fn gemini_request_allows_text_modality(body: &Value) -> bool {
+    let Some(modalities) = body
+        .get("generationConfig")
+        .or_else(|| body.get("generation_config"))
+        .and_then(|cfg| {
+            cfg.get("responseModalities")
+                .or_else(|| cfg.get("response_modalities"))
+        })
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    modalities.is_empty()
+        || modalities.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text"))
+        })
+}
+
+/// 将 OpenAI Images 请求（JSON 或 multipart）转换为上游 Gemini `:generateContent` 生图请求体。
+pub async fn build_gemini_image_request(
+    state: &SharedState,
+    allow_private: bool,
+    body: &Value,
+    raw: Option<&MultipartBody>,
+) -> Result<Value, String> {
+    let mut prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut refs: Vec<String> = Vec::new();
+    for key in [
+        "image",
+        "images",
+        "reference_images",
+        "input_image",
+        "input_images",
+        "mask",
+    ] {
+        if let Some(val) = body.get(key) {
+            collect_image_refs(val, &mut refs);
+        }
+    }
+    let mut n = body.get("n").and_then(Value::as_u64);
+    let mut aspect_ratio = body
+        .get("aspect_ratio")
+        .or_else(|| body.get("ratio"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut resolution = body
+        .get("image_size")
+        .or_else(|| body.get("resolution"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut size = body
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut inline_parts: Vec<Value> = Vec::new();
+
+    if let Some(mp) = raw {
+        let parts = mp
+            .extract_parts(MAX_MEDIA_FETCH_BYTES.saturating_mul(2))
+            .await
+            .map_err(|e| format!("解析 multipart 生图请求失败：{e}"))?;
+        for part in parts {
+            let field = part.name.trim_end_matches("[]");
+            if part.is_file() {
+                if matches!(
+                    field,
+                    "image" | "images" | "reference_images" | "input_image" | "mask"
+                ) && !part.data.is_empty()
+                {
+                    if part.data.len() > MAX_MEDIA_FETCH_BYTES {
+                        return Err(format!("参考图片体积超过上限 {MAX_MEDIA_FETCH_BYTES} 字节"));
+                    }
+                    let mime = part
+                        .content_type
+                        .as_deref()
+                        .filter(|ct| ct.starts_with("image/"))
+                        .unwrap_or_else(|| sniff_media_mime(&part.data, "image/png"));
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&part.data);
+                    inline_parts.push(json!({
+                        "inlineData": {
+                            "mimeType": mime,
+                            "data": b64,
+                        }
+                    }));
+                }
+            } else if let Some(text) = part.text() {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match field {
+                    "prompt" if prompt.is_empty() => prompt = trimmed.to_string(),
+                    "n" if n.is_none() => n = trimmed.parse::<u64>().ok(),
+                    "aspect_ratio" | "ratio" if aspect_ratio.is_none() => {
+                        aspect_ratio = Some(trimmed.to_string());
+                    }
+                    "image_size" | "resolution" if resolution.is_none() => {
+                        resolution = Some(trimmed.to_string());
+                    }
+                    "size" if size.is_none() => size = Some(trimmed.to_string()),
+                    "image" | "images" | "reference_images" | "input_image" => {
+                        refs.push(trimmed.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for r in refs {
+        inline_parts.push(resolve_inline_image_part(state, allow_private, &r).await?);
+    }
+
+    if prompt.is_empty() && inline_parts.is_empty() {
+        return Err("生图请求缺少 prompt 或参考图".to_string());
+    }
+    if prompt.is_empty() {
+        prompt = "Generate an image based on the provided reference image.".to_string();
+    }
+
+    let mut content_parts = Vec::with_capacity(inline_parts.len() + 1);
+    content_parts.push(json!({ "text": prompt }));
+    content_parts.extend(inline_parts);
+
+    let (aspect, img_size) = infer_gemini_aspect_ratio_and_size(
+        aspect_ratio.as_deref(),
+        resolution.as_deref(),
+        size.as_deref(),
+    );
+    let mut gen_cfg = Map::new();
+    gen_cfg.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
+    if aspect.is_some() || img_size.is_some() {
+        let mut image_cfg = Map::new();
+        if let Some(ar) = aspect {
+            image_cfg.insert("aspectRatio".into(), Value::String(ar));
+        }
+        if let Some(sz) = img_size {
+            image_cfg.insert("imageSize".into(), Value::String(sz));
+        }
+        gen_cfg.insert("imageConfig".into(), Value::Object(image_cfg));
+    }
+    if let Some(count) = n.filter(|&c| c > 1) {
+        gen_cfg.insert("candidateCount".into(), Value::Number(count.into()));
+    }
+
+    Ok(json!({
+        "contents": [{
+            "role": "user",
+            "parts": content_parts,
+        }],
+        "generationConfig": Value::Object(gen_cfg),
+    }))
+}
+
+/// 将 OpenAI Images 请求转换为上游 Gemini Imagen `:predict` 请求体。
+pub fn build_gemini_imagen_request(body: &Value) -> Result<Value, String> {
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Imagen 生图请求缺少非空 prompt".to_string())?;
+
+    let sample_count = body
+        .get("n")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let aspect_ratio = body
+        .get("aspect_ratio")
+        .or_else(|| body.get("ratio"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolution = body
+        .get("image_size")
+        .or_else(|| body.get("resolution"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let size = body
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (aspect, img_size) = infer_gemini_aspect_ratio_and_size(aspect_ratio, resolution, size);
+    let mut params = Map::new();
+    params.insert("sampleCount".into(), Value::Number(sample_count.into()));
+    if let Some(ar) = aspect {
+        params.insert("aspectRatio".into(), Value::String(ar));
+    }
+    if let Some(sz) = img_size {
+        params.insert("imageSize".into(), Value::String(sz));
+    }
+    if let Some(fmt) = body
+        .get("output_format")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mime = match fmt.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" | "image/jpeg" => Some("image/jpeg"),
+            "png" | "image/png" => Some("image/png"),
+            "webp" | "image/webp" => Some("image/webp"),
+            _ => None,
+        };
+        if let Some(mime) = mime {
+            params.insert("outputOptions".into(), json!({ "mimeType": mime }));
+        }
+    }
+    if let Some(pg) = body
+        .get("person_generation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("personGeneration".into(), Value::String(pg.to_string()));
+    }
+
+    Ok(json!({
+        "instances": [{ "prompt": prompt }],
+        "parameters": Value::Object(params),
+    }))
+}
+
+/// 将下游 OpenAI `POST /v1/chat/completions` 请求转换为上游 Gemini `:generateContent` 生图请求体。
+pub async fn build_gemini_image_request_from_chat(
+    state: &SharedState,
+    allow_private: bool,
+    chat_body: &Value,
+) -> Result<Value, String> {
+    let mut img_req = build_images_request_from_chat(chat_body, "_")?;
+    if let Some(img_sz) = chat_body
+        .get("image_size")
+        .filter(|v| !v.is_null())
+        .cloned()
+        && let Some(obj) = img_req.as_object_mut()
+    {
+        obj.insert("image_size".into(), img_sz);
+    }
+    build_gemini_image_request(state, allow_private, &img_req, None).await
+}
+
+/// 将下游 OpenAI `POST /v1/chat/completions` 请求转换为上游 Gemini Imagen `:predict` 请求体。
+pub fn build_gemini_imagen_request_from_chat(chat_body: &Value) -> Result<Value, String> {
+    let mut img_req = build_images_request_from_chat(chat_body, "_")?;
+    if let Some(img_sz) = chat_body
+        .get("image_size")
+        .filter(|v| !v.is_null())
+        .cloned()
+        && let Some(obj) = img_req.as_object_mut()
+    {
+        obj.insert("image_size".into(), img_sz);
+    }
+    build_gemini_imagen_request(&img_req)
+}
+
+/// 从 Gemini `:generateContent` JSON 响应（单个对象或分块数组）中提取图片列表与用量。
+pub fn extract_images_from_gemini_json(
+    val: &Value,
+) -> Result<(Vec<ExtractedImage>, Option<Value>), String> {
+    let mut images = Vec::new();
+    let mut thought_images = Vec::new();
+    let mut text_buf = String::new();
+    let mut usage: Option<Value> = None;
+    let mut block_reason: Option<String> = None;
+
+    match val {
+        Value::Array(chunks) => {
+            for chunk in chunks {
+                collect_images_from_gemini_chunk(
+                    chunk,
+                    &mut images,
+                    &mut thought_images,
+                    &mut text_buf,
+                    &mut usage,
+                    &mut block_reason,
+                );
+            }
+        }
+        Value::Object(_) => {
+            collect_images_from_gemini_chunk(
+                val,
+                &mut images,
+                &mut thought_images,
+                &mut text_buf,
+                &mut usage,
+                &mut block_reason,
+            );
+        }
+        _ => return Err("Gemini 生图上游响应格式非法".to_string()),
+    }
+
+    finalize_gemini_extracted_images(images, thought_images, &text_buf, usage, block_reason)
+}
+
+/// 从 Gemini `:streamGenerateContent?alt=sse` SSE 响应中累计并提取图片列表与用量。
+pub fn extract_images_from_gemini_sse(
+    sse_bytes: &[u8],
+) -> Result<(Vec<ExtractedImage>, Option<Value>), String> {
+    let text = std::str::from_utf8(sse_bytes)
+        .map_err(|_| "Gemini 生图流式响应包含非法 UTF-8".to_string())?;
+    let mut images = Vec::new();
+    let mut thought_images = Vec::new();
+    let mut text_buf = String::new();
+    let mut usage: Option<Value> = None;
+    let mut block_reason: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        collect_images_from_gemini_chunk(
+            &chunk,
+            &mut images,
+            &mut thought_images,
+            &mut text_buf,
+            &mut usage,
+            &mut block_reason,
+        );
+    }
+
+    finalize_gemini_extracted_images(images, thought_images, &text_buf, usage, block_reason)
+}
+
+/// 从 Gemini Imagen `:predict` 响应中提取图片列表。
+pub fn extract_images_from_imagen_json(val: &Value) -> Result<Vec<ExtractedImage>, String> {
+    let Some(predictions) = val.get("predictions").and_then(Value::as_array) else {
+        return Err("Gemini Imagen 上游响应缺少 predictions 字段".to_string());
+    };
+    let mut images = Vec::new();
+    for item in predictions {
+        let b64 = item
+            .get("bytesBase64Encoded")
+            .or_else(|| item.get("bytes_base64_encoded"))
+            .or_else(|| item.get("b64_json"))
+            .or_else(|| {
+                item.get("image").and_then(|img| {
+                    img.get("bytesBase64Encoded")
+                        .or_else(|| img.get("bytes_base64_encoded"))
+                })
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(data) = b64 {
+            let mime = item
+                .get("mimeType")
+                .or_else(|| item.get("mime_type"))
+                .or_else(|| {
+                    item.get("image")
+                        .and_then(|img| img.get("mimeType").or_else(|| img.get("mime_type")))
+                })
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            images.push(ExtractedImage::Base64 {
+                b64: data.to_string(),
+                mime,
+            });
+        }
+    }
+    dedup_extracted_images(&mut images);
+    if images.is_empty() {
+        return Err("Gemini Imagen 上游未返回任何图片字节".to_string());
+    }
+    Ok(images)
+}
+
+/// 将下游 Gemini `:generateContent` / `:streamGenerateContent` 生图请求转换为
+/// 上游 OpenAI `POST /v1/images/generations` 请求体。
+pub fn build_images_request_from_gemini(
+    gemini_body: &Value,
+    upstream_model: &str,
+) -> Result<Value, String> {
+    let contents = gemini_body
+        .get("contents")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| "Gemini 生图请求缺少 contents 字段".to_string())?;
+
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut ref_images: Vec<String> = Vec::new();
+
+    let is_user_turn = |c: &&Value| {
+        c.get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r.eq_ignore_ascii_case("user"))
+    };
+    if let Some(last_user) = contents.iter().rev().find(is_user_turn) {
+        extract_prompt_and_images_from_gemini_content(
+            last_user,
+            &mut prompt_parts,
+            &mut ref_images,
+        );
+    }
+    if ref_images.is_empty() {
+        for turn in contents {
+            if is_user_turn(&turn) {
+                let mut ignored = Vec::new();
+                extract_prompt_and_images_from_gemini_content(turn, &mut ignored, &mut ref_images);
+            }
+        }
+    }
+    if prompt_parts.is_empty() {
+        for turn in contents {
+            extract_prompt_and_images_from_gemini_content(turn, &mut prompt_parts, &mut Vec::new());
+        }
+    }
+    if prompt_parts.is_empty()
+        && let Some(sys) = gemini_body
+            .get("systemInstruction")
+            .or_else(|| gemini_body.get("system_instruction"))
+    {
+        extract_prompt_and_images_from_gemini_content(sys, &mut prompt_parts, &mut Vec::new());
+    }
+
+    let prompt = prompt_parts.join("\n").trim().to_string();
+    if prompt.is_empty() && ref_images.is_empty() {
+        return Err("无法从 Gemini contents 中提取非空生图提示词或参考图".to_string());
+    }
+    let prompt = if prompt.is_empty() {
+        "Generate an image based on the provided reference image.".to_string()
+    } else {
+        prompt
+    };
+
+    let mut req = Map::new();
+    req.insert("model".into(), Value::String(upstream_model.to_string()));
+    req.insert("prompt".into(), Value::String(prompt));
+    req.insert("response_format".into(), Value::String("b64_json".into()));
+
+    if ref_images.len() == 1 {
+        req.insert("image".into(), Value::String(ref_images.remove(0)));
+    } else if ref_images.len() > 1 {
+        req.insert(
+            "image".into(),
+            Value::Array(ref_images.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    if let Some(cfg) = gemini_body
+        .get("generationConfig")
+        .or_else(|| gemini_body.get("generation_config"))
+        .and_then(Value::as_object)
+    {
+        if let Some(count) = cfg
+            .get("candidateCount")
+            .or_else(|| cfg.get("candidate_count"))
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+        {
+            req.insert("n".into(), Value::Number(count.into()));
+        }
+        if let Some(img_cfg) = cfg
+            .get("imageConfig")
+            .or_else(|| cfg.get("image_config"))
+            .and_then(Value::as_object)
+        {
+            if let Some(ar) = img_cfg
+                .get("aspectRatio")
+                .or_else(|| img_cfg.get("aspect_ratio"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req.insert("aspect_ratio".into(), Value::String(ar.to_string()));
+            }
+            if let Some(sz) = img_cfg
+                .get("imageSize")
+                .or_else(|| img_cfg.get("image_size"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req.insert("resolution".into(), Value::String(sz.to_string()));
+            }
+        }
+    }
+
+    let mut value = Value::Object(req);
+    normalize_image_request(&mut value);
+    Ok(value)
+}
+
+/// 将下游 Gemini Imagen `:predict` 请求转换为上游 OpenAI `POST /v1/images/generations` 请求体。
+pub fn build_images_request_from_imagen(
+    imagen_body: &Value,
+    upstream_model: &str,
+) -> Result<Value, String> {
+    let prompt = imagen_body
+        .get("instances")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("prompt"))
+        .or_else(|| imagen_body.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Gemini Imagen 请求缺少 instances[0].prompt".to_string())?;
+
+    let mut req = Map::new();
+    req.insert("model".into(), Value::String(upstream_model.to_string()));
+    req.insert("prompt".into(), Value::String(prompt.to_string()));
+    req.insert("response_format".into(), Value::String("b64_json".into()));
+
+    if let Some(params) = imagen_body.get("parameters").and_then(Value::as_object) {
+        if let Some(count) = params
+            .get("sampleCount")
+            .or_else(|| params.get("sample_count"))
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+        {
+            req.insert("n".into(), Value::Number(count.into()));
+        }
+        if let Some(ar) = params
+            .get("aspectRatio")
+            .or_else(|| params.get("aspect_ratio"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.insert("aspect_ratio".into(), Value::String(ar.to_string()));
+        }
+        if let Some(sz) = params
+            .get("imageSize")
+            .or_else(|| params.get("image_size"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.insert("resolution".into(), Value::String(sz.to_string()));
+        }
+    }
+
+    let mut value = Value::Object(req);
+    normalize_image_request(&mut value);
+    Ok(value)
+}
+
+/// 将标准 OpenAI Images 响应包装为 Gemini `GenerateContentResponse`（若上游仅返回 URL，
+/// 自动执行带 SSRF 校验的安全下载并编码为 `inlineData`）。
+pub async fn build_gemini_response_from_images(
+    state: &SharedState,
+    allow_private: bool,
+    images_json: &Value,
+    logical_model: &str,
+    allow_text_part: bool,
+) -> Result<Value, String> {
+    let mut normalized = images_json.clone();
+    backfill_b64_json(state, allow_private, &mut normalized, MAX_MEDIA_FETCH_BYTES).await?;
+    let data = normalized
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| "上游生图响应缺少 data 图片列表".to_string())?;
+
+    let mut parts = Vec::with_capacity(data.len());
+    for item in data {
+        if allow_text_part
+            && let Some(revised) = item
+                .get("revised_prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            parts.push(json!({ "text": revised }));
+        }
+        if let Some(b64) = item
+            .get("b64_json")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mime = sniff_base64_image_mime(b64);
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": b64,
+                }
+            }));
+        }
+    }
+    if !parts.iter().any(|p| p.get("inlineData").is_some()) {
+        return Err("上游生图响应中未能获得有效的图片 Base64 数据".to_string());
+    }
+
+    let mut out = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": parts,
+            },
+            "finishReason": "STOP",
+            "index": 0,
+        }],
+        "modelVersion": logical_model,
+    });
+    if let Some(usage) = map_image_usage_to_gemini(normalized.get("usage")) {
+        out["usageMetadata"] = usage;
+    }
+    Ok(out)
+}
+
+/// 将 Gemini `GenerateContentResponse` 包装为 `:streamGenerateContent?alt=sse` 的 SSE 字节流。
+pub fn build_gemini_sse_from_response(gemini_json: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_sse_data(&mut out, &gemini_json.to_string());
+    out
+}
+
+/// 将标准 OpenAI Images 响应包装为 Gemini Imagen `:predict` 响应（`{"predictions": [...]}`）。
+pub async fn build_imagen_response_from_images(
+    state: &SharedState,
+    allow_private: bool,
+    images_json: &Value,
+) -> Result<Value, String> {
+    let mut normalized = images_json.clone();
+    backfill_b64_json(state, allow_private, &mut normalized, MAX_MEDIA_FETCH_BYTES).await?;
+    let data = normalized
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| "上游生图响应缺少 data 图片列表".to_string())?;
+
+    let mut predictions = Vec::with_capacity(data.len());
+    for item in data {
+        if let Some(b64) = item
+            .get("b64_json")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mime = sniff_base64_image_mime(b64);
+            predictions.push(json!({
+                "bytesBase64Encoded": b64,
+                "mimeType": mime,
+            }));
+        }
+    }
+    if predictions.is_empty() {
+        return Err("上游生图响应中未能获得有效的图片 Base64 数据".to_string());
+    }
+    Ok(json!({ "predictions": predictions }))
+}
+
+async fn resolve_inline_image_part(
+    state: &SharedState,
+    allow_private: bool,
+    raw: &str,
+) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if let Some((mime, b64)) = parse_data_uri_base64(trimmed) {
+        if b64.len() / 4 * 3 > MAX_MEDIA_FETCH_BYTES {
+            return Err(format!("参考图片体积超过上限 {MAX_MEDIA_FETCH_BYTES} 字节"));
+        }
+        let mime = mime.unwrap_or_else(|| sniff_base64_image_mime(&b64).to_string());
+        return Ok(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": b64,
+            }
+        }));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let (bytes, mime) = resolve_media_bytes(state, trimmed, allow_private).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": b64,
+            }
+        }));
+    }
+    // 兼容裸 Base64 图片字符串。
+    let clean: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes())
+        && !bytes.is_empty()
+    {
+        if bytes.len() > MAX_MEDIA_FETCH_BYTES {
+            return Err(format!("参考图片体积超过上限 {MAX_MEDIA_FETCH_BYTES} 字节"));
+        }
+        let mime = sniff_media_mime(&bytes, "image/png");
+        return Ok(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": clean,
+            }
+        }));
+    }
+    Err("无法识别参考图片格式（支持 http/https URL、data: URI 或 Base64）".to_string())
+}
+
+fn infer_gemini_aspect_ratio_and_size(
+    aspect_ratio: Option<&str>,
+    resolution: Option<&str>,
+    size: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let explicit_ar = aspect_ratio
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parsed_wh = size.and_then(parse_wxh);
+    let aspect = explicit_ar
+        .or_else(|| parsed_wh.map(|(w, h)| nearest_gemini_aspect_ratio(w, h).to_string()));
+
+    let normalize_tier = |raw: &str| -> Option<String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1k" => Some("1K".to_string()),
+            "2k" => Some("2K".to_string()),
+            "4k" => Some("4K".to_string()),
+            "512px" | "512" => Some("512px".to_string()),
+            _ => None,
+        }
+    };
+    let img_size = resolution
+        .and_then(normalize_tier)
+        .or_else(|| size.and_then(normalize_tier))
+        .or_else(|| {
+            parsed_wh.and_then(|(w, h)| {
+                let max_dim = w.max(h);
+                if max_dim >= 3200 {
+                    Some("4K".to_string())
+                } else if max_dim >= 1920 {
+                    Some("2K".to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    (aspect, img_size)
+}
+
+fn parse_wxh(raw: &str) -> Option<(u32, u32)> {
+    let s = raw.trim();
+    let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn nearest_gemini_aspect_ratio(w: u32, h: u32) -> &'static str {
+    const RATIOS: [(&str, f64); 10] = [
+        ("1:1", 1.0),
+        ("16:9", 16.0 / 9.0),
+        ("9:16", 9.0 / 16.0),
+        ("4:3", 4.0 / 3.0),
+        ("3:4", 3.0 / 4.0),
+        ("3:2", 3.0 / 2.0),
+        ("2:3", 2.0 / 3.0),
+        ("5:4", 5.0 / 4.0),
+        ("4:5", 4.0 / 5.0),
+        ("21:9", 21.0 / 9.0),
+    ];
+    let target = f64::from(w) / f64::from(h);
+    RATIOS
+        .iter()
+        .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+        .map_or("1:1", |(label, _)| *label)
+}
+
+fn collect_images_from_gemini_chunk(
+    chunk: &Value,
+    images: &mut Vec<ExtractedImage>,
+    thought_images: &mut Vec<ExtractedImage>,
+    text_buf: &mut String,
+    usage: &mut Option<Value>,
+    block_reason: &mut Option<String>,
+) {
+    if let Some(u) = chunk
+        .get("usageMetadata")
+        .or_else(|| chunk.get("usage_metadata"))
+        && let Some(mapped) = map_gemini_usage_to_images(u)
+    {
+        *usage = Some(mapped);
+    }
+    if block_reason.is_none()
+        && let Some(reason) = chunk
+            .get("promptFeedback")
+            .or_else(|| chunk.get("prompt_feedback"))
+            .and_then(|pf| pf.get("blockReason").or_else(|| pf.get("block_reason")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        *block_reason = Some(reason.to_string());
+    }
+    let Some(candidates) = chunk.get("candidates").and_then(Value::as_array) else {
+        return;
+    };
+    for cand in candidates {
+        let Some(parts) = cand
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for part in parts {
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data"))
+                && let Some(data) = inline
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let mime = inline
+                    .get("mimeType")
+                    .or_else(|| inline.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let img = ExtractedImage::Base64 {
+                    b64: data.to_string(),
+                    mime,
+                };
+                if is_thought {
+                    thought_images.push(img);
+                } else {
+                    images.push(img);
+                }
+            } else if !is_thought && let Some(t) = part.get("text").and_then(Value::as_str) {
+                text_buf.push_str(t);
+            }
+        }
+    }
+}
+
+fn finalize_gemini_extracted_images(
+    mut images: Vec<ExtractedImage>,
+    thought_images: Vec<ExtractedImage>,
+    text_buf: &str,
+    usage: Option<Value>,
+    block_reason: Option<String>,
+) -> Result<(Vec<ExtractedImage>, Option<Value>), String> {
+    if images.is_empty() && !text_buf.is_empty() {
+        extract_images_from_text(text_buf, &mut images);
+    }
+    if images.is_empty() && !thought_images.is_empty() {
+        images = thought_images;
+    }
+    dedup_extracted_images(&mut images);
+    if images.is_empty() {
+        if let Some(reason) = block_reason {
+            return Err(format!("Gemini 生图被内容安全策略拦截（{reason}）"));
+        }
+        return Err("Gemini 生图上游未返回任何可识别的图片数据".to_string());
+    }
+    Ok((images, usage))
+}
+
+fn extract_prompt_and_images_from_gemini_content(
+    content: &Value,
+    prompt_parts: &mut Vec<String>,
+    ref_images: &mut Vec<String>,
+) {
+    let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+        return;
+    };
+    for part in parts {
+        if let Some(t) = part
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            prompt_parts.push(t.to_string());
+        }
+        if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data"))
+            && let Some(data) = inline
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let mime = inline
+                .get("mimeType")
+                .or_else(|| inline.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sniff_base64_image_mime(data));
+            ref_images.push(format!("data:{mime};base64,{data}"));
+        }
+        if let Some(file_data) = part.get("fileData").or_else(|| part.get("file_data"))
+            && let Some(uri) = file_data
+                .get("fileUri")
+                .or_else(|| file_data.get("file_uri"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            ref_images.push(uri.to_string());
+        }
+    }
+}
+
+fn map_gemini_usage_to_images(u: &Value) -> Option<Value> {
+    let obj = u.as_object()?;
+    let input = obj
+        .get("promptTokenCount")
+        .or_else(|| obj.get("prompt_token_count"))
+        .and_then(Value::as_u64);
+    let output = obj
+        .get("candidatesTokenCount")
+        .or_else(|| obj.get("candidates_token_count"))
+        .and_then(Value::as_u64);
+    let total = obj
+        .get("totalTokenCount")
+        .or_else(|| obj.get("total_token_count"))
+        .and_then(Value::as_u64)
+        .or_else(|| match (input, output) {
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+            _ => None,
+        });
+    if input.is_none() && output.is_none() && total.is_none() {
+        return None;
+    }
+    Some(json!({
+        "input_tokens": input.unwrap_or(0),
+        "output_tokens": output.unwrap_or(0),
+        "total_tokens": total.unwrap_or(0),
+    }))
+}
+
+fn map_image_usage_to_gemini(usage: Option<&Value>) -> Option<Value> {
+    let u = usage?.as_object()?;
+    let prompt = u
+        .get("input_tokens")
+        .or_else(|| u.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let candidates = u
+        .get("output_tokens")
+        .or_else(|| u.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    let total =
+        u.get("total_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| match (prompt, candidates) {
+                (Some(p), Some(c)) => Some(p.saturating_add(c)),
+                _ => None,
+            });
+    if prompt.is_none() && candidates.is_none() && total.is_none() {
+        return None;
+    }
+    Some(json!({
+        "promptTokenCount": prompt.unwrap_or(0),
+        "candidatesTokenCount": candidates.unwrap_or(0),
+        "totalTokenCount": total.unwrap_or(0),
+    }))
+}
+
+// =============================================================================
 // 通用辅助函数
 // =============================================================================
 
@@ -2226,5 +3243,109 @@ mod tests {
             back_to_ark["content"]["video_url"],
             "https://cdn.example/video.mp4"
         );
+    }
+
+    #[test]
+    fn gemini_image_detection_and_converters_handle_modalities_thoughts_and_imagen() {
+        assert!(!request_wants_gemini_image(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+        })));
+        assert!(!request_wants_gemini_image(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"responseModalities": ["TEXT"]}
+        })));
+        let img_req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "a red panda on Mars"},
+                    {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+                ]
+            }],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+                "candidateCount": 2,
+                "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"}
+            }
+        });
+        assert!(request_wants_gemini_image(&img_req));
+        assert!(gemini_request_allows_text_modality(&img_req));
+        assert!(!gemini_request_allows_text_modality(&json!({
+            "generationConfig": {"responseModalities": ["IMAGE"]}
+        })));
+
+        // Gemini -> OpenAI Images 请求转换
+        let oai = build_images_request_from_gemini(&img_req, "seedream-up").unwrap();
+        assert_eq!(oai["model"], "seedream-up");
+        assert_eq!(oai["prompt"], "a red panda on Mars");
+        assert_eq!(oai["n"], 2);
+        assert_eq!(oai["size"], "2560x1440");
+        assert_eq!(oai["response_format"], "b64_json");
+        assert_eq!(oai["image"], "data:image/png;base64,iVBORw0KGgo=");
+
+        // Gemini 响应提取：忽略 thought: true 中间图，保留最终图并映射 usageMetadata
+        let gemini_resp = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "inlineData": {"mimeType": "image/png", "data": "dGhvdWdodA=="}},
+                        {"text": "Done!"},
+                        {"inlineData": {"mimeType": "image/png", "data": "ZmluYWw="}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 14,
+                "candidatesTokenCount": 1290,
+                "totalTokenCount": 1304
+            }
+        });
+        let (imgs, usage) = extract_images_from_gemini_json(&gemini_resp).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(
+            imgs[0],
+            ExtractedImage::Base64 {
+                b64: "ZmluYWw=".into(),
+                mime: Some("image/png".into())
+            }
+        );
+        let usage = usage.unwrap();
+        assert_eq!(usage["input_tokens"], 14);
+        assert_eq!(usage["output_tokens"], 1290);
+        assert_eq!(usage["total_tokens"], 1304);
+
+        // OpenAI Images <-> Gemini Imagen :predict
+        let imagen_req = build_gemini_imagen_request(&json!({
+            "prompt": "a golden fox",
+            "n": 2,
+            "size": "2560x1440",
+            "output_format": "webp"
+        }))
+        .unwrap();
+        assert_eq!(imagen_req["instances"][0]["prompt"], "a golden fox");
+        assert_eq!(imagen_req["parameters"]["sampleCount"], 2);
+        assert_eq!(imagen_req["parameters"]["aspectRatio"], "16:9");
+        assert_eq!(imagen_req["parameters"]["imageSize"], "2K");
+        assert_eq!(
+            imagen_req["parameters"]["outputOptions"]["mimeType"],
+            "image/webp"
+        );
+
+        let imagen_imgs = extract_images_from_imagen_json(&json!({
+            "predictions": [
+                {"bytesBase64Encoded": "iVBORw0KGgo=", "mimeType": "image/png"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(imagen_imgs.len(), 1);
+
+        let oai_from_imagen = build_images_request_from_imagen(&imagen_req, "gpt-image-1").unwrap();
+        assert_eq!(oai_from_imagen["model"], "gpt-image-1");
+        assert_eq!(oai_from_imagen["prompt"], "a golden fox");
+        assert_eq!(oai_from_imagen["n"], 2);
+        assert_eq!(oai_from_imagen["size"], "2560x1440");
+        assert_eq!(oai_from_imagen["response_format"], "b64_json");
     }
 }

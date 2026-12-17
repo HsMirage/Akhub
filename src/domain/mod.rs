@@ -83,9 +83,15 @@ pub enum MediaCapability {
     /// 上游支持通过 `POST /v1/chat/completions` 生图（返回图片 URL / `data:` URI）。
     #[serde(rename = "chat_images")]
     ChatImages,
-    /// 显式授权将下游 `POST /v1/chat/completions` 适配转发至上游 `POST /v1/images/generations`。
+    /// 显式授权将下游 `POST /v1/chat/completions` 适配转发至上游生图接口（OpenAI Images 或 Gemini 生图）。
     #[serde(rename = "chat_to_images")]
     ChatToImages,
+    /// 上游支持 Gemini `:generateContent` / `:streamGenerateContent` 原生多模态生图（Nano Banana 等）。
+    #[serde(rename = "gemini_images")]
+    GeminiImages,
+    /// 上游支持 Gemini Imagen `:predict` 生图接口（Imagen 3 / 4 等）。
+    #[serde(rename = "gemini_imagen")]
+    GeminiImagen,
     /// 上游支持 OpenAI Videos 接口（`/v1/videos*`）。
     #[serde(rename = "openai_videos")]
     OpenAiVideos,
@@ -98,10 +104,12 @@ pub enum MediaCapability {
 }
 
 impl MediaCapability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::NativeImages,
         Self::ChatImages,
         Self::ChatToImages,
+        Self::GeminiImages,
+        Self::GeminiImagen,
         Self::OpenAiVideos,
         Self::ArkVideoTasks,
         Self::MinimaxVideo,
@@ -112,6 +120,8 @@ impl MediaCapability {
             Self::NativeImages => "native_images",
             Self::ChatImages => "chat_images",
             Self::ChatToImages => "chat_to_images",
+            Self::GeminiImages => "gemini_images",
+            Self::GeminiImagen => "gemini_imagen",
             Self::OpenAiVideos => "openai_videos",
             Self::ArkVideoTasks => "ark_video_tasks",
             Self::MinimaxVideo => "minimax_video",
@@ -123,6 +133,8 @@ impl MediaCapability {
             "native_images" => Some(Self::NativeImages),
             "chat_images" => Some(Self::ChatImages),
             "chat_to_images" => Some(Self::ChatToImages),
+            "gemini_images" => Some(Self::GeminiImages),
+            "gemini_imagen" => Some(Self::GeminiImagen),
             "openai_videos" => Some(Self::OpenAiVideos),
             "ark_video_tasks" => Some(Self::ArkVideoTasks),
             "minimax_video" => Some(Self::MinimaxVideo),
@@ -155,8 +167,15 @@ impl MediaCapabilities {
         self.0.contains(&cap)
     }
 
+    pub fn has_native_images_explicit(&self) -> bool {
+        self.contains(MediaCapability::NativeImages)
+    }
+
     pub fn has_native_images(&self) -> bool {
-        self.contains(MediaCapability::NativeImages) || self.contains(MediaCapability::ChatToImages)
+        self.contains(MediaCapability::NativeImages)
+            || (self.contains(MediaCapability::ChatToImages)
+                && !self.contains(MediaCapability::GeminiImages)
+                && !self.contains(MediaCapability::GeminiImagen))
     }
 
     pub fn has_chat_images(&self) -> bool {
@@ -165,6 +184,14 @@ impl MediaCapabilities {
 
     pub fn has_chat_to_images(&self) -> bool {
         self.contains(MediaCapability::ChatToImages)
+    }
+
+    pub fn has_gemini_images(&self) -> bool {
+        self.contains(MediaCapability::GeminiImages)
+    }
+
+    pub fn has_gemini_imagen(&self) -> bool {
+        self.contains(MediaCapability::GeminiImagen)
     }
 
     pub fn has_openai_videos(&self) -> bool {

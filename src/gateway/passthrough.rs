@@ -3022,9 +3022,100 @@ impl Walk<'_> {
                         degraded: Vec::new(),
                     })
                 }
+                endpoints::MediaAdapter::ImagesToGemini => {
+                    let body = media::build_gemini_image_request(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                        self.forward.raw.as_ref(),
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::ImagesToGeminiImagen => {
+                    let body = media::build_gemini_imagen_request(&self.forward.body)
+                        .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
                 endpoints::MediaAdapter::ChatToImages => {
                     let body =
                         media::build_images_request_from_chat(&self.forward.body, upstream_model)
+                            .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::ChatToGeminiImages => {
+                    let body = media::build_gemini_image_request_from_chat(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::ChatToGeminiImagen => {
+                    let body = media::build_gemini_imagen_request_from_chat(&self.forward.body)
+                        .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::GeminiToImages => {
+                    let body =
+                        media::build_images_request_from_gemini(&self.forward.body, upstream_model)
+                            .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::GeminiImagenToImages => {
+                    let body =
+                        media::build_images_request_from_imagen(&self.forward.body, upstream_model)
                             .map_err(terminal_err)?;
                     Ok(Prepared {
                         endpoint: choice.endpoint,
@@ -3943,7 +4034,7 @@ async fn attempt(
     streaming: bool,
     timeout: Duration,
 ) -> Result<Success, AttemptFailure> {
-    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared);
     // 记录上游已返回的 HTTP 状态码（如 202 Accepted 后进入 `complete_job` 轮询），
     // 确保外层 `attempt` 先到期取消轮询时，请求记录仍保留真实的 202 而不是 None。
     let observed_status = std::sync::atomic::AtomicU16::new(0);
@@ -3997,7 +4088,7 @@ async fn attempt_inner(
 ) -> Result<Success, AttemptFailure> {
     let account = &target.account;
     let spec = prepared.endpoint.spec();
-    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared);
     if timeout.is_zero() {
         return Err(AttemptFailure::switchable(
             ErrorCode::UpstreamTimeout,
@@ -4005,20 +4096,41 @@ async fn attempt_inner(
         ));
     }
 
-    let raw_query = forward.chain.meta.raw_query.as_deref();
+    let raw_query = if prepared.media_adapter.is_some() {
+        None
+    } else {
+        forward.chain.meta.raw_query.as_deref()
+    };
     let url = if spec.model_source == upstream::ModelSource::UrlPath {
-        let version = forward
-            .chain
-            .meta
-            .gemini_version
-            .as_deref()
-            .unwrap_or("v1beta");
-        let action = forward
-            .chain
-            .meta
-            .gemini_action
-            .as_deref()
-            .unwrap_or("generateContent");
+        let version = if prepared.media_adapter.is_some() {
+            "v1beta"
+        } else {
+            forward
+                .chain
+                .meta
+                .gemini_version
+                .as_deref()
+                .unwrap_or("v1beta")
+        };
+        let default_action = match prepared.endpoint {
+            Endpoint::GeminiStreamGenerateContent => "streamGenerateContent",
+            Endpoint::GeminiPredict => "predict",
+            Endpoint::GeminiPredictLongRunning => "predictLongRunning",
+            Endpoint::GeminiCountTokens => "countTokens",
+            Endpoint::GeminiEmbedContent => "embedContent",
+            Endpoint::GeminiBatchEmbedContents => "batchEmbedContents",
+            _ => "generateContent",
+        };
+        let action = if prepared.media_adapter.is_some() {
+            default_action
+        } else {
+            forward
+                .chain
+                .meta
+                .gemini_action
+                .as_deref()
+                .unwrap_or(default_action)
+        };
         upstream::build_gemini_url(
             &account.base_url,
             version,
@@ -4232,10 +4344,25 @@ async fn attempt_inner(
             error,
             upstream_status: Some(StatusCode::ACCEPTED),
         })?;
-        if prepared.media_adapter == Some(endpoints::MediaAdapter::ChatToImages) {
-            return finish_chat_to_images_success(
-                forward, target, prepared, streaming, &parsed, sent_at, api_key,
-            );
+        match prepared.media_adapter {
+            Some(endpoints::MediaAdapter::ChatToImages) => {
+                return finish_chat_to_images_success(
+                    forward, target, prepared, streaming, &parsed, sent_at, api_key,
+                );
+            }
+            Some(endpoints::MediaAdapter::GeminiToImages) => {
+                return finish_gemini_to_images_success(
+                    forward, target, prepared, &parsed, sent_at, api_key,
+                )
+                .await;
+            }
+            Some(endpoints::MediaAdapter::GeminiImagenToImages) => {
+                return finish_gemini_imagen_to_images_success(
+                    forward, target, prepared, &parsed, sent_at, api_key,
+                )
+                .await;
+            }
+            _ => {}
         }
         if media::client_wants_b64_json(&forward.body, forward.raw.as_ref())
             && let Err(reason) = media::backfill_b64_json(
@@ -4789,7 +4916,7 @@ async fn commit_stream(
                     "账号「{}」的流式响应在产生内容前就结束",
                     target.account.name
                 );
-                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                if is_non_idempotent_paid_create(forward, prepared) {
                     return Err(AttemptFailure::AcceptedJob {
                         error: GatewayError::new(
                             ErrorCode::UpstreamProtocolError,
@@ -4816,7 +4943,7 @@ async fn commit_stream(
                     target.account.name,
                     safe_reason(&error)
                 );
-                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                if is_non_idempotent_paid_create(forward, prepared) {
                     return Err(AttemptFailure::AcceptedJob {
                         error: GatewayError::new(
                             code,
@@ -4835,7 +4962,7 @@ async fn commit_stream(
                     "账号「{}」的流式响应在首个语义内容前空闲超时",
                     target.account.name
                 );
-                if is_non_idempotent_paid_create(forward, prepared.endpoint) {
+                if is_non_idempotent_paid_create(forward, prepared) {
                     return Err(AttemptFailure::AcceptedJob {
                         error: GatewayError::new(
                             ErrorCode::UpstreamTimeout,
@@ -5031,7 +5158,7 @@ async fn commit_body(
 ) -> Result<Success, AttemptFailure> {
     let key_digest = credential.map(|credential| credential.credential_digest.as_str());
     let spec = prepared.endpoint.spec();
-    let guard_paid = is_non_idempotent_paid_create(forward, prepared.endpoint);
+    let guard_paid = is_non_idempotent_paid_create(forward, prepared);
     let headers = response.headers().clone();
     let bytes = read_upstream_body(response, MAX_UPSTREAM_BODY_BYTES)
         .await
@@ -5415,7 +5542,7 @@ async fn classify_upstream_error(
         });
 
     if is_switchable_status(status) {
-        if is_non_idempotent_paid_create(forward, prepared.endpoint)
+        if is_non_idempotent_paid_create(forward, prepared)
             && matches!(
                 status,
                 StatusCode::REQUEST_TIMEOUT | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
@@ -6304,13 +6431,15 @@ fn is_json_content_type(response: &reqwest::Response) -> bool {
 ///
 /// 仅 OpenAI 协议族转发 `idempotency-key` 请求头；Gemini 原生端点不会将该头转发给上游，
 /// 因此 `GeminiPredict` / `GeminiPredictLongRunning` 即使客户端带了该头也必须禁止自动换号重试。
-fn is_non_idempotent_paid_create(forward: &Forward, endpoint: Endpoint) -> bool {
+fn is_non_idempotent_paid_create(forward: &Forward, prepared: &Prepared) -> bool {
+    let endpoint = prepared.endpoint;
     let forwards_idempotency_key = matches!(
         endpoint.protocol(),
         Protocol::OpenAiChat | Protocol::OpenAiResponses
     );
     (forward.endpoint.spec().non_idempotent_paid_create
-        || endpoint.spec().non_idempotent_paid_create)
+        || endpoint.spec().non_idempotent_paid_create
+        || prepared.media_adapter.is_some())
         && !(forwards_idempotency_key && forward.downstream_headers.contains_key("idempotency-key"))
 }
 
@@ -6743,70 +6872,45 @@ async fn commit_adapted_media_response(
                 let usage = chat_json.get("usage").cloned();
                 (imgs, usage)
             };
-            let wants_b64 = media::client_wants_b64_json(&forward.body, forward.raw.as_ref());
-            let is_async = forward.endpoint.submits_image_task();
-            let out_json = media::build_images_response_from_chat(
-                &forward.state,
-                target.account.allow_private_network,
-                images,
-                wants_b64,
-                usage_val,
-                is_async,
+            finish_extracted_images_to_openai_response(
+                forward, target, prepared, images, usage_val, status, sent_at, key_digest, api_key,
             )
             .await
-            .map_err(accepted_err)?;
-
-            if is_async {
-                let meta_json = serde_json::to_string(&media::ImageTaskMeta {
-                    response_format: wants_b64.then(|| "b64_json".into()),
-                    synthetic_result: Some(out_json.clone()),
-                })
-                .ok();
-                remember_upstream_resource_with_meta(
-                    forward,
-                    target,
-                    key_digest,
-                    upstream::ResourceKind::ImageTask,
-                    &out_json,
-                    meta_json,
-                )
-                .await;
+        }
+        endpoints::MediaAdapter::ImagesToGemini => {
+            let (images, usage_val) = if is_sse {
+                media::extract_images_from_gemini_sse(&bytes).map_err(accepted_err)?
+            } else {
+                let gemini_json: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| accepted_err("Gemini 生图上游响应不是合法 JSON".into()))?;
+                if gemini_json
+                    .get("error")
+                    .is_some_and(|error| !error.is_null())
+                {
+                    return Err(accepted_err("Gemini 生图上游返回了错误对象".into()));
+                }
+                media::extract_images_from_gemini_json(&gemini_json).map_err(accepted_err)?
+            };
+            finish_extracted_images_to_openai_response(
+                forward, target, prepared, images, usage_val, status, sent_at, key_digest, api_key,
+            )
+            .await
+        }
+        endpoints::MediaAdapter::ImagesToGeminiImagen => {
+            let imagen_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("Gemini Imagen 上游响应不是合法 JSON".into()))?;
+            if imagen_json
+                .get("error")
+                .is_some_and(|error| !error.is_null())
+            {
+                return Err(accepted_err("Gemini Imagen 上游返回了错误对象".into()));
             }
-
-            let out_status = if is_async {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            let mut headers = HeaderMap::new();
-            headers.insert("content-type", HeaderValue::from_static("application/json"));
-            let usage_src = if is_async {
-                out_json.get("result").unwrap_or(&out_json)
-            } else {
-                &out_json
-            };
-            Ok(Success {
-                status: out_status,
-                streamed: false,
-                raw_streamed: false,
-                response: build_response(
-                    forward,
-                    out_status,
-                    &headers,
-                    prepared,
-                    Body::from(out_json.to_string()),
-                ),
-                first_token: Some(sent_at.elapsed()),
-                first_byte: None,
-                first_content: None,
-                output_tokens: stream::output_tokens(usage_src),
-                usage_tokens: stream::usage_tokens(usage_src),
-                usage_parts: stream::usage_parts(usage_src),
-                usage_detail: Some(stream::usage_breakdown(usage_src)),
-                stream_state: None,
-                upstream_activity: None,
-                degraded: None,
-            })
+            let images =
+                media::extract_images_from_imagen_json(&imagen_json).map_err(accepted_err)?;
+            finish_extracted_images_to_openai_response(
+                forward, target, prepared, images, None, status, sent_at, key_digest, api_key,
+            )
+            .await
         }
         endpoints::MediaAdapter::ChatToImages => {
             let parsed: serde_json::Value = serde_json::from_slice(&bytes)
@@ -6817,6 +6921,91 @@ async fn commit_adapted_media_response(
             finish_chat_to_images_success(
                 forward, target, prepared, streaming, &parsed, sent_at, api_key,
             )
+        }
+        endpoints::MediaAdapter::ChatToGeminiImages => {
+            let (images, usage_val) = if is_sse {
+                media::extract_images_from_gemini_sse(&bytes).map_err(accepted_err)?
+            } else {
+                let gemini_json: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| accepted_err("Gemini 生图上游响应不是合法 JSON".into()))?;
+                if gemini_json
+                    .get("error")
+                    .is_some_and(|error| !error.is_null())
+                {
+                    return Err(accepted_err("Gemini 生图上游返回了错误对象".into()));
+                }
+                media::extract_images_from_gemini_json(&gemini_json).map_err(accepted_err)?
+            };
+            let images_json = media::build_images_response_from_chat(
+                &forward.state,
+                target.account.allow_private_network,
+                images,
+                false,
+                usage_val,
+                false,
+            )
+            .await
+            .map_err(accepted_err)?;
+            finish_chat_to_images_success(
+                forward,
+                target,
+                prepared,
+                streaming,
+                &images_json,
+                sent_at,
+                api_key,
+            )
+        }
+        endpoints::MediaAdapter::ChatToGeminiImagen => {
+            let imagen_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("Gemini Imagen 上游响应不是合法 JSON".into()))?;
+            if imagen_json
+                .get("error")
+                .is_some_and(|error| !error.is_null())
+            {
+                return Err(accepted_err("Gemini Imagen 上游返回了错误对象".into()));
+            }
+            let images =
+                media::extract_images_from_imagen_json(&imagen_json).map_err(accepted_err)?;
+            let images_json = media::build_images_response_from_chat(
+                &forward.state,
+                target.account.allow_private_network,
+                images,
+                false,
+                None,
+                false,
+            )
+            .await
+            .map_err(accepted_err)?;
+            finish_chat_to_images_success(
+                forward,
+                target,
+                prepared,
+                streaming,
+                &images_json,
+                sent_at,
+                api_key,
+            )
+        }
+        endpoints::MediaAdapter::GeminiToImages => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("上游生图响应不是合法 JSON".into()))?;
+            if parsed.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("上游生图接口返回了错误对象".into()));
+            }
+            finish_gemini_to_images_success(forward, target, prepared, &parsed, sent_at, api_key)
+                .await
+        }
+        endpoints::MediaAdapter::GeminiImagenToImages => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("上游生图响应不是合法 JSON".into()))?;
+            if parsed.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("上游生图接口返回了错误对象".into()));
+            }
+            finish_gemini_imagen_to_images_success(
+                forward, target, prepared, &parsed, sent_at, api_key,
+            )
+            .await
         }
         endpoints::MediaAdapter::OpenAiVideosToArk => {
             let ark_json: serde_json::Value = serde_json::from_slice(&bytes)
@@ -6920,6 +7109,214 @@ async fn commit_adapted_media_response(
             })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_extracted_images_to_openai_response(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    images: Vec<media::ExtractedImage>,
+    usage_val: Option<serde_json::Value>,
+    upstream_status: StatusCode,
+    sent_at: Instant,
+    key_digest: Option<&str>,
+    api_key: &str,
+) -> Result<Success, AttemptFailure> {
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    let accepted_err = |msg: String| AttemptFailure::AcceptedJob {
+        error: GatewayError::new(ErrorCode::UpstreamProtocolError, msg.clone())
+            .with_public_message(redactor.message(&msg))
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        upstream_status: Some(upstream_status),
+    };
+    let wants_b64 = media::client_wants_b64_json(&forward.body, forward.raw.as_ref());
+    let is_async = forward.endpoint.submits_image_task();
+    let out_json = media::build_images_response_from_chat(
+        &forward.state,
+        target.account.allow_private_network,
+        images,
+        wants_b64,
+        usage_val,
+        is_async,
+    )
+    .await
+    .map_err(accepted_err)?;
+
+    if is_async {
+        let meta_json = serde_json::to_string(&media::ImageTaskMeta {
+            response_format: wants_b64.then(|| "b64_json".into()),
+            synthetic_result: Some(out_json.clone()),
+        })
+        .ok();
+        remember_upstream_resource_with_meta(
+            forward,
+            target,
+            key_digest,
+            upstream::ResourceKind::ImageTask,
+            &out_json,
+            meta_json,
+        )
+        .await;
+    }
+
+    let out_status = if is_async {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    let usage_src = if is_async {
+        out_json.get("result").unwrap_or(&out_json)
+    } else {
+        &out_json
+    };
+    Ok(Success {
+        status: out_status,
+        streamed: false,
+        raw_streamed: false,
+        response: build_response(
+            forward,
+            out_status,
+            &headers,
+            prepared,
+            Body::from(out_json.to_string()),
+        ),
+        first_token: Some(sent_at.elapsed()),
+        first_byte: None,
+        first_content: None,
+        output_tokens: stream::output_tokens(usage_src),
+        usage_tokens: stream::usage_tokens(usage_src),
+        usage_parts: stream::usage_parts(usage_src),
+        usage_detail: Some(stream::usage_breakdown(usage_src)),
+        stream_state: None,
+        upstream_activity: None,
+        degraded: None,
+    })
+}
+
+async fn finish_gemini_to_images_success(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    images_json: &serde_json::Value,
+    sent_at: Instant,
+    api_key: &str,
+) -> Result<Success, AttemptFailure> {
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    let accepted_err = |msg: String| AttemptFailure::AcceptedJob {
+        error: GatewayError::new(ErrorCode::UpstreamProtocolError, msg.clone())
+            .with_public_message(redactor.message(&msg))
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        upstream_status: Some(StatusCode::OK),
+    };
+    let allow_text = media::gemini_request_allows_text_modality(&forward.body);
+    let gemini_json = media::build_gemini_response_from_images(
+        &forward.state,
+        target.account.allow_private_network,
+        images_json,
+        &forward.logical_model,
+        allow_text,
+    )
+    .await
+    .map_err(accepted_err)?;
+
+    let mut headers = HeaderMap::new();
+    let body = if forward.endpoint == Endpoint::GeminiStreamGenerateContent {
+        if query_is_alt_sse(forward.chain.meta.raw_query.as_deref()) {
+            headers.insert(
+                "content-type",
+                HeaderValue::from_static("text/event-stream"),
+            );
+            Body::from(media::build_gemini_sse_from_response(&gemini_json))
+        } else {
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Body::from(serde_json::Value::Array(vec![gemini_json]).to_string())
+        }
+    } else {
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        Body::from(gemini_json.to_string())
+    };
+    Ok(Success {
+        status: StatusCode::OK,
+        streamed: false,
+        raw_streamed: false,
+        response: build_response(forward, StatusCode::OK, &headers, prepared, body),
+        first_token: Some(sent_at.elapsed()),
+        first_byte: None,
+        first_content: None,
+        output_tokens: stream::output_tokens(images_json),
+        usage_tokens: stream::usage_tokens(images_json),
+        usage_parts: stream::usage_parts(images_json),
+        usage_detail: Some(stream::usage_breakdown(images_json)),
+        stream_state: None,
+        upstream_activity: None,
+        degraded: None,
+    })
+}
+
+async fn finish_gemini_imagen_to_images_success(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    images_json: &serde_json::Value,
+    sent_at: Instant,
+    api_key: &str,
+) -> Result<Success, AttemptFailure> {
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    let accepted_err = |msg: String| AttemptFailure::AcceptedJob {
+        error: GatewayError::new(ErrorCode::UpstreamProtocolError, msg.clone())
+            .with_public_message(redactor.message(&msg))
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        upstream_status: Some(StatusCode::OK),
+    };
+    let imagen_json = media::build_imagen_response_from_images(
+        &forward.state,
+        target.account.allow_private_network,
+        images_json,
+    )
+    .await
+    .map_err(accepted_err)?;
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    Ok(Success {
+        status: StatusCode::OK,
+        streamed: false,
+        raw_streamed: false,
+        response: build_response(
+            forward,
+            StatusCode::OK,
+            &headers,
+            prepared,
+            Body::from(imagen_json.to_string()),
+        ),
+        first_token: Some(sent_at.elapsed()),
+        first_byte: None,
+        first_content: None,
+        output_tokens: stream::output_tokens(images_json),
+        usage_tokens: stream::usage_tokens(images_json),
+        usage_parts: stream::usage_parts(images_json),
+        usage_detail: Some(stream::usage_breakdown(images_json)),
+        stream_state: None,
+        upstream_activity: None,
+        degraded: None,
+    })
 }
 
 fn finish_chat_to_images_success(

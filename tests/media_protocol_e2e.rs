@@ -31,8 +31,23 @@ use serde_json::{Value, json};
 struct SeenRequest {
     method: String,
     path: String,
+    query: Option<String>,
     headers: HeaderMap,
     body: Vec<u8>,
+}
+
+impl SeenRequest {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("upstream body should be valid JSON")
+    }
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    // 合法 PNG 魔数头（供 sniff_media_mime / sniff_base64_image_mime 识别为 image/png）。
+    vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
+    ]
 }
 
 type Responder = Arc<dyn Fn(&SeenRequest) -> Response + Send + Sync>;
@@ -62,6 +77,7 @@ impl MockUpstream {
             let rec = SeenRequest {
                 method: method.to_string(),
                 path: uri.path().to_string(),
+                query: uri.query().map(str::to_string),
                 headers,
                 body: body.to_vec(),
             };
@@ -1184,4 +1200,549 @@ async fn dual_image_capability_falls_back_on_404_and_backup_preserves_media_capa
         restored_models[0].media_capabilities.as_ref(),
         Some(&expected)
     );
+}
+
+/// 8. `ImagesToGemini` 与 `ImagesToGeminiImagen`：
+///    - OpenAI `POST /v1/images/generations`（含远程参考图 URL 与 `aspect_ratio`+`resolution`）→
+///      上游 Gemini `:generateContent`（自动下载参考图转为 `inlineData`、过滤 `thought: true` 中间图）；
+///    - OpenAI `POST /v1/images/edits` multipart 上传 → 上游 Gemini `:generateContent`；
+///    - OpenAI `POST /v1/images/generations/async` → 合成完成态异步任务 + `GET /v1/images/tasks/{id}`；
+///    - OpenAI `POST /v1/images/generations` → 上游 Gemini Imagen `:predict`。
+#[tokio::test]
+async fn images_to_gemini_and_imagen_adapters_e2e() {
+    let ref_png = tiny_png_bytes();
+    let ref_png_b64 = base64::engine::general_purpose::STANDARD.encode(&ref_png);
+    let final_png = tiny_png_bytes();
+    let final_png_b64 = base64::engine::general_purpose::STANDARD.encode(&final_png);
+    let final_b64_for_gemini = final_png_b64.clone();
+    let final_b64_for_imagen = final_png_b64.clone();
+    let ref_png_for_cdn = ref_png.clone();
+
+    let (cdn_url, _) = MockUpstream::spawn(move |req| match req.path.as_str() {
+        "/ref.png" => (
+            StatusCode::OK,
+            [("content-type", "image/png")],
+            ref_png_for_cdn.clone(),
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+
+    let (gemini_url, gemini_seen) = MockUpstream::spawn(move |req| {
+        if req.path == "/v1beta/models/gemini-3-pro-image-preview:generateContent" {
+            return axum::Json(json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "inlineData": {"mimeType": "image/png", "data": "dGhvdWdodC1kcmFmdA=="}},
+                            {"text": "Generated your image."},
+                            {"inlineData": {"mimeType": "image/png", "data": final_b64_for_gemini}}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 20,
+                    "candidatesTokenCount": 1290,
+                    "totalTokenCount": 1310
+                }
+            }))
+            .into_response();
+        }
+        if req.path == "/v1beta/models/imagen-4.0-generate-001:predict" {
+            return axum::Json(json!({
+                "predictions": [{
+                    "bytesBase64Encoded": final_b64_for_imagen,
+                    "mimeType": "image/png"
+                }]
+            }))
+            .into_response();
+        }
+        StatusCode::NOT_FOUND.into_response()
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "gemini-banana",
+            &gemini_url,
+            Protocol::Gemini,
+            "nano-banana",
+            "gemini-3-pro-image-preview",
+            100,
+        )
+        .media_capabilities([MediaCapability::GeminiImages]),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "gemini-imagen",
+            &gemini_url,
+            Protocol::Gemini,
+            "imagen-4",
+            "imagen-4.0-generate-001",
+            100,
+        )
+        .media_capabilities([MediaCapability::GeminiImagen]),
+    )
+    .await;
+
+    // 8a. JSON /v1/images/generations + 远程参考图 URL + aspect_ratio/resolution -> Gemini :generateContent
+    let resp = client()
+        .post(format!("{}/v1/images/generations", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "nano-banana",
+            "prompt": "turn this into watercolor",
+            "reference_images": [format!("{cdn_url}/ref.png")],
+            "aspect_ratio": "16:9",
+            "resolution": "2K"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["data"][0]["b64_json"], final_png_b64);
+    assert_eq!(body["usage"]["input_tokens"], 20);
+    assert_eq!(body["usage"]["output_tokens"], 1290);
+    assert_eq!(body["usage"]["total_tokens"], 1310);
+
+    {
+        let recs = gemini_seen.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].path,
+            "/v1beta/models/gemini-3-pro-image-preview:generateContent"
+        );
+        assert!(recs[0].headers.contains_key("x-goog-api-key"));
+        let body = recs[0].json();
+        assert!(body.get("model").is_none());
+        assert_eq!(
+            body["generationConfig"]["responseModalities"],
+            json!(["TEXT", "IMAGE"])
+        );
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["aspectRatio"],
+            "16:9"
+        );
+        assert_eq!(body["generationConfig"]["imageConfig"]["imageSize"], "2K");
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "turn this into watercolor");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], ref_png_b64);
+    }
+
+    // 8b. Multipart /v1/images/edits -> Gemini :generateContent
+    let boundary = "----akhubGeminiEditBoundary";
+    let mut mp = Vec::new();
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nnano-banana\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd a rainbow\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"src.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp.extend_from_slice(&ref_png);
+    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let edit_resp = client()
+        .post(format!("{}/v1/images/edits", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), StatusCode::OK);
+    let edit_json: Value = edit_resp.json().await.unwrap();
+    assert_eq!(edit_json["data"][0]["b64_json"], final_png_b64);
+
+    // 8c. Async /v1/images/generations/async -> 完成态任务 + GET /v1/images/tasks/{id}
+    let async_resp = client()
+        .post(format!("{}/v1/images/generations/async", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "nano-banana",
+            "prompt": "async banana art"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(async_resp.status(), StatusCode::ACCEPTED);
+    let async_json: Value = async_resp.json().await.unwrap();
+    let task_id = async_json["id"].as_str().unwrap().to_string();
+    assert_eq!(async_json["status"], "completed");
+    assert_eq!(async_json["result"]["data"][0]["b64_json"], final_png_b64);
+    let calls_before_poll = gemini_seen.lock().unwrap().len();
+    let poll_resp = client()
+        .get(format!("{}/v1/images/tasks/{task_id}", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_resp.status(), StatusCode::OK);
+    let poll_json: Value = poll_resp.json().await.unwrap();
+    assert_eq!(poll_json["result"]["data"][0]["b64_json"], final_png_b64);
+    assert_eq!(gemini_seen.lock().unwrap().len(), calls_before_poll);
+
+    // 8d. OpenAI /v1/images/generations -> Gemini Imagen :predict
+    let imagen_resp = client()
+        .post(format!("{}/v1/images/generations", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "imagen-4",
+            "prompt": "photorealistic snow leopard",
+            "size": "1344x768",
+            "n": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imagen_resp.status(), StatusCode::OK);
+    let imagen_json: Value = imagen_resp.json().await.unwrap();
+    assert_eq!(imagen_json["data"][0]["b64_json"], final_png_b64);
+    {
+        let recs = gemini_seen.lock().unwrap();
+        let last = recs.last().unwrap();
+        let last_json = last.json();
+        assert_eq!(last.path, "/v1beta/models/imagen-4.0-generate-001:predict");
+        assert_eq!(
+            last_json["instances"][0]["prompt"],
+            "photorealistic snow leopard"
+        );
+        assert_eq!(last_json["parameters"]["aspectRatio"], "16:9");
+        assert_eq!(last_json["parameters"]["sampleCount"], 1);
+    }
+}
+
+/// 9. `ChatToGeminiImages` 与 `ChatToGeminiImagen`：
+///    显式声明 `chat_to_images` + `gemini_images` / `gemini_imagen` 时，
+///    OpenAI `/v1/chat/completions`（非流式 & 流式 SSE）适配到 Gemini `:generateContent` / `:predict`，
+///    并将生成的 `inlineData` / `predictions` 包装为标准 Markdown `data:image/png;base64,...`。
+#[tokio::test]
+async fn chat_to_gemini_images_and_imagen_e2e() {
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(tiny_png_bytes());
+    let b64_gemini = png_b64.clone();
+    let b64_imagen = png_b64.clone();
+
+    let (up_url, seen) = MockUpstream::spawn(move |req| match req.path.as_str() {
+        "/v1beta/models/gemini-2.5-flash-image:generateContent" => axum::Json(json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": b64_gemini}}]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 9,
+                "candidatesTokenCount": 512,
+                "totalTokenCount": 521
+            }
+        }))
+        .into_response(),
+        "/v1beta/models/imagen-3.0-generate-002:predict" => axum::Json(json!({
+            "predictions": [{"bytesBase64Encoded": b64_imagen, "mimeType": "image/png"}]
+        }))
+        .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "chat-gemini-img",
+            &up_url,
+            Protocol::Gemini,
+            "banana-chat",
+            "gemini-2.5-flash-image",
+            100,
+        )
+        .target_media_capabilities([MediaCapability::GeminiImages, MediaCapability::ChatToImages]),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "chat-imagen",
+            &up_url,
+            Protocol::Gemini,
+            "imagen-chat",
+            "imagen-3.0-generate-002",
+            100,
+        )
+        .target_media_capabilities([MediaCapability::GeminiImagen, MediaCapability::ChatToImages]),
+    )
+    .await;
+
+    let expected_md = format!("![image](data:image/png;base64,{png_b64})");
+
+    // 9a. Chat 非流式 -> Gemini :generateContent
+    let resp = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "banana-chat",
+            "messages": [{"role": "user", "content": "draw a sunny beach"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["model"], "banana-chat");
+    assert_eq!(body["choices"][0]["message"]["content"], expected_md);
+    assert_eq!(body["usage"]["total_tokens"], 521);
+
+    // 9b. Chat 流式 SSE -> Gemini :generateContent
+    let sse_resp = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "banana-chat",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "draw a sunny beach"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.contains(&expected_md));
+    assert!(sse_text.contains("\"total_tokens\":521"));
+    assert!(sse_text.contains("data: [DONE]"));
+
+    // 9c. Chat 非流式 -> Gemini Imagen :predict
+    let imagen_chat = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "imagen-chat",
+            "messages": [{"role": "user", "content": "draw a lighthouse"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imagen_chat.status(), StatusCode::OK);
+    let imagen_body: Value = imagen_chat.json().await.unwrap();
+    assert_eq!(imagen_body["choices"][0]["message"]["content"], expected_md);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+/// 10. `GeminiToImages` 与 `GeminiImagenToImages`：
+///     OpenAI-only（`adaptive_protocol: false`、`native_images`）账号承接下游 Gemini
+///     `:generateContent` / `:streamGenerateContent?alt=sse` / `:streamGenerateContent`（JSON 数组）
+///     以及 Imagen `:predict` 请求，安全拉取上游返回的图片 URL 并包装为 Gemini `inlineData` / `predictions`；
+///     同时验证不带 IMAGE 模态的普通 Gemini 文本对话绝不会被误劫持。
+#[tokio::test]
+async fn gemini_to_openai_images_and_imagen_e2e() {
+    let generated_png = tiny_png_bytes();
+    let generated_b64 = base64::engine::general_purpose::STANDARD.encode(&generated_png);
+    let png_for_cdn = generated_png.clone();
+
+    let (cdn_url, _) = MockUpstream::spawn(move |req| match req.path.as_str() {
+        "/generated.png" => (
+            StatusCode::OK,
+            [("content-type", "image/png")],
+            png_for_cdn.clone(),
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+
+    let img_url_for_up = format!("{cdn_url}/generated.png");
+    let (up_url, up_seen) = MockUpstream::spawn(move |req| match req.path.as_str() {
+        "/v1/images/generations" => axum::Json(json!({
+            "created": 1_730_000_999,
+            "data": [{
+                "url": img_url_for_up,
+                "revised_prompt": "A cinematic red panda on Mars"
+            }],
+            "usage": {
+                "input_tokens": 15,
+                "output_tokens": 64,
+                "total_tokens": 79
+            }
+        }))
+        .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "oai-only-images",
+            &up_url,
+            Protocol::OpenAiChat,
+            "gemini-img-alias",
+            "gpt-image-1",
+            100,
+        )
+        .pinned()
+        .media_capabilities([MediaCapability::NativeImages]),
+    )
+    .await;
+
+    // 10a. 下游 Gemini :generateContent (TEXT+IMAGE + inlineData 参考图 + imageConfig) -> OpenAI /v1/images/generations
+    let ref_b64 = base64::engine::general_purpose::STANDARD.encode(tiny_png_bytes());
+    let resp = client()
+        .post(format!(
+            "{}/v1beta/models/gemini-img-alias:generateContent",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "red panda on Mars"},
+                    {"inlineData": {"mimeType": "image/png", "data": ref_b64}}
+                ]
+            }],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+                "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["modelVersion"], "gemini-img-alias");
+    assert_eq!(body["candidates"][0]["finishReason"], "STOP");
+    let parts = body["candidates"][0]["content"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts[0]["text"], "A cinematic red panda on Mars");
+    assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(parts[1]["inlineData"]["data"], generated_b64);
+    assert_eq!(body["usageMetadata"]["promptTokenCount"], 15);
+    assert_eq!(body["usageMetadata"]["candidatesTokenCount"], 64);
+    assert_eq!(body["usageMetadata"]["totalTokenCount"], 79);
+
+    {
+        let recs = up_seen.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        let req_json = recs[0].json();
+        assert_eq!(recs[0].path, "/v1/images/generations");
+        assert!(recs[0].query.is_none());
+        assert_eq!(req_json["model"], "gpt-image-1");
+        assert_eq!(req_json["prompt"], "red panda on Mars");
+        assert_eq!(req_json["size"], "2560x1440");
+        assert_eq!(req_json["response_format"], "b64_json");
+        assert_eq!(
+            req_json["image"],
+            format!("data:image/png;base64,{ref_b64}")
+        );
+    }
+
+    // 10b. 下游 Gemini :streamGenerateContent?alt=sse (仅 IMAGE 模态) -> SSE，且不把 ?alt=sse 透传给 OpenAI
+    let sse_resp = client()
+        .post(format!(
+            "{}/v1beta/models/gemini-img-alias:streamGenerateContent?alt=sse",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "minimalist logo"}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream")
+    );
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.starts_with("data: "));
+    assert!(sse_text.contains(&generated_b64));
+    assert!(!sse_text.contains("A cinematic red panda on Mars"));
+    {
+        let recs = up_seen.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert!(recs[1].query.is_none());
+    }
+
+    // 10c. 下游 Gemini :streamGenerateContent (不带 alt=sse) -> JSON 数组
+    let arr_resp = client()
+        .post(format!(
+            "{}/v1beta/models/gemini-img-alias:streamGenerateContent",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "array logo"}]}],
+            "generationConfig": {"imageConfig": {"aspectRatio": "1:1"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arr_resp.status(), StatusCode::OK);
+    let arr_body: Value = arr_resp.json().await.unwrap();
+    assert!(arr_body.is_array());
+    assert_eq!(
+        arr_body[0]["candidates"][0]["content"]["parts"][1]["inlineData"]["data"],
+        generated_b64
+    );
+
+    // 10d. 下游 Gemini Imagen :predict -> OpenAI /v1/images/generations -> predictions[]
+    let pred_resp = client()
+        .post(format!(
+            "{}/v1beta/models/gemini-img-alias:predict",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "instances": [{"prompt": "snowy pine forest"}],
+            "parameters": {"sampleCount": 1, "aspectRatio": "16:9"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pred_resp.status(), StatusCode::OK);
+    let pred_body: Value = pred_resp.json().await.unwrap();
+    assert_eq!(
+        pred_body["predictions"][0]["bytesBase64Encoded"],
+        generated_b64
+    );
+    assert_eq!(pred_body["predictions"][0]["mimeType"], "image/png");
+
+    // 10e. 普通 Gemini 文本请求（无 IMAGE 模态也无 imageConfig）绝不被劫持到 /v1/images/generations
+    let calls_before_text = up_seen.lock().unwrap().len();
+    let text_resp = client()
+        .post(format!(
+            "{}/v1beta/models/gemini-img-alias:generateContent",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "just say hi"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!text_resp.status().is_success());
+    assert_eq!(up_seen.lock().unwrap().len(), calls_before_text);
 }

@@ -41,6 +41,11 @@ impl<'a> Translation<'a> {
         self.downstream
     }
 
+    /// 原始下游 JSON 请求体，供媒体端点路由判断请求意图（如 Gemini 生图模态）。
+    pub fn body(&self) -> &'a Value {
+        self.body
+    }
+
     /// 下游请求体的中间格式。解析失败说明请求本身有问题，与目标无关。
     fn canonical(&self) -> Result<&Request, Unsupported> {
         self.canonical

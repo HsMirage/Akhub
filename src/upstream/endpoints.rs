@@ -32,8 +32,20 @@ use crate::upstream::evidence::Evidence;
 pub enum MediaAdapter {
     /// 下游 `/v1/images/{generations,edits,generations/async,edits/async}` → 上游 `/v1/chat/completions` 生图通道。
     ImagesToChat,
+    /// 下游 `/v1/images/{generations,edits,variations,generations/async,edits/async}` → 上游 Gemini `:generateContent` 多模态生图。
+    ImagesToGemini,
+    /// 下游 `/v1/images/{generations,generations/async}` → 上游 Gemini Imagen `:predict`。
+    ImagesToGeminiImagen,
     /// 下游 `/v1/chat/completions` → 上游 `/v1/images/generations`（针对显式配置模型）。
     ChatToImages,
+    /// 下游 `/v1/chat/completions` → 上游 Gemini `:generateContent` 多模态生图（针对显式配置模型）。
+    ChatToGeminiImages,
+    /// 下游 `/v1/chat/completions` → 上游 Gemini Imagen `:predict`（针对显式配置模型）。
+    ChatToGeminiImagen,
+    /// 下游 Gemini `:generateContent` / `:streamGenerateContent`（生图请求）→ 上游 `/v1/images/generations`。
+    GeminiToImages,
+    /// 下游 Gemini Imagen `:predict` → 上游 `/v1/images/generations`。
+    GeminiImagenToImages,
     /// 下游 OpenAI `/v1/videos`（含 `/v1/videos/generations`）→ 上游 Ark `/api/v3/contents/generations/tasks`。
     OpenAiVideosToArk,
     /// 下游 Ark `/api/v3/contents/generations/tasks` → 上游 OpenAI `/v1/videos`。
@@ -78,6 +90,26 @@ fn supports_images_to_chat(endpoint: Endpoint) -> bool {
             | Endpoint::ImagesEdits
             | Endpoint::ImagesGenerationsAsync
             | Endpoint::ImagesEditsAsync
+    )
+}
+
+/// 哪些下游生图端点支持经 `ImagesToGemini` 适配到 Gemini `:generateContent`。
+fn supports_images_to_gemini(endpoint: Endpoint) -> bool {
+    matches!(
+        endpoint,
+        Endpoint::ImagesGenerations
+            | Endpoint::ImagesEdits
+            | Endpoint::ImagesVariations
+            | Endpoint::ImagesGenerationsAsync
+            | Endpoint::ImagesEditsAsync
+    )
+}
+
+/// 哪些下游生图端点支持经 `ImagesToGeminiImagen` 适配到 Gemini Imagen `:predict`。
+fn supports_images_to_gemini_imagen(endpoint: Endpoint) -> bool {
+    matches!(
+        endpoint,
+        Endpoint::ImagesGenerations | Endpoint::ImagesGenerationsAsync
     )
 }
 
@@ -142,7 +174,8 @@ pub fn choices_with_media(
     rejected: &[Endpoint],
 ) -> Result<Vec<Choice>, Unsupported> {
     // 显式配置 `chat_to_images` 的纯生图模型：将下游 `POST /v1/chat/completions`
-    // 适配转发到上游 `POST /v1/images/generations`（若同时声明 `chat_images` 则原生优先）。
+    // 适配转发到上游生图端点（OpenAI Images 或 Gemini `:generateContent` / `:predict`；
+    // 若同时声明 `chat_images` 则原生优先）。
     if downstream == Endpoint::ChatCompletions
         && let Some(caps) = media_caps
         && caps.has_chat_to_images()
@@ -154,11 +187,34 @@ pub fn choices_with_media(
                 Fidelity::Lossless,
             ));
         }
-        if !rejected.contains(&Endpoint::ImagesGenerations) {
-            out.push(Choice::adapted(
-                Endpoint::ImagesGenerations,
-                MediaAdapter::ChatToImages,
-            ));
+        let push_openai = |out: &mut Vec<Choice>| {
+            if caps.has_native_images() && !rejected.contains(&Endpoint::ImagesGenerations) {
+                out.push(Choice::adapted(
+                    Endpoint::ImagesGenerations,
+                    MediaAdapter::ChatToImages,
+                ));
+            }
+        };
+        let push_gemini = |out: &mut Vec<Choice>| {
+            if caps.has_gemini_images() && !rejected.contains(&Endpoint::GeminiGenerateContent) {
+                out.push(Choice::adapted(
+                    Endpoint::GeminiGenerateContent,
+                    MediaAdapter::ChatToGeminiImages,
+                ));
+            }
+            if caps.has_gemini_imagen() && !rejected.contains(&Endpoint::GeminiPredict) {
+                out.push(Choice::adapted(
+                    Endpoint::GeminiPredict,
+                    MediaAdapter::ChatToGeminiImagen,
+                ));
+            }
+        };
+        if account.preferred_protocol == Protocol::Gemini {
+            push_gemini(&mut out);
+            push_openai(&mut out);
+        } else {
+            push_openai(&mut out);
+            push_gemini(&mut out);
         }
         if out.is_empty() {
             return Err(Unsupported::new(format!(
@@ -166,6 +222,61 @@ pub fn choices_with_media(
                 account.name
             )));
         }
+        out.truncate(MAX_ENDPOINTS_PER_TARGET);
+        return Ok(out);
+    }
+
+    // 下游 Gemini 生图请求（`:generateContent` / `:streamGenerateContent` 携带 IMAGE 模态或 imageConfig）：
+    // 显式声明 `media_capabilities` 时，原生 `gemini_images` 优先，其次经 `GeminiToImages` 适配到
+    // OpenAI `/v1/images/generations`。普通 Gemini 文本对话请求不受影响，继续走原有原生逻辑。
+    if matches!(
+        downstream,
+        Endpoint::GeminiGenerateContent | Endpoint::GeminiStreamGenerateContent
+    ) && let Some(caps) = media_caps
+        && crate::gateway::media::request_wants_gemini_image(translation.body())
+    {
+        let mut out = Vec::new();
+        if caps.has_gemini_images() && !rejected.contains(&downstream) {
+            out.push(Choice::native(downstream, Fidelity::Lossless));
+        }
+        if caps.has_native_images() && !rejected.contains(&Endpoint::ImagesGenerations) {
+            out.push(Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::GeminiToImages,
+            ));
+        }
+        if out.is_empty() {
+            return Err(Unsupported::new(format!(
+                "账号「{}」未声明 Gemini 生图所需的能力（gemini_images / native_images）",
+                account.name
+            )));
+        }
+        out.truncate(MAX_ENDPOINTS_PER_TARGET);
+        return Ok(out);
+    }
+
+    // 下游 Gemini Imagen `:predict`：显式声明 `media_capabilities` 时，原生 `gemini_imagen` 优先，
+    // 其次经 `GeminiImagenToImages` 适配到 OpenAI `/v1/images/generations`。
+    if downstream == Endpoint::GeminiPredict
+        && let Some(caps) = media_caps
+    {
+        let mut out = Vec::new();
+        if caps.has_gemini_imagen() && !rejected.contains(&Endpoint::GeminiPredict) {
+            out.push(Choice::native(Endpoint::GeminiPredict, Fidelity::Lossless));
+        }
+        if caps.has_native_images() && !rejected.contains(&Endpoint::ImagesGenerations) {
+            out.push(Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::GeminiImagenToImages,
+            ));
+        }
+        if out.is_empty() {
+            return Err(Unsupported::new(format!(
+                "账号「{}」未声明 Gemini Imagen 所需的能力（gemini_imagen / native_images）",
+                account.name
+            )));
+        }
+        out.truncate(MAX_ENDPOINTS_PER_TARGET);
         return Ok(out);
     }
 
@@ -305,6 +416,24 @@ fn media_choices(
         if caps.has_native_images() && !rejected.contains(&downstream) {
             out.push(Choice::native(downstream, Fidelity::Lossless));
         }
+        if supports_images_to_gemini(downstream)
+            && caps.has_gemini_images()
+            && !rejected.contains(&Endpoint::GeminiGenerateContent)
+        {
+            out.push(Choice::adapted(
+                Endpoint::GeminiGenerateContent,
+                MediaAdapter::ImagesToGemini,
+            ));
+        }
+        if supports_images_to_gemini_imagen(downstream)
+            && caps.has_gemini_imagen()
+            && !rejected.contains(&Endpoint::GeminiPredict)
+        {
+            out.push(Choice::adapted(
+                Endpoint::GeminiPredict,
+                MediaAdapter::ImagesToGeminiImagen,
+            ));
+        }
         if supports_images_to_chat(downstream)
             && caps.has_chat_images()
             && !rejected.contains(&Endpoint::ChatCompletions)
@@ -316,7 +445,7 @@ fn media_choices(
         }
         if out.is_empty() {
             return Err(Unsupported::new(format!(
-                "账号「{}」未声明 /{} 所需的图片能力（native_images / chat_images）",
+                "账号「{}」未声明 /{} 所需的图片能力（native_images / gemini_images / gemini_imagen / chat_images）",
                 account.name,
                 downstream.path()
             )));
@@ -1073,6 +1202,181 @@ mod tests {
             vec![Choice::adapted(
                 Endpoint::VideosCreate,
                 MediaAdapter::ArkVideosToOpenAi
+            )]
+        );
+
+        // 6. gemini_images 账号：OpenAI Images 经 ImagesToGemini 适配到 Gemini :generateContent；
+        //    Gemini 生图请求走原生，普通 Gemini 文本请求同样正常透传。
+        let mut gemini_img_acct = account(Protocol::Gemini, false);
+        gemini_img_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::GeminiImages,
+        ]));
+        assert_eq!(
+            choices(
+                &gemini_img_acct,
+                Endpoint::ImagesGenerations,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::GeminiGenerateContent,
+                MediaAdapter::ImagesToGemini
+            )]
+        );
+        let gemini_img_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "draw a cat"}]}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
+        });
+        let gemini_img_trans = Translation::new(Protocol::Gemini, &gemini_img_body);
+        assert_eq!(
+            choices(
+                &gemini_img_acct,
+                Endpoint::GeminiGenerateContent,
+                &gemini_img_trans,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::native(
+                Endpoint::GeminiGenerateContent,
+                Fidelity::Lossless
+            )]
+        );
+
+        // 7. gemini_imagen 账号：OpenAI Images generations 适配到 :predict，edits 拒绝。
+        let mut imagen_acct = account(Protocol::Gemini, false);
+        imagen_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::GeminiImagen,
+        ]));
+        assert_eq!(
+            choices(
+                &imagen_acct,
+                Endpoint::ImagesGenerations,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::GeminiPredict,
+                MediaAdapter::ImagesToGeminiImagen
+            )]
+        );
+        assert!(
+            choices(
+                &imagen_acct,
+                Endpoint::ImagesEdits,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 8. OpenAI-only native_images 账号承接下游 Gemini 生图与 Imagen :predict，
+        //    但不劫持普通 Gemini 文本对话请求。
+        let mut oai_img_acct = account(Protocol::OpenAiChat, false);
+        oai_img_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::NativeImages,
+        ]));
+        assert_eq!(
+            choices(
+                &oai_img_acct,
+                Endpoint::GeminiGenerateContent,
+                &gemini_img_trans,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::GeminiToImages
+            )]
+        );
+        assert_eq!(
+            choices(
+                &oai_img_acct,
+                Endpoint::GeminiPredict,
+                &gemini_img_trans,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::GeminiImagenToImages
+            )]
+        );
+        let gemini_text_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+        });
+        let gemini_text_trans = Translation::new(Protocol::Gemini, &gemini_text_body);
+        assert!(
+            choices(
+                &oai_img_acct,
+                Endpoint::GeminiGenerateContent,
+                &gemini_text_trans,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 9. chat_to_images + gemini_images 组合：Chat 适配到 ChatToGeminiImages，
+        //    且不会误报支持原生 OpenAI /v1/images/generations。
+        let chat_gemini_caps = MediaCapabilities::from_iter([
+            MediaCapability::GeminiImages,
+            MediaCapability::ChatToImages,
+        ]);
+        assert!(!chat_gemini_caps.has_native_images());
+        assert_eq!(
+            choices_with_media(
+                &gemini_img_acct,
+                Some(&chat_gemini_caps),
+                Endpoint::ChatCompletions,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::GeminiGenerateContent,
+                MediaAdapter::ChatToGeminiImages
+            )]
+        );
+        assert_eq!(
+            choices_with_media(
+                &gemini_img_acct,
+                Some(&chat_gemini_caps),
+                Endpoint::ImagesGenerations,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::GeminiGenerateContent,
+                MediaAdapter::ImagesToGemini
             )]
         );
     }
