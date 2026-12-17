@@ -1774,7 +1774,7 @@ async fn repeated_unattributable_400s_stop_after_a_bounded_number_of_channels() 
     // 全都拒：换有限个目标之后收手，把上游原话交回客户端，不做无界重试。
     let upstream = FakeUpstream::spawn().await;
     let akhub = spawn_akhub().await;
-    for name in ["A", "B", "C", "D"] {
+    for name in ["A", "B", "C", "D", "E", "F"] {
         wire_target(
             &akhub,
             TargetSpec::new(
@@ -1811,10 +1811,10 @@ async fn repeated_unattributable_400s_stop_after_a_bounded_number_of_channels() 
         text.contains("could not be processed"),
         "要把上游原话交回客户端：{text}"
     );
-    // 首次 + 最多 2 次换渠道。
+    // 首次 + 最多 4 次换渠道。
     assert_eq!(
         upstream.requests(),
-        3,
+        5,
         "有界：首次 + MAX_OPAQUE_REJECTION_RETRIES 次"
     );
 }

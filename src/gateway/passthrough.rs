@@ -106,10 +106,17 @@ const MAX_EFFORT_RETRIES: u8 = 6;
 /// 上游返回"无法归因的 400"时，最多再换几个目标重试（§13.7）。
 ///
 /// 400 意味着上游在**开始生成之前**就拒了这次请求，一个 token 都没消耗——这是
-/// 唯一一种"重试不花钱"的失败，所以值得换个渠道再试。但请求体要重传一次（现场
-/// 是 1.6 MB），仍然要有上限：2 个额外目标足以跨过某个域名的瞬时抖动，又不至于
-/// 把一份大请求在每个目标上各传一遍。
-const MAX_OPAQUE_REJECTION_RETRIES: u8 = 2;
+/// 唯一一种"重试不花钱"的失败，所以值得换个渠道再试。现场常出现同一上游站下
+/// 挂载多个账号、外加备用层兜底的配置：只给 2 次额外重试时，主层连续撞上 3 个
+/// 同源或同类 400 就会提前放弃、触达不到异源或备用渠道。
+///
+/// 放宽到 4 次额外切换（首次 + 4 次重试 = 最多 5 个目标），配合优先跨站选择，
+/// 既足以越过同站账号并触达异源/备用渠道，又仍严格受 `MAX_TARGET_ATTEMPTS` 与
+/// 请求总超时约束，不至于把一份大请求在海量目标上反复重传。
+const MAX_OPAQUE_REJECTION_RETRIES: u8 = 4;
+
+/// 思考档位阶梯走完仍被上游拒绝时，最多再换几个目标重试（§14.6）。
+const MAX_EFFORT_EXHAUSTED_RETRIES: u8 = 2;
 
 /// 一次请求针对**同一个目标**最多换几把 Key（§4.2.1）。
 ///
@@ -496,6 +503,12 @@ struct Walk<'a> {
     last_retry_after: Option<Duration>,
     /// 已经为"不归因的 400"换过几个目标（§13.7）。
     opaque_rejection_retries: u8,
+    /// 本次请求已返回"无法归因的 400"的上游站点（`host:port` 归一化键）。
+    ///
+    /// 同一个上游站下可能挂着多个分组/特惠账号，它们共用一套网关与校验逻辑：
+    /// 一家回无法归因的 400，同站兄弟号大概率也会回同一句。换渠道时优先挑
+    /// 未在这个集合里的异源站点，只有异源都试过或不可用时再回退试同站兄弟号。
+    opaque_rejected_hosts: std::collections::HashSet<String>,
     /// 内容审核拒绝过之后，是否已经换过渠道。
     ///
     /// 与 `opaque_rejection_retries` 分开计：两者的上游代价一样（都没开始生成），
@@ -916,6 +929,7 @@ async fn forward_inner(
         last_public: None,
         last_retry_after: None,
         opaque_rejection_retries: 0,
+        opaque_rejected_hosts: std::collections::HashSet::new(),
         content_filtered: false,
         effort_exhausted_retries: 0,
         last_opaque: None,
@@ -1523,6 +1537,11 @@ impl Walk<'_> {
             .await
     }
 
+    fn is_opaque_rejected_host(&self, candidate: &routing::Candidate) -> bool {
+        upstream_host_key(&candidate.target.account.base_url)
+            .is_some_and(|key| self.opaque_rejected_hosts.contains(&key))
+    }
+
     /// 尝试一组同类候选，返回暂时忙的目标供本阶段排队。
     ///
     /// `Err` 里带的是给客户端的完整响应，故意不装箱：这条路径每次请求只走
@@ -1530,12 +1549,13 @@ impl Walk<'_> {
     #[allow(clippy::result_large_err)]
     async fn try_candidates<'a>(
         &mut self,
-        candidates: Vec<&'a routing::Candidate>,
+        mut remaining: Vec<&'a routing::Candidate>,
         sticky_key: &Option<(sticky::Key, sticky::Origin)>,
         attempt_cap: usize,
     ) -> Result<Vec<&'a routing::Candidate>, Flow> {
         let mut busy: Vec<&'a routing::Candidate> = Vec::new();
-        for candidate in candidates {
+        while let Some(idx) = next_opaque_aware_index(&remaining, &self.opaque_rejected_hosts) {
+            let candidate = remaining.remove(idx);
             if !candidate.fallback_probe && self.distinct_attempted_targets() >= attempt_cap {
                 break;
             }
@@ -1612,6 +1632,10 @@ impl Walk<'_> {
                 ));
             }
             // 先试一次不排队的准入：任一目标有空位就立即使用，根本不排队。
+            // 若已有上游站返回过无法归因的 400，稳定地把异源站点排到同站之前。
+            if !self.opaque_rejected_hosts.is_empty() {
+                pending.sort_by_key(|candidate| self.is_opaque_rejected_host(candidate));
+            }
             let mut index = 0;
             while index < pending.len() {
                 let candidate = pending[index];
@@ -1649,6 +1673,10 @@ impl Walk<'_> {
                                     self.wait_out_retry_after(wait).await;
                                     self.forget_attempt(candidate);
                                     pending.insert(index, candidate);
+                                }
+                                if !self.opaque_rejected_hosts.is_empty() && index < pending.len() {
+                                    pending[index..]
+                                        .sort_by_key(|c| self.is_opaque_rejected_host(c));
                                 }
                             }
                             other => return other,
@@ -2516,6 +2544,9 @@ impl Walk<'_> {
                     ),
                 ));
                 self.last_opaque = Some((status, message, public));
+                if let Some(host_key) = upstream_host_key(&candidate.target.account.base_url) {
+                    self.opaque_rejected_hosts.insert(host_key);
+                }
                 if self.opaque_rejection_retries >= MAX_OPAQUE_REJECTION_RETRIES {
                     tracing::warn!(
                         request_id = self.forward.request_id,
@@ -2523,7 +2554,15 @@ impl Walk<'_> {
                         retries = self.opaque_rejection_retries,
                         "换渠道重试后仍是无法归因的 400，如实返回"
                     );
-                    return Attempted::Done(Flow::Done(self.opaque_response()));
+                    let response = self.opaque_response();
+                    let status = response.status();
+                    return Attempted::Done(Flow::Done(self.finish(
+                        Some(candidate),
+                        status,
+                        None,
+                        Some(status),
+                        response,
+                    )));
                 }
                 self.opaque_rejection_retries += 1;
                 tracing::info!(
@@ -2567,7 +2606,7 @@ impl Walk<'_> {
                     ),
                 ));
                 self.last_opaque = Some((status, message.clone(), public));
-                if self.effort_exhausted_retries >= MAX_OPAQUE_REJECTION_RETRIES {
+                if self.effort_exhausted_retries >= MAX_EFFORT_EXHAUSTED_RETRIES {
                     tracing::warn!(
                         request_id = self.forward.request_id,
                         account = candidate.target.account.name,
@@ -2576,7 +2615,15 @@ impl Walk<'_> {
                         detail = %message,
                         "换渠道重试后仍是这个思考档位错误，如实返回"
                     );
-                    return Attempted::Done(Flow::Done(self.opaque_response()));
+                    let response = self.opaque_response();
+                    let status = response.status();
+                    return Attempted::Done(Flow::Done(self.finish(
+                        Some(candidate),
+                        status,
+                        None,
+                        Some(status),
+                        response,
+                    )));
                 }
                 self.effort_exhausted_retries += 1;
                 tracing::info!(
@@ -5807,6 +5854,42 @@ fn is_foreign_history_replay(status: StatusCode, message: &str) -> bool {
     lower.contains("message history") && lower.contains("could not be processed")
 }
 
+fn upstream_host_key(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("https://{trimmed}")))
+        .ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port_or_known_default() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+/// 在剩余候选中挑选下一个尝试下标：当已有上游站返回过无法归因的 400 时，
+/// 优先选择不同站点的首个候选，仅在异源站点用尽后回退到同站兄弟账号。
+fn next_opaque_aware_index(
+    remaining: &[&routing::Candidate],
+    rejected_hosts: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    if remaining.is_empty() {
+        return None;
+    }
+    if rejected_hosts.is_empty() {
+        return Some(0);
+    }
+    remaining
+        .iter()
+        .position(|candidate| {
+            upstream_host_key(&candidate.target.account.base_url)
+                .is_none_or(|key| !rejected_hosts.contains(&key))
+        })
+        .or(Some(0))
+}
+
 fn is_opaque_rejection(status: StatusCode, message: &str) -> bool {
     if status != StatusCode::BAD_REQUEST {
         return false;
@@ -8056,5 +8139,30 @@ Content-Type: application/octet-stream\r\n\
             (2048..2500).contains(&est),
             "Gemini inlineData 媒体字节应被扣除且 maxOutputTokens 应计入，实际 {est}"
         );
+    }
+
+    #[test]
+    fn upstream_host_key_normalizes_case_and_ports() {
+        assert_eq!(
+            upstream_host_key("https://Provider-A.example/v1"),
+            Some("provider-a.example:443".into())
+        );
+        assert_eq!(
+            upstream_host_key("https://provider-a.example:443/openai/v1"),
+            Some("provider-a.example:443".into())
+        );
+        assert_eq!(
+            upstream_host_key("provider-a.example/v1"),
+            Some("provider-a.example:443".into())
+        );
+        assert_ne!(
+            upstream_host_key("http://127.0.0.1:18001/v1"),
+            upstream_host_key("http://127.0.0.1:18002/v1")
+        );
+        assert_eq!(
+            upstream_host_key("http://[::1]:8080/v1"),
+            Some("[::1]:8080".into())
+        );
+        assert_eq!(upstream_host_key("   "), None);
     }
 }
