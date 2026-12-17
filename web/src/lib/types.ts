@@ -969,6 +969,12 @@ export const ENDPOINT_LABELS: Record<string, string> = {
   messages_batches_results: "Messages 批处理结果",
   messages_batches_cancel: "Messages 批处理取消",
   messages_batches_delete: "Messages 批处理删除",
+  // DeepSeek 独立工具端点
+  tools_search: "网页搜索",
+  tools_fetch: "网页抓取",
+  tools_asr: "工具语音转写",
+  tools_tts: "工具语音合成",
+  tools_ocr: "文档识别",
 };
 
 /** 每个上游端点所属的原生协议，用于区分原生路由与跨协议转换。 */
@@ -1036,6 +1042,11 @@ export const ENDPOINT_PROTOCOLS: Record<string, Protocol> = {
   messages_batches_results: "anthropic_messages",
   messages_batches_cancel: "anthropic_messages",
   messages_batches_delete: "anthropic_messages",
+  tools_search: "openai_chat",
+  tools_fetch: "openai_chat",
+  tools_asr: "openai_chat",
+  tools_tts: "openai_chat",
+  tools_ocr: "openai_chat",
 };
 
 /** 部署形态：决定「立即更新」是否可用、该给哪条升级命令。 */

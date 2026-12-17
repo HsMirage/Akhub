@@ -414,6 +414,12 @@ pub enum Endpoint {
     MessagesBatchesResults,
     MessagesBatchesCancel,
     MessagesBatchesDelete,
+    // ----------------------------------------------------- 独立工具端点（DeepSeek /v1/tools/*）
+    ToolsSearch,
+    ToolsFetch,
+    ToolsAsr,
+    ToolsTts,
+    ToolsOcr,
 }
 
 impl Endpoint {
@@ -682,6 +688,30 @@ impl Endpoint {
                 response_mode: ResponseMode::BinaryStream,
                 ..base(Protocol::AnthropicMessages)
             },
+            // DeepSeek 独立工具端点（/v1/tools/*）：OpenAI 兼容 Bearer 鉴权，无跨协议等价物。
+            // Search / Fetch 为幂等 JSON 查询，允许可选 model 指定路由；
+            // ASR / OCR 为 multipart 上传且可能返回 HTTP 200 内嵌 error 或前导 \n 保活，
+            // TTS 为流式音频输出，三者均走零缓冲原始流直通并禁止未知状态下的盲目重放。
+            Self::ToolsSearch | Self::ToolsFetch => EndpointSpec {
+                model_source: ModelSource::Optional,
+                non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ToolsAsr | Self::ToolsOcr => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::None,
+                response_mode: ResponseMode::BinaryStream,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::ToolsTts => EndpointSpec {
+                model_source: ModelSource::Optional,
+                response_mode: ResponseMode::BinaryStream,
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
         }
     }
 
@@ -802,6 +832,12 @@ impl Endpoint {
             | Self::MessagesBatchesResults
             | Self::MessagesBatchesCancel
             | Self::MessagesBatchesDelete => "v1/messages/batches",
+            // DeepSeek 独立工具端点
+            Self::ToolsSearch => "v1/tools/search",
+            Self::ToolsFetch => "v1/tools/fetch",
+            Self::ToolsAsr => "v1/tools/asr",
+            Self::ToolsTts => "v1/tools/tts",
+            Self::ToolsOcr => "v1/tools/ocr",
         }
     }
 
@@ -875,6 +911,12 @@ impl Endpoint {
             Self::MessagesBatchesResults => "messages_batches_results",
             Self::MessagesBatchesCancel => "messages_batches_cancel",
             Self::MessagesBatchesDelete => "messages_batches_delete",
+            // DeepSeek 独立工具端点
+            Self::ToolsSearch => "tools_search",
+            Self::ToolsFetch => "tools_fetch",
+            Self::ToolsAsr => "tools_asr",
+            Self::ToolsTts => "tools_tts",
+            Self::ToolsOcr => "tools_ocr",
         }
     }
 }
@@ -1988,5 +2030,88 @@ mod tests {
             !null_cat.has_pricing_metadata,
             "全 null 定价字段不应阻断 /api/v1/model-plaza 兜底"
         );
+    }
+
+    #[test]
+    fn deepseek_tools_endpoints_url_and_spec_invariants() {
+        let cases = [
+            (
+                Endpoint::ToolsSearch,
+                "v1/tools/search",
+                "tools_search",
+                false,
+                ModelSource::Optional,
+                ResponseMode::Json,
+                false,
+            ),
+            (
+                Endpoint::ToolsFetch,
+                "v1/tools/fetch",
+                "tools_fetch",
+                false,
+                ModelSource::Optional,
+                ResponseMode::Json,
+                false,
+            ),
+            (
+                Endpoint::ToolsAsr,
+                "v1/tools/asr",
+                "tools_asr",
+                true,
+                ModelSource::None,
+                ResponseMode::BinaryStream,
+                true,
+            ),
+            (
+                Endpoint::ToolsTts,
+                "v1/tools/tts",
+                "tools_tts",
+                false,
+                ModelSource::Optional,
+                ResponseMode::BinaryStream,
+                true,
+            ),
+            (
+                Endpoint::ToolsOcr,
+                "v1/tools/ocr",
+                "tools_ocr",
+                true,
+                ModelSource::None,
+                ResponseMode::BinaryStream,
+                true,
+            ),
+        ];
+
+        for (endpoint, path, label, multipart, model_source, response_mode, paid_create) in cases {
+            assert_eq!(endpoint.path(), path);
+            assert_eq!(endpoint.as_str(), label);
+            let spec = endpoint.spec();
+            assert_eq!(spec.protocol, Protocol::OpenAiChat);
+            assert!(spec.native_only);
+            assert!(!spec.allows_stream_options_usage);
+            assert_eq!(spec.accepts_multipart, multipart);
+            assert_eq!(spec.model_source, model_source);
+            assert_eq!(spec.response_mode, response_mode);
+            assert_eq!(spec.non_idempotent_paid_create, paid_create);
+            assert!(spec.non_text_token_estimation);
+
+            for (base, expected) in [
+                (
+                    "https://api.deepseek.com",
+                    format!("https://api.deepseek.com/{path}"),
+                ),
+                (
+                    "https://api.deepseek.com/v1",
+                    format!("https://api.deepseek.com/{path}"),
+                ),
+                (
+                    "https://proxy.example.com/api/v1/",
+                    format!("https://proxy.example.com/api/{path}"),
+                ),
+            ] {
+                let url = build_url(base, endpoint).unwrap();
+                assert_eq!(url.as_str(), expected, "base={base} endpoint={label}");
+            }
+        }
     }
 }

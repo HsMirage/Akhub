@@ -171,6 +171,12 @@ pub fn router() -> Router<SharedState> {
             "/v1/messages/batches/{batch_id}/cancel",
             post(resources::messages_batches_cancel),
         )
+        // --------------------------------------------------- 独立工具端点（DeepSeek /v1/tools/*）
+        .route("/v1/tools/search", post(tools_search))
+        .route("/v1/tools/fetch", post(tools_fetch))
+        .route("/v1/tools/asr", post(tools_asr))
+        .route("/v1/tools/tts", post(tools_tts))
+        .route("/v1/tools/ocr", post(tools_ocr))
 }
 
 /// 附加路由元数据，用于 Gemini 动态路径参数与版本透传。
@@ -573,6 +579,53 @@ async fn messages_batches_create(
     body: Body,
 ) -> Response {
     handle(state, headers, uri, body, Endpoint::MessagesBatchesCreate).await
+}
+
+// -------------------------------------------------- DeepSeek 独立工具端点
+
+async fn tools_search(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::ToolsSearch).await
+}
+
+async fn tools_fetch(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::ToolsFetch).await
+}
+
+async fn tools_asr(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::ToolsAsr).await
+}
+
+async fn tools_tts(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::ToolsTts).await
+}
+
+async fn tools_ocr(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::ToolsOcr).await
 }
 
 /// 统一请求处理入口（无附加路由元数据）。
