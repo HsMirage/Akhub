@@ -59,8 +59,38 @@ try { await api.updateGroup("test", { name: "failed" }); } catch { /* 失败不�
 check(knownConfigVersion() === 4, "失败响应不能推进配置版本");
 globalThis.fetch = async () => new Response(null, { status: 204 });
 await api.deleteGroup("test");
+
+let deleteUrl = "";
+globalThis.fetch = async (url, init) => {
+  deleteUrl = String(url);
+  check(init?.method === "DELETE", "deleteAccount 必须走 DELETE");
+  return response(5, JSON.stringify({ deleted_ids: ["acc1", "acc2"], deleted_peers: [] }));
+};
+const deleted = await api.deleteAccount("acc1", {
+  delete_same_name: true,
+  expected_name: "shared",
+  expected_group_id: "g1",
+  expected_peer_ids: ["acc2"],
+});
+check(
+  deleteUrl.includes("/accounts/acc1?") &&
+    deleteUrl.includes("delete_same_name=true") &&
+    deleteUrl.includes("expected_peer_ids=acc2"),
+  "勾选同名联动删除时必须携带查询参数：" + deleteUrl,
+);
+check(Boolean(deleted && deleted.deleted_ids.length === 2), "同名联动删除必须解析返回的 deleted_ids");
+
+let batchBody = "";
+globalThis.fetch = async (url, init) => {
+  check(String(url).endsWith("/accounts/batch") && init?.method === "POST", "batchAccounts 路径错误");
+  batchBody = String(init?.body ?? "");
+  return response(6, JSON.stringify({ action: "disable", affected_ids: ["a1", "a2"], notice: "已停用 2 个账号" }));
+};
+const batchRes = await api.batchAccounts({ ids: ["a1", "a2"], action: "disable" });
+check(batchRes.affected_ids.length === 2 && batchBody.includes("\"disable\""), "batchAccounts 请求或响应异常");
+
 globalThis.fetch = async () => { throw new TypeError("network"); };
 let network: unknown;
 try { await api.overview(); } catch (error) { network = error; }
 check(network instanceof ApiError && network.status === 0, "网络异常必须转为可读错误");
-console.log("通过：响应乱序、重启、无效数据、串行写入、失败版本保护、204、网络异常、写操作一律带乐观锁");
+console.log("通过：响应乱序、重启、无效数据、串行写入、失败版本保护、204、同名删除、批量操作、网络异常、写操作一律带乐观锁");

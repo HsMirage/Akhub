@@ -3,10 +3,13 @@ import type {
   AccountKeyInput,
   AccountModel,
   AvailableModel,
+  BatchAccountAction,
+  BatchAccountsResult,
   CallPriceRefreshResult,
   CalibrationRecord,
   CalibrationResult,
   CostView,
+  DeleteAccountResult,
   DispatchTarget,
   Group,
   KeyReveal,
@@ -310,7 +313,40 @@ export const api = {
   updateAccount: (id: string, input: Partial<AccountInput>) =>
     patch<Account>(`/accounts/${id}`, input),
   account: (id: string) => request<Account>(`/accounts/${id}`),
-  deleteAccount: (id: string) => del(`/accounts/${id}`),
+  deleteAccount: (
+    id: string,
+    options?: {
+      delete_same_name?: boolean;
+      expected_name?: string;
+      expected_group_id?: string;
+      expected_peer_ids?: string[];
+    },
+  ): Promise<DeleteAccountResult | void> => {
+    if (!options?.delete_same_name) {
+      return del(`/accounts/${id}`);
+    }
+    const params = new URLSearchParams({ delete_same_name: "true" });
+    if (options.expected_name !== undefined) {
+      params.set("expected_name", options.expected_name);
+    }
+    if (options.expected_group_id !== undefined) {
+      params.set("expected_group_id", options.expected_group_id);
+    }
+    if (options.expected_peer_ids !== undefined) {
+      params.set("expected_peer_ids", options.expected_peer_ids.join(","));
+    }
+    return request<DeleteAccountResult>(`/accounts/${id}?${params.toString()}`, {
+      method: "DELETE",
+    });
+  },
+  /** 账号多选批量操作：启停、备用角色、迁移分组、清除故障与批量删除。 */
+  batchAccounts: (input: {
+    ids: string[];
+    action: BatchAccountAction;
+    group_id?: string | null;
+    delete_same_name?: boolean;
+    expected_peer_ids?: string[];
+  }) => post<BatchAccountsResult>("/accounts/batch", input),
   refreshMultiplier: (id: string) =>
     post<MultiplierRefreshResult>(`/accounts/${id}/refresh-multiplier`),
   /** 识别这个账号的倍率来源并写回（§11.2）：识别成功即成为该账号的倍率来源。 */
