@@ -5310,6 +5310,18 @@ async fn commit_body(
         .with_status(status));
     }
 
+    // 非流式对话/生成响应在 200 下返回无内容空完结（典型场景：上游中转吞掉底层错误后
+    // 合成空 message + `finish_reason: "stop"` + 0 usage）：字节尚未发给下游，直接换号。
+    if !spec.non_idempotent_paid_create
+        && let Some(reason) = stream::empty_completion_body_reason(prepared.endpoint, &parsed)
+    {
+        return Err(AttemptFailure::switchable(
+            ErrorCode::UpstreamProtocolError,
+            format!("账号「{}」的响应异常：{reason}", target.account.name),
+        )
+        .with_status(status));
+    }
+
     let mut parsed = parsed;
     let mut backfill_modified = false;
     // 客户端显式要求 `response_format = "b64_json"` 而原生生图上游仅返回 `url` 时，

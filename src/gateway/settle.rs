@@ -750,7 +750,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         Ending::Failed("upstream_protocol_error")
     } else if gone_at.is_some() {
         Ending::Aborted
-    } else if guard.accounting.error().is_some() {
+    } else if guard.accounting.error().is_some() || guard.accounting.is_empty_completion() {
         Ending::Failed("upstream_protocol_error")
     } else if guard.accounting.answer_completed() {
         Ending::Completed
