@@ -18,7 +18,8 @@ use time::OffsetDateTime;
 use crate::app::SharedState;
 use crate::config::Revision;
 use crate::domain::{
-    Account, DispatchTarget, Limits, LogicalModel, Multiplier, MultiplierMode, Protocol,
+    Account, DispatchTarget, Limits, LogicalModel, MediaCapabilities, Multiplier, MultiplierMode,
+    Protocol,
 };
 use crate::multiplier::probe::{self, PricingCatalog};
 use crate::storage::ConfigTx;
@@ -585,6 +586,7 @@ async fn merge_catalog_in_tx(
                 discovered_at: now,
                 upstream_call_price,
                 manual_call_price: None,
+                media_capabilities: None,
             },
         };
         entries.push(CatalogEntry {
@@ -605,12 +607,13 @@ async fn merge_catalog_in_tx(
         if upstream_set.contains(prev.upstream_model.as_str()) {
             continue;
         }
-        let has_manual_override =
-            prev.public_name != prev.upstream_model || prev.manual_call_price.is_some();
+        let has_manual_override = prev.public_name != prev.upstream_model
+            || prev.manual_call_price.is_some()
+            || prev.media_capabilities.is_some();
         let keep = if account.auto_sync {
             has_manual_override
         } else {
-            prev.selected || prev.manual_call_price.is_some()
+            prev.selected || prev.manual_call_price.is_some() || prev.media_capabilities.is_some()
         };
         if !keep {
             continue;
@@ -1075,6 +1078,7 @@ pub async fn add_manual_model(
     upstream_model: &str,
     public_name: Option<&str>,
     manual_call_price: Option<Option<Multiplier>>,
+    media_capabilities: Option<Option<MediaCapabilities>>,
     revision: Revision,
 ) -> Result<()> {
     let upstream = validate_model_id(upstream_model)?;
@@ -1098,6 +1102,12 @@ pub async fn add_manual_model(
                 Some(override_price) => override_price,
                 None => existing.as_ref().and_then(|row| row.manual_call_price),
             };
+            let resolved_media_capabilities = match &media_capabilities {
+                Some(override_caps) => override_caps.clone(),
+                None => existing
+                    .as_ref()
+                    .and_then(|row| row.media_capabilities.clone()),
+            };
             let row = AccountModelRow {
                 upstream_model: upstream.clone(),
                 public_name: public.clone(),
@@ -1107,6 +1117,7 @@ pub async fn add_manual_model(
                 discovered_at,
                 upstream_call_price,
                 manual_call_price: resolved_manual_price,
+                media_capabilities: resolved_media_capabilities,
             };
             tx.upsert_account_models(&account.id, std::slice::from_ref(&row))
                 .await?;
@@ -1130,6 +1141,8 @@ pub struct ModelChange {
     pub selected: Option<bool>,
     /// `None` 表示不改手动按次价；`Some(None)` 清空手动覆盖；`Some(Some(p))` 设定手动按次基准价。
     pub manual_call_price: Option<Option<Multiplier>>,
+    /// `None` 表示不改媒体能力覆盖；`Some(None)` 清空覆盖（继承账号）；`Some(Some(caps))` 设定覆盖。
+    pub media_capabilities: Option<Option<MediaCapabilities>>,
     /// 从目录里删除这一行（连同它的调度目标）。
     pub delete: bool,
 }
@@ -1208,6 +1221,9 @@ pub async fn apply_changes(
                 }
                 if let Some(manual_call_price) = change.manual_call_price {
                     updated.manual_call_price = manual_call_price;
+                }
+                if let Some(media_capabilities) = &change.media_capabilities {
+                    updated.media_capabilities = media_capabilities.clone();
                 }
                 if updated != *row {
                     writes.push(updated);

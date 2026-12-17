@@ -244,6 +244,7 @@ struct TaskLocator {
     key_digest: Option<String>,
     logical_model: String,
     upstream_model: String,
+    meta: Option<crate::gateway::media::ImageTaskMeta>,
 }
 
 async fn lookup_image_task_locator(
@@ -258,12 +259,17 @@ async fn lookup_image_task_locator(
         .lookup_upstream_resource(group_id, ResourceKind::ImageTask.as_str(), task_id, now)
         .await?
     {
+        let meta = row
+            .meta_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::gateway::media::ImageTaskMeta>(s).ok());
         return Ok(Some(TaskLocator {
             account_id: row.account_id,
             target_id: row.target_id,
             key_digest: (!row.key_digest.is_empty()).then_some(row.key_digest),
             logical_model: row.logical_model,
             upstream_model: row.upstream_model,
+            meta,
         }));
     }
     if let Some(legacy) = state.store.image_task(group_id, task_id, now).await? {
@@ -273,6 +279,7 @@ async fn lookup_image_task_locator(
             key_digest: legacy.key_digest,
             logical_model: String::new(),
             upstream_model: legacy.upstream_model.unwrap_or_default(),
+            meta: None,
         }));
     }
     Ok(None)
@@ -333,6 +340,38 @@ pub async fn task_status(
         // 账号已停用、被移出本分组或被删：绝不跨组访问，也绝不继续直连已停用账号。
         return missing_task(&state, &group.group.id, &request_id, started_unix, started);
     };
+
+    // 经 `ImagesToChat` 在异步入口同步完成的任务，直接返回已保存的完成态结果，
+    // 避免向不提供 `/v1/images/tasks/{id}` 的 Chat 上游发 404 请求。
+    if let Some(synthetic) = locator
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.synthetic_result.as_ref())
+    {
+        let logical_model =
+            (!locator.logical_model.is_empty()).then(|| locator.logical_model.clone());
+        record_poll(
+            &state,
+            &group.group.id,
+            logical_model.as_deref(),
+            Some(&target),
+            &request_id,
+            started_unix,
+            started,
+            Some(StatusCode::OK.as_u16()),
+            StatusCode::OK,
+            None,
+            None,
+            UsageBreakdown::default(),
+        );
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-akhub-request-id", request_id)
+            .body(Body::from(synthetic.to_string()))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
 
     // 轮询必须用**当初那把 Key**：上游的任务是按凭据隔离的资源，换一把 Key 去
     // 问同一个任务 ID，上游只会当作不存在（§4.2.1 的不变量 A）。
@@ -578,11 +617,53 @@ pub async fn task_status(
         &target.account.base_url,
         credential.secret.as_ref(),
     );
+    let wants_b64 = locator
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.response_format.as_deref())
+        .is_some_and(|fmt| fmt.eq_ignore_ascii_case("b64_json"));
     let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(mut value) => {
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
             if rewrite_response_model(&mut value, &locator.logical_model, &locator.upstream_model) {
                 modified = true;
+            }
+            if wants_b64 {
+                match crate::gateway::media::backfill_b64_json(
+                    &state,
+                    target.account.allow_private_network,
+                    &mut value,
+                    crate::gateway::media::MAX_MEDIA_FETCH_BYTES,
+                )
+                .await
+                {
+                    Ok(true) => modified = true,
+                    Ok(false) => {}
+                    Err(reason) => {
+                        record_poll(
+                            &state,
+                            &group.group.id,
+                            logical_model.as_deref(),
+                            Some(&target),
+                            &request_id,
+                            started_unix,
+                            started,
+                            Some(upstream_status.as_u16()),
+                            StatusCode::BAD_GATEWAY,
+                            Some(ErrorCode::UpstreamProtocolError),
+                            Some(&credential),
+                            UsageBreakdown::default(),
+                        );
+                        return GatewayError::new(
+                            ErrorCode::UpstreamProtocolError,
+                            format!("异步任务回填 b64_json 失败：{reason}"),
+                        )
+                        .with_public_message(redactor.message(&reason))
+                        .with_protocol(protocol)
+                        .with_request_id(request_id)
+                        .into_response();
+                    }
+                }
             }
             if modified {
                 axum::body::Bytes::from(value.to_string())

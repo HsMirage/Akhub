@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS upstream_accounts (
     base_url              TEXT NOT NULL,
     preferred_protocol    TEXT NOT NULL,
     adaptive_protocol     INTEGER NOT NULL,
+    -- 账号级媒体端点能力 JSON 数组（NULL = 传统协议族推测规则）。
+    media_capabilities    TEXT,
     default_priority      INTEGER NOT NULL,
     calibration           INTEGER NOT NULL,
     multiplier_mode       TEXT NOT NULL,
@@ -439,6 +441,8 @@ CREATE TABLE IF NOT EXISTS account_models (
     upstream_call_price INTEGER,
     -- 管理员手动填写的按次基准价覆盖（定点 10^6）；非空时优先于 upstream_call_price。
     manual_call_price   INTEGER,
+    -- 模型级媒体端点能力覆盖（JSON 数组）；非空时优先于账号级 media_capabilities。
+    media_capabilities  TEXT,
     discovered_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, upstream_model)
 );

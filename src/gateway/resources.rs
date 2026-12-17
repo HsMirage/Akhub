@@ -39,6 +39,7 @@ use crate::auth;
 use crate::config::{GroupView, TargetView};
 use crate::domain::{Account, Protocol};
 use crate::gateway::error::{CLIENT_GONE, ErrorCode, GatewayError};
+use crate::gateway::media::{self, VideoResourceMeta};
 use crate::gateway::passthrough::{self, unavailable_code};
 use crate::gateway::stream;
 use crate::health;
@@ -165,6 +166,26 @@ impl DirectResourceProxy {
                 }
             }
         }
+        // `GET /v1/videos/{id}/content` 兼容由 Ark 入口经 `ark_videos_to_openai` 创建的视频下载回落。
+        if found.is_none()
+            && req.endpoint == Endpoint::VideosContent
+            && let Some(candidate_id) = lookup_ids.first().filter(|id| !id.is_empty())
+            && let Ok(Some(ark_row)) = state
+                .store
+                .lookup_upstream_resource(
+                    &group.group.id,
+                    ResourceKind::ArkVideoTask.as_str(),
+                    candidate_id,
+                    started_unix,
+                )
+                .await
+            && VideoResourceMeta::parse(ark_row.meta_json.as_deref())
+                .and_then(|m| m.upstream_adapter)
+                .as_deref()
+                == Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI)
+        {
+            found = Some(ark_row);
+        }
         let Some(row) = found else {
             return missing_resource(
                 &state,
@@ -259,16 +280,66 @@ impl DirectResourceProxy {
             }
         };
 
+        let video_meta = VideoResourceMeta::parse(row.meta_json.as_deref());
+        let video_adapter = video_meta
+            .as_ref()
+            .and_then(|m| m.upstream_adapter.as_deref());
+
+        // `GET /v1/videos/{id}/content` 命中 `openai_videos_to_ark`：先从缓存或上游 Ark 任务
+        // 查询视频下载地址，公网 URL 直接返回 302 + Location，内网（若允许）脱鉴权流式回落下载。
+        if req.endpoint == Endpoint::VideosContent
+            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        {
+            let resp = handle_ark_backed_video_content(ArkContentContext {
+                state: Arc::clone(&state),
+                group_id: group.group.id.clone(),
+                row,
+                meta: video_meta.unwrap_or_default(),
+                target,
+                credential: upstream_cred,
+                endpoint: req.endpoint,
+                protocol,
+                request_id,
+                started_unix,
+                started,
+                admission,
+                downstream_headers: req.headers,
+                raw_query: req.raw_query,
+            })
+            .await;
+            return state.runtime.track_response(resp);
+        }
+
         // 6. 构造防穿越且带白名单查询参数的上游 URL（`?key=` 强制剥离）。
+        // 若资源由跨协议视频适配器创建，将轮询/删除路径动态映射到实际承接的上游协议路径。
+        let (effective_suffix, effective_segments, effective_query): (
+            String,
+            Vec<String>,
+            Option<&str>,
+        ) = match (req.endpoint, video_adapter) {
+            (
+                Endpoint::VideosRetrieve | Endpoint::VideosDelete,
+                Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK),
+            ) => (
+                "api/v3/contents/generations/tasks".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (
+                Endpoint::ArkVideoTasksGet | Endpoint::ArkVideoTasksDelete,
+                Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI),
+            ) => ("v1/videos".to_string(), vec![row.resource_id.clone()], None),
+            _ => (req.upstream_suffix, req.upstream_segments, req.raw_query),
+        };
         let allow_update_mask =
             req.kind == ResourceKind::GeminiCachedContent && req.method == Method::PATCH;
         let url_result = build_resource_upstream_url(
             &target.account.base_url,
             req.prefer_row_path_under_v1beta,
             &row.resource_id,
-            &req.upstream_suffix,
-            &req.upstream_segments,
-            req.raw_query,
+            &effective_suffix,
+            &effective_segments,
+            effective_query,
             allow_update_mask,
         );
         let url = match url_result {
@@ -1054,7 +1125,12 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
         return resp;
     }
 
-    // 204 No Content 或空体 DELETE 成功直接返回。
+    let video_meta = VideoResourceMeta::parse(ctx.row.meta_json.as_deref());
+    let video_adapter = video_meta
+        .as_ref()
+        .and_then(|m| m.upstream_adapter.as_deref());
+
+    // 204 No Content 或空体 DELETE 成功直接返回（OpenAI Videos 删除适配到 Ark 时补齐标准 JSON）。
     if bytes.is_empty() {
         record_resource_call(
             &ctx.state,
@@ -1074,6 +1150,22 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             stream::UsageBreakdown::default(),
             false,
         );
+        if ctx.endpoint == Endpoint::VideosDelete
+            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        {
+            let deleted = json!({
+                "id": ctx.row.resource_id,
+                "object": "video.deleted",
+                "deleted": true,
+            });
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-akhub-request-id", &ctx.request_id)
+                .body(Body::from(deleted.to_string()))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+        }
         return Response::builder()
             .status(upstream_status)
             .header(header::CACHE_CONTROL, "no-store")
@@ -1100,7 +1192,68 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             .await;
 
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
-            if rewrite_response_model(&mut value, &ctx.row.logical_model, &ctx.row.upstream_model) {
+            if ctx.endpoint == Endpoint::VideosRetrieve
+                && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+            {
+                let (video_url, last_frame_url) = media::extract_ark_media_urls(&value);
+                let mut next_meta = video_meta.clone().unwrap_or_default();
+                let mut meta_changed = false;
+                if let Some(u) = video_url
+                    && next_meta.video_url.as_deref() != Some(u.as_str())
+                {
+                    next_meta.video_url = Some(u);
+                    meta_changed = true;
+                }
+                if let Some(u) = last_frame_url
+                    && next_meta.last_frame_url.as_deref() != Some(u.as_str())
+                {
+                    next_meta.last_frame_url = Some(u);
+                    meta_changed = true;
+                }
+                if meta_changed {
+                    let mut updated_row = ctx.row.clone();
+                    updated_row.meta_json = next_meta.to_json_string();
+                    let _ = ctx.state.store.upsert_upstream_resource(&updated_row).await;
+                }
+                if let Ok(translated) = media::translate_ark_task_to_openai_video(
+                    &value,
+                    &ctx.row.logical_model,
+                    Some(&next_meta),
+                ) {
+                    value = translated;
+                    modified = true;
+                }
+            } else if ctx.endpoint == Endpoint::ArkVideoTasksGet
+                && video_adapter == Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI)
+            {
+                let mut resolved_video_url: Option<String> = None;
+                let completed = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| matches!(s, "completed" | "succeeded"));
+                if completed {
+                    resolved_video_url = probe_openai_video_download_url(
+                        &ctx.state,
+                        &ctx.target,
+                        &ctx.credential,
+                        &ctx.row.resource_id,
+                    )
+                    .await;
+                }
+                if let Ok(translated) = media::translate_openai_video_to_ark_task(
+                    &value,
+                    &ctx.row.logical_model,
+                    resolved_video_url.as_deref(),
+                    video_meta.as_ref(),
+                ) {
+                    value = translated;
+                    modified = true;
+                }
+            } else if rewrite_response_model(
+                &mut value,
+                &ctx.row.logical_model,
+                &ctx.row.upstream_model,
+            ) {
                 modified = true;
             }
             if modified {
@@ -1146,6 +1299,365 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
         .header("x-akhub-request-id", &ctx.request_id)
         .body(Body::from(final_bytes))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+struct ArkContentContext<'a> {
+    state: SharedState,
+    group_id: String,
+    row: UpstreamResourceRow,
+    meta: VideoResourceMeta,
+    target: TargetView,
+    credential: Arc<crate::credential::Credential>,
+    endpoint: Endpoint,
+    protocol: Protocol,
+    request_id: String,
+    started_unix: i64,
+    started: Instant,
+    admission: health::Admission,
+    downstream_headers: &'a HeaderMap,
+    raw_query: Option<&'a str>,
+}
+
+/// 处理由 `openai_videos_to_ark` 创建的视频内容下载（`GET /v1/videos/{id}/content`）：
+/// 1. 优先复用元数据中缓存的 `video_url` / `last_frame_url`，缺失时实时查询 Ark 任务状态；
+/// 2. 公网 URL 返回 `302 Found` + `Location`（零双倍带宽）；
+/// 3. 内网 URL 在账号显式允许内网时脱鉴权头流式回落代取（支持 Range），否则按 SSRF 拒绝。
+async fn handle_ark_backed_video_content(ctx: ArkContentContext<'_>) -> Response {
+    let logical_model = (!ctx.row.logical_model.is_empty()).then(|| ctx.row.logical_model.clone());
+    let want_thumbnail = extract_query_param(ctx.raw_query, "variant")
+        .is_some_and(|v| v.eq_ignore_ascii_case("thumbnail"));
+
+    let mut meta = ctx.meta;
+    let mut raw_url = if want_thumbnail {
+        meta.last_frame_url
+            .clone()
+            .or_else(|| meta.video_url.clone())
+    } else {
+        meta.video_url.clone()
+    };
+
+    let task_url = match upstream::build_dynamic_url(
+        &ctx.target.account.base_url,
+        "api/v3/contents/generations/tasks",
+        [ctx.row.resource_id.as_str()],
+        None,
+    ) {
+        Ok(u) => u,
+        Err(error) => {
+            ctx.admission.settle(health::Outcome::Neutral, None);
+            return GatewayError::new(
+                ErrorCode::InternalError,
+                format!("构造 Ark 任务查询地址失败：{error}"),
+            )
+            .with_protocol(ctx.protocol)
+            .with_request_id(ctx.request_id)
+            .into_response();
+        }
+    };
+
+    if raw_url.is_none() {
+        if let Err(error) =
+            url_guard::assert_resolvable(&task_url, ctx.target.account.allow_private_network).await
+        {
+            ctx.admission.settle(health::Outcome::Neutral, None);
+            return GatewayError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "账号「{}」的目标地址被拒绝：{error}",
+                    ctx.target.account.name
+                ),
+            )
+            .with_protocol(ctx.protocol)
+            .with_request_id(ctx.request_id)
+            .into_response();
+        }
+        let req_headers = match upstream::build_headers(
+            Endpoint::ArkVideoTasksGet,
+            ctx.credential.secret.as_ref(),
+            ctx.downstream_headers,
+        ) {
+            Ok(mut h) => {
+                h.remove(header::CONTENT_TYPE);
+                h
+            }
+            Err(error) => {
+                ctx.admission.settle(health::Outcome::Neutral, None);
+                return GatewayError::new(
+                    ErrorCode::InternalError,
+                    format!("构造 Ark 查询请求头失败：{error}"),
+                )
+                .with_protocol(ctx.protocol)
+                .with_request_id(ctx.request_id)
+                .into_response();
+            }
+        };
+        let resp = match ctx
+            .state
+            .upstream
+            .http_for(ctx.target.account.allow_private_network)
+            .get(task_url.clone())
+            .headers(req_headers)
+            .timeout(POLL_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(error) => {
+                ctx.admission.settle(health::Outcome::Fault, None);
+                let code = if error.is_timeout() {
+                    ErrorCode::UpstreamTimeout
+                } else {
+                    ErrorCode::UpstreamExhausted
+                };
+                return GatewayError::new(code, "查询 Ark 视频下载地址失败")
+                    .with_protocol(ctx.protocol)
+                    .with_request_id(ctx.request_id)
+                    .into_response();
+            }
+        };
+        let status = resp.status();
+        let body = passthrough::read_upstream_body(resp, passthrough::MAX_UPSTREAM_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        if !status.is_success() {
+            ctx.admission.settle(
+                if status.is_server_error() {
+                    health::Outcome::Fault
+                } else {
+                    health::Outcome::Success
+                },
+                None,
+            );
+            let redactor = ErrorRedactor::new(
+                &ctx.target.account.name,
+                &ctx.target.account.base_url,
+                ctx.credential.secret.as_ref(),
+            );
+            return crate::gateway::error::upstream_response(
+                status,
+                ctx.protocol,
+                &ctx.request_id,
+                redactor.payload(&serde_json::from_slice(&body).unwrap_or(Value::Null)),
+            );
+        }
+        if let Ok(ark_json) = serde_json::from_slice::<Value>(&body) {
+            let (v_url, lf_url) = media::extract_ark_media_urls(&ark_json);
+            if v_url.is_some() || lf_url.is_some() {
+                if v_url.is_some() {
+                    meta.video_url = v_url;
+                }
+                if lf_url.is_some() {
+                    meta.last_frame_url = lf_url;
+                }
+                let mut updated = ctx.row.clone();
+                updated.meta_json = meta.to_json_string();
+                let _ = ctx.state.store.upsert_upstream_resource(&updated).await;
+            }
+            raw_url = if want_thumbnail {
+                meta.last_frame_url
+                    .clone()
+                    .or_else(|| meta.video_url.clone())
+            } else {
+                meta.video_url.clone()
+            };
+        }
+    }
+
+    let Some(raw_media_url) = raw_url else {
+        ctx.admission.settle(health::Outcome::Success, None);
+        record_resource_call(
+            &ctx.state,
+            &ctx.group_id,
+            ctx.endpoint,
+            ctx.protocol,
+            logical_model.as_deref(),
+            Some(&ctx.target),
+            Some(&ctx.credential),
+            &ctx.request_id,
+            0,
+            ctx.started_unix,
+            ctx.started,
+            Some(StatusCode::NOT_FOUND.as_u16()),
+            StatusCode::NOT_FOUND,
+            Some(ErrorCode::ResourceNotFound),
+            stream::UsageBreakdown::default(),
+            false,
+        );
+        return GatewayError::new(
+            ErrorCode::ResourceNotFound,
+            "视频任务尚未完成或未提供可下载的视频地址",
+        )
+        .with_protocol(ctx.protocol)
+        .with_request_id(ctx.request_id)
+        .into_response();
+    };
+
+    let media_url = match resolve_redirect_url(&task_url, &raw_media_url) {
+        Ok(u) => u,
+        Err(reason) => {
+            ctx.admission.settle(health::Outcome::Fault, None);
+            return GatewayError::new(
+                ErrorCode::UpstreamProtocolError,
+                format!("上游视频下载地址不合法：{reason}"),
+            )
+            .with_protocol(ctx.protocol)
+            .with_request_id(ctx.request_id)
+            .into_response();
+        }
+    };
+
+    match url_guard::assert_resolvable(&media_url, false).await {
+        Ok(()) => {
+            // 公网视频地址：直接返回 302 + Location 给客户端（零双倍带宽）。
+            ctx.admission.settle(health::Outcome::Success, None);
+            record_resource_call(
+                &ctx.state,
+                &ctx.group_id,
+                ctx.endpoint,
+                ctx.protocol,
+                logical_model.as_deref(),
+                Some(&ctx.target),
+                Some(&ctx.credential),
+                &ctx.request_id,
+                0,
+                ctx.started_unix,
+                ctx.started,
+                Some(StatusCode::FOUND.as_u16()),
+                StatusCode::FOUND,
+                None,
+                stream::UsageBreakdown::default(),
+                true,
+            );
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, media_url.as_str())
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-akhub-request-id", &ctx.request_id)
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
+        Err(UrlGuardError::BlockedAddress(_)) if ctx.target.account.allow_private_network => {
+            // 内网视频地址且账号允许内网：脱鉴权头流式回落代取，透传 Range 头。
+            let mut safe_headers = HeaderMap::new();
+            upstream::copy_range_headers(ctx.downstream_headers, &mut safe_headers);
+            let fetch = tokio::time::timeout(
+                STREAM_HEADER_TIMEOUT,
+                ctx.state
+                    .upstream
+                    .http_for(true)
+                    .get(media_url.clone())
+                    .headers(safe_headers)
+                    .send(),
+            )
+            .await;
+            match fetch {
+                Ok(Ok(response)) => {
+                    handle_binary_response(BinaryContext {
+                        state: ctx.state,
+                        group_id: ctx.group_id,
+                        target: ctx.target,
+                        credential: ctx.credential,
+                        endpoint: ctx.endpoint,
+                        protocol: ctx.protocol,
+                        logical_model,
+                        request_id: ctx.request_id,
+                        request_bytes: 0,
+                        started_unix: ctx.started_unix,
+                        started: ctx.started,
+                        admission: ctx.admission,
+                        upstream_url: media_url,
+                        downstream_headers: ctx.downstream_headers,
+                        response,
+                    })
+                    .await
+                }
+                Ok(Err(error)) => {
+                    ctx.admission.settle(health::Outcome::Fault, None);
+                    let code = if error.is_timeout() {
+                        ErrorCode::UpstreamTimeout
+                    } else {
+                        ErrorCode::UpstreamExhausted
+                    };
+                    GatewayError::new(code, "回落流式获取视频内容失败")
+                        .with_protocol(ctx.protocol)
+                        .with_request_id(ctx.request_id)
+                        .into_response()
+                }
+                Err(_) => {
+                    ctx.admission.settle(health::Outcome::Fault, None);
+                    GatewayError::new(ErrorCode::UpstreamTimeout, "回落流式获取视频内容超时")
+                        .with_protocol(ctx.protocol)
+                        .with_request_id(ctx.request_id)
+                        .into_response()
+                }
+            }
+        }
+        Err(_) => {
+            ctx.admission.settle(health::Outcome::Fault, None);
+            GatewayError::new(
+                ErrorCode::UpstreamProtocolError,
+                "上游视频下载地址被安全策略拒绝",
+            )
+            .with_protocol(ctx.protocol)
+            .with_request_id(ctx.request_id)
+            .into_response()
+        }
+    }
+}
+
+/// 探测 OpenAI 视频完成后的下载链接（用于 `ark_videos_to_openai` 轮询回填 `content.video_url`）：
+/// 若上游 `/v1/videos/{id}/content` 返回合法公网 3xx `Location`，直接返回该公网地址；
+/// 否则返回网关自身内容下载路径 `/v1/videos/{id}/content` 供客户端回落流式下载。
+async fn probe_openai_video_download_url(
+    state: &SharedState,
+    target: &TargetView,
+    credential: &Arc<crate::credential::Credential>,
+    video_id: &str,
+) -> Option<String> {
+    let fallback = format!("/v1/videos/{video_id}/content");
+    let url = upstream::build_dynamic_url(
+        &target.account.base_url,
+        "v1/videos",
+        [video_id, "content"],
+        None,
+    )
+    .ok()?;
+    if url_guard::assert_resolvable(&url, target.account.allow_private_network)
+        .await
+        .is_err()
+    {
+        return Some(fallback);
+    }
+    let Ok(mut headers) = upstream::build_headers(
+        Endpoint::VideosContent,
+        credential.secret.as_ref(),
+        &HeaderMap::new(),
+    ) else {
+        return Some(fallback);
+    };
+    headers.remove(header::CONTENT_TYPE);
+    let resp = state
+        .upstream
+        .http_for(target.account.allow_private_network)
+        .get(url.clone())
+        .headers(headers)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if is_redirect_status(resp.status())
+        && let Some(raw_loc) = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Ok(resolved) = resolve_redirect_url(&url, raw_loc)
+        && url_guard::assert_resolvable(&resolved, false).await.is_ok()
+    {
+        return Some(resolved.to_string());
+    }
+    Some(fallback)
 }
 
 /// 将上游响应中的顶层 `model` 字段改写回调用方使用的逻辑模型名。
@@ -1584,6 +2096,12 @@ fn distinct_enabled_targets_for_endpoint(group: &GroupView, endpoint: Endpoint) 
     for model in group.models.values() {
         for target in &model.targets {
             if !target.account.enabled || !plausible_account_for_endpoint(&target.account, endpoint)
+            {
+                continue;
+            }
+            if endpoint == Endpoint::VideosList
+                && let Some(caps) = target.effective_media_capabilities()
+                && !caps.has_openai_videos()
             {
                 continue;
             }

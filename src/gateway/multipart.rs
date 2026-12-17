@@ -50,6 +50,25 @@ pub struct MultipartSummary {
     pub model_value_spans: Vec<(usize, usize)>,
 }
 
+/// 供跨协议媒体适配器使用的解析后 multipart 字段/文件项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub data: Vec<u8>,
+}
+
+impl MultipartPart {
+    pub fn is_file(&self) -> bool {
+        self.filename.is_some()
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.data).ok()
+    }
+}
+
 /// 可重放的 multipart 请求体：小体常驻内存，大体落临时文件。
 #[derive(Debug, Clone)]
 pub struct MultipartBody {
@@ -97,6 +116,33 @@ impl MultipartBody {
     /// 是否落盘在临时文件中（便于监控与单元测试断言）。
     pub fn is_spooled(&self) -> bool {
         matches!(self.storage, MultipartStorage::TempFile(_))
+    }
+
+    /// 供跨协议媒体适配器（如 multipart `edits` → Chat / multipart `/v1/videos` → Ark）
+    /// 提取全部表单字段与文件 part（带总字节数上限保护）。
+    pub async fn extract_parts(&self, max_total_bytes: usize) -> io::Result<Vec<MultipartPart>> {
+        if self.total_bytes > max_total_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("multipart 请求体超过适配上限 {max_total_bytes} 字节"),
+            ));
+        }
+        let ct = self.content_type.to_str().ok().map(str::to_string);
+        match &self.storage {
+            MultipartStorage::Memory(bytes) => {
+                let mut cursor = io::Cursor::new(bytes.as_ref());
+                parse_multipart_parts_reader(&mut cursor, ct.as_deref())
+            }
+            MultipartStorage::TempFile(temp_file) => {
+                let guard = Arc::clone(temp_file);
+                tokio::task::spawn_blocking(move || -> io::Result<Vec<MultipartPart>> {
+                    let mut reader = guard.reopen()?;
+                    parse_multipart_parts_reader(&mut reader, ct.as_deref())
+                })
+                .await
+                .map_err(io::Error::other)?
+            }
+        }
     }
 
     /// 计算按给定 `rewritten_model` 拼接后的精确字节长度。
@@ -737,12 +783,29 @@ fn advance_to_first_delimiter<R: io::Read>(
     }
 }
 
+struct ParsedPartHeaders {
+    name: Option<String>,
+    filename: Option<String>,
+    content_type: Option<String>,
+}
+
 /// 读取一个 part 的头部，返回 `(Option<name>, is_file)`；遇到截断返回 `Ok(None)`。
 fn read_part_headers<R: io::Read>(
     win: &mut ChunkWindow<'_, R>,
 ) -> io::Result<Option<(Option<String>, bool)>> {
+    let Some(parsed) = read_part_headers_full(win)? else {
+        return Ok(None);
+    };
+    Ok(Some((parsed.name, parsed.filename.is_some())))
+}
+
+/// 读取一个 part 的完整头部信息：`(name, filename, content_type)`。
+fn read_part_headers_full<R: io::Read>(
+    win: &mut ChunkWindow<'_, R>,
+) -> io::Result<Option<ParsedPartHeaders>> {
     let mut part_name: Option<String> = None;
-    let mut is_file = false;
+    let mut filename: Option<String> = None;
+    let mut content_type: Option<String> = None;
     let mut header_bytes = 0usize;
 
     loop {
@@ -772,17 +835,195 @@ fn read_part_headers<R: io::Read>(
         let line = &win.buf[win.pos..line_end];
         if line.is_empty() {
             win.pos = line_nl + 1;
-            return Ok(Some((part_name, is_file)));
+            return Ok(Some(ParsedPartHeaders {
+                name: part_name,
+                filename,
+                content_type,
+            }));
         }
-        if let Some((name, has_filename)) = parse_content_disposition_line(line) {
-            if has_filename {
-                is_file = true;
+        if let Some((name, parsed_filename)) = parse_content_disposition_full(line) {
+            if parsed_filename.is_some() {
+                filename = parsed_filename;
             }
             if name.is_some() {
                 part_name = name;
             }
+        } else if let Some(ct) = parse_content_type_line(line) {
+            content_type = Some(ct);
         }
         win.pos = line_nl + 1;
+    }
+}
+
+fn parse_content_type_line(line: &[u8]) -> Option<String> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    if !trim_ascii(&line[..colon]).eq_ignore_ascii_case(b"content-type") {
+        return None;
+    }
+    let val = std::str::from_utf8(trim_ascii(&line[colon + 1..])).ok()?;
+    let mime = val.split(';').next()?.trim();
+    (!mime.is_empty()).then(|| mime.to_string())
+}
+
+fn parse_content_disposition_full(line: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    if !trim_ascii(&line[..colon]).eq_ignore_ascii_case(b"content-disposition") {
+        return None;
+    }
+    let value = &line[colon + 1..];
+    let semi = value.iter().position(|&b| b == b';')?;
+    let mut name: Option<String> = None;
+    let mut filename: Option<String> = None;
+    for (k, v) in parse_header_params(&value[semi + 1..]) {
+        if k.eq_ignore_ascii_case("name") && name.is_none() {
+            name = Some(v);
+        } else if k.eq_ignore_ascii_case("filename") || k.eq_ignore_ascii_case("filename*") {
+            filename = Some(v);
+        }
+    }
+    Some((name, filename))
+}
+
+fn parse_multipart_parts_reader<R: io::Read>(
+    reader: &mut R,
+    content_type: Option<&str>,
+) -> io::Result<Vec<MultipartPart>> {
+    let mut parts = Vec::new();
+    let mut win = ChunkWindow::new(reader);
+    let delimiter: Vec<u8> = if let Some(boundary) = content_type.and_then(parse_boundary) {
+        let mut d = Vec::with_capacity(boundary.len() + 2);
+        d.extend_from_slice(b"--");
+        d.extend_from_slice(boundary.as_bytes());
+        d
+    } else {
+        win.compact_and_fill(1024)?;
+        let Some(fallback) = detect_fallback_delimiter(&win.buf[win.pos..]) else {
+            return Ok(parts);
+        };
+        fallback
+    };
+    let min_lookahead = delimiter.len() + 4;
+    match advance_to_first_delimiter(&mut win, &delimiter, min_lookahead)? {
+        Some(DelimiterKind::NextPart { line_end_after_lf }) => {
+            win.pos = line_end_after_lf;
+        }
+        Some(DelimiterKind::Closing) | None => return Ok(parts),
+    }
+
+    loop {
+        let Some(ParsedPartHeaders {
+            name: part_name,
+            filename,
+            content_type: part_ct,
+        }) = read_part_headers_full(&mut win)?
+        else {
+            return Ok(parts);
+        };
+        let value_start = win.abs_pos();
+        let mut data = Vec::new();
+        let Some((boundary_idx, kind)) =
+            scan_until_next_delimiter_collect(&mut win, &delimiter, min_lookahead, &mut data)?
+        else {
+            return Ok(parts);
+        };
+        let boundary_abs = win.base_offset + boundary_idx;
+        let mut trim = 0usize;
+        if boundary_abs > value_start && boundary_idx > 0 && win.buf[boundary_idx - 1] == b'\n' {
+            trim = 1;
+            if boundary_abs.saturating_sub(1) > value_start
+                && boundary_idx >= 2
+                && win.buf[boundary_idx - 2] == b'\r'
+            {
+                trim = 2;
+            }
+        }
+        let value_len = boundary_abs
+            .saturating_sub(trim)
+            .saturating_sub(value_start);
+        data.truncate(value_len);
+        if let Some(name) = part_name {
+            parts.push(MultipartPart {
+                name,
+                filename,
+                content_type: part_ct,
+                data,
+            });
+        }
+        match kind {
+            DelimiterKind::Closing => return Ok(parts),
+            DelimiterKind::NextPart { line_end_after_lf } => {
+                win.pos = line_end_after_lf;
+            }
+        }
+    }
+}
+
+fn scan_until_next_delimiter_collect<R: io::Read>(
+    win: &mut ChunkWindow<'_, R>,
+    delimiter: &[u8],
+    min_lookahead: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<Option<(usize, DelimiterKind)>> {
+    loop {
+        win.compact_and_fill(STREAM_CHUNK_BYTES.max(min_lookahead))?;
+        let mut search = win.pos;
+        loop {
+            let nl_start = search.saturating_sub(1);
+            let Some(rel_nl) = win.buf[nl_start..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let idx = nl_start + rel_nl + 1;
+            if idx >= win.buf.len() {
+                break;
+            }
+            if win.buf[idx..].len() < delimiter.len() {
+                if !win.eof {
+                    out.extend_from_slice(&win.buf[win.pos..idx]);
+                    win.pos = idx;
+                    if win.fill_more()? {
+                        search = win.pos;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if win.buf[idx..].starts_with(delimiter) {
+                match classify_delimiter_at(&win.buf, idx, delimiter.len(), win.eof) {
+                    DelimiterCheck::Match(kind) => {
+                        out.extend_from_slice(&win.buf[win.pos..idx]);
+                        return Ok(Some((idx, kind)));
+                    }
+                    DelimiterCheck::NeedMoreData => {
+                        out.extend_from_slice(&win.buf[win.pos..idx]);
+                        win.pos = idx;
+                        if win.fill_more()? {
+                            search = win.pos;
+                            continue;
+                        }
+                        if let DelimiterCheck::Match(kind) =
+                            classify_delimiter_at(&win.buf, win.pos, delimiter.len(), win.eof)
+                        {
+                            return Ok(Some((win.pos, kind)));
+                        }
+                        return Ok(None);
+                    }
+                    DelimiterCheck::NotMatch => {}
+                }
+            }
+            search = idx + 1;
+            if search >= win.buf.len() {
+                break;
+            }
+        }
+        if win.eof {
+            return Ok(None);
+        }
+        let keep = delimiter.len() + 4;
+        if win.buf.len() > win.pos + keep {
+            let safe_end = win.buf.len() - keep;
+            out.extend_from_slice(&win.buf[win.pos..safe_end]);
+            win.pos = safe_end;
+        }
     }
 }
 
@@ -969,31 +1210,6 @@ fn classify_delimiter_at(
         }
     }
     DelimiterCheck::NotMatch
-}
-
-/// 解析 `Content-Disposition` 头部行，返回 `Some((name, has_filename))`。
-///
-/// 正确处理带引号的参数值（允许引号内含分号与转义字符），并将 `filename=` 与
-/// RFC 5987 `filename*=` 均识别为文件 part。
-fn parse_content_disposition_line(line: &[u8]) -> Option<(Option<String>, bool)> {
-    let colon = line.iter().position(|&b| b == b':')?;
-    if !trim_ascii(&line[..colon]).eq_ignore_ascii_case(b"content-disposition") {
-        return None;
-    }
-    let rest = &line[colon + 1..];
-    let Some(semi) = rest.iter().position(|&b| b == b';') else {
-        return Some((None, false));
-    };
-    let mut name: Option<String> = None;
-    let mut has_filename = false;
-    for (key, value) in parse_header_params(&rest[semi + 1..]) {
-        if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*") {
-            has_filename = true;
-        } else if key.eq_ignore_ascii_case("name") && name.is_none() {
-            name = Some(value);
-        }
-    }
-    Some((name, has_filename))
 }
 
 /// 遵循 HTTP/MIME 引号规则解析 `; key=value` 参数列表。

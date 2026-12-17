@@ -3,6 +3,7 @@
 pub mod background;
 pub mod error;
 pub mod images;
+pub mod media;
 pub mod models;
 pub mod multipart;
 pub mod passthrough;

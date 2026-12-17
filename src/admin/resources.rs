@@ -19,7 +19,8 @@ use crate::auth::session;
 use crate::config::Revision;
 use crate::discovery;
 use crate::domain::{
-    Account, DispatchTarget, Group, Limits, Multiplier, MultiplierMode, Protocol, SchedulingWeights,
+    Account, DispatchTarget, Group, Limits, MediaCapabilities, Multiplier, MultiplierMode,
+    Protocol, SchedulingWeights,
 };
 use crate::routing::score::{Dimension, Stats};
 use crate::security::url_guard;
@@ -819,6 +820,9 @@ pub struct AccountPayload {
     pub keys: Vec<AccountKeyInput>,
     pub preferred_protocol: Protocol,
     pub adaptive_protocol: Option<bool>,
+    /// 账号级媒体端点能力声明；缺省或 `null` 表示沿用传统协议族推测规则。
+    #[serde(default)]
+    pub media_capabilities: Option<MediaCapabilities>,
     pub default_priority: Option<i32>,
     pub calibration: Option<Multiplier>,
     pub multiplier_mode: Option<MultiplierMode>,
@@ -854,6 +858,9 @@ pub struct AccountPatch {
     pub keys: Option<Vec<AccountKeyInput>>,
     pub preferred_protocol: Option<Protocol>,
     pub adaptive_protocol: Option<bool>,
+    /// 账号级媒体端点能力覆盖：缺省表示不改；`null` 表示清空回归传统推测；数组表示显式声明。
+    #[serde(default, deserialize_with = "double_option")]
+    pub media_capabilities: Option<Option<MediaCapabilities>>,
     pub default_priority: Option<i32>,
     pub calibration: Option<Multiplier>,
     pub multiplier_mode: Option<MultiplierMode>,
@@ -909,6 +916,8 @@ pub struct AccountDto {
     pub management_url: Option<String>,
     pub preferred_protocol: Protocol,
     pub adaptive_protocol: bool,
+    /// 账号级媒体端点能力声明（`null` 表示沿用传统协议族推测规则）。
+    pub media_capabilities: Option<MediaCapabilities>,
     pub default_priority: i32,
     pub calibration: Multiplier,
     pub multiplier_mode: MultiplierMode,
@@ -1247,6 +1256,7 @@ fn account_dto_in_context(
         management_url: account.management_url.clone(),
         preferred_protocol: account.preferred_protocol,
         adaptive_protocol: account.adaptive_protocol,
+        media_capabilities: account.media_capabilities.clone(),
         default_priority: account.default_priority,
         calibration: account.calibration,
         multiplier_mode: account.multiplier_mode,
@@ -1577,6 +1587,7 @@ pub async fn create_account(
         management_url,
         preferred_protocol: payload.preferred_protocol,
         adaptive_protocol: payload.adaptive_protocol.unwrap_or(true),
+        media_capabilities: payload.media_capabilities,
         default_priority: priority,
         calibration: payload.calibration.unwrap_or(Multiplier::ONE),
         multiplier_mode: mode,
@@ -1623,6 +1634,7 @@ struct SyncPatchFlags {
     management_url: bool,
     preferred_protocol: bool,
     adaptive_protocol: bool,
+    media_capabilities: bool,
     calibration: bool,
     multiplier_mode: bool,
     manual_multiplier: bool,
@@ -1868,6 +1880,9 @@ async fn sync_same_name_in_tx(
         if flags.adaptive_protocol {
             peer.adaptive_protocol = source.adaptive_protocol;
         }
+        if flags.media_capabilities {
+            peer.media_capabilities = source.media_capabilities.clone();
+        }
         if flags.calibration {
             peer.calibration = source.calibration;
         }
@@ -2030,6 +2045,7 @@ pub async fn update_account(
         management_url: patch.management_url.is_some(),
         preferred_protocol: patch.preferred_protocol.is_some(),
         adaptive_protocol: patch.adaptive_protocol.is_some(),
+        media_capabilities: patch.media_capabilities.is_some(),
         calibration: patch.calibration.is_some(),
         multiplier_mode: patch.multiplier_mode.is_some(),
         manual_multiplier: patch.manual_multiplier.is_some(),
@@ -2114,6 +2130,9 @@ pub async fn update_account(
     }
     if let Some(adaptive) = patch.adaptive_protocol {
         account.adaptive_protocol = adaptive;
+    }
+    if let Some(media_capabilities) = patch.media_capabilities {
+        account.media_capabilities = media_capabilities;
     }
     if let Some(priority) = patch.default_priority {
         account.default_priority = validate_priority(priority)?;
@@ -3206,6 +3225,10 @@ pub struct TargetDto {
     pub effective_call_price: Option<Multiplier>,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
+    /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
+    pub media_capabilities: Option<MediaCapabilities>,
+    /// 生效的媒体端点能力集合（模型级优先于账号级）。
+    pub effective_media_capabilities: Option<MediaCapabilities>,
 }
 
 /// 分维得分。流式与非流式分开统计，这里给出该模型下样本更多的那一份。
@@ -3402,6 +3425,8 @@ fn target_dto(
         base_call_price,
         effective_call_price,
         call_price_source,
+        media_capabilities: view.and_then(|v| v.media_capabilities.clone()),
+        effective_media_capabilities: view.and_then(|v| v.effective_media_capabilities().cloned()),
     }
 }
 
@@ -4132,6 +4157,8 @@ pub struct AccountModelDto {
     pub effective_call_price: Option<Multiplier>,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
+    /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
+    pub media_capabilities: Option<MediaCapabilities>,
 }
 
 /// 计算一行模型在账号级隐藏开关下的“下游可用名称”。
@@ -4202,6 +4229,7 @@ fn account_model_dto(
         manual_call_price: row.manual_call_price,
         effective_call_price,
         call_price_source,
+        media_capabilities: row.media_capabilities.clone(),
     }
 }
 
@@ -4394,6 +4422,9 @@ pub struct ModelChangePayload {
     /// 手动按次基准单价：字段省略表示不改；`null` 或 `""` 表示清空手动覆盖；数值/十进制字符串表示设置按次单价。
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub manual_call_price: Option<serde_json::Value>,
+    /// 模型级媒体端点能力覆盖：字段省略表示不改；`null` 表示清空（继承账号级）；数组表示显式声明。
+    #[serde(default, deserialize_with = "double_option")]
+    pub media_capabilities: Option<Option<MediaCapabilities>>,
     /// 从目录里删除这一行（连同它的调度目标）。
     #[serde(default)]
     pub delete: bool,
@@ -4423,6 +4454,7 @@ pub async fn apply_account_models(
             alias: change.alias,
             selected: change.selected,
             manual_call_price,
+            media_capabilities: change.media_capabilities,
             delete: change.delete,
         });
     }
@@ -4519,6 +4551,9 @@ pub struct ManualModelPayload {
     /// 手动按次基准单价（可选）。
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub manual_call_price: Option<serde_json::Value>,
+    /// 模型级媒体端点能力覆盖（可选）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub media_capabilities: Option<Option<MediaCapabilities>>,
 }
 
 /// 手动输入上游模型名并纳入调度（§16.5：模型列表接口不可用时）。
@@ -4536,6 +4571,7 @@ pub async fn add_manual_model(
         &payload.upstream_model,
         payload.public_name.as_deref(),
         manual_call_price,
+        payload.media_capabilities,
         admin.revision,
     )
     .await
@@ -4580,6 +4616,7 @@ pub async fn copy_account(
         management_url: account.management_url.clone(),
         preferred_protocol: account.preferred_protocol,
         adaptive_protocol: account.adaptive_protocol,
+        media_capabilities: account.media_capabilities.clone(),
         default_priority: account.default_priority,
         calibration: account.calibration,
         multiplier_mode: account.multiplier_mode,

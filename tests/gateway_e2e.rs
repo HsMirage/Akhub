@@ -149,6 +149,7 @@ async fn wire_target(
         management_url: None,
         preferred_protocol: protocol,
         adaptive_protocol: true,
+        media_capabilities: None,
         default_priority: priority,
         calibration: Multiplier::ONE,
         multiplier_mode: MultiplierMode::Manual,

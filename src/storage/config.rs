@@ -12,8 +12,8 @@ use time::OffsetDateTime;
 use super::now_unix;
 use super::store::{CalibrationRecord, Store};
 use crate::domain::{
-    Account, DispatchTarget, Group, Limits, LogicalModel, Multiplier, MultiplierMode, Protocol,
-    SchedulingWeights,
+    Account, DispatchTarget, Group, Limits, LogicalModel, MediaCapabilities, Multiplier,
+    MultiplierMode, Protocol, SchedulingWeights,
 };
 
 /// 配置修订号在 `app_settings` 里的键（§7.4 的乐观锁）。
@@ -59,6 +59,8 @@ pub struct AccountModelRow {
     pub upstream_call_price: Option<Multiplier>,
     /// 管理员手动配置的按次基准单价覆盖；非空时优先于 `upstream_call_price`。
     pub manual_call_price: Option<Multiplier>,
+    /// 模型级媒体端点能力覆盖；非空时优先于账号级 `media_capabilities`。
+    pub media_capabilities: Option<MediaCapabilities>,
     pub discovered_at: i64,
 }
 
@@ -165,6 +167,16 @@ fn row_to_account_key(row: &sqlx::sqlite::SqliteRow) -> Result<AccountKeyRow> {
     })
 }
 
+fn parse_media_capabilities_column(raw: Option<String>) -> Result<Option<MediaCapabilities>> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => Ok(Some(
+            MediaCapabilities::parse_json(&text)
+                .with_context(|| format!("数据库中的 media_capabilities JSON 无法解析：{text}"))?,
+        )),
+        _ => Ok(None),
+    }
+}
+
 fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow> {
     Ok(AccountModelRow {
         upstream_model: row.try_get("upstream_model")?,
@@ -178,6 +190,9 @@ fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow
         manual_call_price: row
             .try_get::<Option<i64>, _>("manual_call_price")?
             .map(Multiplier::from_raw),
+        media_capabilities: parse_media_capabilities_column(
+            row.try_get::<Option<String>, _>("media_capabilities")?,
+        )?,
         discovered_at: row.try_get("discovered_at")?,
     })
 }
@@ -696,11 +711,11 @@ impl ConfigTx {
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO upstream_accounts (id, group_id, name, base_url,
-                preferred_protocol, adaptive_protocol, default_priority, calibration,
+                preferred_protocol, adaptive_protocol, media_capabilities, default_priority, calibration,
                 multiplier_mode, manual_multiplier, new_api_user_id, new_api_group,
                 limit_rpm, limit_tpm, limit_concurrency, allow_private_network, enabled,
                 is_backup, auto_sync, hide_original, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&account.id)
         .bind(account.group_id.as_deref())
@@ -708,6 +723,12 @@ impl ConfigTx {
         .bind(&account.base_url)
         .bind(account.preferred_protocol.as_str())
         .bind(account.adaptive_protocol)
+        .bind(
+            account
+                .media_capabilities
+                .as_ref()
+                .map(MediaCapabilities::to_json_string),
+        )
         .bind(account.default_priority)
         .bind(account.calibration.raw())
         .bind(account.multiplier_mode.as_str())
@@ -748,7 +769,7 @@ impl ConfigTx {
         let previous = self.account(&account.id).await?.context("账号不存在")?;
         sqlx::query(
             "UPDATE upstream_accounts SET group_id = ?, name = ?, base_url = ?,
-                preferred_protocol = ?, adaptive_protocol = ?, default_priority = ?,
+                preferred_protocol = ?, adaptive_protocol = ?, media_capabilities = ?, default_priority = ?,
                 calibration = ?, multiplier_mode = ?, manual_multiplier = ?, new_api_user_id = ?,
                 new_api_group = ?, limit_rpm = ?, limit_tpm = ?, limit_concurrency = ?,
                 allow_private_network = ?, enabled = ?, is_backup = ?, auto_sync = ?, hide_original = ?
@@ -759,6 +780,12 @@ impl ConfigTx {
         .bind(&account.base_url)
         .bind(account.preferred_protocol.as_str())
         .bind(account.adaptive_protocol)
+        .bind(
+            account
+                .media_capabilities
+                .as_ref()
+                .map(MediaCapabilities::to_json_string),
+        )
         .bind(account.default_priority)
         .bind(account.calibration.raw())
         .bind(account.multiplier_mode.as_str())
@@ -901,15 +928,16 @@ impl ConfigTx {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
                     selected, excluded, missing, upstream_call_price, manual_call_price,
-                    discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    media_capabilities, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, upstream_model) DO UPDATE SET
                     public_name = excluded.public_name,
                     selected = excluded.selected,
                     excluded = excluded.excluded,
                     missing = excluded.missing,
                     upstream_call_price = excluded.upstream_call_price,
-                    manual_call_price = excluded.manual_call_price",
+                    manual_call_price = excluded.manual_call_price,
+                    media_capabilities = excluded.media_capabilities",
             )
             .bind(account_id)
             .bind(&row.upstream_model)
@@ -919,6 +947,11 @@ impl ConfigTx {
             .bind(row.missing)
             .bind(row.upstream_call_price.map(Multiplier::raw))
             .bind(row.manual_call_price.map(Multiplier::raw))
+            .bind(
+                row.media_capabilities
+                    .as_ref()
+                    .map(MediaCapabilities::to_json_string),
+            )
             .bind(row.discovered_at)
             .execute(self.conn())
             .await
@@ -1153,6 +1186,9 @@ fn row_to_account(row: &sqlx::sqlite::SqliteRow) -> Result<Account> {
         preferred_protocol: Protocol::parse(&protocol)
             .with_context(|| format!("数据库中的协议无法识别：{protocol}"))?,
         adaptive_protocol: row.try_get("adaptive_protocol")?,
+        media_capabilities: parse_media_capabilities_column(
+            row.try_get::<Option<String>, _>("media_capabilities")?,
+        )?,
         default_priority: row.try_get::<i64, _>("default_priority")? as i32,
         calibration: Multiplier::from_raw(row.try_get("calibration")?),
         multiplier_mode: MultiplierMode::parse(&mode)

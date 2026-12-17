@@ -956,6 +956,10 @@ pub struct TargetSpec<'a> {
     pub new_api: Option<(&'a str, &'a str, Option<&'a str>)>,
     /// 是否设为分组备用账号。
     pub is_backup: bool,
+    /// 账号级媒体端点能力声明。
+    pub media_capabilities: Option<akhub::domain::MediaCapabilities>,
+    /// 模型/目标级媒体端点能力覆盖。
+    pub target_media_capabilities: Option<akhub::domain::MediaCapabilities>,
 }
 
 impl<'a> TargetSpec<'a> {
@@ -980,6 +984,8 @@ impl<'a> TargetSpec<'a> {
             adaptive: true,
             new_api: None,
             is_backup: false,
+            media_capabilities: None,
+            target_media_capabilities: None,
         }
     }
 
@@ -1007,6 +1013,22 @@ impl<'a> TargetSpec<'a> {
 
     pub fn backup(mut self) -> Self {
         self.is_backup = true;
+        self
+    }
+
+    pub fn media_capabilities(
+        mut self,
+        caps: impl IntoIterator<Item = akhub::domain::MediaCapability>,
+    ) -> Self {
+        self.media_capabilities = Some(akhub::domain::MediaCapabilities::from_iter(caps));
+        self
+    }
+
+    pub fn target_media_capabilities(
+        mut self,
+        caps: impl IntoIterator<Item = akhub::domain::MediaCapability>,
+    ) -> Self {
+        self.target_media_capabilities = Some(akhub::domain::MediaCapabilities::from_iter(caps));
         self
     }
 }
@@ -1066,6 +1088,7 @@ pub async fn wire_target(akhub: &Akhub, spec: TargetSpec<'_>) -> Wired {
         management_url: None,
         preferred_protocol: spec.protocol,
         adaptive_protocol: spec.adaptive,
+        media_capabilities: spec.media_capabilities.clone(),
         default_priority: spec.priority,
         calibration: Multiplier::ONE,
         multiplier_mode: spec.multiplier_mode,
@@ -1098,8 +1121,14 @@ pub async fn wire_target(akhub: &Akhub, spec: TargetSpec<'_>) -> Wired {
             .unwrap();
     }
 
-    let target_id =
-        wire_extra_target(akhub, &account.id, spec.logical_model, spec.upstream_model).await;
+    let target_id = wire_extra_target_with_media(
+        akhub,
+        &account.id,
+        spec.logical_model,
+        spec.upstream_model,
+        spec.target_media_capabilities,
+    )
+    .await;
     Wired {
         account_id: account.id,
         target_id,
@@ -1115,6 +1144,16 @@ pub async fn wire_extra_target(
     account_id: &str,
     logical_model: &str,
     upstream_model: &str,
+) -> String {
+    wire_extra_target_with_media(akhub, account_id, logical_model, upstream_model, None).await
+}
+
+pub async fn wire_extra_target_with_media(
+    akhub: &Akhub,
+    account_id: &str,
+    logical_model: &str,
+    upstream_model: &str,
+    media_capabilities: Option<akhub::domain::MediaCapabilities>,
 ) -> String {
     let state = &akhub.state;
     let existing = state
@@ -1163,6 +1202,7 @@ pub async fn wire_extra_target(
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                media_capabilities,
                 discovered_at: akhub::storage::now_unix(),
             },
         )

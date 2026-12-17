@@ -42,7 +42,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// v31：`account_models` 新增按次计费基准价列 `upstream_call_price` / `manual_call_price`，
 /// `request_records` 新增按次计费反事实记录列 `effective_call_price` / `cheapest_call_price` /
 /// `dearest_call_price`。
-pub const SCHEMA_VERSION: i64 = 31;
+///
+/// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -184,6 +186,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 31 {
                 migrate_v30_to_v31(pool).await?;
+            }
+            if version < 32 {
+                migrate_v31_to_v32(pool).await?;
             }
         }
         Some(_) => {}
@@ -645,6 +650,32 @@ async fn migrate_v30_to_v31(pool: &SqlitePool) -> Result<()> {
     write_schema_version_of(&mut tx, 31).await?;
     tx.commit().await.context("提交 v31 迁移失败")?;
     tracing::info!("数据库结构已从 v30 升级到 v31");
+    Ok(())
+}
+
+/// v31 → v32：为 `upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
+async fn migrate_v31_to_v32(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v32 迁移事务失败")?;
+    for table in ["upstream_accounts", "account_models"] {
+        let query = format!("SELECT name FROM pragma_table_info('{table}')");
+        let existing: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(&mut *tx)
+            .await
+            .with_context(|| format!("读取 {table} 列清单失败"))?;
+        if !existing.iter().any(|name| name == "media_capabilities") {
+            let stmt = format!("ALTER TABLE {table} ADD COLUMN media_capabilities TEXT");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v32 迁移新增 {table}.media_capabilities 失败"))?;
+        }
+    }
+    write_schema_version_of(&mut tx, 32).await?;
+    tx.commit().await.context("提交 v32 迁移失败")?;
+    tracing::info!("数据库结构已从 v31 升级到 v32");
     Ok(())
 }
 
