@@ -750,7 +750,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         Ending::Failed("upstream_protocol_error")
     } else if gone_at.is_some() {
         Ending::Aborted
-    } else if guard.accounting.error().is_some() {
+    } else if guard.accounting.error().is_some() || guard.accounting.is_empty_completion() {
         Ending::Failed("upstream_protocol_error")
     } else if guard.accounting.answer_completed() {
         Ending::Completed
@@ -979,9 +979,14 @@ impl SettlementGuard {
             return Vec::new();
         };
         self.accounting.finish();
+        let empty_completion = self.accounting.is_empty_completion();
         // 上游把错误写进流里时，生成器是"正常结束"的；语义上必须算失败。
         let ending = match ending {
-            Ending::Completed if self.accounting.error().is_some() => {
+            Ending::Completed if self.accounting.error().is_some() || empty_completion => {
+                Ending::Failed("upstream_protocol_error")
+            }
+            // 客户端在收到伪 200 空完结帧后断开：不得升级为成功，统一按协议异常结算。
+            Ending::Aborted if empty_completion && !self.unfinished_at_disconnect => {
                 Ending::Failed("upstream_protocol_error")
             }
             // 客户端断开，但上游确认整轮回答已经写完：这次不是"掉线"。
@@ -1005,6 +1010,10 @@ impl SettlementGuard {
         let usage = self.billed_usage();
         let input_estimate = self.billing.as_ref().map(|(_, estimate)| *estimate);
         settle_one(settlement, ending, &self.accounting, input_estimate);
+        // 空完结流上游已发出终止帧且输出为 0，不再补发重复的正常终止/用量帧。
+        if empty_completion {
+            return Vec::new();
+        }
         // 异常结束才补终止帧：正常收尾的流上游已经发过 usage，再补一帧会重复计费。
         match (ending, usage) {
             (Ending::Completed, _) | (_, None) => Vec::new(),

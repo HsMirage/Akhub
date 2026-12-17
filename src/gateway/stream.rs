@@ -225,8 +225,9 @@ impl Sniffer {
         }
         let data = data.join("\n");
         if data == "[DONE]" {
-            // 完整走完却一个字都没产出：这属于损坏响应，交由调用方切换。
-            return Verdict::Pending;
+            // 整条流已经到达 `[DONE]` 仍未产出任何语义内容：属于伪 200 空完结流，
+            // 立即判错触发切号或在不泄露空完结帧的前提下按流内错误收尾。
+            return Verdict::Error("上游流式响应在产生内容前就结束".into());
         }
         let payload: Option<serde_json::Value> = if data.is_empty() {
             None
@@ -350,19 +351,92 @@ fn responses_failure_text(payload: Option<&serde_json::Value>) -> String {
 
 /// Anthropic：`message_start` 与 `ping` 是协议开始标记，不是内容。
 ///
-/// 除这两种之外的任何事件都按语义内容处理——包括不认识的事件。把合法流误判
-/// 为"还没开始"的代价是整条流被当成损坏响应报 502；把噪声误判为内容的代价只
-/// 是少一次切换机会。两相比较，必须偏向后者。
+/// 尚未出现任何内容块之前收到的 `message_delta`（除合法策略拒绝 `refusal` 与
+/// 长度截断 `max_tokens` 外）仍保持等待；若直到 `message_stop` 仍未产出任何内容块，
+/// 则属于空完结损坏响应。其余未知事件仍按语义内容放行，避免把合法扩展事件误判成 502。
 fn anthropic(event: Option<&str>, payload: Option<&serde_json::Value>) -> Verdict {
     match event_kind(event, payload) {
-        Some("message_start") | Some("ping") => Verdict::Pending,
+        Some("message_start" | "ping") => Verdict::Pending,
+        Some("message_delta") => {
+            if matches!(
+                payload
+                    .and_then(|value| value.pointer("/delta/stop_reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("refusal" | "max_tokens")
+            ) {
+                Verdict::Semantic
+            } else {
+                Verdict::Pending
+            }
+        }
+        Some("message_stop") => Verdict::Error("上游流式响应在产生内容前就结束".into()),
         Some(_) => Verdict::Semantic,
         None if payload.is_some() => Verdict::Semantic,
         None => Verdict::Pending,
     }
 }
 
+/// Anthropic 内容块是否携带实质内容（避免空占位块 `{"type":"text","text":""}` 绕过校验）。
+fn anthropic_block_has_content(block: &serde_json::Value) -> bool {
+    let Some(obj) = block.as_object() else {
+        return !is_blank(block);
+    };
+    match obj.get("type").and_then(serde_json::Value::as_str) {
+        Some("text") => obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        Some("thinking") => {
+            obj.get("thinking")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || obj
+                    .get("signature")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        }
+        Some("redacted_thinking") => obj
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        Some(_) => true,
+        None => obj.values().any(|value| !is_blank(value)),
+    }
+}
+
+/// 单个 OpenAI Chat choice 是否携带实质内容（流式 `delta` 或非流式 `message` / `text`）。
+fn openai_chat_choice_has_content(choice: &serde_json::Value) -> bool {
+    if let Some(delta) = choice.get("delta").and_then(serde_json::Value::as_object) {
+        return delta
+            .iter()
+            .any(|(field, value)| field != "role" && !is_blank(value));
+    }
+    if let Some(message) = choice.get("message").and_then(serde_json::Value::as_object) {
+        return message
+            .iter()
+            .any(|(field, value)| field != "role" && !is_blank(value));
+    }
+    choice.get("text").is_some_and(|value| !is_blank(value))
+}
+
+/// 读取 choice 的非空 `finish_reason`（部分兼容站点会在未结束帧写 `""`，不算终止）。
+fn openai_chat_finish_reason(choice: &serde_json::Value) -> Option<&str> {
+    choice
+        .get("finish_reason")
+        .and_then(serde_json::Value::as_str)
+        .filter(|reason| !reason.is_empty())
+}
+
+/// OpenAI Chat 中允许无正文正常放行的终止原因（内容审查拒绝与显式长度截断）。
+fn openai_chat_legitimate_empty_finish_reason(reason: &str) -> bool {
+    matches!(reason, "content_filter" | "length")
+}
+
 /// OpenAI Chat：只有 role 或空字段的首块是协议开始标记，带内容的增量才算语义。
+///
+/// 尚未出现任何语义增量时，空 `finish_reason: "stop"` 保持 `Pending`（既兼容多候选
+/// `n > 1` 场景下其他候选稍后产出内容，又会在整条流到达 `[DONE]` 或 EOF 仍无内容时
+/// 触发切号/流内报错）；合法的 `content_filter` 与 `length` 直接放行，`error` 立即切号。
 fn openai_chat(payload: Option<&serde_json::Value>) -> Verdict {
     let Some(payload) = payload else {
         return Verdict::Pending;
@@ -372,37 +446,196 @@ fn openai_chat(payload: Option<&serde_json::Value>) -> Verdict {
         return Verdict::Semantic;
     };
     // `choices: []` 是部分实现的心跳块，或者是 `include_usage` 的收尾块。
-    let Some(first) = choices.first() else {
+    if choices.is_empty() {
         return Verdict::Pending;
-    };
-    if first.get("finish_reason").is_some_and(|r| !r.is_null()) {
+    }
+    // 先查实质内容：单帧同时携带内容与 `finish_reason` 时必须放行。
+    if choices.iter().any(openai_chat_choice_has_content) {
         return Verdict::Semantic;
     }
-    match first.get("delta").and_then(serde_json::Value::as_object) {
-        // OpenAI 的首块通常是 `{"role":"assistant","content":""}`：role 与空
-        // 字符串都不是内容。
-        Some(delta) => {
-            let substantive = delta
-                .iter()
-                .any(|(field, value)| field != "role" && !is_blank(value));
-            if substantive {
-                Verdict::Semantic
-            } else {
-                Verdict::Pending
-            }
+    if choices.iter().any(|choice| {
+        openai_chat_finish_reason(choice).is_some_and(openai_chat_legitimate_empty_finish_reason)
+    }) {
+        return Verdict::Semantic;
+    }
+    if choices
+        .iter()
+        .any(|choice| openai_chat_finish_reason(choice) == Some("error"))
+    {
+        return Verdict::Error("上游流式响应以错误终止".into());
+    }
+    // 兼容既没有 `delta` 也没有 `finish_reason` 的非标准 completions 形状。
+    if choices
+        .iter()
+        .any(|choice| choice.get("delta").is_none() && openai_chat_finish_reason(choice).is_none())
+    {
+        return Verdict::Semantic;
+    }
+    Verdict::Pending
+}
+
+/// OpenAI Responses 的单个 output item 是否携带实质内容（避免空占位 message 绕过校验）。
+fn responses_output_item_has_content(item: &serde_json::Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return !is_blank(item);
+    };
+    match obj.get("type").and_then(serde_json::Value::as_str) {
+        Some("message") => obj
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                        || part
+                            .get("refusal")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        || part.as_object().is_some_and(|m| {
+                            m.iter().any(|(k, v)| {
+                                !matches!(k.as_str(), "type" | "annotations" | "logprobs")
+                                    && !is_blank(v)
+                            })
+                        })
+                })
+            }),
+        Some("reasoning") => {
+            obj.get("summary")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    })
+                })
+                || obj
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+                || obj
+                    .get("encrypted_content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
         }
-        // 没有 delta 的 choice（completions 风格的 `text`）直接放行。
-        None => Verdict::Semantic,
+        Some(_) => true,
+        None => obj.values().any(|value| !is_blank(value)),
     }
 }
 
 /// Responses：`response.created` / `in_progress` / `queued` 是开始标记。
+///
+/// 若在未出现任何输出项增量之前直接收到 `response.completed` 且 `response.output` 为空
+/// （或仅含空占位项），属于空完结损坏响应。
 fn openai_responses(event: Option<&str>, payload: Option<&serde_json::Value>) -> Verdict {
     match event_kind(event, payload) {
         Some("response.created" | "response.in_progress" | "response.queued") => Verdict::Pending,
+        Some("response.completed") => {
+            let empty_output = payload
+                .and_then(|value| value.pointer("/response/output"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| !items.iter().any(responses_output_item_has_content));
+            if empty_output {
+                Verdict::Error("上游流式响应在产生内容前就结束".into())
+            } else {
+                Verdict::Semantic
+            }
+        }
         Some(_) => Verdict::Semantic,
         None if payload.is_some() => Verdict::Semantic,
         None => Verdict::Pending,
+    }
+}
+
+/// 检查非流式对话/生成响应体是否为无内容的伪 200 空完结响应。
+///
+/// 仅检查四大对话生成端点，合法策略拒绝与显式长度截断（`content_filter`、`length`、
+/// `SAFETY`、`MAX_TOKENS`、`blockReason`、`refusal`、`max_tokens`）一律放行；
+/// 返回 `Some(reason)` 时调用方应按可切换的协议异常处理。
+pub fn empty_completion_body_reason(
+    endpoint: crate::upstream::Endpoint,
+    body: &serde_json::Value,
+) -> Option<&'static str> {
+    match endpoint {
+        crate::upstream::Endpoint::ChatCompletions => {
+            let choices = body.get("choices").and_then(serde_json::Value::as_array)?;
+            if choices.is_empty() {
+                return Some("上游返回了空的 choices 响应");
+            }
+            if choices.iter().any(openai_chat_choice_has_content) {
+                return None;
+            }
+            if choices.iter().any(|choice| {
+                openai_chat_finish_reason(choice)
+                    .is_some_and(openai_chat_legitimate_empty_finish_reason)
+            }) {
+                return None;
+            }
+            if choices
+                .iter()
+                .any(|choice| openai_chat_finish_reason(choice) == Some("error"))
+            {
+                return Some("上游响应以错误终止");
+            }
+            Some("上游返回了无内容的空完成响应")
+        }
+        crate::upstream::Endpoint::GeminiGenerateContent => {
+            if body
+                .pointer("/promptFeedback/blockReason")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|reason| !reason.is_empty())
+            {
+                return None;
+            }
+            let candidates = body
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)?;
+            if candidates.is_empty() {
+                return Some("上游返回了空的 candidates 响应");
+            }
+            let has_semantic_or_legitimate_stop = candidates.iter().any(|candidate| {
+                candidate
+                    .pointer("/content/parts")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(gemini_part_is_semantic))
+                    || candidate
+                        .get("finishReason")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(gemini_legitimate_empty_finish_reason)
+            });
+            if has_semantic_or_legitimate_stop {
+                None
+            } else {
+                Some("上游返回了无内容的空完成响应")
+            }
+        }
+        crate::upstream::Endpoint::Messages => {
+            let content = body.get("content").and_then(serde_json::Value::as_array)?;
+            if content.iter().any(anthropic_block_has_content) {
+                return None;
+            }
+            if matches!(
+                body.get("stop_reason").and_then(serde_json::Value::as_str),
+                Some("refusal" | "max_tokens")
+            ) {
+                return None;
+            }
+            Some("上游返回了无内容的空完成响应")
+        }
+        crate::upstream::Endpoint::Responses => {
+            if body.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+                return None;
+            }
+            let output = body.get("output").and_then(serde_json::Value::as_array)?;
+            if !output.iter().any(responses_output_item_has_content) {
+                Some("上游返回了无内容的空完成响应")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -674,11 +907,9 @@ fn answers_stop_signal(protocol: Protocol, kind: Option<&str>, value: &serde_jso
                 .get("choices")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|choices| {
-                    choices.iter().any(|choice| {
-                        choice
-                            .get("finish_reason")
-                            .is_some_and(|reason| !reason.is_null())
-                    })
+                    choices
+                        .iter()
+                        .any(|choice| openai_chat_finish_reason(choice).is_some())
                 })
         }
         Protocol::AnthropicMessages => {
@@ -717,6 +948,22 @@ fn answers_stop_signal(protocol: Protocol, kind: Option<&str>, value: &serde_jso
     }
 }
 
+fn gemini_legitimate_empty_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "RECITATION"
+            | "PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION"
+            | "MALFORMED_FUNCTION_CALL"
+            | "MAX_TOKENS"
+    )
+}
+
 fn gemini_verdict(payload: Option<&serde_json::Value>) -> Verdict {
     let Some(value) = payload else {
         return Verdict::Pending;
@@ -740,24 +987,30 @@ fn gemini_verdict(payload: Option<&serde_json::Value>) -> Verdict {
     {
         return Verdict::Semantic;
     }
-    let has_content = value
+    let Some(candidates) = value
         .get("candidates")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|candidates| {
-            candidates.iter().any(|candidate| {
-                candidate
-                    .get("finishReason")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|reason| !reason.is_empty())
-                    || candidate
-                        .pointer("/content/parts")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|parts| parts.iter().any(gemini_part_is_semantic))
-            })
-        });
+    else {
+        return Verdict::Pending;
+    };
+    if candidates.is_empty() {
+        return Verdict::Pending;
+    }
+    let has_content = candidates.iter().any(|candidate| {
+        candidate
+            .pointer("/content/parts")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| parts.iter().any(gemini_part_is_semantic))
+            || candidate
+                .get("finishReason")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(gemini_legitimate_empty_finish_reason)
+    });
     if has_content {
         Verdict::Semantic
     } else {
+        // 无语义内容的 `finishReason: "STOP"` 保持 Pending：既支持多候选（candidateCount > 1）
+        // 后续候选继续输出，又会在整条流 EOF 仍无内容时由外层触发切号/流内报错。
         Verdict::Pending
     }
 }
@@ -768,11 +1021,19 @@ fn gemini_part_is_semantic(part: &serde_json::Value) -> bool {
         .is_some_and(|text| !text.is_empty())
         || part.get("functionCall").is_some_and(|v| !is_blank(v))
         || part.get("function_call").is_some_and(|v| !is_blank(v))
+        || part.get("functionResponse").is_some_and(|v| !is_blank(v))
+        || part.get("function_response").is_some_and(|v| !is_blank(v))
         || part.get("inlineData").is_some_and(|v| !is_blank(v))
         || part.get("inline_data").is_some_and(|v| !is_blank(v))
+        || part.get("fileData").is_some_and(|v| !is_blank(v))
+        || part.get("file_data").is_some_and(|v| !is_blank(v))
         || part.get("executableCode").is_some_and(|v| !is_blank(v))
+        || part.get("executable_code").is_some_and(|v| !is_blank(v))
         || part
             .get("codeExecutionResult")
+            .is_some_and(|v| !is_blank(v))
+        || part
+            .get("code_execution_result")
             .is_some_and(|v| !is_blank(v))
         || part
             .get("thought")
@@ -798,6 +1059,10 @@ pub struct StreamAccounting {
     /// 三个协议的终止信号形状不同，但语义一致：Chat 的 `finish_reason`、
     /// Anthropic 的 `stop_reason`、Responses 的 `response.completed`。
     stop_signalled: bool,
+    /// 流中是否已经观察到至少一帧实质内容（用于兜底识别伪 200 空完结流）。
+    saw_semantic_content: bool,
+    /// 流中是否出现合法的内容审查/安全拒绝（允许无正文内容正常结束）。
+    saw_policy_refusal: bool,
 }
 
 /// 一次请求的 Token 细分（§11.6）。
@@ -955,6 +1220,8 @@ impl StreamAccounting {
             total_tokens: None,
             finished: None,
             stop_signalled: false,
+            saw_semantic_content: false,
+            saw_policy_refusal: false,
         }
     }
 
@@ -1037,6 +1304,15 @@ impl StreamAccounting {
         self.stop_signalled
     }
 
+    /// 兜底识别伪 200 空完结流：收到了终止信号且上游显式上报 `output_tokens == 0`，
+    /// 但整条流未产生任何语义内容、也不是合法策略拒绝。
+    pub fn is_empty_completion(&self) -> bool {
+        self.stop_signalled
+            && !self.saw_semantic_content
+            && !self.saw_policy_refusal
+            && self.usage.output == Some(0)
+    }
+
     /// Responses：`response.completed` / `incomplete` / `failed` 里的最终对象。
     pub fn finished_response(&self) -> Option<&serde_json::Value> {
         self.finished.as_ref()
@@ -1071,13 +1347,23 @@ impl StreamAccounting {
             || has(raw, b"interaction.complete")
             || has(raw, b"image_generation.completed")
             || has(raw, b"image_edit.completed");
-        if !interesting {
+        if !interesting && self.saw_semantic_content {
             return;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
             return;
         };
         let kind = event.or_else(|| value.get("type").and_then(serde_json::Value::as_str));
+        if !self.saw_semantic_content && frame_has_semantic_content(self.protocol, kind, &value) {
+            self.saw_semantic_content = true;
+        }
+        if !self.saw_policy_refusal && frame_has_legitimate_empty_stop(self.protocol, kind, &value)
+        {
+            self.saw_policy_refusal = true;
+        }
+        if !interesting {
+            return;
+        }
         let non_null_error = value
             .get("error")
             .or_else(|| {
@@ -1226,6 +1512,153 @@ fn has(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// 这一帧是否携带可供结算确认的实质内容增量（供 `StreamAccounting` 兜底识别空完结流）。
+///
+/// 与首包嗅探的“不可回滚边界”分开：空占位事件（如 `content_block_start` 带空 text、
+/// `response.output_item.added` 带空 message）不得提前关闭空完结兜底检查。
+fn frame_has_semantic_content(
+    protocol: Protocol,
+    kind: Option<&str>,
+    value: &serde_json::Value,
+) -> bool {
+    match protocol {
+        Protocol::OpenAiChat => {
+            matches!(
+                kind,
+                Some("image_generation.completed" | "image_edit.completed")
+            ) || value
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|choices| choices.iter().any(openai_chat_choice_has_content))
+        }
+        Protocol::AnthropicMessages => match kind {
+            Some("content_block_start") => value
+                .get("content_block")
+                .is_some_and(anthropic_block_has_content),
+            Some("content_block_delta") => value
+                .get("delta")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|delta| {
+                    delta
+                        .iter()
+                        .any(|(field, item)| field != "type" && !is_blank(item))
+                }),
+            _ => false,
+        },
+        Protocol::OpenAiResponses => match kind {
+            Some("response.output_item.added" | "response.output_item.done") => value
+                .get("item")
+                .is_some_and(responses_output_item_has_content),
+            Some("response.content_part.added" | "response.content_part.done") => value
+                .get("part")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|part| {
+                    part.iter().any(|(field, item)| {
+                        !matches!(field.as_str(), "type" | "annotations" | "logprobs")
+                            && !is_blank(item)
+                    })
+                }),
+            Some(
+                "response.output_text.delta"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.refusal.delta"
+                | "response.function_call_arguments.delta",
+            ) => value.get("delta").is_some_and(|delta| !is_blank(delta)),
+            Some("response.completed") => value
+                .pointer("/response/output")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|output| output.iter().any(responses_output_item_has_content)),
+            Some(
+                "response.created"
+                | "response.in_progress"
+                | "response.queued"
+                | "response.incomplete"
+                | "response.failed"
+                | "error",
+            )
+            | None => false,
+            Some(_) => true,
+        },
+        Protocol::Gemini => {
+            let root = value
+                .as_array()
+                .and_then(|items| items.first())
+                .unwrap_or(value);
+            let event_type = root
+                .get("event_type")
+                .or_else(|| root.get("type"))
+                .and_then(serde_json::Value::as_str);
+            matches!(
+                event_type,
+                Some("interaction.completed" | "interaction.complete" | "content.delta")
+            ) || root
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|candidate| {
+                        candidate
+                            .pointer("/content/parts")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|parts| parts.iter().any(gemini_part_is_semantic))
+                    })
+                })
+        }
+    }
+}
+
+/// 这一帧是否表示允许无正文正常完结的合法终止原因（策略拒绝或显式长度截断）。
+fn frame_has_legitimate_empty_stop(
+    protocol: Protocol,
+    kind: Option<&str>,
+    value: &serde_json::Value,
+) -> bool {
+    match protocol {
+        Protocol::OpenAiChat => value
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    openai_chat_finish_reason(choice)
+                        .is_some_and(openai_chat_legitimate_empty_finish_reason)
+                })
+            }),
+        Protocol::AnthropicMessages => matches!(
+            value
+                .pointer("/delta/stop_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("refusal" | "max_tokens")
+        ),
+        Protocol::OpenAiResponses => {
+            kind == Some("response.incomplete")
+                || value
+                    .pointer("/response/status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("incomplete")
+        }
+        Protocol::Gemini => {
+            let root = value
+                .as_array()
+                .and_then(|items| items.first())
+                .unwrap_or(value);
+            root.pointer("/promptFeedback/blockReason")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|reason| !reason.is_empty())
+                || root
+                    .get("candidates")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            candidate
+                                .get("finishReason")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(gemini_legitimate_empty_finish_reason)
+                        })
+                    })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2031,14 +2464,14 @@ mod tests {
             Verdict::Pending
         );
 
-        // Text, functionCall, inlineData, inline_data, thought, finishReason, promptFeedback.blockReason => Semantic
+        // Text, functionCall, inlineData, inline_data, thought, policy finishReason, promptFeedback.blockReason => Semantic
         for frame in [
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{}}}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inline_data\":{\"mime_type\":\"image/png\",\"data\":\"AAAA\"}}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"}]}}]}\n\n",
-            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
             "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
         ] {
             assert_eq!(
@@ -2047,6 +2480,24 @@ mod tests {
                 "应识别为语义帧：{frame}"
             );
         }
+
+        // Bare empty finishReason: STOP without any semantic parts stays Pending
+        // (supports multi-candidate streams; EOF triggers switchable UpstreamProtocolError)
+        assert_eq!(
+            feed(
+                Protocol::Gemini,
+                &["data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"]
+            ),
+            Verdict::Pending
+        );
+        // Legitimate MAX_TOKENS truncation is allowed through as Semantic
+        assert_eq!(
+            feed(
+                Protocol::Gemini,
+                &["data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n"]
+            ),
+            Verdict::Semantic
+        );
 
         // Object and array-wrapped errors => Error
         assert_eq!(
@@ -2186,5 +2637,333 @@ mod tests {
         assert_eq!(acc.output_tokens(), Some(70));
         assert_eq!(acc.usage_breakdown().reasoning, Some(20));
         assert_eq!(acc.usage_tokens(), Some(180));
+    }
+
+    /// 现场回归：上游中转把底层流错误吞成
+    /// HTTP 200 + role 首块 + 空 delta `finish_reason: "stop"` + 0 usage + `[DONE]`。
+    /// 嗅探器不得把它当成语义内容放行，必须判错触发自动切号。
+    #[test]
+    fn empty_completed_streams_are_rejected_across_protocols() {
+        // 1) OpenAI Chat：空 finish_reason: "stop" / delta: null 保持 Pending，直到 [DONE] 判错
+        for frames in [
+            vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":null,\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        ] {
+            assert_eq!(
+                feed(Protocol::OpenAiChat, &frames),
+                Verdict::Error("上游流式响应在产生内容前就结束".into()),
+                "空完结 OpenAI Chat 流到达 [DONE] 必须触发切号：{frames:?}"
+            );
+        }
+
+        // OpenAI Chat 多候选（n > 1）：index=0 先空结束不得阻断后续 index=1 的正文
+        assert_eq!(
+            feed(
+                Protocol::OpenAiChat,
+                &[
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"second choice\"},\"finish_reason\":null}]}\n\n",
+                ]
+            ),
+            Verdict::Semantic
+        );
+
+        // OpenAI Chat：finish_reason 为空字符串（部分 Go 代理未 omitempty）不算结束，继续等待
+        assert_eq!(
+            feed(
+                Protocol::OpenAiChat,
+                &[
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"\"}]}\n\n",
+                ]
+            ),
+            Verdict::Pending
+        );
+
+        // OpenAI Chat：同帧带实质内容和 finish_reason 必须正常放行
+        assert_eq!(
+            feed(
+                Protocol::OpenAiChat,
+                &[
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                ]
+            ),
+            Verdict::Semantic
+        );
+
+        // OpenAI Chat：content_filter 与 length 截断均正常放行
+        for reason in ["content_filter", "length"] {
+            assert_eq!(
+                feed(
+                    Protocol::OpenAiChat,
+                    &[&format!(
+                        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+                    )]
+                ),
+                Verdict::Semantic
+            );
+        }
+
+        // OpenAI Chat：finish_reason: "error" 立即判错
+        assert_eq!(
+            feed(
+                Protocol::OpenAiChat,
+                &[
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+                ]
+            ),
+            Verdict::Error("上游流式响应以错误终止".into())
+        );
+
+        // 2) Anthropic：message_start -> message_delta(end_turn) -> message_stop 无内容块判错
+        assert_eq!(
+            feed(
+                Protocol::AnthropicMessages,
+                &[
+                    "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                ]
+            ),
+            Verdict::Error("上游流式响应在产生内容前就结束".into())
+        );
+        // Anthropic：合法策略拒绝 refusal 正常放行
+        assert_eq!(
+            feed(
+                Protocol::AnthropicMessages,
+                &[
+                    "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+                ]
+            ),
+            Verdict::Semantic
+        );
+
+        // 3) OpenAI Responses：response.completed 带空 output 或空占位 message 判错，含实质正文放行
+        assert_eq!(
+            feed(
+                Protocol::OpenAiResponses,
+                &[
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                ]
+            ),
+            Verdict::Error("上游流式响应在产生内容前就结束".into())
+        );
+        assert_eq!(
+            feed(
+                Protocol::OpenAiResponses,
+                &[
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[]}]}}\n\n",
+                ]
+            ),
+            Verdict::Error("上游流式响应在产生内容前就结束".into())
+        );
+        assert_eq!(
+            feed(
+                Protocol::OpenAiResponses,
+                &[
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+                ]
+            ),
+            Verdict::Semantic
+        );
+    }
+
+    #[test]
+    fn stream_accounting_flags_zero_output_empty_completions_only() {
+        // 典型伪 200 空完结流：无内容 + finish_reason: stop + usage {0, 0}
+        let mut empty = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut empty,
+            &[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        );
+        assert!(empty.answer_completed());
+        assert!(empty.is_empty_completion());
+
+        // 有实际正文增量时即使上报 0 token 也不误判
+        let mut with_text = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut with_text,
+            &[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n",
+            ],
+        );
+        assert!(!with_text.is_empty_completion());
+
+        // 合法 content_filter / length 截断不误判
+        let mut filtered = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut filtered,
+            &[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n",
+            ],
+        );
+        assert!(!filtered.is_empty_completion());
+
+        // 合法 response.incomplete (max_output_tokens) + 0 输出不得误判为空完成故障
+        let mut incomplete = StreamAccounting::new(Protocol::OpenAiResponses);
+        feed_all(
+            &mut incomplete,
+            &[
+                "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":0}}}\n\n",
+            ],
+        );
+        assert!(incomplete.answer_completed());
+        assert!(!incomplete.is_empty_completion());
+
+        // 空占位事件（Anthropic 空 text block / Responses 空 message item）不得关闭空完结兜底
+        let mut empty_anth = StreamAccounting::new(Protocol::AnthropicMessages);
+        feed_all(
+            &mut empty_anth,
+            &[
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ],
+        );
+        assert!(empty_anth.is_empty_completion());
+
+        let mut empty_resp = StreamAccounting::new(Protocol::OpenAiResponses);
+        feed_all(
+            &mut empty_resp,
+            &[
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"content\":[]}}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            ],
+        );
+        assert!(empty_resp.is_empty_completion());
+    }
+
+    #[test]
+    fn non_streaming_empty_completion_body_detection() {
+        use crate::upstream::Endpoint;
+
+        assert!(empty_completion_body_reason(
+            Endpoint::ChatCompletions,
+            &serde_json::json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            })
+        )
+        .is_some());
+
+        assert!(empty_completion_body_reason(
+            Endpoint::ChatCompletions,
+            &serde_json::json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]
+            })
+        )
+        .is_none());
+
+        assert!(empty_completion_body_reason(
+            Endpoint::ChatCompletions,
+            &serde_json::json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1"}]}, "finish_reason": "tool_calls"}]
+            })
+        )
+        .is_none());
+
+        assert!(empty_completion_body_reason(
+            Endpoint::ChatCompletions,
+            &serde_json::json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "content_filter"}]
+            })
+        )
+        .is_none());
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::GeminiGenerateContent,
+                &serde_json::json!({
+                    "candidates": [{"finishReason": "STOP"}]
+                })
+            )
+            .is_some()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::GeminiGenerateContent,
+                &serde_json::json!({
+                    "candidates": [{"finishReason": "SAFETY"}]
+                })
+            )
+            .is_none()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::Messages,
+                &serde_json::json!({
+                    "content": [],
+                    "stop_reason": "end_turn"
+                })
+            )
+            .is_some()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::Messages,
+                &serde_json::json!({
+                    "content": [{"type": "text", "text": ""}],
+                    "stop_reason": "end_turn"
+                })
+            )
+            .is_some()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::Messages,
+                &serde_json::json!({
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn"
+                })
+            )
+            .is_none()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::ChatCompletions,
+                &serde_json::json!({
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}]
+                })
+            )
+            .is_none()
+        );
+
+        assert!(
+            empty_completion_body_reason(
+                Endpoint::Responses,
+                &serde_json::json!({
+                    "status": "completed",
+                    "output": []
+                })
+            )
+            .is_some()
+        );
     }
 }

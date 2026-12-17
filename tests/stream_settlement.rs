@@ -1257,6 +1257,179 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
     assert_eq!(record2.cache_read_tokens, Some(9000), "{record2:?}");
 }
 
+/// 现场回归（伪 200 空完结流）：
+///
+/// 上游中转在 `/v1/chat/completions` 遇到底层故障时，常吞掉错误并返回
+/// HTTP 200 + role 首块 + 空 delta `finish_reason: "stop"` + `usage: {0,0}` + `[DONE]`
+/// （或非流式空 message + `finish_reason: "stop"`）。
+/// Akhub 必须识别为空完结损坏响应，在未提交响应头前自动切换至下一个健康上游，
+/// 绝不能把空响应当成 200 成功放行或粘死在坏号上。
+#[tokio::test]
+async fn empty_completed_chat_response_fails_over_to_healthy_upstream() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bad_stream_hits = Arc::new(AtomicUsize::new(0));
+    let bad_stream_hits_ref = Arc::clone(&bad_stream_hits);
+    let bad_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let hits = Arc::clone(&bad_stream_hits_ref);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                if is_stream {
+                    let sse = concat!(
+                        "data: {\"id\":\"bad-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"bad-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"id\":\"bad-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from(sse),
+                    )
+                        .into_response()
+                } else {
+                    axum::Json(json!({
+                        "id": "bad-nonstream-1",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": ""},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(bad_listener, bad_app).await.unwrap() });
+
+    let good_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+            let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_stream {
+                let sse = concat!(
+                    "data: {\"id\":\"good-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"good-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"正常回复\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"good-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"id\":\"good-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from(sse),
+                )
+                    .into_response()
+            } else {
+                axum::Json(json!({
+                    "id": "good-nonstream-1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "非流式正常回复"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(good_listener, good_app).await.unwrap() });
+
+    let akhub = spawn_akhub().await;
+    // 坏账号优先级更高（80 > 50），确保首跳先命中坏账号再切换到健康账号。
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "空响应坏号",
+            &format!("http://{bad_addr}"),
+            Protocol::OpenAiChat,
+            "gemini-4-neon",
+            "gemini-4-neon",
+            80,
+        )
+        .pinned(),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "健康备号",
+            &format!("http://{good_addr}"),
+            Protocol::OpenAiChat,
+            "gemini-4-neon",
+            "gemini-4-neon",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    // 1) 流式请求：坏号回空完结 SSE，Akhub 必须自动切到健康备号并返回真实内容
+    let stream_res = client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "model": "gemini-4-neon",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "你好"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_res.status(), 200);
+    let stream_body = stream_res.text().await.unwrap();
+    assert!(
+        stream_body.contains("正常回复"),
+        "流式空完结应自动切换健康上游：{stream_body}"
+    );
+    assert!(
+        !stream_body.contains("bad-1"),
+        "空完结坏帧不得泄露给下游：{stream_body}"
+    );
+    let rec1 = wait_for_record(&akhub, 1).await;
+    assert_eq!(
+        rec1.attempts, 2,
+        "应经历坏号失败 + 健康号成功两次尝试：{rec1:?}"
+    );
+    assert_eq!(rec1.error_code, None);
+    assert_eq!(rec1.output_tokens, Some(6));
+
+    // 2) 非流式请求：坏号回空 message + finish_reason: stop，同样必须自动切换健康备号
+    let nonstream_res = client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "model": "gemini-4-neon",
+            "stream": false,
+            "messages": [{"role": "user", "content": "你好"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nonstream_res.status(), 200);
+    let nonstream_json: serde_json::Value = nonstream_res.json().await.unwrap();
+    assert_eq!(
+        nonstream_json["choices"][0]["message"]["content"],
+        "非流式正常回复"
+    );
+    let rec2 = wait_for_record(&akhub, 2).await;
+    assert_eq!(rec2.attempts, 2, "非流式空完结同样应自动切号：{rec2:?}");
+    assert_eq!(rec2.output_tokens, Some(8));
+    assert_eq!(bad_stream_hits.load(Ordering::Relaxed), 2);
+}
+
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。
 async fn wait_for_record(
     akhub: &common::Akhub,
