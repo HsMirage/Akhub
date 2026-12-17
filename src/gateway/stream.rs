@@ -2749,7 +2749,7 @@ mod tests {
             Verdict::Semantic
         );
 
-        // 3) OpenAI Responses：response.completed 带空 output 数组判错，非空 output 放行
+        // 3) OpenAI Responses：response.completed 带空 output 或空占位 message 判错，含实质正文放行
         assert_eq!(
             feed(
                 Protocol::OpenAiResponses,
@@ -2764,7 +2764,16 @@ mod tests {
             feed(
                 Protocol::OpenAiResponses,
                 &[
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\"}]}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[]}]}}\n\n",
+                ]
+            ),
+            Verdict::Error("上游流式响应在产生内容前就结束".into())
+        );
+        assert_eq!(
+            feed(
+                Protocol::OpenAiResponses,
+                &[
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
                 ]
             ),
             Verdict::Semantic
