@@ -11,7 +11,9 @@ use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
 
 use crate::app::AppState;
-use crate::domain::{Account, DispatchTarget, Group, Limits, LogicalModel, Multiplier};
+use crate::domain::{
+    Account, DispatchTarget, Group, Limits, LogicalModel, MediaCapabilities, Multiplier,
+};
 use crate::storage::store::AccountModelRow;
 use crate::storage::{ConfigTx, Store};
 
@@ -44,6 +46,8 @@ pub struct TargetView {
     pub upstream_call_price: Option<Multiplier>,
     /// 管理员手动设定的按次基准单价（优先于 `upstream_call_price`）。
     pub manual_call_price: Option<Multiplier>,
+    /// 模型级媒体端点能力覆盖（优先于账号级 `account.media_capabilities`）。
+    pub media_capabilities: Option<MediaCapabilities>,
 }
 
 impl TargetView {
@@ -69,6 +73,14 @@ impl TargetView {
     pub fn effective_call_price(&self, effective_multiplier: Multiplier) -> Option<Multiplier> {
         self.base_call_price()
             .map(|(base, _)| base.mul_ceil(effective_multiplier))
+    }
+
+    /// 该目标生效的媒体端点能力集合：模型级覆盖优先于账号级默认值；
+    /// 两者均未显式配置（`None`）时沿用传统协议族推测规则。
+    pub fn effective_media_capabilities(&self) -> Option<&MediaCapabilities> {
+        self.media_capabilities
+            .as_ref()
+            .or(self.account.media_capabilities.as_ref())
     }
 }
 
@@ -448,16 +460,24 @@ fn build_with_account_models(
     targets: Vec<DispatchTarget>,
     account_models: Vec<(String, AccountModelRow)>,
 ) -> RuntimeConfig {
-    let call_prices_by_row: HashMap<(String, String), (Option<Multiplier>, Option<Multiplier>)> =
-        account_models
-            .into_iter()
-            .map(|(account_id, row)| {
+    type ModelRowMeta = (
+        Option<Multiplier>,
+        Option<Multiplier>,
+        Option<MediaCapabilities>,
+    );
+    let model_meta_by_row: HashMap<(String, String), ModelRowMeta> = account_models
+        .into_iter()
+        .map(|(account_id, row)| {
+            (
+                (account_id, row.upstream_model),
                 (
-                    (account_id, row.upstream_model),
-                    (row.upstream_call_price, row.manual_call_price),
-                )
-            })
-            .collect();
+                    row.upstream_call_price,
+                    row.manual_call_price,
+                    row.media_capabilities,
+                ),
+            )
+        })
+        .collect();
     // 配置快照是网关的硬隔离边界。即使数据库或备份里出现了跨分组引用，
     // 也不能让一个分组的请求拿到另一个分组的上游账号。
     let model_groups: HashMap<&str, &str> = models
@@ -514,10 +534,10 @@ fn build_with_account_models(
         }
         // 调度目标不再有独立优先级：统一继承账号默认人工优先级（§9.2 修订）。
         let priority = account.default_priority;
-        let (upstream_call_price, manual_call_price) = call_prices_by_row
+        let (upstream_call_price, manual_call_price, media_capabilities) = model_meta_by_row
             .get(&(target.account_id.clone(), target.upstream_model.clone()))
-            .copied()
-            .unwrap_or((None, None));
+            .cloned()
+            .unwrap_or((None, None, None));
         targets_by_model
             .entry(target.logical_model_id.clone())
             .or_default()
@@ -527,6 +547,7 @@ fn build_with_account_models(
                 priority,
                 upstream_call_price,
                 manual_call_price,
+                media_capabilities,
             }));
     }
 
@@ -609,6 +630,7 @@ mod tests {
             management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
+            media_capabilities: None,
             default_priority: priority,
             calibration: Multiplier::ONE,
             multiplier_mode: MultiplierMode::Manual,

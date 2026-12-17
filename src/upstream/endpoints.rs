@@ -21,23 +21,64 @@
 
 use std::time::Instant;
 
-use crate::domain::{Account, Protocol};
+use crate::domain::{Account, MediaCapabilities, Protocol};
 use crate::protocol::degrade::{Fidelity, Unsupported};
 use crate::protocol::translate::Translation;
 use crate::upstream::Endpoint;
 use crate::upstream::evidence::Evidence;
 
-/// 一个可用端点及其保真度。
+/// 媒体端点跨协议适配器类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaAdapter {
+    /// 下游 `/v1/images/{generations,edits,generations/async,edits/async}` → 上游 `/v1/chat/completions` 生图通道。
+    ImagesToChat,
+    /// 下游 `/v1/chat/completions` → 上游 `/v1/images/generations`（针对显式配置模型）。
+    ChatToImages,
+    /// 下游 OpenAI `/v1/videos`（含 `/v1/videos/generations`）→ 上游 Ark `/api/v3/contents/generations/tasks`。
+    OpenAiVideosToArk,
+    /// 下游 Ark `/api/v3/contents/generations/tasks` → 上游 OpenAI `/v1/videos`。
+    ArkVideosToOpenAi,
+}
+
+/// 一个可用端点及其保真度与可选媒体适配器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub endpoint: Endpoint,
     pub fidelity: Fidelity,
+    pub media_adapter: Option<MediaAdapter>,
 }
 
 impl Choice {
+    pub fn native(endpoint: Endpoint, fidelity: Fidelity) -> Self {
+        Self {
+            endpoint,
+            fidelity,
+            media_adapter: None,
+        }
+    }
+
+    pub fn adapted(endpoint: Endpoint, adapter: MediaAdapter) -> Self {
+        Self {
+            endpoint,
+            fidelity: Fidelity::Lossless,
+            media_adapter: Some(adapter),
+        }
+    }
+
     pub fn is_lossless(&self) -> bool {
         self.fidelity == Fidelity::Lossless
     }
+}
+
+/// 哪些下游生图端点支持经 `ImagesToChat` 适配到 `/v1/chat/completions`。
+fn supports_images_to_chat(endpoint: Endpoint) -> bool {
+    matches!(
+        endpoint,
+        Endpoint::ImagesGenerations
+            | Endpoint::ImagesEdits
+            | Endpoint::ImagesGenerationsAsync
+            | Endpoint::ImagesEditsAsync
+    )
 }
 
 /// 首选这种协议的账号是否天然提供这个只能原生转发的端点。
@@ -64,7 +105,7 @@ pub fn serves_natively(protocol: Protocol, endpoint: Endpoint) -> bool {
 /// 避免 404/405 导致转换循环（§13.1）。
 pub const MAX_ENDPOINTS_PER_TARGET: usize = 2;
 
-/// 排出某个账号对这次请求的端点尝试顺序。
+/// 排出某个账号对这次请求的端点尝试顺序（使用账号级媒体能力）。
 ///
 /// 返回空列表意味着这个目标对本次请求不合格，错误里带着原因。
 pub fn choices(
@@ -76,7 +117,68 @@ pub fn choices(
     now: Instant,
     rejected: &[Endpoint],
 ) -> Result<Vec<Choice>, Unsupported> {
-    // 只能原生转发的端点（计数、压缩、图片、视频、音频、Embeddings、Gemini 原生等）：
+    choices_with_media(
+        account,
+        account.media_capabilities.as_ref(),
+        downstream,
+        translation,
+        evidence,
+        allow_degrade,
+        now,
+        rejected,
+    )
+}
+
+/// 排出某个目标对这次请求的端点尝试顺序（支持目标/模型级媒体能力覆盖）。
+#[allow(clippy::too_many_arguments)]
+pub fn choices_with_media(
+    account: &Account,
+    media_caps: Option<&MediaCapabilities>,
+    downstream: Endpoint,
+    translation: &Translation<'_>,
+    evidence: &Evidence,
+    allow_degrade: bool,
+    now: Instant,
+    rejected: &[Endpoint],
+) -> Result<Vec<Choice>, Unsupported> {
+    // 显式配置 `chat_to_images` 的纯生图模型：将下游 `POST /v1/chat/completions`
+    // 适配转发到上游 `POST /v1/images/generations`（若同时声明 `chat_images` 则原生优先）。
+    if downstream == Endpoint::ChatCompletions
+        && let Some(caps) = media_caps
+        && caps.has_chat_to_images()
+    {
+        let mut out = Vec::new();
+        if caps.has_chat_images() && !rejected.contains(&Endpoint::ChatCompletions) {
+            out.push(Choice::native(
+                Endpoint::ChatCompletions,
+                Fidelity::Lossless,
+            ));
+        }
+        if !rejected.contains(&Endpoint::ImagesGenerations) {
+            out.push(Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::ChatToImages,
+            ));
+        }
+        if out.is_empty() {
+            return Err(Unsupported::new(format!(
+                "账号「{}」的生图对话适配端点不可用",
+                account.name
+            )));
+        }
+        return Ok(out);
+    }
+
+    // 媒体端点显式能力选路与跨协议适配：
+    // 一旦账号或目标显式配置了 `media_capabilities`，严格按声明的能力集匹配原生或适配器端点，
+    // 避免混池时把不支持的媒体请求错打 404。
+    if let Some(caps) = media_caps
+        && (downstream.is_image() || downstream.is_video())
+    {
+        return media_choices(account, caps, downstream, rejected);
+    }
+
+    // 只能原生转发的端点（计数、压缩、未显式声明能力时的图片/视频、音频、Embeddings、Gemini 原生等）：
     // 没有跨协议等价物，按端点所属协议族决定哪些账号可以承载，不做伪造转换。
     if downstream.is_native_only() {
         let spec = downstream.spec();
@@ -140,10 +242,7 @@ pub fn choices(
         if !plausible || rejected.contains(&downstream) {
             return Err(Unsupported::new(missing));
         }
-        return Ok(vec![Choice {
-            endpoint: downstream,
-            fidelity: Fidelity::Lossless,
-        }]);
+        return Ok(vec![Choice::native(downstream, Fidelity::Lossless)]);
     }
 
     let native = Endpoint::native(translation.downstream());
@@ -171,15 +270,12 @@ pub fn choices(
         // 端点连算都不用算。热路径因此不会为一个用不上的备胎解析整个请求体
         // （§14.3 的第 1 档、§19.4）。
         if endpoint.protocol() == translation.downstream() {
-            choices.push(Choice {
-                endpoint,
-                fidelity: Fidelity::Lossless,
-            });
+            choices.push(Choice::native(endpoint, Fidelity::Lossless));
             break;
         }
         match translation.fidelity(endpoint.protocol()) {
             Ok(Fidelity::Degraded(_)) if !allow_degrade => {}
-            Ok(fidelity) => choices.push(Choice { endpoint, fidelity }),
+            Ok(fidelity) => choices.push(Choice::native(endpoint, fidelity)),
             // 表达不了就记下原因；只有一个端点都排不出来时才把它报出来。
             Err(reason) => refusal = refusal.or(Some(reason)),
         }
@@ -195,6 +291,131 @@ pub fn choices(
     choices.sort_by_key(|choice| tier(choice, account, translation.downstream(), evidence, now));
     choices.truncate(MAX_ENDPOINTS_PER_TARGET);
     Ok(choices)
+}
+
+/// 依据显式声明的媒体端点能力集合计算可用端点（原生优先，其次明确的跨协议适配器）。
+fn media_choices(
+    account: &Account,
+    caps: &MediaCapabilities,
+    downstream: Endpoint,
+    rejected: &[Endpoint],
+) -> Result<Vec<Choice>, Unsupported> {
+    let mut out = Vec::new();
+    if downstream.is_image() {
+        if caps.has_native_images() && !rejected.contains(&downstream) {
+            out.push(Choice::native(downstream, Fidelity::Lossless));
+        }
+        if supports_images_to_chat(downstream)
+            && caps.has_chat_images()
+            && !rejected.contains(&Endpoint::ChatCompletions)
+        {
+            out.push(Choice::adapted(
+                Endpoint::ChatCompletions,
+                MediaAdapter::ImagesToChat,
+            ));
+        }
+        if out.is_empty() {
+            return Err(Unsupported::new(format!(
+                "账号「{}」未声明 /{} 所需的图片能力（native_images / chat_images）",
+                account.name,
+                downstream.path()
+            )));
+        }
+        out.truncate(MAX_ENDPOINTS_PER_TARGET);
+        return Ok(out);
+    }
+
+    match downstream {
+        Endpoint::VideosCreate | Endpoint::VideosGenerations => {
+            if caps.has_openai_videos() && !rejected.contains(&downstream) {
+                out.push(Choice::native(downstream, Fidelity::Lossless));
+            }
+            if caps.has_ark_video_tasks() && !rejected.contains(&Endpoint::ArkVideoTasksCreate) {
+                out.push(Choice::adapted(
+                    Endpoint::ArkVideoTasksCreate,
+                    MediaAdapter::OpenAiVideosToArk,
+                ));
+            }
+            if out.is_empty() {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的视频能力（openai_videos / ark_video_tasks）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        Endpoint::VideosEdits
+        | Endpoint::VideosExtensions
+        | Endpoint::VideosRemix
+        | Endpoint::VideosList
+        | Endpoint::VideosRetrieve
+        | Endpoint::VideosDelete
+        | Endpoint::VideosContent => {
+            if caps.has_openai_videos() && !rejected.contains(&downstream) {
+                out.push(Choice::native(downstream, Fidelity::Lossless));
+            } else {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的 OpenAI 视频能力（openai_videos）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        Endpoint::ArkVideoTasksCreate => {
+            if caps.has_ark_video_tasks() && !rejected.contains(&Endpoint::ArkVideoTasksCreate) {
+                out.push(Choice::native(
+                    Endpoint::ArkVideoTasksCreate,
+                    Fidelity::Lossless,
+                ));
+            }
+            if caps.has_openai_videos() && !rejected.contains(&Endpoint::VideosCreate) {
+                out.push(Choice::adapted(
+                    Endpoint::VideosCreate,
+                    MediaAdapter::ArkVideosToOpenAi,
+                ));
+            }
+            if out.is_empty() {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的视频能力（ark_video_tasks / openai_videos）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        Endpoint::ArkVideoTasksGet | Endpoint::ArkVideoTasksDelete => {
+            if caps.has_ark_video_tasks() && !rejected.contains(&downstream) {
+                out.push(Choice::native(downstream, Fidelity::Lossless));
+            } else {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的 Ark 视频能力（ark_video_tasks）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        Endpoint::MinimaxVideoCreate
+        | Endpoint::MinimaxVideoQuery
+        | Endpoint::MinimaxFileRetrieve => {
+            if caps.has_minimax_video() && !rejected.contains(&downstream) {
+                out.push(Choice::native(downstream, Fidelity::Lossless));
+            } else {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的 MiniMax 视频能力（minimax_video）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        _ => {
+            return Err(Unsupported::new(format!(
+                "账号「{}」没有可用于 /{} 的媒体端点",
+                account.name,
+                downstream.path()
+            )));
+        }
+    }
+    out.truncate(MAX_ENDPOINTS_PER_TARGET);
+    Ok(out)
 }
 
 /// 一个端点候选在 §14.3 里的档位。数字小的先试。
@@ -252,6 +473,7 @@ mod tests {
             management_url: None,
             preferred_protocol: preferred,
             adaptive_protocol: adaptive,
+            media_capabilities: None,
             default_priority: 50,
             calibration: Multiplier::ONE,
             multiplier_mode: MultiplierMode::Manual,
@@ -291,10 +513,7 @@ mod tests {
         // 同协议端点本次尚未拒绝时就是最优解，不必再为备胎做一次转换。
         assert_eq!(
             picked,
-            vec![Choice {
-                endpoint: Endpoint::Messages,
-                fidelity: Fidelity::Lossless
-            }]
+            vec![Choice::native(Endpoint::Messages, Fidelity::Lossless)]
         );
     }
 
@@ -421,10 +640,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             picked,
-            vec![Choice {
-                endpoint: Endpoint::CountTokens,
-                fidelity: Fidelity::Lossless
-            }]
+            vec![Choice::native(Endpoint::CountTokens, Fidelity::Lossless)]
         );
 
         // 本次没有转换端点时返回不支持，而不是估算 Token 数（§15.5）。
@@ -588,10 +804,7 @@ mod tests {
         let downstream = Protocol::AnthropicMessages;
         let now = Instant::now();
         let evidence = Evidence::new();
-        let choice = |endpoint| Choice {
-            endpoint,
-            fidelity: Fidelity::Lossless,
-        };
+        let choice = |endpoint| Choice::native(endpoint, Fidelity::Lossless);
 
         // 没有任何证据时：
         //  - 与下游同协议的 messages 落在第 2 档（未知）
@@ -622,14 +835,11 @@ mod tests {
         let evidence = Evidence::new();
         evidence.note_supported(&account.id, Endpoint::Responses, now);
 
-        let degraded = Choice {
-            endpoint: Endpoint::Responses,
-            fidelity: Fidelity::Degraded(vec!["thinking".to_string()]),
-        };
-        let lossless_unknown = Choice {
-            endpoint: Endpoint::Messages,
-            fidelity: Fidelity::Lossless,
-        };
+        let degraded = Choice::native(
+            Endpoint::Responses,
+            Fidelity::Degraded(vec!["thinking".to_string()]),
+        );
+        let lossless_unknown = Choice::native(Endpoint::Messages, Fidelity::Lossless);
         let degraded_tier = tier(
             &degraded,
             &account,
@@ -657,10 +867,7 @@ mod tests {
         let now = Instant::now();
         let evidence = Evidence::new();
         evidence.note_supported(&account.id, Endpoint::Messages, now);
-        let choice = Choice {
-            endpoint: Endpoint::Messages,
-            fidelity: Fidelity::Lossless,
-        };
+        let choice = Choice::native(Endpoint::Messages, Fidelity::Lossless);
         assert_eq!(
             tier(
                 &choice,
@@ -682,6 +889,191 @@ mod tests {
             ),
             2,
             "过期后退回未知档"
+        );
+    }
+
+    #[test]
+    fn media_capabilities_route_and_adapt_accurately() {
+        use crate::domain::{MediaCapabilities, MediaCapability};
+
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let translation = Translation::new(Protocol::OpenAiChat, &body);
+        let evidence = Evidence::new();
+        let now = Instant::now();
+
+        // 1. 仅声明 chat_images：/v1/images/generations 与 /edits 直接适配到 ChatCompletions。
+        let mut chat_img_acct = account(Protocol::OpenAiChat, true);
+        chat_img_acct.media_capabilities =
+            Some(MediaCapabilities::from_iter([MediaCapability::ChatImages]));
+        let picked = choices(
+            &chat_img_acct,
+            Endpoint::ImagesGenerations,
+            &translation,
+            &evidence,
+            true,
+            now,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            picked,
+            vec![Choice::adapted(
+                Endpoint::ChatCompletions,
+                MediaAdapter::ImagesToChat
+            )]
+        );
+        // 未声明视频能力：视频端点明确拒绝，绝不误打 404。
+        assert!(
+            choices(
+                &chat_img_acct,
+                Endpoint::VideosCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 2. 同时声明 native_images + chat_images：原生优先，原生被拒后回退到 ChatCompletions 适配。
+        let mut dual_img_acct = account(Protocol::OpenAiChat, true);
+        dual_img_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::NativeImages,
+            MediaCapability::ChatImages,
+        ]));
+        let picked = choices(
+            &dual_img_acct,
+            Endpoint::ImagesGenerations,
+            &translation,
+            &evidence,
+            true,
+            now,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(picked.len(), 2);
+        assert_eq!(
+            picked[0],
+            Choice::native(Endpoint::ImagesGenerations, Fidelity::Lossless)
+        );
+        assert_eq!(
+            picked[1],
+            Choice::adapted(Endpoint::ChatCompletions, MediaAdapter::ImagesToChat)
+        );
+        let fallback = choices(
+            &dual_img_acct,
+            Endpoint::ImagesGenerations,
+            &translation,
+            &evidence,
+            true,
+            now,
+            &[Endpoint::ImagesGenerations],
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            vec![Choice::adapted(
+                Endpoint::ChatCompletions,
+                MediaAdapter::ImagesToChat
+            )]
+        );
+
+        // 3. 目标级覆盖 chat_to_images：仅该模型将 /v1/chat/completions 适配到 /v1/images/generations。
+        let normal_acct = account(Protocol::OpenAiChat, true);
+        let target_override = MediaCapabilities::from_iter([
+            MediaCapability::NativeImages,
+            MediaCapability::ChatToImages,
+        ]);
+        let picked = choices_with_media(
+            &normal_acct,
+            Some(&target_override),
+            Endpoint::ChatCompletions,
+            &translation,
+            &evidence,
+            true,
+            now,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            picked,
+            vec![Choice::adapted(
+                Endpoint::ImagesGenerations,
+                MediaAdapter::ChatToImages
+            )]
+        );
+
+        // 4. ark_video_tasks 账号：Ark 原生、OpenAI Videos 经适配可达、MiniMax 明确拒绝。
+        let mut ark_acct = account(Protocol::OpenAiChat, true);
+        ark_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::ArkVideoTasks,
+        ]));
+        assert_eq!(
+            choices(
+                &ark_acct,
+                Endpoint::ArkVideoTasksCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::native(
+                Endpoint::ArkVideoTasksCreate,
+                Fidelity::Lossless
+            )]
+        );
+        assert_eq!(
+            choices(
+                &ark_acct,
+                Endpoint::VideosCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::ArkVideoTasksCreate,
+                MediaAdapter::OpenAiVideosToArk
+            )]
+        );
+        assert!(
+            choices(
+                &ark_acct,
+                Endpoint::MinimaxVideoCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 5. openai_videos 账号：OpenAI Videos 原生、Ark 经适配可达。
+        let mut oai_vid_acct = account(Protocol::OpenAiChat, true);
+        oai_vid_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::OpenAiVideos,
+        ]));
+        assert_eq!(
+            choices(
+                &oai_vid_acct,
+                Endpoint::ArkVideoTasksCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::VideosCreate,
+                MediaAdapter::ArkVideosToOpenAi
+            )]
         );
     }
 }

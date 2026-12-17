@@ -1469,6 +1469,7 @@ impl Store {
                         "management_url",
                         "preferred_protocol",
                         "adaptive_protocol",
+                        "media_capabilities",
                         "default_priority",
                         "calibration",
                         "multiplier_mode",
@@ -1596,6 +1597,7 @@ impl Store {
                         "missing",
                         "upstream_call_price",
                         "manual_call_price",
+                        "media_capabilities",
                         "discovered_at",
                     ],
                 )
@@ -1712,11 +1714,11 @@ impl Store {
         for account in &data.accounts {
             sqlx::query(
                 "INSERT INTO upstream_accounts (id, group_id, name, base_url,
-                    preferred_protocol, adaptive_protocol, default_priority, calibration,
+                    preferred_protocol, adaptive_protocol, media_capabilities, default_priority, calibration,
                     multiplier_mode, manual_multiplier, new_api_user_id, new_api_group,
                     limit_rpm, limit_tpm, limit_concurrency, allow_private_network, enabled,
                     is_backup, auto_sync, hide_original, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(account, "id"))
             // 未分配账号在备份里是 null / 缺字段，不能写成空串——空串会被
@@ -1726,6 +1728,11 @@ impl Store {
             .bind(str_field(account, "base_url"))
             .bind(str_field(account, "preferred_protocol"))
             .bind(bool_field(account, "adaptive_protocol"))
+            .bind(
+                str_opt_field(account, "media_capabilities")
+                    .and_then(|raw| crate::domain::MediaCapabilities::parse_json(&raw).ok())
+                    .map(|caps| caps.to_json_string()),
+            )
             .bind(int_field(account, "default_priority"))
             .bind(int_field(account, "calibration"))
             .bind(str_field(account, "multiplier_mode"))
@@ -1810,8 +1817,8 @@ impl Store {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
                     selected, excluded, missing, upstream_call_price, manual_call_price,
-                    discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    media_capabilities, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -1826,6 +1833,11 @@ impl Store {
             .bind(
                 int_opt_field(row, "manual_call_price")
                     .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(
+                str_opt_field(row, "media_capabilities")
+                    .and_then(|raw| crate::domain::MediaCapabilities::parse_json(&raw).ok())
+                    .map(|caps| caps.to_json_string()),
             )
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
@@ -3106,6 +3118,7 @@ mod tests {
             management_url: None,
             preferred_protocol: Protocol::AnthropicMessages,
             adaptive_protocol: true,
+            media_capabilities: None,
             default_priority: 50,
             calibration: Multiplier::ONE,
             multiplier_mode: MultiplierMode::Manual,

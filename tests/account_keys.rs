@@ -62,6 +62,7 @@ async fn wire_account_with_keys(
         management_url: None,
         preferred_protocol: CHAT,
         adaptive_protocol: true,
+        media_capabilities: None,
         default_priority: priority,
         calibration: Multiplier::ONE,
         multiplier_mode: MultiplierMode::Manual,

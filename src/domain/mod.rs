@@ -2,6 +2,8 @@
 
 pub mod fixed;
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -66,6 +68,129 @@ impl Protocol {
 impl std::fmt::Display for Protocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// 账号或调度目标显式声明的媒体端点能力。
+///
+/// 区分原生生图、Chat 对话生图、Chat→生图适配以及 OpenAI / Ark / MiniMax 视频接口，
+/// 让调度器在选路阶段精准过滤不可达目标并按需启用跨协议适配器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MediaCapability {
+    /// 上游支持原生 OpenAI Images 接口（`/v1/images/generations`、`/edits` 等）。
+    #[serde(rename = "native_images")]
+    NativeImages,
+    /// 上游支持通过 `POST /v1/chat/completions` 生图（返回图片 URL / `data:` URI）。
+    #[serde(rename = "chat_images")]
+    ChatImages,
+    /// 显式授权将下游 `POST /v1/chat/completions` 适配转发至上游 `POST /v1/images/generations`。
+    #[serde(rename = "chat_to_images")]
+    ChatToImages,
+    /// 上游支持 OpenAI Videos 接口（`/v1/videos*`）。
+    #[serde(rename = "openai_videos")]
+    OpenAiVideos,
+    /// 上游支持火山方舟 Ark / Seedance 视频任务接口（`/api/v3/contents/generations/tasks*`）。
+    #[serde(rename = "ark_video_tasks")]
+    ArkVideoTasks,
+    /// 上游支持 MiniMax 视频接口（`/v1/video_generation` 等）。
+    #[serde(rename = "minimax_video")]
+    MinimaxVideo,
+}
+
+impl MediaCapability {
+    pub const ALL: [Self; 6] = [
+        Self::NativeImages,
+        Self::ChatImages,
+        Self::ChatToImages,
+        Self::OpenAiVideos,
+        Self::ArkVideoTasks,
+        Self::MinimaxVideo,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeImages => "native_images",
+            Self::ChatImages => "chat_images",
+            Self::ChatToImages => "chat_to_images",
+            Self::OpenAiVideos => "openai_videos",
+            Self::ArkVideoTasks => "ark_video_tasks",
+            Self::MinimaxVideo => "minimax_video",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "native_images" => Some(Self::NativeImages),
+            "chat_images" => Some(Self::ChatImages),
+            "chat_to_images" => Some(Self::ChatToImages),
+            "openai_videos" => Some(Self::OpenAiVideos),
+            "ark_video_tasks" => Some(Self::ArkVideoTasks),
+            "minimax_video" => Some(Self::MinimaxVideo),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MediaCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一组规范化（有序、去重）的媒体端点能力集合。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MediaCapabilities(pub BTreeSet<MediaCapability>);
+
+impl MediaCapabilities {
+    pub fn new() -> Self {
+        Self(BTreeSet::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, cap: MediaCapability) -> bool {
+        self.0.contains(&cap)
+    }
+
+    pub fn has_native_images(&self) -> bool {
+        self.contains(MediaCapability::NativeImages) || self.contains(MediaCapability::ChatToImages)
+    }
+
+    pub fn has_chat_images(&self) -> bool {
+        self.contains(MediaCapability::ChatImages)
+    }
+
+    pub fn has_chat_to_images(&self) -> bool {
+        self.contains(MediaCapability::ChatToImages)
+    }
+
+    pub fn has_openai_videos(&self) -> bool {
+        self.contains(MediaCapability::OpenAiVideos)
+    }
+
+    pub fn has_ark_video_tasks(&self) -> bool {
+        self.contains(MediaCapability::ArkVideoTasks)
+    }
+
+    pub fn has_minimax_video(&self) -> bool {
+        self.contains(MediaCapability::MinimaxVideo)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn parse_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+}
+
+impl std::iter::FromIterator<MediaCapability> for MediaCapabilities {
+    fn from_iter<T: IntoIterator<Item = MediaCapability>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
     }
 }
 
@@ -243,6 +368,9 @@ pub struct Account {
     pub management_url: Option<String>,
     pub preferred_protocol: Protocol,
     pub adaptive_protocol: bool,
+    /// 账号级媒体端点能力声明；`None` 表示沿用传统协议族推测规则，
+    /// `Some` 表示严格按声明集合选路与启用跨协议适配器。
+    pub media_capabilities: Option<MediaCapabilities>,
     pub default_priority: i32,
     /// 手填的账号级校准系数，`有效倍率 = 上游倍率 × 校准系数`。
     pub calibration: Multiplier,

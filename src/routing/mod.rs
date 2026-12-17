@@ -442,8 +442,9 @@ pub fn check_eligibility(
     // 凭据的账号，谈"能不能表达这个请求"没有意义。
     let key = resolve_key(context, target, context.bound_credential.as_deref())?;
 
-    let choices = endpoints::choices(
+    let choices = endpoints::choices_with_media(
         &target.account,
+        target.effective_media_capabilities(),
         context.endpoint,
         context.translation,
         context.evidence,
@@ -636,8 +637,9 @@ pub fn plan(
                 }
                 // "忙"不是"坏"：暂时满载的目标仍然进入计划，由排队环节处理。
                 if reason.is_queueable()
-                    && let Ok(choices) = endpoints::choices(
+                    && let Ok(choices) = endpoints::choices_with_media(
                         &target.account,
+                        target.effective_media_capabilities(),
                         context.endpoint,
                         context.translation,
                         context.evidence,
@@ -662,8 +664,9 @@ pub fn plan(
                     }
                 } else if let Some(rank) = fallback_health_rank(&reason)
                     && has_enabled_key_for_fallback(context, target)
-                    && let Ok(choices) = endpoints::choices(
+                    && let Ok(choices) = endpoints::choices_with_media(
                         &target.account,
+                        target.effective_media_capabilities(),
                         context.endpoint,
                         context.translation,
                         context.evidence,
@@ -809,8 +812,9 @@ pub(crate) fn recovery_candidate(
                         .can_emergency_probe_pool(&model.model.id, now) =>
             {
                 // eligibility 已检查启停和倍率，实际准入仍将原子检查半开名额、Key 和三级限额。
-                let Ok(choices) = endpoints::choices(
+                let Ok(choices) = endpoints::choices_with_media(
                     &target.account,
+                    target.effective_media_capabilities(),
                     context.endpoint,
                     context.translation,
                     context.evidence,
@@ -1451,6 +1455,7 @@ mod tests {
             management_url: None,
             preferred_protocol: protocol,
             adaptive_protocol: true,
+            media_capabilities: None,
             default_priority: 50,
             calibration: Multiplier::ONE,
             multiplier_mode: MultiplierMode::Manual,
@@ -1490,6 +1495,7 @@ mod tests {
             priority,
             upstream_call_price: None,
             manual_call_price: None,
+            media_capabilities: None,
         })
     }
 
@@ -1513,6 +1519,7 @@ mod tests {
             priority,
             upstream_call_price: None,
             manual_call_price: None,
+            media_capabilities: None,
         })
     }
 

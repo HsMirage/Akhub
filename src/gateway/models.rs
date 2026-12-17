@@ -406,6 +406,7 @@ mod tests {
             management_url: None,
             preferred_protocol: Protocol::OpenAiChat,
             adaptive_protocol: true,
+            media_capabilities: None,
             default_priority: 50,
             calibration: Multiplier::ONE,
             multiplier_mode: crate::domain::MultiplierMode::Manual,
@@ -437,6 +438,7 @@ mod tests {
                     priority: 50,
                     upstream_call_price: None,
                     manual_call_price: None,
+                    media_capabilities: None,
                 })
             })
             .collect();

@@ -21,7 +21,7 @@ use crate::app::SharedState;
 use crate::config::{GroupView, TargetView};
 use crate::domain::{Multiplier, Protocol};
 use crate::gateway::error::{ErrorCode, GatewayError};
-use crate::gateway::{responses, settle, stream, translate};
+use crate::gateway::{media, responses, settle, stream, translate};
 use crate::health;
 use crate::multiplier;
 use crate::protocol::canonical::Effort;
@@ -592,6 +592,12 @@ struct Prepared {
     /// - `Some(Some(model))`：流式改写 multipart 内全部非文件 `model` 字段；
     /// - `Some(None)`：原样流式发送 multipart 正文（无 `model` part 或模型无关接口）。
     multipart_model: Option<Option<String>>,
+    /// 跨协议媒体适配器构造的合成 multipart 正文（如 Ark → OpenAI Videos 携带参考图）。
+    adapted_multipart: Option<(HeaderValue, Vec<u8>)>,
+    /// 若本次尝试经由跨协议媒体适配器，标明适配器类型。
+    media_adapter: Option<endpoints::MediaAdapter>,
+    /// 跨协议视频适配时待落库的资源定位元数据。
+    video_meta: Option<media::VideoResourceMeta>,
     degraded: Vec<String>,
 }
 
@@ -1128,14 +1134,23 @@ async fn forward_inner(
     // 计划成立，排队的名额立刻还回去：接下来的游走有自己的准入与排队路径。
     drop(recovery_ticket);
     let mut plan = plan;
-    // 只能原生转发的端点：层内先试首选协议天然提供这条路由的账号，减少白撞
-    // 404。只在层内重排，绝不跨层（§9.2）。
-    if forward.endpoint.is_native_only() {
+    // 只能原生转发的端点或媒体端点：层内先试原生（无需适配器）且首选协议天然提供
+    // 该路由的账号，减少白撞 404 与不必要的跨协议转换。只在层内重排，绝不跨层（§9.2）。
+    if forward.endpoint.is_native_only()
+        || forward.endpoint.is_image()
+        || forward.endpoint.is_video()
+    {
         for layer in &mut plan.layers {
             layer.candidates.sort_by_key(|candidate| {
-                !endpoints::serves_natively(
-                    candidate.target.account.preferred_protocol,
-                    forward.endpoint,
+                (
+                    candidate
+                        .endpoints
+                        .first()
+                        .is_some_and(|c| c.media_adapter.is_some()),
+                    !endpoints::serves_natively(
+                        candidate.target.account.preferred_protocol,
+                        forward.endpoint,
+                    ),
                 )
             });
         }
@@ -2840,11 +2855,13 @@ impl Walk<'_> {
                             upstream_status = status.as_u16(),
                             "本次请求的端点被拒绝，尝试其他可表达的端点"
                         );
-                        // 辅助端点（count_tokens / compact / input_tokens / 图片）没有
-                        // 转换备胎：这个目标确实没有这条路由。只排除**这个候选**、
-                        // 换下一个——别的账号可能有（§15.4）。全部候选都没有时，
-                        // 最后一次失败的 unsupported_parameter 如实告诉客户端。
-                        if self.forward.endpoint.is_native_only() {
+                        let next_plan =
+                            self.endpoint_plan(candidate, &rejected).unwrap_or_default();
+                        // 辅助端点（count_tokens / compact / input_tokens / 无备胎的图片视频）：
+                        // 只有当前目标确实没有其它可适配端点时才立刻切换下一个候选；
+                        // 若同目标同时声明了跨协议适配器（例如 native_images + chat_images），
+                        // 继续在当前目标上尝试下一端点。
+                        if self.forward.endpoint.is_native_only() && next_plan.is_empty() {
                             tracing::info!(
                                 request_id = self.forward.request_id,
                                 account = candidate.target.account.name,
@@ -2884,7 +2901,7 @@ impl Walk<'_> {
                             structural: false,
                             key_invalid: false,
                         });
-                        plan = self.endpoint_plan(candidate, &rejected).unwrap_or_default();
+                        plan = next_plan;
                     }
                     other => return other,
                 }
@@ -2912,8 +2929,9 @@ impl Walk<'_> {
         candidate: &routing::Candidate,
         rejected: &[Endpoint],
     ) -> Option<Vec<Choice>> {
-        endpoints::choices(
+        endpoints::choices_with_media(
             &candidate.target.account,
+            candidate.target.effective_media_capabilities(),
             self.forward.endpoint,
             self.translation,
             &self.forward.state.runtime.evidence,
@@ -2971,6 +2989,109 @@ impl Walk<'_> {
         let downstream = self.forward.endpoint.protocol();
         let chain = &self.forward.chain;
 
+        // 跨协议媒体适配（生图 ↔ Chat、OpenAI Videos ↔ Ark Video Tasks）。
+        if let Some(adapter) = choice.media_adapter {
+            let upstream_model = &candidate.target.target.upstream_model;
+            let terminal_err = |msg: String| {
+                AttemptFailure::Terminal(
+                    Box::new(
+                        GatewayError::new(ErrorCode::UnsupportedParameter, msg)
+                            .with_protocol(downstream)
+                            .with_request_id(self.forward.request_id.as_str())
+                            .into_response(),
+                    ),
+                    None,
+                )
+            };
+            return match adapter {
+                endpoints::MediaAdapter::ImagesToChat => {
+                    let body = media::build_chat_image_request(
+                        &self.forward.body,
+                        self.forward.raw.as_ref(),
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::ChatToImages => {
+                    let body =
+                        media::build_images_request_from_chat(&self.forward.body, upstream_model)
+                            .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: None,
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::OpenAiVideosToArk => {
+                    let (body, meta) = media::build_ark_video_request_from_openai(
+                        &self.forward.body,
+                        self.forward.raw.as_ref(),
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: Some(meta),
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::ArkVideosToOpenAi => {
+                    let (payload, meta) = media::build_openai_video_request_from_ark(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    match payload {
+                        media::AdaptedUpstreamPayload::Json(body) => Ok(Prepared {
+                            endpoint: choice.endpoint,
+                            body,
+                            multipart_model: None,
+                            adapted_multipart: None,
+                            media_adapter: Some(adapter),
+                            video_meta: Some(meta),
+                            degraded: Vec::new(),
+                        }),
+                        media::AdaptedUpstreamPayload::Multipart { content_type, body } => {
+                            let ct = HeaderValue::from_str(&content_type).map_err(|_| {
+                                terminal_err("构造 multipart Content-Type 失败".into())
+                            })?;
+                            Ok(Prepared {
+                                endpoint: choice.endpoint,
+                                body: serde_json::Value::Null,
+                                multipart_model: None,
+                                adapted_multipart: Some((ct, body)),
+                                media_adapter: Some(adapter),
+                                video_meta: Some(meta),
+                                degraded: Vec::new(),
+                            })
+                        }
+                    }
+                }
+            };
+        }
+
         // multipart 请求没有可用的 JSON 转换路径：只在存在非文件 `model` part 且需要
         // 映射模型时流式替换对应区间，其余 boundary、文件头与文件字节全部零修改透传。
         if let Some(raw) = self.forward.raw.as_ref() {
@@ -3008,6 +3129,9 @@ impl Walk<'_> {
                 endpoint: choice.endpoint,
                 body: (*self.forward.body).clone(),
                 multipart_model,
+                adapted_multipart: None,
+                media_adapter: None,
+                video_meta: None,
                 degraded: Vec::new(),
             });
         }
@@ -3080,6 +3204,10 @@ impl Walk<'_> {
             &candidate.target.target.upstream_model,
             self.forward.chain.meta.model_less,
         );
+        // 原生 JSON 生图请求的参数规范化（参考图字段别名与清晰度/画幅换算）。
+        if spec.is_image {
+            media::normalize_image_request(body);
+        }
         // 逻辑模型名常常只是一个别名，发射时按它猜出来的思考契约可能与真正要
         // 发出去的上游模型不一致。这里按上游模型名再对齐一次：新模型不接受
         // 手工预算形状，老模型也不认识 adaptive（§14.6）。
@@ -3111,6 +3239,9 @@ impl Walk<'_> {
             endpoint: choice.endpoint,
             body: prepared_body,
             multipart_model: None,
+            adapted_multipart: None,
+            media_adapter: None,
+            video_meta: None,
             degraded,
         })
     }
@@ -3925,7 +4056,16 @@ async fn attempt_inner(
     // 请求头按**上游端点**的协议构造，与下游用哪个协议进来无关（§14.7）。
     // 原始 multipart 路径必须保留客户端的 Content-Type（尤其是 boundary），
     // 不能让普通 JSON 头覆盖它。
-    let mut headers = if let Some(raw) = forward.raw.as_ref() {
+    let mut headers = if let Some((ct, _)) = prepared.adapted_multipart.as_ref() {
+        upstream::build_headers_with_content_type(
+            prepared.endpoint,
+            api_key,
+            &forward.downstream_headers,
+            ct.clone(),
+        )
+    } else if prepared.media_adapter.is_none()
+        && let Some(raw) = forward.raw.as_ref()
+    {
         upstream::build_headers_with_content_type(
             prepared.endpoint,
             api_key,
@@ -3942,38 +4082,52 @@ async fn attempt_inner(
         )
     })?;
 
-    let payload: reqwest::Body = match (forward.raw.as_ref(), prepared.multipart_model.as_ref()) {
-        (Some(raw), Some(rewritten)) => {
-            let content_len = raw.content_length(rewritten.as_deref());
-            if let Ok(value) = HeaderValue::from_str(&content_len.to_string()) {
-                headers.insert(reqwest::header::CONTENT_LENGTH, value);
+    let payload: reqwest::Body = if let Some((_, bytes)) = prepared.adapted_multipart.as_ref() {
+        if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
+            headers.insert(reqwest::header::CONTENT_LENGTH, value);
+        }
+        reqwest::Body::from(bytes.clone())
+    } else if prepared.media_adapter.is_some() {
+        reqwest::Body::from(serde_json::to_vec(&prepared.body).map_err(|error| {
+            AttemptFailure::switchable(
+                ErrorCode::InternalError,
+                format!("序列化适配上游请求体失败：{error}"),
+            )
+        })?)
+    } else {
+        match (forward.raw.as_ref(), prepared.multipart_model.as_ref()) {
+            (Some(raw), Some(rewritten)) => {
+                let content_len = raw.content_length(rewritten.as_deref());
+                if let Ok(value) = HeaderValue::from_str(&content_len.to_string()) {
+                    headers.insert(reqwest::header::CONTENT_LENGTH, value);
+                }
+                raw.to_reqwest_body(rewritten.as_deref()).map_err(|error| {
+                    AttemptFailure::switchable(
+                        ErrorCode::InternalError,
+                        format!("构造 multipart 流式请求体失败：{error}"),
+                    )
+                })?
             }
-            raw.to_reqwest_body(rewritten.as_deref()).map_err(|error| {
-                AttemptFailure::switchable(
+            (Some(_), None) => {
+                return Err(AttemptFailure::switchable(
                     ErrorCode::InternalError,
-                    format!("构造 multipart 流式请求体失败：{error}"),
-                )
-            })?
-        }
-        (Some(_), None) => {
-            return Err(AttemptFailure::switchable(
-                ErrorCode::InternalError,
-                "原始请求体准备结果缺失".into(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(AttemptFailure::switchable(
-                ErrorCode::InternalError,
-                "原始请求体状态不一致".into(),
-            ));
-        }
-        (None, None) => {
-            reqwest::Body::from(serde_json::to_vec(&prepared.body).map_err(|error| {
-                AttemptFailure::switchable(
+                    "原始请求体准备结果缺失".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(AttemptFailure::switchable(
                     ErrorCode::InternalError,
-                    format!("序列化上游请求体失败：{error}"),
-                )
-            })?)
+                    "原始请求体状态不一致".into(),
+                ));
+            }
+            (None, None) => {
+                reqwest::Body::from(serde_json::to_vec(&prepared.body).map_err(|error| {
+                    AttemptFailure::switchable(
+                        ErrorCode::InternalError,
+                        format!("序列化上游请求体失败：{error}"),
+                    )
+                })?)
+            }
         }
     };
 
@@ -3988,13 +4142,14 @@ async fn attempt_inner(
         .post(url)
         .headers(headers)
         .body(payload);
-    // 图片任务和普通 JSON 响应仍有总时长边界；推理流与二进制/原始直通流在
+    // 图片任务、媒体适配器和普通 JSON 响应仍有总时长边界；推理流与二进制/原始直通流在
     // 拿到响应头后交给 settle_stream / settle_raw_stream 的空闲超时守护。
-    let open_ended_stream = (streaming && !spec.is_image)
-        || matches!(
-            spec.response_mode,
-            upstream::ResponseMode::BinaryStream | upstream::ResponseMode::RawPassthrough
-        );
+    let open_ended_stream = prepared.media_adapter.is_none()
+        && ((streaming && !spec.is_image)
+            || matches!(
+                spec.response_mode,
+                upstream::ResponseMode::BinaryStream | upstream::ResponseMode::RawPassthrough
+            ));
     let request = if open_ended_stream {
         request
     } else {
@@ -4064,7 +4219,7 @@ async fn attempt_inner(
         return classify_upstream_error(forward, target, prepared, response, status, api_key).await;
     }
     if status == StatusCode::ACCEPTED && spec.is_image && !forward.endpoint.submits_image_task() {
-        let parsed = crate::gateway::images::complete_job(
+        let mut parsed = crate::gateway::images::complete_job(
             &forward.state,
             target,
             api_key,
@@ -4077,6 +4232,36 @@ async fn attempt_inner(
             error,
             upstream_status: Some(StatusCode::ACCEPTED),
         })?;
+        if prepared.media_adapter == Some(endpoints::MediaAdapter::ChatToImages) {
+            return finish_chat_to_images_success(
+                forward, target, prepared, streaming, &parsed, sent_at, api_key,
+            );
+        }
+        if media::client_wants_b64_json(&forward.body, forward.raw.as_ref())
+            && let Err(reason) = media::backfill_b64_json(
+                &forward.state,
+                account.allow_private_network,
+                &mut parsed,
+                media::MAX_MEDIA_FETCH_BYTES,
+            )
+            .await
+        {
+            let redactor = crate::security::redact::ErrorRedactor::new(
+                &account.name,
+                &account.base_url,
+                api_key,
+            );
+            return Err(AttemptFailure::AcceptedJob {
+                error: GatewayError::new(
+                    ErrorCode::UpstreamProtocolError,
+                    format!("生图任务已完成，但回填 b64_json 失败：{reason}"),
+                )
+                .with_public_message(redactor.message(&reason))
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+                upstream_status: Some(StatusCode::ACCEPTED),
+            });
+        }
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         return Ok(Success {
@@ -4101,6 +4286,21 @@ async fn attempt_inner(
             upstream_activity: None,
             degraded: None,
         });
+    }
+    if let Some(adapter) = prepared.media_adapter {
+        return commit_adapted_media_response(
+            forward,
+            target,
+            prepared,
+            adapter,
+            response,
+            status,
+            streaming,
+            sent_at,
+            Some(credential),
+            api_key,
+        )
+        .await;
     }
     // 响应头之前已经等掉的时间，之后所有"首字延迟"都必须从这一刻起算。
     let headers_wait = sent_at.elapsed();
@@ -4930,6 +5130,44 @@ async fn commit_body(
         .with_status(status));
     }
 
+    let mut parsed = parsed;
+    let mut backfill_modified = false;
+    // 客户端显式要求 `response_format = "b64_json"` 而原生生图上游仅返回 `url` 时，
+    // 执行带 SSRF 与体积上限保护的安全拉取并回填 `b64_json`。
+    if forward.endpoint.is_image()
+        && !forward.endpoint.submits_image_task()
+        && media::client_wants_b64_json(&forward.body, forward.raw.as_ref())
+    {
+        match media::backfill_b64_json(
+            &forward.state,
+            target.account.allow_private_network,
+            &mut parsed,
+            media::MAX_MEDIA_FETCH_BYTES,
+        )
+        .await
+        {
+            Ok(modified) => backfill_modified = modified,
+            Err(reason) => {
+                let api_key = credential.map(|c| c.secret.as_ref()).unwrap_or("");
+                let redactor = crate::security::redact::ErrorRedactor::new(
+                    &target.account.name,
+                    &target.account.base_url,
+                    api_key,
+                );
+                return Err(AttemptFailure::AcceptedJob {
+                    error: GatewayError::new(
+                        ErrorCode::UpstreamProtocolError,
+                        format!("上游已返回图片链接，但安全回填 b64_json 失败：{reason}"),
+                    )
+                    .with_public_message(redactor.message(&reason))
+                    .with_protocol(forward.endpoint.protocol())
+                    .with_request_id(forward.request_id.as_str()),
+                    upstream_status: Some(status),
+                });
+            }
+        }
+    }
+
     // 异步生图下单成功：兼容旧 `image_tasks` 表供 `/v1/images/tasks/{id}` 查询。
     if forward.endpoint.submits_image_task() {
         remember_image_task(forward, target, key_digest, &parsed).await;
@@ -4937,7 +5175,19 @@ async fn commit_body(
     // 统一有状态资源定位登记（视频/Ark/MiniMax/Files/Batches/Anthropic Batches/
     // Gemini Operations/Files/CachedContents/Interactions/ImageTask）。
     if let Some(kind) = forward.endpoint.spec().records_resource {
-        remember_upstream_resource(forward, target, key_digest, kind, &parsed).await;
+        let meta_json = if forward.endpoint.submits_image_task()
+            && media::client_wants_b64_json(&forward.body, forward.raw.as_ref())
+        {
+            serde_json::to_string(&media::ImageTaskMeta {
+                response_format: Some("b64_json".into()),
+                synthetic_result: None,
+            })
+            .ok()
+        } else {
+            None
+        };
+        remember_upstream_resource_with_meta(forward, target, key_digest, kind, &parsed, meta_json)
+            .await;
     }
 
     let downstream = forward.endpoint.protocol();
@@ -4965,6 +5215,8 @@ async fn commit_body(
                 responses::Durability::Persist,
             );
             Body::from(value.to_string())
+        } else if backfill_modified {
+            Body::from(parsed.to_string())
         } else {
             Body::from(bytes)
         }
@@ -6057,7 +6309,8 @@ fn is_non_idempotent_paid_create(forward: &Forward, endpoint: Endpoint) -> bool 
         endpoint.protocol(),
         Protocol::OpenAiChat | Protocol::OpenAiResponses
     );
-    endpoint.spec().non_idempotent_paid_create
+    (forward.endpoint.spec().non_idempotent_paid_create
+        || endpoint.spec().non_idempotent_paid_create)
         && !(forwards_idempotency_key && forward.downstream_headers.contains_key("idempotency-key"))
 }
 
@@ -6393,12 +6646,13 @@ fn extract_resource_id(kind: upstream::ResourceKind, body: &serde_json::Value) -
 /// 将成功创建的有状态/异步资源登记到统一 `upstream_resources` 定位表。
 ///
 /// 写库失败仅记警告日志，绝不把已经成功创建的资源返回改成失败。
-async fn remember_upstream_resource(
+async fn remember_upstream_resource_with_meta(
     forward: &Forward,
     target: &Arc<TargetView>,
     key_digest: Option<&str>,
     kind: upstream::ResourceKind,
     body: &serde_json::Value,
+    meta_json: Option<String>,
 ) {
     let Some(resource_id) = extract_resource_id(kind, body) else {
         tracing::warn!(
@@ -6421,7 +6675,7 @@ async fn remember_upstream_resource(
         upstream_model: target.target.upstream_model.clone(),
         protocol: forward.endpoint.protocol().as_str().to_string(),
         endpoint: forward.endpoint.as_str().to_string(),
-        meta_json: None,
+        meta_json,
         created_at: now,
         expires_at: now.saturating_add(kind.default_ttl_secs()),
     };
@@ -6433,6 +6687,295 @@ async fn remember_upstream_resource(
             "写入上游资源定位记录失败"
         );
     }
+}
+
+/// 处理所有跨协议媒体适配器的上游响应：读取正文、执行协议转换、必要时回填 `b64_json`
+/// 并登记有状态资源元数据（保证非幂等计费创建绝不因响应适配失败而重试下单）。
+#[allow(clippy::too_many_arguments)]
+async fn commit_adapted_media_response(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    adapter: endpoints::MediaAdapter,
+    response: reqwest::Response,
+    status: StatusCode,
+    streaming: bool,
+    sent_at: Instant,
+    credential: Option<&Arc<crate::credential::Credential>>,
+    api_key: &str,
+) -> Result<Success, AttemptFailure> {
+    let key_digest = credential.map(|c| c.credential_digest.as_str());
+    let is_sse = upstream_streams(&response);
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    let accepted_err = |msg: String| AttemptFailure::AcceptedJob {
+        error: GatewayError::new(ErrorCode::UpstreamProtocolError, msg.clone())
+            .with_public_message(redactor.message(&msg))
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        upstream_status: Some(status),
+    };
+
+    let bytes = read_upstream_body(response, MAX_UPSTREAM_BODY_BYTES)
+        .await
+        .map_err(|reason| {
+            accepted_err(format!(
+                "账号「{}」的媒体适配响应读取失败：{reason}",
+                target.account.name
+            ))
+        })?;
+
+    match adapter {
+        endpoints::MediaAdapter::ImagesToChat => {
+            let (images, usage_val) = if is_sse {
+                media::extract_images_from_chat_sse(&bytes).map_err(accepted_err)?
+            } else {
+                let chat_json: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| accepted_err("对话生图上游响应不是合法 JSON".into()))?;
+                if chat_json.get("error").is_some_and(|error| !error.is_null()) {
+                    return Err(accepted_err("对话生图上游返回了错误对象".into()));
+                }
+                let imgs =
+                    media::extract_images_from_chat_json(&chat_json).map_err(accepted_err)?;
+                let usage = chat_json.get("usage").cloned();
+                (imgs, usage)
+            };
+            let wants_b64 = media::client_wants_b64_json(&forward.body, forward.raw.as_ref());
+            let is_async = forward.endpoint.submits_image_task();
+            let out_json = media::build_images_response_from_chat(
+                &forward.state,
+                target.account.allow_private_network,
+                images,
+                wants_b64,
+                usage_val,
+                is_async,
+            )
+            .await
+            .map_err(accepted_err)?;
+
+            if is_async {
+                let meta_json = serde_json::to_string(&media::ImageTaskMeta {
+                    response_format: wants_b64.then(|| "b64_json".into()),
+                    synthetic_result: Some(out_json.clone()),
+                })
+                .ok();
+                remember_upstream_resource_with_meta(
+                    forward,
+                    target,
+                    key_digest,
+                    upstream::ResourceKind::ImageTask,
+                    &out_json,
+                    meta_json,
+                )
+                .await;
+            }
+
+            let out_status = if is_async {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            let usage_src = if is_async {
+                out_json.get("result").unwrap_or(&out_json)
+            } else {
+                &out_json
+            };
+            Ok(Success {
+                status: out_status,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    out_status,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(usage_src),
+                usage_tokens: stream::usage_tokens(usage_src),
+                usage_parts: stream::usage_parts(usage_src),
+                usage_detail: Some(stream::usage_breakdown(usage_src)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::ChatToImages => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("上游生图响应不是合法 JSON".into()))?;
+            if parsed.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("上游生图接口返回了错误对象".into()));
+            }
+            finish_chat_to_images_success(
+                forward, target, prepared, streaming, &parsed, sent_at, api_key,
+            )
+        }
+        endpoints::MediaAdapter::OpenAiVideosToArk => {
+            let ark_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("Ark 视频任务创建响应不是合法 JSON".into()))?;
+            if ark_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("Ark 视频任务创建返回了错误对象".into()));
+            }
+            let out_json = media::translate_ark_task_to_openai_video(
+                &ark_json,
+                &forward.logical_model,
+                prepared.video_meta.as_ref(),
+            )
+            .map_err(accepted_err)?;
+            let meta_json = prepared
+                .video_meta
+                .as_ref()
+                .and_then(media::VideoResourceMeta::to_json_string);
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::Video,
+                &out_json,
+                meta_json,
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&ark_json),
+                usage_tokens: stream::usage_tokens(&ark_json),
+                usage_parts: stream::usage_parts(&ark_json),
+                usage_detail: Some(stream::usage_breakdown(&ark_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::ArkVideosToOpenAi => {
+            let openai_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("OpenAI 视频创建响应不是合法 JSON".into()))?;
+            if openai_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("OpenAI 视频接口返回了错误对象".into()));
+            }
+            let out_json = media::translate_openai_video_to_ark_task(
+                &openai_json,
+                &forward.logical_model,
+                None,
+                prepared.video_meta.as_ref(),
+            )
+            .map_err(accepted_err)?;
+            let meta_json = prepared
+                .video_meta
+                .as_ref()
+                .and_then(media::VideoResourceMeta::to_json_string);
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::ArkVideoTask,
+                &out_json,
+                meta_json,
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&openai_json),
+                usage_tokens: stream::usage_tokens(&openai_json),
+                usage_parts: stream::usage_parts(&openai_json),
+                usage_detail: Some(stream::usage_breakdown(&openai_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+    }
+}
+
+fn finish_chat_to_images_success(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    streaming: bool,
+    images_json: &serde_json::Value,
+    sent_at: Instant,
+    api_key: &str,
+) -> Result<Success, AttemptFailure> {
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    let accepted_err = |msg: String| AttemptFailure::AcceptedJob {
+        error: GatewayError::new(ErrorCode::UpstreamProtocolError, msg.clone())
+            .with_public_message(redactor.message(&msg))
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        upstream_status: Some(StatusCode::OK),
+    };
+    let mut headers = HeaderMap::new();
+    let body = if streaming {
+        let include_usage = forward_body_requests_usage(&forward.body);
+        let sse =
+            media::build_chat_sse_from_images(images_json, &forward.logical_model, include_usage)
+                .map_err(accepted_err)?;
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        Body::from(sse)
+    } else {
+        let chat = media::build_chat_response_from_images(images_json, &forward.logical_model)
+            .map_err(accepted_err)?;
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        Body::from(chat.to_string())
+    };
+    Ok(Success {
+        status: StatusCode::OK,
+        streamed: false,
+        raw_streamed: false,
+        response: build_response(forward, StatusCode::OK, &headers, prepared, body),
+        first_token: Some(sent_at.elapsed()),
+        first_byte: None,
+        first_content: None,
+        output_tokens: stream::output_tokens(images_json),
+        usage_tokens: stream::usage_tokens(images_json),
+        usage_parts: stream::usage_parts(images_json),
+        usage_detail: Some(stream::usage_breakdown(images_json)),
+        stream_state: None,
+        upstream_activity: None,
+        degraded: None,
+    })
 }
 
 /// 解析并归类 Gemini 结构化错误体（含数组包裹形态 `[{"error": ...}]` 与 gRPC status/details）。

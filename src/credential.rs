@@ -615,6 +615,7 @@ mod tests {
             management_url: None,
             preferred_protocol: crate::domain::Protocol::OpenAiChat,
             adaptive_protocol: true,
+            media_capabilities: None,
             default_priority: 0,
             calibration: crate::domain::Multiplier::ONE,
             multiplier_mode: crate::domain::MultiplierMode::Manual,
