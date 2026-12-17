@@ -148,11 +148,17 @@ jobs:
   # 保持同一 GLIBC 基线：否则在 ubuntu-latest (24.04, GLIBC 2.39) 编出的二进制无法
   # 在官方 bookworm 容器内通过 Web 一键热更新启动。
   linux:
-    name: linux-x86_64
+    name: ${{ matrix.name }}
     needs: [web, verify]
     runs-on: ubuntu-latest
     container:
       image: rust:1.96-slim-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
     steps:
       - name: 安装编译依赖
         run: |
