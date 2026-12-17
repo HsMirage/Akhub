@@ -2215,6 +2215,7 @@ impl Walk<'_> {
                             idle_timeout: Some(
                                 self.forward.state.settings.get().stream_idle_timeout,
                             ),
+                            keep_alive_interval: None,
                             target_id: candidate.target.target.id.clone(),
                             dimension,
                             started,
@@ -2296,6 +2297,11 @@ impl Walk<'_> {
                             protocol: self.forward.endpoint.protocol(),
                             idle_timeout: (!self.forward.endpoint.spec().is_image)
                                 .then(|| self.forward.state.settings.get().stream_idle_timeout),
+                            keep_alive_interval: {
+                                let interval =
+                                    self.forward.state.settings.get().keep_alive_interval;
+                                (!interval.is_zero()).then_some(interval)
+                            },
                             target_id: candidate.target.target.id.clone(),
                             dimension,
                             started,

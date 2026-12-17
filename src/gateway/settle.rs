@@ -75,6 +75,10 @@ pub struct StreamSettlement {
     pub protocol: Protocol,
     /// 推理流的无数据超时；图片流沿用它自己的总时长限制。
     pub idle_timeout: Option<Duration>,
+    /// 流中 SSE 保活心跳间隔；上游静默超过该间隔且尚未收到收尾/错误时向下游补发
+    /// `: keep-alive\n\n`（绝不刷新空闲超时时钟，也不切入未收全的 SSE 帧）。
+    /// 非 SSE / 二进制原始流（`settle_raw_stream`）必须传 `None`。
+    pub keep_alive_interval: Option<Duration>,
     pub target_id: String,
     pub dimension: score::Dimension,
     /// 上游尝试开始的时间，用于真实总耗时。
@@ -231,6 +235,7 @@ pub fn settle_stream(
     let (parts, body) = response.into_parts();
     let protocol = settlement.protocol;
     let idle_timeout = settlement.idle_timeout;
+    let keep_alive_interval = settlement.keep_alive_interval;
     let upstream_activity = settlement.upstream_activity.clone();
     let request_id = settlement.record.request_id.clone();
     let drain_budget = settlement.drain_budget;
@@ -274,6 +279,7 @@ pub fn settle_stream(
         upstream: Box::pin(body.into_data_stream()),
         sender,
         idle_timeout,
+        keep_alive_interval,
         upstream_activity,
         drain_budget,
         client_gone: std::sync::Arc::clone(&client_gone),
@@ -300,6 +306,8 @@ struct UpstreamPump {
     upstream: TokioUpstream,
     sender: tokio::sync::mpsc::Sender<UpstreamChunk>,
     idle_timeout: Option<Duration>,
+    /// 流中 SSE 保活心跳间隔（`None` 或零表示禁用流中保活）。
+    keep_alive_interval: Option<Duration>,
     /// 早提交心跳等待阶段的上游真实活动时钟。
     upstream_activity: Option<std::sync::Arc<UpstreamActivity>>,
     /// 客户端断开后继续读上游的墙钟上限（`client_gone_drain`）。
@@ -330,6 +338,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         mut upstream,
         sender,
         idle_timeout,
+        keep_alive_interval,
         upstream_activity,
         drain_budget,
         client_gone,
@@ -342,6 +351,7 @@ async fn pump_upstream(pump: UpstreamPump) {
     let mut saw_error_frame = false;
     let mut upstream_broken = false;
     let mut usage_injected = false;
+    let mut mid_oversized_frame = false;
     let mut frame_buf = Vec::<u8>::new();
     // 暂存尚未拿到真实用量的错误帧及其等待截止时刻（及其后到达的尾帧），保证
     // 错误帧之前的用量帧不受 TCP 分块边界影响。
@@ -350,6 +360,7 @@ async fn pump_upstream(pump: UpstreamPump) {
     // 下游走掉之后继续读的起点（None = 下游还在）。
     let mut gone_at: Option<tokio::time::Instant> = None;
     let mut last_real_activity = tokio::time::Instant::now();
+    let mut last_downstream_write = tokio::time::Instant::now();
     let keep_alive_bytes = crate::gateway::stream::keep_alive_frame();
     'pump: loop {
         if gone_at.is_none() && client_gone.load(std::sync::atomic::Ordering::Relaxed) {
@@ -361,8 +372,55 @@ async fn pump_upstream(pump: UpstreamPump) {
             // 配置关闭了 drain，或已经读够久：按已读到的用量结算。
             break;
         }
-        // 同时等「上游下一块」和「下游断开」。两者都只等待、不消费数据，所以
-        // 断开分支胜出时不会吃掉任何字节（drain 之后照样从上游读得到）。
+        // 等待上限按阶段计算：
+        //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）；
+        //  * 错误帧暂存等待尾帧 usage 阶段——最多等 POST_ERROR_USAGE_WAIT（500ms）；
+        //  * 正常阶段——从"上次收到真实上游字节"起算的空闲超时（合成 `: keep-alive`
+        //    心跳帧不刷新该时钟，彻底消除心跳抵消空闲超时造成的僵尸流）；
+        //  * 图片流（idle_timeout == None）——客户端在线时不按 drain_budget 强切，
+        //    防止 client_gone_drain=0 时首块即超时。
+        let limit = match gone_at {
+            Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
+            None => match pending_error.as_ref() {
+                Some((_, deadline)) => {
+                    Some(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                }
+                None => idle_timeout.map(|idle| {
+                    let effective_last = upstream_activity
+                        .as_ref()
+                        .map(|a| last_real_activity.max(a.last_instant()))
+                        .unwrap_or(last_real_activity);
+                    idle.saturating_sub(effective_last.elapsed())
+                }),
+            },
+        };
+        // 首字前的早提交心跳阶段仍由上游包装流（`keep_alive_until_ready` /
+        // `passthrough_stream_with_keepalive`）自行发送 `: keep-alive\n\n`；
+        // 避免两个相同间隔的定时器竞争发出重复心跳。一旦首个语义事件到达
+        // （或未走早提交路径），由这里接管流中静默期的 SSE 保活。
+        let pre_content_keepalive_active = guard.settlement.as_ref().is_some_and(|s| {
+            s.first_content
+                .as_ref()
+                .is_some_and(|clock| crate::gateway::stream::first_content(clock).is_none())
+        });
+        // 流中保活只在下游在线、无待发错误、未收尾、且不处于超长半帧直刷中间时生效；
+        // 且必须严格早于 `limit`（空闲超时永远优先，绝不被心跳推迟）。
+        let keepalive_wait = if gone_at.is_none()
+            && pending_error.is_none()
+            && !saw_error_frame
+            && !mid_oversized_frame
+            && !pre_content_keepalive_active
+            && !guard.accounting.answer_completed()
+        {
+            keep_alive_interval
+                .filter(|d| !d.is_zero())
+                .map(|interval| interval.saturating_sub(last_downstream_write.elapsed()))
+                .filter(|hb| limit.is_none_or(|idle| *hb < idle))
+        } else {
+            None
+        };
+        // 同时等「上游下一块」、「下游断开」和「流中保活」。三者都只等待、不消费数据，
+        // 断开或保活分支胜出时不会吃掉任何上游字节。
         let next = tokio::select! {
             // biased：断开检测优先。上游一直返回"还没数据"时，普通 select 每次都
             // 随机挑分支，"断开"可能长时间轮不到——现场就是记录一直不落库。
@@ -392,28 +450,6 @@ async fn pump_upstream(pump: UpstreamPump) {
                 continue 'pump;
             }
             next = async {
-                // 等待上限按阶段计算：
-                //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）；
-                //  * 错误帧暂存等待尾帧 usage 阶段——最多等 POST_ERROR_USAGE_WAIT（500ms）；
-                //  * 正常阶段——从"上次收到真实上游字节"起算的空闲超时（合成 `: keep-alive`
-                //    心跳帧不刷新该时钟，彻底消除心跳抵消空闲超时造成的僵尸流）；
-                //  * 图片流（idle_timeout == None）——客户端在线时不按 drain_budget 强切，
-                //    防止 client_gone_drain=0 时首块即超时。
-                let limit = match gone_at {
-                    Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
-                    None => match pending_error.as_ref() {
-                        Some((_, deadline)) => {
-                            Some(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                        }
-                        None => idle_timeout.map(|idle| {
-                            let effective_last = upstream_activity
-                                .as_ref()
-                                .map(|a| last_real_activity.max(a.last_instant()))
-                                .unwrap_or(last_real_activity);
-                            idle.saturating_sub(effective_last.elapsed())
-                        }),
-                    },
-                };
                 match limit {
                     Some(wait) => tokio::time::timeout(wait, upstream.next()).await,
                     None => Ok(upstream.next().await),
@@ -470,6 +506,23 @@ async fn pump_upstream(pump: UpstreamPump) {
                     return;
                 }
             },
+            _ = async {
+                if let Some(wait) = keepalive_wait {
+                    tokio::time::sleep(wait).await;
+                }
+            }, if keepalive_wait.is_some() => {
+                // 直接向 `sender` 写入独立注释帧：绕过 `frame_buf`（即使里面正攒着
+                // 半截未收全的 SSE 帧也不会被切开），且不刷新 `last_real_activity`
+                // 与 `bytes_read`（绝不抵消 `stream_idle_timeout`，也不影响用量结算）。
+                push(
+                    &sender,
+                    UpstreamChunk::Data(keep_alive_bytes.clone()),
+                    &mut gone_at,
+                    &mut last_downstream_write,
+                )
+                .await;
+                continue 'pump;
+            }
         };
         match next {
             Some(Ok(chunk)) => {
@@ -508,10 +561,12 @@ async fn pump_upstream(pump: UpstreamPump) {
                 for segment in chunk.split_inclusive(|b| *b == b'\n') {
                     if frame_buf.len().saturating_add(segment.len()) > 64 * 1024 * 1024 {
                         let flushed = std::mem::take(&mut frame_buf);
+                        mid_oversized_frame = true;
                         push(
                             &sender,
                             UpstreamChunk::Data(axum::body::Bytes::from(flushed)),
                             &mut gone_at,
+                            &mut last_downstream_write,
                         )
                         .await;
                     }
@@ -522,6 +577,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     )
                     .is_some()
                     {
+                        mid_oversized_frame = false;
                         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
                         if pending_error.is_some() {
                             pending_after_error.push(raw_frame);
@@ -548,11 +604,23 @@ async fn pump_upstream(pump: UpstreamPump) {
                                 continue;
                             }
                             if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
-                                push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                                push(
+                                    &sender,
+                                    UpstreamChunk::Data(usage_frame),
+                                    &mut gone_at,
+                                    &mut last_downstream_write,
+                                )
+                                .await;
                                 usage_injected = true;
                             }
                         }
-                        push(&sender, UpstreamChunk::Data(raw_frame), &mut gone_at).await;
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(raw_frame),
+                            &mut gone_at,
+                            &mut last_downstream_write,
+                        )
+                        .await;
                     }
                 }
                 // 暂存错误帧期间一旦收到了尾帧真实用量，立刻按「用量 → 错误 → 尾帧」刷出。
@@ -561,12 +629,30 @@ async fn pump_upstream(pump: UpstreamPump) {
                     && let Some((err_frame, _)) = pending_error.take()
                 {
                     if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
-                        push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(usage_frame),
+                            &mut gone_at,
+                            &mut last_downstream_write,
+                        )
+                        .await;
                         usage_injected = true;
                     }
-                    push(&sender, UpstreamChunk::Data(err_frame), &mut gone_at).await;
+                    push(
+                        &sender,
+                        UpstreamChunk::Data(err_frame),
+                        &mut gone_at,
+                        &mut last_downstream_write,
+                    )
+                    .await;
                     for trailing in pending_after_error.drain(..) {
-                        push(&sender, UpstreamChunk::Data(trailing), &mut gone_at).await;
+                        push(
+                            &sender,
+                            UpstreamChunk::Data(trailing),
+                            &mut gone_at,
+                            &mut last_downstream_write,
+                        )
+                        .await;
                     }
                 }
             }
@@ -598,12 +684,24 @@ async fn pump_upstream(pump: UpstreamPump) {
                     && !usage_injected
                     && let Some(usage_frame) = guard.usage_only_frame()
                 {
-                    push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+                    push(
+                        &sender,
+                        UpstreamChunk::Data(usage_frame),
+                        &mut gone_at,
+                        &mut last_downstream_write,
+                    )
+                    .await;
                     usage_injected = true;
                 }
             }
             if gone_at.is_none() {
-                push(&sender, UpstreamChunk::Data(raw_frame), &mut gone_at).await;
+                push(
+                    &sender,
+                    UpstreamChunk::Data(raw_frame),
+                    &mut gone_at,
+                    &mut last_downstream_write,
+                )
+                .await;
             }
         }
     }
@@ -617,11 +715,29 @@ async fn pump_upstream(pump: UpstreamPump) {
         && gone_at.is_none()
     {
         if !usage_injected && let Some(usage_frame) = guard.usage_only_frame() {
-            push(&sender, UpstreamChunk::Data(usage_frame), &mut gone_at).await;
+            push(
+                &sender,
+                UpstreamChunk::Data(usage_frame),
+                &mut gone_at,
+                &mut last_downstream_write,
+            )
+            .await;
         }
-        push(&sender, UpstreamChunk::Data(err_frame), &mut gone_at).await;
+        push(
+            &sender,
+            UpstreamChunk::Data(err_frame),
+            &mut gone_at,
+            &mut last_downstream_write,
+        )
+        .await;
         for trailing in pending_after_error.drain(..) {
-            push(&sender, UpstreamChunk::Data(trailing), &mut gone_at).await;
+            push(
+                &sender,
+                UpstreamChunk::Data(trailing),
+                &mut gone_at,
+                &mut last_downstream_write,
+            )
+            .await;
         }
     }
 
@@ -748,9 +864,14 @@ async fn push(
     sender: &tokio::sync::mpsc::Sender<UpstreamChunk>,
     item: UpstreamChunk,
     gone_at: &mut Option<tokio::time::Instant>,
+    last_write: &mut tokio::time::Instant,
 ) {
-    if sender.send(item).await.is_err() && gone_at.is_none() {
-        *gone_at = Some(tokio::time::Instant::now());
+    if sender.send(item).await.is_err() {
+        if gone_at.is_none() {
+            *gone_at = Some(tokio::time::Instant::now());
+        }
+    } else {
+        *last_write = tokio::time::Instant::now();
     }
 }
 
