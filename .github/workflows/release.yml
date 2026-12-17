@@ -144,8 +144,79 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- 二进制
-  # 两个平台都要编：Linux 那份是发布资产，Windows 那份是桌面端 sidecar 的来源
-  # （见下面的 desktop job），编完只留在 workflow artifact 里，不上 Release。
+  # Linux 服务端必须在 Debian 12 (bookworm, GLIBC 2.36) 容器内编译，与 Dockerfile
+  # 保持同一 GLIBC 基线：否则在 ubuntu-latest (24.04, GLIBC 2.39) 编出的二进制无法
+  # 在官方 bookworm 容器内通过 Web 一键热更新启动。
+  linux:
+    name: ${{ matrix.name }}
+    needs: [web, verify]
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96-slim-bookworm
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends cmake git ca-certificates
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: akhub-web-dist
+          path: web/dist
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu-bookworm
+
+      - name: 编译
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: 校验 GLIBC 兼容性与自报版本
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/akhub"
+          "$BIN" --version
+          bad_glibc="$(readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 36)')"
+          if [[ -n "$bad_glibc" ]]; then
+            echo "::error::Linux 二进制引入了高于 GLIBC 2.36 的符号：${bad_glibc}"
+            exit 1
+          fi
+
+      - name: 打包
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          TAG="${RELEASE_TAG:-v$VERSION}"
+          BINARY="target/x86_64-unknown-linux-gnu/release/akhub"
+          AKHUB_TAG="$TAG" ./scripts/package.sh \
+            "x86_64-unknown-linux-gnu" "linux-x86_64" "$BINARY"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: akhub-linux-x86_64
+          path: |
+            dist/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  # Windows 二进制只在 windows runner 上编出来作为桌面端的 sidecar 使用，不挂到 Release。
   binaries:
     name: ${{ matrix.name }}
     needs: [web, verify]
@@ -154,9 +225,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -301,7 +369,7 @@ jobs:
   release:
     name: 生成 Release
     # 桌面产物与 Linux 二进制进同一个 Release：checksums.txt 得把它们一起算上。
-    needs: [verify, binaries, desktop]
+    needs: [verify, linux, binaries, desktop]
     if: needs.verify.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:

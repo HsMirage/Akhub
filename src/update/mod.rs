@@ -1305,9 +1305,28 @@ fn verify_staged_version(staged: &Path, expected: &str) -> Result<(), String> {
         .output()
         .map_err(|error| format!("新版本二进制无法执行（{error}），已放弃更新"))?;
     let reported = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let version = reported.split_whitespace().nth(1).map(normalize_tag);
     if output.status.success() && version.as_deref() == Some(expected) {
         Ok(())
+    } else if !output.status.success() {
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            reported.trim()
+        } else {
+            detail
+        };
+        if detail.is_empty() {
+            Err(format!(
+                "新版本二进制自检退出失败（{}），已放弃更新",
+                output.status
+            ))
+        } else {
+            Err(format!(
+                "新版本二进制自检失败（{}）：{detail}，已放弃更新",
+                output.status
+            ))
+        }
     } else {
         Err(format!(
             "新版本二进制自报版本为「{}」，与目标 v{expected} 不符，已放弃更新",
@@ -1494,6 +1513,16 @@ mod tests {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(verify_staged_version(&staged, "9.9.9").is_ok());
         assert!(verify_staged_version(&staged, "9.9.8").is_err());
+        std::fs::write(
+            &staged,
+            b"#!/bin/sh\necho 'GLIBC_2.38 not found' >&2\nexit 127\n",
+        )
+        .unwrap();
+        let err = verify_staged_version(&staged, "9.9.9").unwrap_err();
+        assert!(
+            err.contains("GLIBC_2.38 not found"),
+            "非零退出时必须透出 stderr 原因，而不是只显示空白版本：{err}"
+        );
         std::fs::write(&staged, b"not a program").unwrap();
         assert!(verify_staged_version(&staged, "9.9.9").is_err());
     }
