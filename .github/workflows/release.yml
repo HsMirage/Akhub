@@ -153,6 +153,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: rust:1.96-slim-bookworm
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
