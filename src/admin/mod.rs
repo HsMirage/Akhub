@@ -282,6 +282,7 @@ pub fn router() -> Router<SharedState> {
             "/admin/api/accounts",
             get(r::list_accounts).post(r::create_account),
         )
+        .route("/admin/api/accounts/batch", post(r::batch_accounts))
         .route(
             "/admin/api/accounts/{id}",
             get(r::get_account)

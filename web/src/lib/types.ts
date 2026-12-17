@@ -139,6 +139,30 @@ export interface SyncedAccount {
   name: string;
 }
 
+export interface DeleteAccountResult {
+  deleted_ids: string[];
+  deleted_peers: SyncedAccount[];
+}
+
+export type BatchAccountAction =
+  | "enable"
+  | "disable"
+  | "set_backup"
+  | "unset_backup"
+  | "move_group"
+  | "clear_faults"
+  | "delete";
+
+export interface BatchAccountsResult {
+  action: BatchAccountAction;
+  affected_ids: string[];
+  notice: string;
+  cleared_targets?: number;
+  moved_count?: number;
+  deleted_ids?: string[];
+  deleted_peers?: SyncedAccount[];
+}
+
 /// 账号内的一把 Key。**默认不含明文**（§23.2）。
 export interface AccountKey {
   id: string;

@@ -4,6 +4,7 @@ import { ApiError, api, type AccountInput } from "../lib/api";
 import type {
   Account,
   AccountHealth,
+  BatchAccountAction,
   BatchModelSyncResult,
   BatchMultiplierRefreshResult,
   Limits,
@@ -45,7 +46,7 @@ import {
   validateDrafts,
   type KeyDraft,
 } from "../components/KeyPoolEditor";
-import { IconPlus, IconRefresh, IconSearch, IconServer } from "../components/Icons";
+import { IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "../components/Icons";
 
 const loadModelSelectionDialog = () =>
   import("../components/ModelSelectionDialog").then((m) => ({ default: m.ModelSelectionDialog }));
@@ -60,6 +61,30 @@ type AccountStatusFilter = "all" | "enabled" | "disabled" | "normal" | "backup" 
 /** 分组筛选的哨兵值：未分配账号不属于任何分组（§4.2.3），不能用一个真实 id 表示。 */
 const UNASSIGNED = "__unassigned__";
 
+/** 查找选中账号在其他已分配分组中的同名对端（排除已选目标自身；未分配账号不参与跨分组同名联动）。 */
+function findSameNameDeletePeers(allAccounts: Account[], targets: Account[]): Account[] {
+  const targetIds = new Set(targets.map((item) => item.id));
+  const assignedSources = targets.filter((item) => item.group_id !== null);
+  if (assignedSources.length === 0) return [];
+  return allAccounts.filter(
+    (other) =>
+      !targetIds.has(other.id) &&
+      other.group_id !== null &&
+      assignedSources.some(
+        (src) => src.group_id !== other.group_id && src.name === other.name,
+      ),
+  );
+}
+
+interface DeleteDialogState {
+  kind: "single" | "batch";
+  targets: Account[];
+  /** 打开弹窗时冻结的其他已分配分组中的同名账号快照（默认不勾选删除）。 */
+  peers: Account[];
+  deleteSameName: boolean;
+  scopeChangedNotice: string | null;
+}
+
 export function Accounts({
   data,
   refresh,
@@ -73,7 +98,14 @@ export function Accounts({
 }) {
   const toast = useToast();
   const [editing, setEditing] = useState<Account | "new" | null>(null);
-  const [confirm, setConfirm] = useState<Account | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  /** 表格多选账号 ID 集合。 */
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchMoveOpen, setBatchMoveOpen] = useState(false);
+  const [batchMoveGroupId, setBatchMoveGroupId] = useState<string>("");
+  const selectAllRef = useRef<HTMLInputElement>(null);
   // 从请求记录跳过来时带着 account=<id>：定位并高亮该账号（§6.6）。
   const params = useRouteParams();
   const highlightId = params.get("account");
@@ -208,18 +240,248 @@ export function Accounts({
   const groupName = (id: string | null) =>
     id === null ? "未分配" : (groupNames.get(id) ?? id);
 
-  const remove = async (account: Account) => {
+  // 列表刷新后自动清理已不存在的选中 ID，避免幽灵选中。
+  useEffect(() => {
+    const valid = new Set(data.accounts.map((account) => account.id));
+    setSelectedIds((current) => {
+      if (current.size === 0) return current;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [data.accounts]);
+
+  const selectedAccounts = useMemo(
+    () => data.accounts.filter((account) => selectedIds.has(account.id)),
+    [data.accounts, selectedIds],
+  );
+  const visibleSelectedCount = useMemo(
+    () => filteredAccounts.filter((account) => selectedIds.has(account.id)).length,
+    [filteredAccounts, selectedIds],
+  );
+  const hiddenSelectedCount = selectedAccounts.length - visibleSelectedCount;
+  const allVisibleSelected =
+    filteredAccounts.length > 0 && visibleSelectedCount === filteredAccounts.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAccount = (id: string, checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const selectAllVisible = (checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const account of filteredAccounts) {
+        if (checked) next.add(account.id);
+        else next.delete(account.id);
+      }
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedIds(new Set());
+
+  const openDeleteDialog = (targets: Account[], kind: "single" | "batch") => {
+    if (targets.length === 0) return;
+    setDeleteDialog({
+      kind,
+      targets,
+      peers: findSameNameDeletePeers(data.accounts, targets),
+      deleteSameName: false,
+      scopeChangedNotice: null,
+    });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteDialog || deleteBusy) return;
+    setDeleteBusy(true);
     try {
-      await api.deleteAccount(account.id);
-      // 本地先摘掉这一行：写已经成功，界面没有理由再等一轮全量刷新。
+      const { kind, targets, peers, deleteSameName } = deleteDialog;
+      const includePeers = deleteSameName && peers.length > 0;
+      let deletedIdSet: Set<string>;
+      let notice: string;
+      if (kind === "single") {
+        const target = targets[0]!;
+        const result = await api.deleteAccount(
+          target.id,
+          includePeers
+            ? {
+                delete_same_name: true,
+                expected_name: target.name,
+                expected_group_id: target.group_id ?? undefined,
+                expected_peer_ids: peers.map((peer) => peer.id),
+              }
+            : undefined,
+        );
+        const ids = result?.deleted_ids ?? [target.id];
+        deletedIdSet = new Set(ids);
+        const peerGroups = result?.deleted_peers?.map((peer) => peer.group_name).join("、");
+        notice = peerGroups
+          ? `账号「${target.name}」已删除，并同步删除「${peerGroups}」的同名账号`
+          : `账号「${target.name}」已删除`;
+      } else {
+        const result = await api.batchAccounts({
+          ids: targets.map((item) => item.id),
+          action: "delete",
+          delete_same_name: includePeers,
+          expected_peer_ids: includePeers ? peers.map((peer) => peer.id) : undefined,
+        });
+        deletedIdSet = new Set(result.deleted_ids ?? result.affected_ids);
+        notice = result.notice;
+      }
       patch((current) => ({
         ...current,
-        accounts: current.accounts.filter((item) => item.id !== account.id),
+        accounts: current.accounts.filter((item) => !deletedIdSet.has(item.id)),
       }));
+      setSelectedIds((current) => {
+        if (current.size === 0) return current;
+        const next = new Set(current);
+        for (const id of deletedIdSet) next.delete(id);
+        return next;
+      });
+      setDeleteDialog(null);
       refreshSoon();
-      toast.success(`账号「${account.name}」已删除`);
+      toast.success(notice);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "删除失败");
+      if (
+        cause instanceof ApiError &&
+        cause.status === 409 &&
+        cause.message.includes("delete_scope_changed")
+      ) {
+        try {
+          const fresh = await api.accounts();
+          void refresh();
+          const targetIdSet = new Set(deleteDialog.targets.map((item) => item.id));
+          const latestTargets = fresh.data.filter((item) => targetIdSet.has(item.id));
+          if (latestTargets.length === 0) {
+            setDeleteDialog(null);
+            toast.error("选中的账号已被其他会话删除");
+            return;
+          }
+          const latestPeers = findSameNameDeletePeers(fresh.data, latestTargets);
+          setDeleteDialog((current) =>
+            current
+              ? {
+                  ...current,
+                  targets: latestTargets,
+                  peers: latestPeers,
+                  deleteSameName: latestPeers.length > 0 ? current.deleteSameName : false,
+                  scopeChangedNotice:
+                    latestPeers.length > 0
+                      ? "其他会话已修改同名账号范围，已刷新上方受影响分组，请核对后重新确认删除。"
+                      : "范围已刷新：其他分组当前已无同名账号，再次点击删除将仅删除当前选中账号。",
+                }
+              : null,
+          );
+          toast.error("同名账号范围已变化，已刷新预览，请核对后重新确认");
+        } catch {
+          toast.error("同名账号范围已变化，刷新预览失败，请稍后重试");
+        }
+      } else {
+        toast.error(cause instanceof Error ? cause.message : "删除失败");
+      }
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const runBatchAction = async (
+    action: Exclude<BatchAccountAction, "delete" | "move_group">,
+  ) => {
+    if (batchBusy || selectedAccounts.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const ids = selectedAccounts.map((item) => item.id);
+      const result = await api.batchAccounts({ ids, action });
+      const affected = new Set(result.affected_ids);
+      if (action === "enable" || action === "disable") {
+        const enabled = action === "enable";
+        patch((current) => ({
+          ...current,
+          accounts: current.accounts.map((item) =>
+            affected.has(item.id) ? { ...item, enabled } : item,
+          ),
+        }));
+      } else if (action === "set_backup" || action === "unset_backup") {
+        const is_backup = action === "set_backup";
+        patch((current) => ({
+          ...current,
+          accounts: current.accounts.map((item) =>
+            affected.has(item.id) ? { ...item, is_backup } : item,
+          ),
+        }));
+      }
+      refreshSoon();
+      toast.success(result.notice);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "批量操作失败");
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const batchMoveConflict = useMemo(() => {
+    if (!batchMoveOpen || !batchMoveGroupId || selectedAccounts.length === 0) return null;
+    const seen = new Set<string>();
+    for (const account of selectedAccounts) {
+      if (seen.has(account.name)) {
+        return `所选账号中包含多个名为「${account.name}」的账号，同一分组内不能重名。`;
+      }
+      seen.add(account.name);
+    }
+    const selectedIdSet = new Set(selectedAccounts.map((item) => item.id));
+    for (const existing of data.accounts) {
+      if (
+        !selectedIdSet.has(existing.id) &&
+        existing.group_id === batchMoveGroupId &&
+        seen.has(existing.name)
+      ) {
+        return `目标分组已存在同名账号「${existing.name}」，请取消勾选冲突账号或更换目标分组。`;
+      }
+    }
+    return null;
+  }, [batchMoveOpen, batchMoveGroupId, selectedAccounts, data.accounts]);
+
+  const confirmBatchMove = async () => {
+    if (batchBusy || selectedAccounts.length === 0 || batchMoveConflict) return;
+    setBatchBusy(true);
+    try {
+      const targetGroupId = batchMoveGroupId || null;
+      const result = await api.batchAccounts({
+        ids: selectedAccounts.map((item) => item.id),
+        action: "move_group",
+        group_id: targetGroupId,
+      });
+      const affected = new Set(result.affected_ids);
+      patch((current) => ({
+        ...current,
+        accounts: current.accounts.map((item) =>
+          affected.has(item.id) ? { ...item, group_id: targetGroupId } : item,
+        ),
+      }));
+      setBatchMoveOpen(false);
+      clearSelection();
+      refreshSoon();
+      toast.success(result.notice);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "批量迁移失败");
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -537,10 +799,97 @@ export function Accounts({
                 清除筛选
               </Button>
             </div>
+            {selectedAccounts.length > 0 && (
+              <div
+                className="model-batch-bar"
+                role="toolbar"
+                aria-label="账号批量操作"
+                style={{ marginBottom: "var(--space-2)" }}
+              >
+                <span className="tabular model-batch-count">
+                  已选 {selectedAccounts.length} 个账号
+                  {hiddenSelectedCount > 0 && `（含当前筛选外 ${hiddenSelectedCount} 个）`}
+                </span>
+                <Button
+                  size="sm"
+                  disabled={batchBusy || selectedAccounts.every((a) => a.enabled)}
+                  onClick={() => void runBatchAction("enable")}
+                >
+                  批量启用
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={batchBusy || selectedAccounts.every((a) => !a.enabled)}
+                  onClick={() => void runBatchAction("disable")}
+                >
+                  批量停用
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={batchBusy || selectedAccounts.every((a) => a.is_backup)}
+                  onClick={() => void runBatchAction("set_backup")}
+                >
+                  设为备用
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={batchBusy || selectedAccounts.every((a) => !a.is_backup)}
+                  onClick={() => void runBatchAction("unset_backup")}
+                >
+                  取消备用
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={batchBusy}
+                  onClick={() => {
+                    setBatchMoveGroupId("");
+                    setBatchMoveOpen(true);
+                  }}
+                >
+                  迁移分组
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={batchBusy}
+                  onClick={() => void runBatchAction("clear_faults")}
+                >
+                  清除冷却 / 故障
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={<IconTrash size={13} />}
+                  disabled={batchBusy}
+                  onClick={() => openDeleteDialog(selectedAccounts, "batch")}
+                >
+                  批量删除
+                </Button>
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className="link-button"
+                  disabled={batchBusy}
+                  onClick={clearSelection}
+                >
+                  清除选择
+                </button>
+              </div>
+            )}
             <div className="table-wrap">
               <table className="data">
                 <thead>
                   <tr>
+                    <th className="model-checkbox-cell" style={{ width: 34 }}>
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={filteredAccounts.length === 0 || batchBusy}
+                        aria-label="全选当前列表账号"
+                        title={`全选 / 取消全选当前列表里的 ${filteredAccounts.length} 个账号`}
+                        onChange={(event) => selectAllVisible(event.target.checked)}
+                      />
+                    </th>
                     <th>账号</th>
                     <th>Key</th>
                     <th>分组</th>
@@ -556,7 +905,7 @@ export function Accounts({
                 <tbody>
                   {filteredAccounts.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="table-empty-cell">
+                      <td colSpan={11} className="table-empty-cell">
                         没有符合条件的账号
                       </td>
                     </tr>
@@ -565,8 +914,26 @@ export function Accounts({
                       <tr
                         key={account.id}
                         data-account-id={account.id}
-                        className={highlight === account.id ? "is-highlighted" : undefined}
+                        className={
+                          [
+                            highlight === account.id ? "is-highlighted" : "",
+                            selectedIds.has(account.id) ? "is-selected" : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" ") || undefined
+                        }
                       >
+                        <td className="model-checkbox-cell">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(account.id)}
+                            disabled={batchBusy}
+                            aria-label={`选择账号「${account.name}」`}
+                            onChange={(event) =>
+                              toggleSelectAccount(account.id, event.target.checked)
+                            }
+                          />
+                        </td>
                         <td>
                           <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                             <span className="cell-strong">{account.name}</span>
@@ -714,7 +1081,7 @@ export function Accounts({
                                 {
                                   label: "删除账号",
                                   danger: true,
-                                  onSelect: () => setConfirm(account),
+                                  onSelect: () => openDeleteDialog([account], "single"),
                                 },
                               ]}
                             />
@@ -770,20 +1137,168 @@ export function Accounts({
         </Suspense>
       )}
 
-      <ConfirmDialog
-        open={confirm !== null}
-        title="删除账号"
-        danger
-        confirmLabel="删除"
-        message={
+      <Modal
+        open={deleteDialog !== null}
+        onClose={() => {
+          if (!deleteBusy) setDeleteDialog(null);
+        }}
+        title={deleteDialog?.kind === "batch" ? "批量删除账号" : "删除账号"}
+        footer={
+          deleteDialog && (
+            <>
+              <Button disabled={deleteBusy} onClick={() => setDeleteDialog(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                disabled={deleteBusy}
+                onClick={() => void confirmDelete()}
+              >
+                {deleteBusy
+                  ? "删除中…"
+                  : deleteDialog.deleteSameName && deleteDialog.peers.length > 0
+                    ? `一并删除（共 ${deleteDialog.targets.length + deleteDialog.peers.length} 个）`
+                    : deleteDialog.kind === "batch"
+                      ? `删除 ${deleteDialog.targets.length} 个账号`
+                      : "删除"}
+              </Button>
+            </>
+          )
+        }
+      >
+        {deleteDialog && (
+          <div className="stack" style={{ gap: 12 }}>
+            <p style={{ margin: 0, lineHeight: 1.7 }}>
+              {deleteDialog.kind === "single" ? (
+                <>
+                  删除「{deleteDialog.targets[0]?.name}」会同时移除它承担的全部调度目标；
+                  只由它提供的下游模型名会随之下架，下游再请求这些模型会失败。
+                </>
+              ) : (
+                <>
+                  将删除已选中的 <strong>{deleteDialog.targets.length}</strong> 个账号（
+                  {deleteDialog.targets
+                    .slice(0, 5)
+                    .map((item) => `${item.name}（${groupName(item.group_id)}）`)
+                    .join("、")}
+                  {deleteDialog.targets.length > 5
+                    ? ` 等 ${deleteDialog.targets.length} 个`
+                    : ""}
+                  ），同时移除它们承担的全部调度目标；只由这些账号提供的下游模型名会随之下架。
+                </>
+              )}
+            </p>
+            {deleteDialog.peers.length > 0 && (
+              <div
+                className={`callout ${
+                  deleteDialog.deleteSameName || deleteDialog.scopeChangedNotice
+                    ? "callout-warn"
+                    : "callout-info"
+                }`}
+              >
+                <label className="filter-toggle" style={{ alignItems: "flex-start", gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={deleteDialog.deleteSameName}
+                    disabled={deleteBusy}
+                    style={{ marginTop: 3 }}
+                    onChange={(event) =>
+                      setDeleteDialog((current) =>
+                        current
+                          ? {
+                              ...current,
+                              deleteSameName: event.target.checked,
+                              scopeChangedNotice: null,
+                            }
+                          : null,
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>
+                      同时删除其他分组内的同名账号（共 {deleteDialog.peers.length} 个）
+                    </strong>
+                    <span className="field-hint" style={{ display: "block", marginTop: 3 }}>
+                      {deleteDialog.kind === "single"
+                        ? `其他分组同名账号：${deleteDialog.peers
+                            .map((peer) => groupName(peer.group_id))
+                            .join("、")}。默认不勾选，仅删除当前账号。`
+                        : `将一并删除：${deleteDialog.peers
+                            .map((peer) => `${peer.name}（${groupName(peer.group_id)}）`)
+                            .join("、")}。默认不勾选，仅删除已选中的账号。`}
+                    </span>
+                  </span>
+                </label>
+                {deleteDialog.scopeChangedNotice && (
+                  <p className="field-hint" style={{ margin: "8px 0 0" }}>
+                    {deleteDialog.scopeChangedNotice}
+                  </p>
+                )}
+              </div>
+            )}
+            {deleteDialog.peers.length === 0 && deleteDialog.scopeChangedNotice && (
+              <div className="callout callout-warn">{deleteDialog.scopeChangedNotice}</div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={batchMoveOpen}
+        onClose={() => {
+          if (!batchBusy) setBatchMoveOpen(false);
+        }}
+        title={`批量迁移分组（已选 ${selectedAccounts.length} 个账号）`}
+        footer={
           <>
-            删除「{confirm?.name}」会同时移除它承担的全部调度目标；
-            只由它提供的下游模型名会随之下架，下游再请求这些模型会失败。
+            <Button disabled={batchBusy} onClick={() => setBatchMoveOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant={batchMoveGroupId === "" ? "danger" : "primary"}
+              disabled={batchBusy || selectedAccounts.length === 0 || batchMoveConflict !== null}
+              onClick={() => void confirmBatchMove()}
+            >
+              {batchBusy
+                ? "迁移中…"
+                : batchMoveGroupId === ""
+                  ? "取消分组分配"
+                  : "确认迁移"}
+            </Button>
           </>
         }
-        onClose={() => setConfirm(null)}
-        onConfirm={() => void remove(confirm!)}
-      />
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          <Field
+            label="目标分组"
+            hint={
+              batchMoveGroupId === ""
+                ? "取消分配会撤下所选账号名下的全部调度目标，模型目录与凭据保留。"
+                : "所选账号的模型目录会按下游模型名一并迁移至目标分组，旧分组只由它们提供的模型会随之下架。"
+            }
+          >
+            {(id) => (
+              <select
+                id={id}
+                className="select"
+                value={batchMoveGroupId}
+                disabled={batchBusy}
+                onChange={(event) => setBatchMoveGroupId(event.target.value)}
+              >
+                <option value="">未分配（不参与调度）</option>
+                {data.groups.map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          {batchMoveConflict && (
+            <div className="callout callout-danger">{batchMoveConflict}</div>
+          )}
+        </div>
+      </Modal>
 
       <Modal
         open={refreshReport !== null}

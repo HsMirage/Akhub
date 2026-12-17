@@ -4543,6 +4543,10 @@ table.data tbody tr.is-highlighted {
   accent-color: var(--accent);
 }
 
+table.data tbody tr.is-selected {
+  background: var(--accent-soft);
+}
+
 .model-upstream-name,
 .model-public-name {
   max-width: 360px;

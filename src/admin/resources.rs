@@ -3044,24 +3044,527 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+#[derive(Deserialize, Default)]
+pub struct DeleteAccountQuery {
+    /// 是否同时删除其他已分配分组内的同名账号；默认不删除。
+    #[serde(default)]
+    pub delete_same_name: bool,
+    /// 可选并发防漂移校验：前端确认框预览到的源账号名称。
+    #[serde(default)]
+    pub expected_name: Option<String>,
+    /// 可选并发防漂移校验：前端确认框预览到的源账号分组 ID。
+    #[serde(default)]
+    pub expected_group_id: Option<String>,
+    /// 可选并发防漂移校验：逗号分隔的前端预览同名对端账号 ID 列表。
+    #[serde(default)]
+    pub expected_peer_ids: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchAccountsInput {
+    pub ids: Vec<String>,
+    pub action: BatchAccountAction,
+    /// `action == move_group` 时的目标分组 ID；省略或 `null`/空串表示取消分配（未分配）。
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// `action == delete` 时是否同时删除其他已分配分组内的同名账号；默认不删除。
+    #[serde(default)]
+    pub delete_same_name: bool,
+    /// `action == delete && delete_same_name` 时的可选并发防漂移校验：前端预览到的额外同名对端 ID 列表。
+    #[serde(default)]
+    pub expected_peer_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchAccountAction {
+    Enable,
+    Disable,
+    SetBackup,
+    UnsetBackup,
+    MoveGroup,
+    ClearFaults,
+    Delete,
+}
+
+impl BatchAccountAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+            Self::SetBackup => "set_backup",
+            Self::UnsetBackup => "unset_backup",
+            Self::MoveGroup => "move_group",
+            Self::ClearFaults => "clear_faults",
+            Self::Delete => "delete",
+        }
+    }
+}
+
 pub async fn delete_account(
     State(state): State<SharedState>,
     admin: Admin,
     Path(id): Path<String>,
-) -> AdminResult<StatusCode> {
+    Query(query): Query<DeleteAccountQuery>,
+) -> AdminResult<Response> {
     // 目标随账号级联删除；空出来的逻辑模型要在同一事务里清掉（§16.3）。
-    state
-        .write_config(admin.revision, async |tx| -> AdminResult<()> {
-            if !tx.delete_account(&id).await.map_err(AdminError::internal)? {
-                return Err(AdminError::not_found("账号不存在"));
-            }
-            tx.delete_orphan_logical_models()
-                .await
-                .map_err(AdminError::internal)
-        })
+    let (deleted_ids, deleted_peers) = state
+        .write_config(
+            admin.revision,
+            async |tx| -> AdminResult<(Vec<String>, Vec<SyncedAccountDto>)> {
+                let tx_accounts = tx.list_accounts().await.map_err(AdminError::internal)?;
+                let source = tx_accounts
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+
+                let mut peer_dtos = Vec::new();
+                let mut ids_to_delete = vec![source.id.clone()];
+                if query.delete_same_name {
+                    if let Some(expected) = query.expected_name.as_deref()
+                        && expected != source.name
+                    {
+                        return Err(AdminError::conflict(
+                            "delete_scope_changed: 源账号名称已被其他会话修改，请刷新预览后重新确认删除",
+                        ));
+                    }
+                    if let Some(expected_gid) = query.expected_group_id.as_deref()
+                        && source.group_id.as_deref() != Some(expected_gid)
+                    {
+                        return Err(AdminError::conflict(
+                            "delete_scope_changed: 源账号所属分组已被其他会话修改，请刷新预览后重新确认删除",
+                        ));
+                    }
+                    let peers: Vec<&Account> = if let Some(orig_gid) = source.group_id.as_deref() {
+                        tx_accounts
+                            .iter()
+                            .filter(|other| {
+                                other.id != source.id
+                                    && other.group_id.is_some()
+                                    && other.group_id.as_deref() != Some(orig_gid)
+                                    && other.name == source.name
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(raw_expected) = query.expected_peer_ids.as_deref() {
+                        let expected_set: HashSet<&str> = raw_expected
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let actual_set: HashSet<&str> =
+                            peers.iter().map(|peer| peer.id.as_str()).collect();
+                        if actual_set != expected_set {
+                            return Err(AdminError::conflict(
+                                "delete_scope_changed: 其他分组的同名账号列表已变化，请刷新预览后重新确认删除",
+                            ));
+                        }
+                    }
+                    if !peers.is_empty() {
+                        let group_names: HashMap<String, String> = tx
+                            .list_groups()
+                            .await
+                            .map_err(AdminError::internal)?
+                            .into_iter()
+                            .map(|g| (g.id, g.name))
+                            .collect();
+                        for peer in peers {
+                            ids_to_delete.push(peer.id.clone());
+                            let group_id = peer.group_id.clone().unwrap_or_default();
+                            let group_name = group_names
+                                .get(&group_id)
+                                .cloned()
+                                .unwrap_or_else(|| group_id.clone());
+                            peer_dtos.push(SyncedAccountDto {
+                                id: peer.id.clone(),
+                                group_id,
+                                group_name,
+                                name: peer.name.clone(),
+                            });
+                        }
+                    }
+                }
+
+                for target_id in &ids_to_delete {
+                    if !tx
+                        .delete_account(target_id)
+                        .await
+                        .map_err(AdminError::internal)?
+                    {
+                        return Err(AdminError::not_found("账号不存在"));
+                    }
+                }
+                tx.delete_orphan_logical_models()
+                    .await
+                    .map_err(AdminError::internal)?;
+                Ok((ids_to_delete, peer_dtos))
+            },
+        )
         .await?;
-    audit(&state, &admin, "delete_account", &id).await;
-    Ok(StatusCode::NO_CONTENT)
+    for deleted_id in &deleted_ids {
+        state.runtime.health.clear_account_faults(deleted_id);
+        audit(&state, &admin, "delete_account", deleted_id).await;
+    }
+    if query.delete_same_name {
+        Ok((
+            StatusCode::OK,
+            Json(json!({
+                "deleted_ids": deleted_ids,
+                "deleted_peers": deleted_peers,
+            })),
+        )
+            .into_response())
+    } else {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+}
+
+/// 账号列表批量操作：启停、备用角色、迁移分组、清除故障与批量删除（支持同名联动删除）。
+pub async fn batch_accounts(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Json(input): Json<BatchAccountsInput>,
+) -> AdminResult<Json<Value>> {
+    let mut ids = Vec::with_capacity(input.ids.len());
+    let mut seen = HashSet::with_capacity(input.ids.len());
+    for raw in input.ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            ids.push(trimmed.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err(AdminError::bad_request("请至少选择一个账号"));
+    }
+    if ids.len() > 1000 {
+        return Err(AdminError::bad_request("单次批量操作最多支持 1000 个账号"));
+    }
+
+    match input.action {
+        BatchAccountAction::ClearFaults => {
+            let accounts = state
+                .store
+                .list_accounts()
+                .await
+                .map_err(AdminError::internal)?;
+            let by_id: HashMap<&str, &Account> =
+                accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+            for id in &ids {
+                if !by_id.contains_key(id.as_str()) {
+                    return Err(AdminError::not_found(
+                        "部分选中的账号已不存在，请刷新后重试",
+                    ));
+                }
+            }
+            let targets = state
+                .store
+                .list_targets()
+                .await
+                .map_err(AdminError::internal)?;
+            let selected_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            for id in &ids {
+                state.runtime.health.clear_account_faults(id);
+            }
+            let mut cleared_targets = 0usize;
+            for target in &targets {
+                if selected_set.contains(target.account_id.as_str()) {
+                    state.runtime.health.clear_target_faults(&target.id);
+                    cleared_targets += 1;
+                }
+            }
+            for id in &ids {
+                audit(&state, &admin, "clear_account_faults", id).await;
+            }
+            let count = ids.len();
+            Ok(Json(json!({
+                "action": input.action.as_str(),
+                "affected_ids": ids,
+                "cleared_targets": cleared_targets,
+                "notice": format!("已清除 {count} 个账号及 {cleared_targets} 个目标的冷却与故障状态"),
+            })))
+        }
+        BatchAccountAction::Enable
+        | BatchAccountAction::Disable
+        | BatchAccountAction::SetBackup
+        | BatchAccountAction::UnsetBackup => {
+            let action = input.action;
+            let updated_accounts = state
+                .write_config(
+                    admin.revision,
+                    async |tx| -> AdminResult<Vec<(Account, bool)>> {
+                        let tx_accounts = tx.list_accounts().await.map_err(AdminError::internal)?;
+                        let by_id: HashMap<&str, &Account> =
+                            tx_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+                        let mut changed = Vec::with_capacity(ids.len());
+                        for id in &ids {
+                            let existing = by_id.get(id.as_str()).ok_or_else(|| {
+                                AdminError::not_found("部分选中的账号已不存在，请刷新后重试")
+                            })?;
+                            let mut account = (*existing).clone();
+                            let was_enabled = account.enabled;
+                            match action {
+                                BatchAccountAction::Enable => account.enabled = true,
+                                BatchAccountAction::Disable => account.enabled = false,
+                                BatchAccountAction::SetBackup => account.is_backup = true,
+                                BatchAccountAction::UnsetBackup => account.is_backup = false,
+                                _ => unreachable!(),
+                            }
+                            tx.update_account(&account, None)
+                                .await
+                                .map_err(|e| conflict_or_internal(e, "同一分组内账号名称已存在"))?;
+                            discovery::reconcile_in_tx(tx, &account, account.auto_sync)
+                                .await
+                                .map_err(AdminError::internal)?;
+                            changed.push((account, was_enabled));
+                        }
+                        Ok(changed)
+                    },
+                )
+                .await?;
+            let affected_ids: Vec<String> = updated_accounts
+                .iter()
+                .map(|(account, _)| account.id.clone())
+                .collect();
+            for (account, was_enabled) in &updated_accounts {
+                audit(&state, &admin, "update_account", &account.id).await;
+                kick_multiplier_refresh(&state, account);
+                if !was_enabled && account.enabled {
+                    kick_model_sync(&state, account);
+                }
+            }
+            let count = affected_ids.len();
+            let notice = match action {
+                BatchAccountAction::Enable => format!("已启用 {count} 个账号"),
+                BatchAccountAction::Disable => format!("已停用 {count} 个账号"),
+                BatchAccountAction::SetBackup => format!("已将 {count} 个账号设为分组备用"),
+                BatchAccountAction::UnsetBackup => format!("已将 {count} 个账号恢复为正常调度"),
+                _ => unreachable!(),
+            };
+            Ok(Json(json!({
+                "action": action.as_str(),
+                "affected_ids": affected_ids,
+                "notice": notice,
+            })))
+        }
+        BatchAccountAction::MoveGroup => {
+            let target_group_id = input
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (moved_accounts, target_group_name) = state
+                .write_config(
+                    admin.revision,
+                    async |tx| -> AdminResult<(Vec<Account>, Option<String>)> {
+                        let target_group_name = if let Some(gid) = target_group_id.as_deref() {
+                            let groups = tx.list_groups().await.map_err(AdminError::internal)?;
+                            let group = groups
+                                .into_iter()
+                                .find(|g| g.id == gid)
+                                .ok_or_else(|| AdminError::not_found("目标分组不存在"))?;
+                            Some(group.name)
+                        } else {
+                            None
+                        };
+                        let tx_accounts = tx.list_accounts().await.map_err(AdminError::internal)?;
+                        let by_id: HashMap<&str, &Account> =
+                            tx_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+                        let selected_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        let mut selected = Vec::with_capacity(ids.len());
+                        for id in &ids {
+                            let existing = by_id.get(id.as_str()).ok_or_else(|| {
+                                AdminError::not_found("部分选中的账号已不存在，请刷新后重试")
+                            })?;
+                            selected.push((*existing).clone());
+                        }
+                        if let Some(gid) = target_group_id.as_deref() {
+                            let mut incoming_names = HashSet::new();
+                            for account in &selected {
+                                if !incoming_names.insert(account.name.as_str()) {
+                                    return Err(AdminError::conflict(format!(
+                                        "所选账号中存在多个名为「{}」的账号，同一分组内不能重名",
+                                        account.name
+                                    )));
+                                }
+                            }
+                            for existing in &tx_accounts {
+                                if !selected_set.contains(existing.id.as_str())
+                                    && existing.group_id.as_deref() == Some(gid)
+                                    && incoming_names.contains(existing.name.as_str())
+                                {
+                                    return Err(AdminError::conflict(format!(
+                                        "目标分组已存在同名账号「{}」，无法迁入",
+                                        existing.name
+                                    )));
+                                }
+                            }
+                        }
+                        let mut moved = Vec::new();
+                        for mut account in selected {
+                            if account.group_id == target_group_id {
+                                continue;
+                            }
+                            account.group_id = target_group_id.clone();
+                            tx.update_account(&account, None)
+                                .await
+                                .map_err(|e| conflict_or_internal(e, "同一分组内账号名称已存在"))?;
+                            discovery::default_select_in_tx(tx, &account)
+                                .await
+                                .map_err(AdminError::internal)?;
+                            discovery::reconcile_in_tx(tx, &account, account.auto_sync)
+                                .await
+                                .map_err(AdminError::internal)?;
+                            moved.push(account);
+                        }
+                        tx.delete_orphan_logical_models()
+                            .await
+                            .map_err(AdminError::internal)?;
+                        Ok((moved, target_group_name))
+                    },
+                )
+                .await?;
+            let affected_ids: Vec<String> = moved_accounts.iter().map(|a| a.id.clone()).collect();
+            for account in &moved_accounts {
+                audit(&state, &admin, "move_account", &account.id).await;
+                kick_multiplier_refresh(&state, account);
+                kick_model_sync(&state, account);
+            }
+            let moved_count = affected_ids.len();
+            let notice = match (target_group_name, moved_count) {
+                (Some(name), 0) => format!("所选账号均已在分组「{name}」，无需迁移"),
+                (Some(name), n) => format!("已将 {n} 个账号迁入分组「{name}」"),
+                (None, 0) => "所选账号均已处于未分配状态".to_string(),
+                (None, n) => format!("已取消 {n} 个账号的分组分配"),
+            };
+            Ok(Json(json!({
+                "action": input.action.as_str(),
+                "affected_ids": affected_ids,
+                "moved_count": moved_count,
+                "notice": notice,
+            })))
+        }
+        BatchAccountAction::Delete => {
+            let delete_same_name = input.delete_same_name;
+            let expected_peer_ids = input.expected_peer_ids;
+            let (deleted_ids, deleted_peers) = state
+                .write_config(
+                    admin.revision,
+                    async |tx| -> AdminResult<(Vec<String>, Vec<SyncedAccountDto>)> {
+                        let tx_accounts = tx.list_accounts().await.map_err(AdminError::internal)?;
+                        let by_id: HashMap<&str, &Account> =
+                            tx_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+                        let selected_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                        let mut selected_accounts = Vec::with_capacity(ids.len());
+                        for id in &ids {
+                            let existing = by_id.get(id.as_str()).ok_or_else(|| {
+                                AdminError::not_found("部分选中的账号已不存在，请刷新后重试")
+                            })?;
+                            selected_accounts.push(*existing);
+                        }
+
+                        let mut ids_to_delete = ids.clone();
+                        let mut peer_dtos = Vec::new();
+                        if delete_same_name {
+                            let mut peer_accounts = Vec::new();
+                            let mut peer_seen = HashSet::new();
+                            for other in &tx_accounts {
+                                if selected_set.contains(other.id.as_str()) {
+                                    continue;
+                                }
+                                let Some(other_gid) = other.group_id.as_deref() else {
+                                    continue;
+                                };
+                                let matches_selected = selected_accounts.iter().any(|src| {
+                                    src.group_id
+                                        .as_deref()
+                                        .is_some_and(|src_gid| src_gid != other_gid)
+                                        && src.name == other.name
+                                });
+                                if matches_selected && peer_seen.insert(other.id.as_str()) {
+                                    peer_accounts.push(other);
+                                }
+                            }
+                            if let Some(expected) = expected_peer_ids.as_ref() {
+                                let expected_set: HashSet<&str> = expected
+                                    .iter()
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                let actual_set: HashSet<&str> =
+                                    peer_accounts.iter().map(|p| p.id.as_str()).collect();
+                                if actual_set != expected_set {
+                                    return Err(AdminError::conflict(
+                                        "delete_scope_changed: 其他分组的同名账号列表已变化，请刷新预览后重新确认删除",
+                                    ));
+                                }
+                            }
+                            if !peer_accounts.is_empty() {
+                                let group_names: HashMap<String, String> = tx
+                                    .list_groups()
+                                    .await
+                                    .map_err(AdminError::internal)?
+                                    .into_iter()
+                                    .map(|g| (g.id, g.name))
+                                    .collect();
+                                for peer in peer_accounts {
+                                    ids_to_delete.push(peer.id.clone());
+                                    let group_id = peer.group_id.clone().unwrap_or_default();
+                                    let group_name = group_names
+                                        .get(&group_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| group_id.clone());
+                                    peer_dtos.push(SyncedAccountDto {
+                                        id: peer.id.clone(),
+                                        group_id,
+                                        group_name,
+                                        name: peer.name.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        for target_id in &ids_to_delete {
+                            if !tx
+                                .delete_account(target_id)
+                                .await
+                                .map_err(AdminError::internal)?
+                            {
+                                return Err(AdminError::not_found("账号不存在"));
+                            }
+                        }
+                        tx.delete_orphan_logical_models()
+                            .await
+                            .map_err(AdminError::internal)?;
+                        Ok((ids_to_delete, peer_dtos))
+                    },
+                )
+                .await?;
+            for deleted_id in &deleted_ids {
+                state.runtime.health.clear_account_faults(deleted_id);
+                audit(&state, &admin, "delete_account", deleted_id).await;
+            }
+            let selected_count = ids.len();
+            let peer_count = deleted_peers.len();
+            let notice = if peer_count > 0 {
+                format!(
+                    "已删除 {selected_count} 个账号，并同步删除其他分组内 {peer_count} 个同名账号"
+                )
+            } else {
+                format!("已删除 {selected_count} 个账号")
+            };
+            Ok(Json(json!({
+                "action": input.action.as_str(),
+                "affected_ids": deleted_ids,
+                "deleted_ids": deleted_ids,
+                "deleted_peers": deleted_peers,
+                "notice": notice,
+            })))
+        }
+    }
 }
 
 // -------------------------------------------------------------- 逻辑模型
