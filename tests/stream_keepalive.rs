@@ -891,3 +891,249 @@ async fn active_non_semantic_stream_hands_over_before_request_timeout() {
         "平滑交接后不应产出错误帧：{text:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-17：首字之后的流中静默期保活（防 EdgeOne / NAT / 代理空闲断流）
+// ---------------------------------------------------------------------------
+
+async fn wait_request_record(akhub: &common::Akhub) -> akhub::storage::store::RequestRecord {
+    for _ in 0..200 {
+        if let Some(found) = akhub
+            .state
+            .store
+            .list_request_records(1, 0)
+            .await
+            .unwrap()
+            .pop()
+        {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("应该有请求记录");
+}
+
+/// 首个语义事件已到达后，若上游进入长思考静默期（超过 `keep_alive_interval`），
+/// 网关仍应按帧边界补发 `: keep-alive\n\n` 保活，且不破坏后续事件与最终用量结算。
+#[tokio::test]
+async fn mid_stream_silence_emits_keepalive_without_corrupting_responses_stream() {
+    async fn mid_pause_responses() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_mid_1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"part-1\"}\n\n",
+            ));
+            // 超过 keep_alive_interval（120ms）的流中静默期。
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"part-2\"}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mid_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"part-1part-2\"}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7,\"total_tokens\":18}}}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let url = spawn_router(
+        Router::new().route("/v1/responses", post(mid_pause_responses)),
+        (),
+    )
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            first_content_grace: Duration::from_secs(2),
+            keep_alive_interval: Duration::from_millis(120),
+            stream_idle_timeout: Duration::from_secs(5),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&akhub, &url, Protocol::OpenAiResponses).await;
+
+    let response = request(
+        &akhub,
+        Protocol::OpenAiResponses,
+        body(Protocol::OpenAiResponses),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first_pos = text.find("part-1").expect("应包含首段正文");
+    let second_pos = text.find("part-2").expect("应包含续段正文");
+    assert!(first_pos < second_pos, "正文顺序不能错：{text:?}");
+    let between = &text[first_pos..second_pos];
+    assert!(
+        between.contains(": keep-alive"),
+        "流中静默期必须在两段正文之间发出保活心跳：{between:?}"
+    );
+    for line in text.lines() {
+        if let Some(payload) = line.trim_start().strip_prefix("data:") {
+            let payload = payload.trim();
+            assert!(
+                serde_json::from_str::<Value>(payload).is_ok(),
+                "每条 data 行都必须是完整 JSON：{payload:?}"
+            );
+        }
+    }
+
+    let record = wait_request_record(&akhub).await;
+    assert_eq!(record.error_code, None, "{record:?}");
+    assert_eq!(record.input_tokens, Some(11), "{record:?}");
+    assert_eq!(record.output_tokens, Some(7), "{record:?}");
+}
+
+/// 流中保活心跳绝不能刷新 `stream_idle_timeout`：上游卡死时仍须按时以 `upstream_timeout` 收尾。
+#[tokio::test]
+async fn mid_stream_keepalive_does_not_defeat_stream_idle_timeout() {
+    async fn hang_after_first_delta() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hang_1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+            ));
+            std::future::pending::<()>().await;
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let url = spawn_router(
+        Router::new().route("/v1/responses", post(hang_after_first_delta)),
+        (),
+    )
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            first_content_grace: Duration::from_secs(2),
+            keep_alive_interval: Duration::from_millis(80),
+            stream_idle_timeout: Duration::from_millis(320),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&akhub, &url, Protocol::OpenAiResponses).await;
+
+    let started = tokio::time::Instant::now();
+    let response = request(
+        &akhub,
+        Protocol::OpenAiResponses,
+        body(Protocol::OpenAiResponses),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(3), response.text())
+        .await
+        .expect("流中保活不得把卡死上游续命成僵尸流")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "空闲超时应及时生效，实际耗时 {elapsed:?}"
+    );
+    let hello_pos = text.find("hello").expect("应先收到首段内容");
+    assert!(
+        text[hello_pos..].contains(": keep-alive"),
+        "超时前的静默期应已发出流中保活心跳：{text:?}"
+    );
+
+    let record = wait_request_record(&akhub).await;
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("upstream_timeout"),
+        "流中保活不得抵消空闲超时：{record:?}"
+    );
+}
+
+/// 当上游一个 SSE 帧被 TCP 分片切在静默期两端时，流中保活心跳必须作为独立帧发在
+/// 未收全帧之前，绝不能插进半截 JSON 中间破坏下游解析。
+#[tokio::test]
+async fn mid_stream_keepalive_does_not_split_an_in_flight_sse_frame() {
+    async fn split_mid_stream_frame() -> impl IntoResponse {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_split_1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            ));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"first\"}\n\n",
+            ));
+            let second_frame = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"second\"}\n\n";
+            let (head, tail) = second_frame.split_at(72);
+            yield Ok::<_, std::io::Error>(Bytes::from(head.to_string()));
+            // 在半帧滞留 frame_buf 期间触发多次流中保活心跳。
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            yield Ok::<_, std::io::Error>(Bytes::from(tail.to_string()));
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_split_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"firstsecond\"}]}],\"usage\":{\"input_tokens\":8,\"output_tokens\":4,\"total_tokens\":12}}}\n\n",
+            ));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    }
+
+    let url = spawn_router(
+        Router::new().route("/v1/responses", post(split_mid_stream_frame)),
+        (),
+    )
+    .await;
+    let akhub = spawn_akhub_with(
+        Settings {
+            first_content_grace: Duration::from_secs(2),
+            keep_alive_interval: Duration::from_millis(100),
+            stream_idle_timeout: Duration::from_secs(5),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&akhub, &url, Protocol::OpenAiResponses).await;
+
+    let response = request(
+        &akhub,
+        Protocol::OpenAiResponses,
+        body(Protocol::OpenAiResponses),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first_pos = text.find("first").expect("应包含首帧");
+    let second_pos = text.find("second").expect("应包含跨块续帧");
+    assert!(
+        text[first_pos..second_pos].contains(": keep-alive"),
+        "半帧等待期间应发出独立保活帧：{text:?}"
+    );
+    for line in text.lines() {
+        if let Some(payload) = line.trim_start().strip_prefix("data:") {
+            let payload = payload.trim();
+            assert!(
+                serde_json::from_str::<Value>(payload).is_ok(),
+                "流中保活不得插入未收全的 SSE 帧内部：{payload:?}"
+            );
+        }
+    }
+
+    let record = wait_request_record(&akhub).await;
+    assert_eq!(record.error_code, None, "{record:?}");
+}

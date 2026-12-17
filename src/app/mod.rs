@@ -36,9 +36,9 @@ pub struct Settings {
     /// 超时后立刻交出响应头并改用带心跳的转发：继续零字节会让 CDN 把"源站
     /// 不响应"判成事实（Cloudflare 约 100 秒后回 524）。代价是这次尝试不再可切换。
     pub first_content_grace: Duration,
-    /// 首字之前向下游发 SSE 注释心跳的间隔（§13.4 修订）。
+    /// 首字之前及流中静默期向下游发 SSE 注释心跳的间隔（§13.4 修订）。
     ///
-    /// 必须明显小于最窄的那一层 CDN 超时。Cloudflare 的源站响应超时约 100 秒，
+    /// 必须明显小于最窄的那一层 CDN/代理超时。Cloudflare 的源站响应超时约 100 秒，
     /// 5 秒的心跳留了两个数量级的余量，同时对 SSE 流量可以忽略不计。
     pub keep_alive_interval: Duration,
     /// 单请求体上限，超过返回 `413 request_too_large`（§17.3）。
