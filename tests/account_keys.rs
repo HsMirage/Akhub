@@ -1432,3 +1432,219 @@ async fn model_scoped_denial_keeps_another_alias_eligible() {
     assert_eq!(chat(&akhub, plain_body("hi")).await.status(), 200);
     assert_eq!(upstream.requests(), 2);
 }
+
+#[tokio::test]
+async fn a_429_insufficient_balance_switches_immediately_and_skips_alias_on_same_key() {
+    let up_depleted = FakeUpstream::spawn().await;
+    let up_healthy = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+
+    let depleted = wire_target(
+        &akhub,
+        TargetSpec::new("欠费渠道", &up_depleted.base_url, CHAT, MODEL, MODEL, 100),
+    )
+    .await;
+    common::wire_extra_target(&akhub, &depleted.account_id, MODEL, "alias-same-key").await;
+    let _healthy = wire_target(
+        &akhub,
+        TargetSpec::new("健康备渠", &up_healthy.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+
+    // 先建立强粘性绑定到欠费渠道。
+    let bulky = json!({
+        "model": MODEL,
+        "prompt_cache_key": "balance-429-sticky",
+        "messages": [{"role": "user", "content": "a".repeat(180_000)}]
+    });
+    assert_eq!(chat(&akhub, bulky.clone()).await.status(), 200);
+    assert_eq!(up_depleted.requests(), 1);
+    assert_eq!(up_healthy.requests(), 0);
+
+    // 欠费渠道返回 429 + Retry-After: 30 + Insufficient account balance。
+    // 大请求原本有 40s 粘性等待预算，必须立即跳过原地等待、不重打同 Key 别名、直切健康备渠。
+    let balance_err = json!({
+        "error": {
+            "message": "Insufficient account balance",
+            "type": "rate_limit_error",
+            "param": "",
+            "code": null
+        }
+    });
+    up_depleted.fallback(Behavior::JsonWithRetryAfter(429, Some(30), balance_err));
+    let started = tokio::time::Instant::now();
+    let response = chat(&akhub, bulky).await;
+    assert_eq!(response.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "余额不足的 429 不得按 Retry-After 原地等待：{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        up_depleted.requests(),
+        2,
+        "同一 Key 的另一个模型别名不得被重复尝试"
+    );
+    assert_eq!(up_healthy.requests(), 1);
+
+    let key = akhub
+        .state
+        .runtime
+        .health
+        .key(&akhub::credential::credential_id(
+            &depleted.account_id,
+            &depleted.credential_digest,
+        ));
+    assert!(key.quota_exhausted(), "欠费 429 必须标记为额度耗尽冷却");
+    assert!(!key.auth_proves_invalid(), "欠费 429 不得标记为凭据失效");
+    let remaining = key
+        .cooldown_remaining(tokio::time::Instant::now())
+        .expect("欠费 Key 必须处于冷却中");
+    assert!(
+        remaining < std::time::Duration::from_secs(15),
+        "应忽略误导性的 Retry-After: 30 并从指数退避首档起步，实际剩余 {remaining:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_429_insufficient_balance_when_exhausted_returns_503_not_429() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let _target = wire_target(
+        &akhub,
+        TargetSpec::new("唯一欠费渠道", &upstream.base_url, CHAT, MODEL, MODEL, 100),
+    )
+    .await;
+
+    upstream.fallback(Behavior::JsonWithRetryAfter(
+        429,
+        Some(30),
+        json!({
+            "error": {
+                "message": "Insufficient account balance",
+                "type": "rate_limit_error",
+                "param": "",
+                "code": null
+            }
+        }),
+    ));
+    let response = chat(&akhub, plain_body("hi")).await;
+    assert_eq!(response.status(), 503);
+    assert_ne!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("30"),
+        "不得把欠费响应里误导性的 Retry-After: 30 透传给下游"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], json!("upstream_exhausted"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Insufficient account balance")),
+        "应保留已脱敏的真实原因：{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_403_insufficient_balance_cools_the_key_as_quota_exhausted() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let target = wire_target(
+        &akhub,
+        TargetSpec::new("403欠费", &upstream.base_url, CHAT, MODEL, MODEL, 100),
+    )
+    .await;
+
+    upstream.fallback(Behavior::Json(
+        403,
+        json!({"error": {"message": "Insufficient account balance"}}),
+    ));
+    let response = chat(&akhub, plain_body("hi")).await;
+    assert_eq!(response.status(), 503);
+
+    let key = akhub
+        .state
+        .runtime
+        .health
+        .key(&akhub::credential::credential_id(
+            &target.account_id,
+            &target.credential_digest,
+        ));
+    assert!(
+        key.quota_exhausted(),
+        "无 Retry-After 的 403 余额不足也应按 QuotaExhausted 冷却"
+    );
+    assert!(!key.auth_proves_invalid(), "余额不足不得硬停为凭据失效");
+}
+
+#[tokio::test]
+async fn a_multi_key_account_switches_keys_immediately_on_ordinary_429() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account_id = wire_account_with_keys(
+        &akhub,
+        "多Key即时切换",
+        &upstream.base_url,
+        &[
+            KeySpec::new("throttled", "sk-throttled"),
+            KeySpec::new("healthy", "sk-healthy"),
+        ],
+        50,
+    )
+    .await;
+
+    let mut per_key = HashMap::new();
+    per_key.insert(
+        "sk-throttled".to_string(),
+        Behavior::JsonWithRetryAfter(
+            429,
+            Some(30),
+            json!({"error": {"message": "Rate limit exceeded", "type": "rate_limit_error"}}),
+        ),
+    );
+    per_key.insert("sk-healthy".to_string(), Behavior::Ok);
+    upstream.fallback(Behavior::PerKey(per_key));
+
+    let health = &akhub.state.runtime.health;
+    let throttled = health.key(&akhub::credential::credential_id(
+        &account_id,
+        &key_digest(&akhub, &account_id, "sk-throttled"),
+    ));
+    let healthy = health.key(&akhub::credential::credential_id(
+        &account_id,
+        &key_digest(&akhub, &account_id, "sk-healthy"),
+    ));
+
+    // 多轮独立请求直至随机抽中 sk-throttled，确保真实触发“单次请求内立即换 Key”。
+    for i in 0..24 {
+        let body = json!({
+            "model": MODEL,
+            "prompt_cache_key": format!("multi-key-429-{i}"),
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let response = chat(&akhub, body).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "同账号仍有健康 Key 时客户不应看到 429"
+        );
+        if upstream.key_histogram().contains_key("sk-throttled") {
+            break;
+        }
+    }
+
+    let histogram = upstream.key_histogram();
+    assert!(
+        histogram.contains_key("sk-throttled"),
+        "应至少一次命中 sk-throttled 以验证同请求内换 Key：{histogram:?}"
+    );
+    assert!(throttled.quota_exhausted(), "触发 429 的 Key 必须进入冷却");
+    assert!(!healthy.quota_exhausted(), "健康 Key 不得被限流 Key 连累");
+    assert!(
+        histogram.get("sk-healthy").copied().unwrap_or(0) >= 1,
+        "健康 Key 必须成功接住请求：{histogram:?}"
+    );
+}

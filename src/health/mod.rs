@@ -1158,6 +1158,11 @@ impl Admission {
         self.half_open
     }
 
+    /// 这个账号的 Key 池里是不是有多把启用中的 Key（§4.2.1）。
+    pub fn is_shared_key(&self) -> bool {
+        self.shared_key
+    }
+
     /// 绑定到本次尝试的 Key 状态。
     pub fn key_state(&self) -> Option<&Arc<KeyState>> {
         self.key.as_ref()

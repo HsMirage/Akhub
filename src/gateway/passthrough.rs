@@ -203,6 +203,123 @@ fn auth_proves_key_invalid(status: StatusCode, body: &[u8]) -> bool {
     false
 }
 
+/// 判据只作用于 `403` / `429`（`402` 已有独立的额度耗尽分支并保留其 `Retry-After`）。
+/// 匹配前严格避开普通 RPM/TPM/并发限流文案，避免把瞬态限流误判成长冷却的欠费。
+fn is_quota_or_balance_exhausted(status: StatusCode, body: &[u8]) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+    ) && is_quota_or_balance_exhausted_body(body)
+}
+
+fn is_quota_or_balance_exhausted_body(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) {
+        let root = parsed
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&parsed);
+        const STRONG_CODES: [&str; 10] = [
+            "insufficient_quota",
+            "insufficient_balance",
+            "insufficient_user_quota",
+            "insufficient_credit",
+            "insufficient_credits",
+            "quota_exhausted",
+            "billing_hard_limit_reached",
+            "credit_balance_exhausted",
+            "account_balance_exhausted",
+            "out_of_credits",
+        ];
+        for path in ["/error/code", "/error/type", "/code", "/type"] {
+            if let Some(value) = root.pointer(path).and_then(serde_json::Value::as_str) {
+                let lower = value.trim().to_ascii_lowercase();
+                if STRONG_CODES.contains(&lower.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(message) = upstream_error_message(body) {
+        return is_quota_or_balance_exhausted_text(&message);
+    }
+    let Ok(raw) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('<') || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    is_quota_or_balance_exhausted_text(trimmed)
+}
+
+fn is_quota_or_balance_exhausted_text(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const CHINESE_HINTS: [&str; 7] = [
+        "账户余额不足",
+        "余额不足",
+        "额度不足",
+        "额度耗尽",
+        "额度已耗尽",
+        "欠费",
+        "余额已用完",
+    ];
+    if CHINESE_HINTS.iter().any(|hint| trimmed.contains(hint)) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const STRONG_PHRASES: [&str; 17] = [
+        "insufficient account balance",
+        "insufficient balance",
+        "insufficient_quota",
+        "insufficient user quota",
+        "insufficient credit",
+        "insufficient credits",
+        "out of credits",
+        "no credits remaining",
+        "credit balance is too low",
+        "credit balance has been exhausted",
+        "credit balance exhausted",
+        "exceeded your current quota",
+        "billing hard limit",
+        "hard limit has been reached",
+        "account balance is insufficient",
+        "balance is insufficient",
+        "balance is too low",
+    ];
+    if STRONG_PHRASES.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+    const EXTRA_PHRASES: [&str; 5] = [
+        "zero balance",
+        "not enough quota",
+        "quota is not enough",
+        "quota exhausted",
+        "quota has been exhausted",
+    ];
+    if EXTRA_PHRASES.iter().any(|hint| lower.contains(hint)) {
+        return true;
+    }
+    if lower.contains("insufficient quota") {
+        const TRANSIENT_RATE_WORDS: [&str; 6] = [
+            "per minute",
+            "per second",
+            "rpm",
+            "tpm",
+            "requests per",
+            "tokens per",
+        ];
+        return !TRANSIENT_RATE_WORDS.iter().any(|word| lower.contains(word))
+            && !lower.contains("rate limit");
+    }
+    false
+}
+
 /// 上游用 401/403 拒绝一次凭据级的尝试时，这次失败该记成什么（§12.3）。
 ///
 /// 判据只作用于这两个状态码：402/429 有自己的判定，且它们的 `Retry-After`
@@ -288,6 +405,9 @@ enum AttemptFailure {
         /// 响应正文明确证明当前 API Key 失效（如 Gemini 返回 HTTP 400 `API_KEY_INVALID` /
         /// `UNAUTHENTICATED`），应直接触发账号内换 Key 与 `KeyInvalid` 健康判定。
         key_invalid: bool,
+        /// 响应正文明确证明上游账户余额或配额已耗尽（如 429/403 `Insufficient account balance`），
+        /// 应按 `QuotaExhausted` 隔离凭据并走指数退避、立即切换其他 Key/渠道，而非按瞬态限流原地干等。
+        quota_exhausted: bool,
     },
     /// 明确属于下游请求本身的问题，切换到别的目标也是同样结果。
     /// 装箱是因为 `Response` 比其余变体大一个数量级，而这是**失败**分支：
@@ -389,6 +509,7 @@ impl AttemptFailure {
             upstream_body: None,
             structural: false,
             key_invalid: false,
+            quota_exhausted: false,
         }
     }
 
@@ -401,6 +522,7 @@ impl AttemptFailure {
                 upstream_body,
                 structural,
                 key_invalid,
+                quota_exhausted,
                 ..
             } => Self::Switchable {
                 code,
@@ -410,6 +532,7 @@ impl AttemptFailure {
                 retry_after,
                 structural,
                 key_invalid,
+                quota_exhausted,
             },
             terminal => terminal,
         }
@@ -2672,7 +2795,9 @@ impl Walk<'_> {
                 upstream_body,
                 structural,
                 key_invalid,
+                quota_exhausted,
             }) => {
+                let shared_key = admission.is_shared_key();
                 let key: &str = credential.as_ref().map(|c| c.secret.as_ref()).unwrap_or("");
                 let redactor = crate::security::redact::ErrorRedactor::new(
                     &candidate.target.account.name,
@@ -2696,8 +2821,12 @@ impl Walk<'_> {
                 // 401 与 403 分开看（§12.3）。判据只作用于这两个状态码：402/429
                 // 根本不是"凭据不对"的信号，拿它们去查正文会把已经判定的额度耗尽
                 // 与限流降级成普通故障，而它们的 `Retry-After` 正等着被消费。
+                // 正文已明确证实余额/配额耗尽时，忽略误导性 `Retry-After`，统一走
+                // `QuotaExhausted` 指数退避并立即换 Key / 换渠道。
                 if key_invalid {
                     outcome = health::Outcome::KeyInvalid;
+                } else if quota_exhausted {
+                    outcome = health::Outcome::QuotaExhausted { retry_after: None };
                 } else if !structural
                     && !matches!(outcome, health::Outcome::RateLimited { .. })
                     && let Some(status) = upstream_status
@@ -2709,10 +2838,16 @@ impl Walk<'_> {
                         upstream_body.as_deref().unwrap_or(&[]),
                     );
                 }
-                // 同账号的多个别名可能共用被拒的凭据。只在明确凭据失效或额度耗尽时
-                // 跨目标去重，模型权限、缺模型及传输错误仍应独立尝试。
+                // 同账号的多个别名可能共用被拒的凭据。在明确凭据失效、额度耗尽，以及
+                // 多 Key 账号收到单 Key 限流（429）时跨目标去重并立刻尝试同账号其他 Key，
+                // 避免在仍有健康 Key 时提前切走或向客户暴露 429；单 Key 普通 429 仍只冷当前模型。
+                let retry_other_key_on_rate_limit =
+                    matches!(outcome, health::Outcome::RateLimited { .. })
+                        && shared_key
+                        && credential.is_some();
                 if matches!(outcome, health::Outcome::KeyInvalid)
                     || matches!(outcome, health::Outcome::QuotaExhausted { .. })
+                    || retry_other_key_on_rate_limit
                 {
                     self.last_retry_after = retry_after;
                     if let Some(key) = &credential {
@@ -2934,6 +3069,7 @@ impl Walk<'_> {
                                 upstream_body: Some(body),
                                 structural: false,
                                 key_invalid: false,
+                                quota_exhausted: false,
                             });
                         }
                         let detail = upstream_error_message(&body)
@@ -2953,6 +3089,7 @@ impl Walk<'_> {
                             upstream_body: Some(body),
                             structural: false,
                             key_invalid: false,
+                            quota_exhausted: false,
                         });
                         plan = next_plan;
                     }
@@ -4912,11 +5049,24 @@ async fn commit_stream(
                             });
                         }
                         stream::Verdict::Error(message) => {
-                            return Err(AttemptFailure::switchable(
-                                ErrorCode::UpstreamProtocolError,
-                                format!("账号「{}」的流式响应报错：{message}", target.account.name),
-                            )
-                            .with_status(status));
+                            let quota_exhausted = is_quota_or_balance_exhausted_text(&message);
+                            return Err(AttemptFailure::Switchable {
+                                code: if quota_exhausted {
+                                    ErrorCode::UpstreamExhausted
+                                } else {
+                                    ErrorCode::UpstreamProtocolError
+                                },
+                                message: format!(
+                                    "账号「{}」的流式响应报错：{message}",
+                                    target.account.name
+                                ),
+                                upstream_status: Some(status),
+                                retry_after: None,
+                                upstream_body: None,
+                                structural: false,
+                                key_invalid: false,
+                                quota_exhausted,
+                            });
                         }
                     }
                 }
@@ -5121,11 +5271,21 @@ async fn commit_stream(
             }
             // 语义内容出现前的明确错误事件：还没花钱，可以换号。
             stream::Verdict::Error(message) => {
-                return Err(AttemptFailure::switchable(
-                    ErrorCode::UpstreamProtocolError,
-                    format!("账号「{}」的流式响应报错：{message}", target.account.name),
-                )
-                .with_status(status));
+                let quota_exhausted = is_quota_or_balance_exhausted_text(&message);
+                return Err(AttemptFailure::Switchable {
+                    code: if quota_exhausted {
+                        ErrorCode::UpstreamExhausted
+                    } else {
+                        ErrorCode::UpstreamProtocolError
+                    },
+                    message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
+                    upstream_status: Some(status),
+                    retry_after: None,
+                    upstream_body: None,
+                    structural: false,
+                    key_invalid: false,
+                    quota_exhausted,
+                });
             }
         }
     }
@@ -5285,11 +5445,29 @@ async fn commit_body(
                 upstream_status: Some(status),
             });
         }
-        return Err(AttemptFailure::switchable(
-            ErrorCode::UpstreamProtocolError,
-            "供应商返回了错误对象".into(),
-        )
-        .with_status(status));
+        let quota_exhausted = is_quota_or_balance_exhausted_body(&bytes);
+        return Err(AttemptFailure::Switchable {
+            code: if quota_exhausted {
+                ErrorCode::UpstreamExhausted
+            } else {
+                ErrorCode::UpstreamProtocolError
+            },
+            message: if quota_exhausted {
+                format!(
+                    "账号「{}」返回 {}：上游账户余额或配额已耗尽",
+                    target.account.name,
+                    status.as_u16()
+                )
+            } else {
+                "供应商返回了错误对象".into()
+            },
+            upstream_status: Some(status),
+            retry_after: None,
+            upstream_body: quota_exhausted.then(|| bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+            quota_exhausted,
+        });
     }
 
     // Responses 的非流式失败对象：HTTP 200 + `status: "failed"` 是上游表达
@@ -5701,21 +5879,47 @@ async fn classify_upstream_error(
                 public: Some(public),
             });
         }
+        let quota_exhausted = is_quota_or_balance_exhausted(status, &body);
+        let (code, message, retry_after) = if quota_exhausted {
+            tracing::warn!(
+                request_id = forward.request_id,
+                account = target.account.name,
+                model = target.target.upstream_model,
+                upstream_status = status.as_u16(),
+                "上游账户余额或配额耗尽，隔离凭据并立即切换渠道"
+            );
+            (
+                ErrorCode::UpstreamExhausted,
+                format!(
+                    "账号「{}」返回 {}：上游账户余额或配额已耗尽",
+                    target.account.name,
+                    status.as_u16()
+                ),
+                None,
+            )
+        } else {
+            (
+                code,
+                format!(
+                    "账号「{}」返回 {}{}",
+                    target.account.name,
+                    status.as_u16(),
+                    retry_after
+                        .map(|s| format!("，建议 {s} 秒后重试"))
+                        .unwrap_or_default()
+                ),
+                retry_after.map(Duration::from_secs),
+            )
+        };
         return Err(AttemptFailure::Switchable {
             code,
-            message: format!(
-                "账号「{}」返回 {}{}",
-                target.account.name,
-                status.as_u16(),
-                retry_after
-                    .map(|s| format!("，建议 {s} 秒后重试"))
-                    .unwrap_or_default()
-            ),
+            message,
             upstream_status: Some(status),
-            retry_after: retry_after.map(Duration::from_secs),
+            retry_after,
             upstream_body: Some(body.to_vec()),
             structural: false,
             key_invalid: false,
+            quota_exhausted,
         });
     }
 
@@ -5829,6 +6033,7 @@ async fn classify_upstream_error(
             upstream_body: Some(bytes.to_vec()),
             structural: false,
             key_invalid: false,
+            quota_exhausted: false,
         });
     }
     // 渠道自己没有这个模型（现场 2026-11-21，可达鸭-cursor：`unknown provider for
@@ -5856,6 +6061,7 @@ async fn classify_upstream_error(
             upstream_body: Some(bytes.to_vec()),
             structural: true,
             key_invalid: false,
+            quota_exhausted: false,
         });
     }
     // 会话被上游钉在别的渠道上（§13.3）：换账号可能就过，且不是账号故障。
@@ -7532,6 +7738,7 @@ fn classify_gemini_error(
             upstream_body: Some(bytes.to_vec()),
             structural: false,
             key_invalid: true,
+            quota_exhausted: false,
         });
     }
 
@@ -7551,23 +7758,37 @@ fn classify_gemini_error(
             upstream_body: Some(bytes.to_vec()),
             structural: true,
             key_invalid: false,
+            quota_exhausted: false,
         });
     }
 
     match grpc_status {
-        Some("RESOURCE_EXHAUSTED") => Some(AttemptFailure::Switchable {
-            code: ErrorCode::RateLimited,
-            message: format!(
-                "账号「{}」返回 {}：上游配额或限流耗尽",
-                target.account.name,
-                status.as_u16()
-            ),
-            upstream_status: Some(status),
-            retry_after,
-            upstream_body: Some(bytes.to_vec()),
-            structural: false,
-            key_invalid: false,
-        }),
+        Some("RESOURCE_EXHAUSTED") => {
+            let quota_exhausted = is_quota_or_balance_exhausted(status, bytes);
+            Some(AttemptFailure::Switchable {
+                code: if quota_exhausted {
+                    ErrorCode::UpstreamExhausted
+                } else {
+                    ErrorCode::RateLimited
+                },
+                message: format!(
+                    "账号「{}」返回 {}：{}",
+                    target.account.name,
+                    status.as_u16(),
+                    if quota_exhausted {
+                        "上游账户余额或配额已耗尽"
+                    } else {
+                        "上游配额或限流耗尽"
+                    }
+                ),
+                upstream_status: Some(status),
+                retry_after: if quota_exhausted { None } else { retry_after },
+                upstream_body: Some(bytes.to_vec()),
+                structural: false,
+                key_invalid: false,
+                quota_exhausted,
+            })
+        }
         Some("DEADLINE_EXCEEDED") => Some(AttemptFailure::Switchable {
             code: ErrorCode::UpstreamTimeout,
             message: format!(
@@ -7580,6 +7801,7 @@ fn classify_gemini_error(
             upstream_body: Some(bytes.to_vec()),
             structural: false,
             key_invalid: false,
+            quota_exhausted: false,
         }),
         Some("UNAVAILABLE" | "INTERNAL") => Some(AttemptFailure::Switchable {
             code: ErrorCode::UpstreamExhausted,
@@ -7593,6 +7815,7 @@ fn classify_gemini_error(
             upstream_body: Some(bytes.to_vec()),
             structural: false,
             key_invalid: false,
+            quota_exhausted: false,
         }),
         _ => None,
     }
@@ -8720,6 +8943,65 @@ mod tests {
                 false,
             ),
             health::Outcome::StructuralFault
+        ));
+    }
+
+    #[test]
+    fn balance_and_quota_exhaustion_is_distinguished_from_rate_limits() {
+        let user_payload = br#"{"error":{"message":"Insufficient account balance","type":"rate_limit_error","param":"","code":null}}"#;
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            user_payload
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"message":"Insufficient account balance"}}"#
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"账户余额不足，请充值"}}"#.as_bytes()
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Credit balance is too low"}}]"#
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            b"Insufficient account balance"
+        ));
+
+        // 402 走独立分支以保留其 Retry-After；HTML 错误页、普通限流与 403 权限/凭据文案不得误命中。
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::PAYMENT_REQUIRED,
+            user_payload
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            b"<html><body>zero balance</body></html>"
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Concurrency limit exceeded for account, please retry later"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Insufficient quota for requests per minute"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"message":"当前分组已被停用"}}"#.as_bytes()
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"message":"Invalid API key provided"}}"#
         ));
     }
 
