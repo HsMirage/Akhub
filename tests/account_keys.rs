@@ -1648,3 +1648,259 @@ async fn a_multi_key_account_switches_keys_immediately_on_ordinary_429() {
         "健康 Key 必须成功接住请求：{histogram:?}"
     );
 }
+
+#[tokio::test]
+async fn sse_insufficient_quota_code_switches_keys_immediately() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account_id = wire_account_with_keys(
+        &akhub,
+        "SSE额度码",
+        &upstream.base_url,
+        &[
+            KeySpec::new("depleted", "sk-depleted"),
+            KeySpec::new("healthy", "sk-healthy"),
+        ],
+        50,
+    )
+    .await;
+
+    let mut per_key = HashMap::new();
+    per_key.insert(
+        "sk-depleted".to_string(),
+        Behavior::RawSse(vec![
+            "data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Please check your plan and billing details.\"}}\n\n".to_string(),
+        ]),
+    );
+    per_key.insert("sk-healthy".to_string(), Behavior::Ok);
+    upstream.fallback(Behavior::PerKey(per_key));
+
+    let stream_body = |i: usize| {
+        json!({
+            "model": MODEL,
+            "stream": true,
+            "prompt_cache_key": format!("sse-quota-{i}"),
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    };
+    for i in 0..24 {
+        let response = chat(&akhub, stream_body(i)).await;
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        assert!(
+            !text.contains("insufficient_quota"),
+            "应已切换到健康 Key：{text}"
+        );
+        if upstream.key_histogram().contains_key("sk-depleted") {
+            break;
+        }
+    }
+
+    let histogram = upstream.key_histogram();
+    assert!(histogram.contains_key("sk-depleted"), "{histogram:?}");
+    let depleted = akhub
+        .state
+        .runtime
+        .health
+        .key(&akhub::credential::credential_id(
+            &account_id,
+            &key_digest(&akhub, &account_id, "sk-depleted"),
+        ));
+    let healthy = akhub
+        .state
+        .runtime
+        .health
+        .key(&akhub::credential::credential_id(
+            &account_id,
+            &key_digest(&akhub, &account_id, "sk-healthy"),
+        ));
+    assert!(
+        depleted.quota_exhausted(),
+        "SSE error.code=insufficient_quota 必须触发额度冷却"
+    );
+    assert!(!healthy.quota_exhausted(), "健康 Key 不得受连累");
+}
+
+#[tokio::test]
+async fn responses_sse_insufficient_quota_code_switches_keys_immediately() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account_id = wire_account_with_keys(
+        &akhub,
+        "ResponsesSSE额度码",
+        &upstream.base_url,
+        &[
+            KeySpec::new("depleted", "sk-depleted"),
+            KeySpec::new("healthy", "sk-healthy"),
+        ],
+        50,
+    )
+    .await;
+
+    let mut per_key = HashMap::new();
+    per_key.insert(
+        "sk-depleted".to_string(),
+        Behavior::RawSse(vec![
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Please check your plan and billing details.\"}}}\n\n".to_string(),
+        ]),
+    );
+    per_key.insert("sk-healthy".to_string(), Behavior::Ok);
+    upstream.fallback(Behavior::PerKey(per_key));
+
+    let client = common::client();
+    for i in 0..24 {
+        let response = client
+            .post(format!("{}/v1/responses", akhub.base_url))
+            .bearer_auth(&akhub.key)
+            .json(&json!({
+                "model": MODEL,
+                "stream": true,
+                "prompt_cache_key": format!("resp-sse-quota-{i}"),
+                "input": "hi"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        assert!(
+            !text.contains("insufficient_quota"),
+            "应已切换到健康 Key：{text}"
+        );
+        if upstream.key_histogram().contains_key("sk-depleted") {
+            break;
+        }
+    }
+
+    let histogram = upstream.key_histogram();
+    assert!(histogram.contains_key("sk-depleted"), "{histogram:?}");
+    let depleted = akhub
+        .state
+        .runtime
+        .health
+        .key(&akhub::credential::credential_id(
+            &account_id,
+            &key_digest(&akhub, &account_id, "sk-depleted"),
+        ));
+    assert!(
+        depleted.quota_exhausted(),
+        "Responses response.failed 的 insufficient_quota 必须触发额度冷却"
+    );
+}
+
+#[tokio::test]
+async fn sticky_multi_key_ordinary_429_retries_after_wait_and_recovers() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let _account_id = wire_account_with_keys(
+        &akhub,
+        "粘性多Key429恢复",
+        &upstream.base_url,
+        &[KeySpec::new("k1", "sk-k1"), KeySpec::new("k2", "sk-k2")],
+        50,
+    )
+    .await;
+
+    let bulky = json!({
+        "model": MODEL,
+        "prompt_cache_key": "sticky-multikey-429",
+        "messages": [{"role": "user", "content": "x".repeat(180_000)}]
+    });
+    assert_eq!(chat(&akhub, bulky.clone()).await.status(), 200);
+    assert_eq!(upstream.requests(), 1);
+
+    // 两把 Key 首轮都返回普通 429 + Retry-After: 1，随后恢复为 200。
+    upstream.script([
+        Behavior::Status(429, Some(1)),
+        Behavior::Status(429, Some(1)),
+        Behavior::Ok,
+    ]);
+    let started = tokio::time::Instant::now();
+    let response = chat(&akhub, bulky).await;
+    assert_eq!(
+        response.status(),
+        200,
+        "等待 Retry-After 后应清除临时限流排除并重试恢复后的 Key"
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    assert_eq!(upstream.requests(), 4);
+}
+
+#[tokio::test]
+async fn resource_pinned_multi_key_429_never_switches_to_another_key() {
+    let upstream = FakeUpstream::spawn().await;
+    let akhub = spawn_akhub().await;
+    let account_id = wire_account_with_keys(
+        &akhub,
+        "资源强钉多Key",
+        &upstream.base_url,
+        &[
+            KeySpec::new("pinned", "sk-pinned"),
+            KeySpec::new("other", "sk-other"),
+        ],
+        50,
+    )
+    .await;
+    let target_id = akhub
+        .state
+        .store
+        .list_targets()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.account_id == account_id)
+        .unwrap()
+        .id;
+    let now = akhub::storage::now_unix();
+    let pin_digest = key_digest(&akhub, &account_id, "sk-pinned");
+    akhub
+        .state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: akhub.group_id.clone(),
+            kind: "file".into(),
+            resource_id: "file-pin-429".into(),
+            account_id: account_id.clone(),
+            target_id,
+            key_digest: pin_digest,
+            logical_model: MODEL.into(),
+            upstream_model: MODEL.into(),
+            protocol: "openai_chat".into(),
+            endpoint: "files".into(),
+            meta_json: None,
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+
+    let mut per_key = HashMap::new();
+    per_key.insert("sk-pinned".to_string(), Behavior::Status(429, Some(1)));
+    per_key.insert("sk-other".to_string(), Behavior::Ok);
+    upstream.script([Behavior::PerKey(per_key)]);
+    upstream.fallback(Behavior::Ok);
+
+    let response = common::client()
+        .post(format!("{}/v1/batches", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({
+            "input_file_id": "file-pin-429",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let histogram = upstream.key_histogram();
+    assert_eq!(
+        histogram.get("sk-other").copied().unwrap_or(0),
+        0,
+        "资源强钉重试严禁切换到同账号其他 Key：{histogram:?}"
+    );
+    assert_eq!(
+        histogram.get("sk-pinned").copied(),
+        Some(2),
+        "应在原凭据冷却结束后使用原 Key 重试：{histogram:?}"
+    );
+}

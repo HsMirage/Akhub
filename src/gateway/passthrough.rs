@@ -233,13 +233,26 @@ fn is_quota_or_balance_exhausted_body(body: &[u8]) -> bool {
             "account_balance_exhausted",
             "out_of_credits",
         ];
-        for path in ["/error/code", "/error/type", "/code", "/type"] {
+        for path in [
+            "/error/code",
+            "/error/type",
+            "/response/error/code",
+            "/response/error/type",
+            "/code",
+            "/type",
+        ] {
             if let Some(value) = root.pointer(path).and_then(serde_json::Value::as_str) {
                 let lower = value.trim().to_ascii_lowercase();
                 if STRONG_CODES.contains(&lower.as_str()) {
                     return true;
                 }
             }
+        }
+        if let Some(message) = root
+            .pointer("/response/error/message")
+            .and_then(serde_json::Value::as_str)
+        {
+            return is_quota_or_balance_exhausted_text(message);
         }
     }
     if let Some(message) = upstream_error_message(body) {
@@ -255,25 +268,41 @@ fn is_quota_or_balance_exhausted_body(body: &[u8]) -> bool {
     is_quota_or_balance_exhausted_text(trimmed)
 }
 
+fn has_transient_rate_limit_hint(trimmed: &str, lower: &str) -> bool {
+    const CHINESE_RATE_WORDS: [&str; 5] = ["每分钟", "每秒", "并发", "频率", "限流"];
+    if CHINESE_RATE_WORDS.iter().any(|word| trimmed.contains(word)) {
+        return true;
+    }
+    const ENGLISH_RATE_WORDS: [&str; 11] = [
+        "per minute",
+        "per second",
+        "rpm",
+        "tpm",
+        "qps",
+        "requests per",
+        "tokens per",
+        "rate limit",
+        "concurrency",
+        "concurrent",
+        "too many requests",
+    ];
+    ENGLISH_RATE_WORDS.iter().any(|word| lower.contains(word))
+}
+
 fn is_quota_or_balance_exhausted_text(message: &str) -> bool {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return false;
     }
-    const CHINESE_HINTS: [&str; 7] = [
-        "账户余额不足",
-        "余额不足",
-        "额度不足",
-        "额度耗尽",
-        "额度已耗尽",
-        "欠费",
-        "余额已用完",
-    ];
-    if CHINESE_HINTS.iter().any(|hint| trimmed.contains(hint)) {
+    const STRONG_CHINESE_HINTS: [&str; 4] = ["账户余额不足", "余额不足", "欠费", "余额已用完"];
+    if STRONG_CHINESE_HINTS
+        .iter()
+        .any(|hint| trimmed.contains(hint))
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    const STRONG_PHRASES: [&str; 17] = [
+    const STRONG_PHRASES: [&str; 18] = [
         "insufficient account balance",
         "insufficient balance",
         "insufficient_quota",
@@ -291,33 +320,29 @@ fn is_quota_or_balance_exhausted_text(message: &str) -> bool {
         "account balance is insufficient",
         "balance is insufficient",
         "balance is too low",
+        "zero balance",
     ];
     if STRONG_PHRASES.iter().any(|hint| lower.contains(hint)) {
         return true;
     }
-    const EXTRA_PHRASES: [&str; 5] = [
-        "zero balance",
+    if has_transient_rate_limit_hint(trimmed, &lower) {
+        return false;
+    }
+    const AMBIGUOUS_CHINESE_HINTS: [&str; 3] = ["额度不足", "额度耗尽", "额度已耗尽"];
+    if AMBIGUOUS_CHINESE_HINTS
+        .iter()
+        .any(|hint| trimmed.contains(hint))
+    {
+        return true;
+    }
+    const AMBIGUOUS_PHRASES: [&str; 5] = [
+        "insufficient quota",
         "not enough quota",
         "quota is not enough",
         "quota exhausted",
         "quota has been exhausted",
     ];
-    if EXTRA_PHRASES.iter().any(|hint| lower.contains(hint)) {
-        return true;
-    }
-    if lower.contains("insufficient quota") {
-        const TRANSIENT_RATE_WORDS: [&str; 6] = [
-            "per minute",
-            "per second",
-            "rpm",
-            "tpm",
-            "requests per",
-            "tokens per",
-        ];
-        return !TRANSIENT_RATE_WORDS.iter().any(|word| lower.contains(word))
-            && !lower.contains("rate limit");
-    }
-    false
+    AMBIGUOUS_PHRASES.iter().any(|hint| lower.contains(hint))
 }
 
 /// 上游用 401/403 拒绝一次凭据级的尝试时，这次失败该记成什么（§12.3）。
@@ -666,6 +691,10 @@ struct Walk<'a> {
     )>,
     /// 本次调用已经被明确拒绝的（账号、凭据）。别名指向不同目标时也不重复提交。
     rejected_keys: Vec<(String, String)>,
+    /// 本次请求内因普通 `429` 被临时排除的（账号、凭据）。
+    /// 与 `rejected_keys` 分开记录：内层换 Key 时跳过它们，但在粘性等待 `Retry-After`
+    /// 结束后 `forget_attempt` 会清掉对应账号的记录，使已恢复的原 Key 可以被再次选中。
+    rate_limited_keys: Vec<(String, String)>,
     /// 本次请求最终的 (输入, 输出) Token，成功时写入（§6.6）。
     usage_parts: (Option<u64>, Option<u64>),
     /// 非流式成功时拿到的完整 Token 细分（§11.6）。
@@ -1064,6 +1093,7 @@ async fn forward_inner(
         last_opaque: None,
         last_filtered: None,
         rejected_keys: Vec::new(),
+        rate_limited_keys: Vec::new(),
         usage_parts: (None, None),
         usage_detail: None,
         attempt_log: Vec::new(),
@@ -2034,8 +2064,7 @@ impl Walk<'_> {
         let pool = self.forward.state.runtime.credentials.current();
         let keys = pool.keys_of(&account.id);
         // 资源强钉的 Key 在排队等待期间若被移除或停用，绝不静默回退到同账号的其他 Key。
-        if self.pinned_key_digest.is_some()
-            && let Some(pin_digest) = pinned
+        if let Some(pin_digest) = self.pinned_key_digest.as_deref()
             && !keys.iter().any(|k| k.credential_digest == pin_digest)
         {
             return Picked::Unavailable(format!("账号「{}」的资源绑定凭据已不可用", account.name));
@@ -2060,6 +2089,9 @@ impl Walk<'_> {
                 || self.rejected_keys.iter().any(|(account_id, digest)| {
                     account_id == &key.account_id && digest == &key.credential_digest
                 })
+                || self.rate_limited_keys.iter().any(|(account_id, digest)| {
+                    account_id == &key.account_id && digest == &key.credential_digest
+                })
         };
         let choice = crate::credential::select_key(
             keys,
@@ -2067,7 +2099,12 @@ impl Walk<'_> {
             sticky,
             excluded,
             |key| {
-                if tried(key) {
+                if self
+                    .pinned_key_digest
+                    .as_deref()
+                    .is_some_and(|pin| key.credential_digest != pin)
+                    || tried(key)
+                {
                     return Ok(false);
                 }
                 let state = health.key(&crate::credential::credential_id(
@@ -2093,7 +2130,12 @@ impl Walk<'_> {
                 sticky,
                 excluded,
                 |key| {
-                    if tried(key) {
+                    if self
+                        .pinned_key_digest
+                        .as_deref()
+                        .is_some_and(|pin| key.credential_digest != pin)
+                        || tried(key)
+                    {
                         return Ok(false);
                     }
                     let state = health.key(&crate::credential::credential_id(
@@ -2844,6 +2886,7 @@ impl Walk<'_> {
                 let retry_other_key_on_rate_limit =
                     matches!(outcome, health::Outcome::RateLimited { .. })
                         && shared_key
+                        && self.pinned_key_digest.is_none()
                         && credential.is_some();
                 if matches!(outcome, health::Outcome::KeyInvalid)
                     || matches!(outcome, health::Outcome::QuotaExhausted { .. })
@@ -2851,8 +2894,12 @@ impl Walk<'_> {
                 {
                     self.last_retry_after = retry_after;
                     if let Some(key) = &credential {
-                        self.rejected_keys
-                            .push((key.account_id.clone(), key.credential_digest.clone()));
+                        let entry = (key.account_id.clone(), key.credential_digest.clone());
+                        if retry_other_key_on_rate_limit {
+                            self.rate_limited_keys.push(entry);
+                        } else {
+                            self.rejected_keys.push(entry);
+                        }
                     }
                     admission.settle_with_diag(
                         outcome,
@@ -3631,6 +3678,8 @@ impl Walk<'_> {
     fn forget_attempt(&mut self, candidate: &routing::Candidate) {
         self.attempted
             .retain(|(target, _)| target != &candidate.target.target.id);
+        self.rate_limited_keys
+            .retain(|(account_id, _)| account_id != &candidate.target.account.id);
     }
 
     /// 这个候选与这把 Key 的组合是否已经试过。
@@ -5049,7 +5098,10 @@ async fn commit_stream(
                             });
                         }
                         stream::Verdict::Error(message) => {
-                            let quota_exhausted = is_quota_or_balance_exhausted_text(&message);
+                            let error_data = sniffer.last_error_data();
+                            let quota_exhausted = error_data
+                                .is_some_and(is_quota_or_balance_exhausted_body)
+                                || is_quota_or_balance_exhausted_text(&message);
                             return Err(AttemptFailure::Switchable {
                                 code: if quota_exhausted {
                                     ErrorCode::UpstreamExhausted
@@ -5062,7 +5114,9 @@ async fn commit_stream(
                                 ),
                                 upstream_status: Some(status),
                                 retry_after: None,
-                                upstream_body: None,
+                                upstream_body: quota_exhausted
+                                    .then(|| error_data.map(<[u8]>::to_vec))
+                                    .flatten(),
                                 structural: false,
                                 key_invalid: false,
                                 quota_exhausted,
@@ -5271,7 +5325,9 @@ async fn commit_stream(
             }
             // 语义内容出现前的明确错误事件：还没花钱，可以换号。
             stream::Verdict::Error(message) => {
-                let quota_exhausted = is_quota_or_balance_exhausted_text(&message);
+                let error_data = sniffer.last_error_data();
+                let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
+                    || is_quota_or_balance_exhausted_text(&message);
                 return Err(AttemptFailure::Switchable {
                     code: if quota_exhausted {
                         ErrorCode::UpstreamExhausted
@@ -5281,7 +5337,9 @@ async fn commit_stream(
                     message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
                     upstream_status: Some(status),
                     retry_after: None,
-                    upstream_body: None,
+                    upstream_body: quota_exhausted
+                        .then(|| error_data.map(<[u8]>::to_vec))
+                        .flatten(),
                     structural: false,
                     key_invalid: false,
                     quota_exhausted,
@@ -8994,6 +9052,29 @@ mod tests {
         assert!(!is_quota_or_balance_exhausted(
             StatusCode::TOO_MANY_REQUESTS,
             br#"{"error":{"message":"Insufficient quota for requests per minute"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Quota exhausted for requests per minute"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Not enough quota (RPM limit reached)"}}"#
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"每分钟请求额度不足"}}"#.as_bytes()
+        ));
+        assert!(!is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"并发额度已耗尽"}}"#.as_bytes()
+        ));
+        assert!(is_quota_or_balance_exhausted(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Quota exhausted"}}"#
+        ));
+        assert!(is_quota_or_balance_exhausted_body(
+            br#"{"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"Please check your plan and billing details."}}}"#
         ));
         assert!(!is_quota_or_balance_exhausted(
             StatusCode::FORBIDDEN,

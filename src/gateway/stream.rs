@@ -133,6 +133,8 @@ pub struct Sniffer {
     buffer: Vec<u8>,
     /// 已经解析到哪个字节，避免每来一块就重扫全部缓冲。
     scanned: usize,
+    /// 最近一次判为 `Verdict::Error` 的 SSE 帧 `data` 原文（供外层识别结构化错误码）。
+    last_error_data: Option<Vec<u8>>,
 }
 
 impl Sniffer {
@@ -141,7 +143,13 @@ impl Sniffer {
             protocol,
             buffer: Vec::with_capacity(4096),
             scanned: 0,
+            last_error_data: None,
         }
+    }
+
+    /// 最近一次错误事件帧的原始 JSON/文本负载（仅在 `push` 返回 `Verdict::Error` 后有意义）。
+    pub fn last_error_data(&self) -> Option<&[u8]> {
+        self.last_error_data.as_deref()
     }
 
     /// 喂入一块字节。
@@ -208,7 +216,7 @@ impl Sniffer {
         pending
     }
 
-    fn classify(&self, frame: &str) -> Verdict {
+    fn classify(&mut self, frame: &str) -> Verdict {
         let mut event = None;
         let mut data = Vec::new();
         for line in frame.lines() {
@@ -227,6 +235,7 @@ impl Sniffer {
         if data == "[DONE]" {
             // 整条流已经到达 `[DONE]` 仍未产出任何语义内容：属于伪 200 空完结流，
             // 立即判错触发切号或在不泄露空完结帧的前提下按流内错误收尾。
+            self.last_error_data = None;
             return Verdict::Error("上游流式响应在产生内容前就结束".into());
         }
         let payload: Option<serde_json::Value> = if data.is_empty() {
@@ -236,6 +245,7 @@ impl Sniffer {
         };
 
         if let Some(message) = error_message(event.as_deref(), payload.as_ref()) {
+            self.last_error_data = (!data.is_empty()).then(|| data.into_bytes());
             return Verdict::Error(message);
         }
         match self.protocol {

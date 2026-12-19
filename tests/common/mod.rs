@@ -67,6 +67,8 @@ pub enum Behavior {
     StreamUsageAfterRelease,
     /// 流式：只送协议开始标记与一个错误事件，然后结束。
     StreamErrorEvent,
+    /// 流式：按给定 SSE 帧原样输出。
+    RawSse(Vec<String>),
     /// 流式 Responses：只送协议开始标记与 `response.failed`，然后结束。
     ///
     /// 现场形状（可达鸭的 gpt-6.1-sol）：HTTP 200、等到最后才回失败收尾、
@@ -151,6 +153,7 @@ impl FakeUpstream {
             .route("/v1/messages/count_tokens", post(inference))
             .route("/v1/chat/completions", post(inference))
             .route("/v1/responses", post(inference))
+            .route("/v1/batches", post(inference))
             .route("/v1/models", get(models))
             .route("/v1/sub2api/billing", get(billing))
             .route("/api/user/self/groups", get(groups))
@@ -488,6 +491,7 @@ async fn inference(
             ];
             sse(&path, &frames)
         }
+        Behavior::RawSse(frames) => sse(&path, &frames),
         Behavior::StreamFailedResponse => {
             let frames = [ok_frames(&path)[0].clone(), responses_failed_frame()];
             sse(&path, &frames)
