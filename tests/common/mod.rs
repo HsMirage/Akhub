@@ -35,6 +35,8 @@ pub enum Behavior {
     Status(u16, Option<u64>),
     /// 返回固定状态码与自定义 JSON 体：模拟上游显式拒绝某能力的错误形状。
     Json(u16, Value),
+    /// 返回固定状态码、`Retry-After`（秒）与自定义 JSON 体。
+    JsonWithRetryAfter(u16, Option<u64>, Value),
     /// 挂起到 [`FakeUpstream::release`] 被调用，再返回固定状态码与自定义 JSON 体。
     ///
     /// 用来在网关**正在重试**的途中注入外部事实：例如同一账号上另一条并发请求
@@ -65,6 +67,8 @@ pub enum Behavior {
     StreamUsageAfterRelease,
     /// 流式：只送协议开始标记与一个错误事件，然后结束。
     StreamErrorEvent,
+    /// 流式：按给定 SSE 帧原样输出。
+    RawSse(Vec<String>),
     /// 流式 Responses：只送协议开始标记与 `response.failed`，然后结束。
     ///
     /// 现场形状（可达鸭的 gpt-6.1-sol）：HTTP 200、等到最后才回失败收尾、
@@ -149,6 +153,7 @@ impl FakeUpstream {
             .route("/v1/messages/count_tokens", post(inference))
             .route("/v1/chat/completions", post(inference))
             .route("/v1/responses", post(inference))
+            .route("/v1/batches", post(inference))
             .route("/v1/models", get(models))
             .route("/v1/sub2api/billing", get(billing))
             .route("/api/user/self/groups", get(groups))
@@ -339,6 +344,16 @@ async fn inference(
         Behavior::Json(code, body) => {
             (StatusCode::from_u16(code).unwrap(), axum::Json(body)).into_response()
         }
+        Behavior::JsonWithRetryAfter(code, retry_after, body) => {
+            let mut response =
+                (StatusCode::from_u16(code).unwrap(), axum::Json(body)).into_response();
+            if let Some(seconds) = retry_after {
+                response
+                    .headers_mut()
+                    .insert("retry-after", seconds.to_string().parse().unwrap());
+            }
+            response
+        }
         Behavior::HangThenJson(code, body) => {
             let mut released = upstream.release.subscribe();
             while !*released.borrow() {
@@ -476,6 +491,7 @@ async fn inference(
             ];
             sse(&path, &frames)
         }
+        Behavior::RawSse(frames) => sse(&path, &frames),
         Behavior::StreamFailedResponse => {
             let frames = [ok_frames(&path)[0].clone(), responses_failed_frame()];
             sse(&path, &frames)
