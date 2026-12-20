@@ -214,6 +214,30 @@ impl Store {
         )
     }
 
+    /// 单条 SQL 原子读取两条应用级设置（保证地址与令牌配对一致性）。
+    pub async fn app_settings_pair(
+        &self,
+        key_a: &str,
+        key_b: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM app_settings WHERE key IN (?, ?)")
+                .bind(key_a)
+                .bind(key_b)
+                .fetch_all(&self.pool)
+                .await?;
+        let mut val_a = None;
+        let mut val_b = None;
+        for (k, v) in rows {
+            if k == key_a {
+                val_a = Some(v);
+            } else if k == key_b {
+                val_b = Some(v);
+            }
+        }
+        Ok((val_a, val_b))
+    }
+
     /// 写入一条应用级设置。
     pub async fn set_app_setting(&self, key: &str, value: &str) -> Result<()> {
         sqlx::query(
@@ -225,6 +249,25 @@ impl Store {
         .bind(now_unix())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// 在单个写事务内原子写入一至两条应用级设置（保证地址与令牌配对一致性）。
+    pub async fn set_app_settings_atomic(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now_unix();
+        for (key, value) in pairs {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )
+            .bind(*key)
+            .bind(*value)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1446,6 +1489,9 @@ impl Store {
                         "max_wait_secs",
                         "allow_degrade",
                         "allow_managed_background",
+                        "downstream_group_id",
+                        "downstream_group_name",
+                        "enforce_downstream_price",
                         "created_at",
                     ],
                 )
@@ -1598,6 +1644,12 @@ impl Store {
                         "upstream_call_price",
                         "manual_call_price",
                         "media_capabilities",
+                        "upstream_billing_mode",
+                        "upstream_price_currency",
+                        "upstream_input_price",
+                        "upstream_output_price",
+                        "upstream_cache_read_price",
+                        "upstream_cache_write_price",
                         "discovered_at",
                     ],
                 )
@@ -1688,8 +1740,9 @@ impl Store {
                     weight_multiplier, weight_reliability, weight_first_token, weight_throughput,
                     weight_cache_hit,
                     queue_capacity, max_wait_secs, allow_degrade, allow_managed_background,
+                    downstream_group_id, downstream_group_name, enforce_downstream_price,
                     created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(group, "id"))
             .bind(str_field(group, "name"))
@@ -1707,6 +1760,9 @@ impl Store {
             .bind(int_field_or(group, "max_wait_secs", 60))
             .bind(bool_field(group, "allow_degrade"))
             .bind(bool_field(group, "allow_managed_background"))
+            .bind(int_opt_field(group, "downstream_group_id"))
+            .bind(str_opt_field(group, "downstream_group_name"))
+            .bind(bool_field_or(group, "enforce_downstream_price", true))
             .bind(int_field(group, "created_at"))
             .execute(&mut *tx)
             .await?;
@@ -1817,8 +1873,10 @@ impl Store {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
                     selected, excluded, missing, upstream_call_price, manual_call_price,
-                    media_capabilities, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    media_capabilities, upstream_billing_mode, upstream_price_currency,
+                    upstream_input_price, upstream_output_price, upstream_cache_read_price,
+                    upstream_cache_write_price, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -1839,12 +1897,28 @@ impl Store {
                     .and_then(|raw| crate::domain::MediaCapabilities::parse_json(&raw).ok())
                     .map(|caps| caps.to_json_string()),
             )
+            .bind(str_opt_field(row, "upstream_billing_mode"))
+            .bind(str_opt_field(row, "upstream_price_currency"))
+            .bind(int_opt_field(row, "upstream_input_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_output_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_cache_read_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_cache_write_price").filter(|&v| v >= 0))
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
             .await?;
         }
         // 系统设置：整体替换而不是合并，否则旧备份恢复后会留下一半新一半旧的
         // 设置项。`schema_version` 不动——它由启动时的迁移逻辑管理（§23.5）。
+        let pre_restore_downstream: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+                .bind(crate::downstream::SETTINGS_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let old_downstream_origin = pre_restore_downstream
+            .as_deref()
+            .and_then(crate::downstream::parse_config_origin);
+        let mut restored_downstream_value: Option<String> = None;
+
         for row in &data.app_settings {
             let key = str_field(row, "key");
             // 配置修订号也不恢复：它只能前进，倒回去会让别的标签页的旧版本号
@@ -1856,16 +1930,36 @@ impl Store {
             {
                 continue;
             }
+            let value = str_field(row, "value");
+            if key == crate::downstream::SETTINGS_KEY {
+                restored_downstream_value = Some(value.clone());
+            }
             sqlx::query(
                 "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value,
                                                 updated_at = excluded.updated_at",
             )
             .bind(&key)
-            .bind(str_field(row, "value"))
+            .bind(value)
             .bind(crate::storage::now_unix())
             .execute(&mut *tx)
             .await?;
+        }
+        // 备份不含下游管理员令牌；若恢复后的下游地址与本机原地址不同，清除本机旧令牌，
+        // 绝不把旧 Sub2API 实例的管理员令牌发给恢复出来的另一个地址。
+        if let Some(restored_raw) = restored_downstream_value {
+            let new_origin = crate::downstream::parse_config_origin(&restored_raw);
+            if new_origin != old_downstream_origin {
+                sqlx::query(
+                    "INSERT INTO app_settings (key, value, updated_at) VALUES (?, '', ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                    updated_at = excluded.updated_at",
+                )
+                .bind(crate::downstream::TOKEN_KEY)
+                .bind(crate::storage::now_unix())
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         for site in &data.new_api_sites {
@@ -2983,11 +3077,29 @@ fn int_opt_field(object: &serde_json::Value, key: &str) -> Option<i64> {
 }
 
 fn bool_field(object: &serde_json::Value, key: &str) -> bool {
+    bool_field_or(object, key, false)
+}
+
+fn bool_field_or(object: &serde_json::Value, key: &str, default: bool) -> bool {
     match object.get(key) {
-        Some(value) => value
-            .as_bool()
-            .unwrap_or_else(|| value.as_i64().unwrap_or(0) != 0),
-        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(default),
+        _ => default,
+    }
+}
+
+#[cfg(test)]
+mod bool_field_tests {
+    use super::bool_field_or;
+    use serde_json::json;
+
+    #[test]
+    fn enforces_boolean_integer_and_default_roundtrip() {
+        assert!(!bool_field_or(&json!({"f": 0}), "f", true));
+        assert!(bool_field_or(&json!({"f": 1}), "f", false));
+        assert!(!bool_field_or(&json!({"f": false}), "f", true));
+        assert!(bool_field_or(&json!({"f": true}), "f", false));
+        assert!(bool_field_or(&json!({}), "f", true));
     }
 }
 
@@ -3105,6 +3217,9 @@ mod tests {
             max_wait_secs: 60,
             allow_managed_background: false,
             allow_degrade: true,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: true,
             created_at: OffsetDateTime::now_utc(),
         }
     }

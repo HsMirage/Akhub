@@ -211,7 +211,18 @@ export function Groups({
                           </div>
                         </td>
                         <td className="mono cell-dim">{group.key_prefix}…</td>
-                        <td className="mono">{group.multiplier_limit}</td>
+                        <td className="mono">
+                          <div>{group.multiplier_limit}</div>
+                          {group.enforce_downstream_price === false ? (
+                            <div className="text-faint" style={{ fontSize: 11 }}>
+                              下游门控已关
+                            </div>
+                          ) : group.downstream_rate_multiplier !== null ? (
+                            <div className="text-faint" style={{ fontSize: 11 }}>
+                              下游 {group.downstream_rate_multiplier}
+                            </div>
+                          ) : null}
+                        </td>
                         <td>
                           <div
                             className="weights-mini"
@@ -427,6 +438,15 @@ function GroupDrawer({
   );
   const [maxWait, setMaxWait] = useState(String(group?.max_wait_secs ?? 60));
   const [allowDegrade, setAllowDegrade] = useState(group?.allow_degrade ?? true);
+  const [enforceDownstream, setEnforceDownstream] = useState(
+    group?.enforce_downstream_price ?? true,
+  );
+  const [downstreamGroupId, setDownstreamGroupId] = useState(
+    group?.downstream_group_id ? String(group.downstream_group_id) : "",
+  );
+  const [downstreamGroupName, setDownstreamGroupName] = useState(
+    group?.downstream_group_name ?? "",
+  );
   const [weights, setWeights] = useState<Record<keyof SchedulingWeights, string>>({
     multiplier: String(group?.weights.multiplier ?? DEFAULT_WEIGHTS.multiplier),
     reliability: String(group?.weights.reliability ?? DEFAULT_WEIGHTS.reliability),
@@ -458,6 +478,13 @@ function GroupDrawer({
     Number.isInteger(maxWaitValue) && maxWaitValue >= 0 && maxWaitValue <= 3600
       ? null
       : "必须是 0 到 3600 之间的整数";
+  const downIdTrimmed = downstreamGroupId.trim();
+  const downIdNum = downIdTrimmed === "" ? null : Number(downIdTrimmed);
+  const downIdError =
+    downIdTrimmed === "" ||
+    (Number.isSafeInteger(downIdNum) && downIdNum !== null && downIdNum > 0)
+      ? null
+      : "必须为正整数，留空表示不按 ID 绑定";
 
   const invalid =
     !name.trim() ||
@@ -465,7 +492,8 @@ function GroupDrawer({
     !!limitError ||
     !!weightsError ||
     !!queueError ||
-    !!maxWaitError;
+    !!maxWaitError ||
+    !!downIdError;
 
   // 与初始值逐项比较：用于关闭前的"放弃未保存修改"确认。
   const dirty =
@@ -477,6 +505,9 @@ function GroupDrawer({
         : String(group.queue_capacity)) ||
     maxWait !== String(group?.max_wait_secs ?? 60) ||
     allowDegrade !== (group?.allow_degrade ?? true) ||
+    enforceDownstream !== (group?.enforce_downstream_price ?? true) ||
+    downIdTrimmed !== (group?.downstream_group_id ? String(group.downstream_group_id) : "") ||
+    downstreamGroupName.trim() !== (group?.downstream_group_name ?? "") ||
     WEIGHT_FIELDS.some(
       ({ key }) => weights[key] !== String(group?.weights[key] ?? DEFAULT_WEIGHTS[key]),
     );
@@ -506,12 +537,13 @@ function GroupDrawer({
     if (invalid) return;
     setBusy(true);
     try {
-      const payload = {
+      const basePayload = {
         name: name.trim(),
         multiplier_limit: limit.trim(),
         queue_capacity: queueValue,
         max_wait_secs: maxWaitValue,
         allow_degrade: allowDegrade,
+        enforce_downstream_price: enforceDownstream,
         weights: {
           multiplier: Number(weights.multiplier),
           reliability: Number(weights.reliability),
@@ -521,11 +553,21 @@ function GroupDrawer({
         },
       };
       if (editing) {
-        await api.updateGroup(group.id, payload);
+        await api.updateGroup(group.id, {
+          ...basePayload,
+          downstream_group_id: downIdNum ?? 0,
+          downstream_group_name: downstreamGroupName.trim(),
+        });
         toast.success("分组已更新");
         await onSaved(null);
       } else {
-        const created = await api.createGroup(payload);
+        const created = await api.createGroup({
+          ...basePayload,
+          ...(downIdNum !== null ? { downstream_group_id: downIdNum } : {}),
+          ...(downstreamGroupName.trim()
+            ? { downstream_group_name: downstreamGroupName.trim() }
+            : {}),
+        });
         await onSaved(created);
       }
     } catch (cause) {
@@ -757,6 +799,68 @@ function GroupDrawer({
                 <option value="on">允许（发生时返回 X-Akhub-Degraded 并标红记录）</option>
                 <option value="off">禁止（宁可失败，也不丢任何能力）</option>
               </select>
+            )}
+          </Field>
+        </FormSection>
+
+        <FormSection
+          title="下游 Sub2API 定价门控"
+          description="全局启用下游定价同步后，匹配到的分组会对高出下游售价的上游目标立即停调。"
+          collapsible
+          defaultOpen={
+            group !== null &&
+            (!group.enforce_downstream_price ||
+              group.downstream_group_id !== null ||
+              !!group.downstream_group_name)
+          }
+        >
+          <Field
+            label="门控开关"
+            hint="关闭后本组仅按上方手动倍率上限拦截，不再对比下游 Sub2API 分组倍率与模型价格。"
+          >
+            {(id) => (
+              <select
+                id={id}
+                className="select"
+                value={enforceDownstream ? "on" : "off"}
+                onChange={(e) => setEnforceDownstream(e.target.value === "on")}
+              >
+                <option value="on">启用（推荐：低于或等于下游售价才允许调用）</option>
+                <option value="off">关闭（仅校验本组手动倍率上限）</option>
+              </select>
+            )}
+          </Field>
+
+          <Field
+            label="下游分组 ID（可选）"
+            error={downIdError ?? undefined}
+            hint="填写 Sub2API 侧对应分组的数字 ID（优先级高于名称匹配）；留空表示不按 ID 绑定。"
+          >
+            {(id) => (
+              <input
+                id={id}
+                className="input mono"
+                type="number"
+                min={1}
+                placeholder="例如 77"
+                value={downstreamGroupId}
+                onChange={(e) => setDownstreamGroupId(e.target.value)}
+              />
+            )}
+          </Field>
+
+          <Field
+            label="下游分组名称（可选）"
+            hint="ID 与名称都留空时，默认按 Akhub 分组名（忽略大小写）自动匹配。"
+          >
+            {(id) => (
+              <input
+                id={id}
+                className="input"
+                placeholder={name.trim() || "与 Akhub 分组名相同"}
+                value={downstreamGroupName}
+                onChange={(e) => setDownstreamGroupName(e.target.value)}
+              />
             )}
           </Field>
         </FormSection>

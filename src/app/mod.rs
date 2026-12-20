@@ -292,6 +292,8 @@ pub struct Runtime {
     pub snapshot_lock: tokio::sync::Mutex<()>,
     /// 倍率状态与宽限期。
     pub multipliers: Arc<multiplier::Registry>,
+    /// 下游 Sub2API 分组倍率与模型价格快照。
+    pub downstream: Arc<crate::downstream::Registry>,
     /// 分组级排队总容量。
     pub queues: queue::GroupQueues,
     /// 端点成功记录：供协议选择排序使用（§14.3）。
@@ -329,6 +331,7 @@ impl Default for Runtime {
             sticky: Default::default(),
             snapshot_lock: tokio::sync::Mutex::new(()),
             multipliers: Default::default(),
+            downstream: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),
             credentials: CredentialService::default(),
@@ -544,6 +547,8 @@ pub struct AppState {
     pub refresh: tasks::RefreshHandle,
     /// 模型同步任务的句柄，供编辑/启用/改间隔/手动同步时立即唤醒或同步排期（§16.2）。
     pub model_sync: tasks::ModelSyncHandle,
+    /// 下游 Sub2API 定价同步任务的唤醒句柄。
+    pub downstream_refresh: crate::downstream::RefreshHandle,
     /// 主密钥来自环境变量，供后台展示密钥状态。
     pub master_key_from_env: bool,
     /// 数据目录：大请求体的临时文件落在这里（§17.3、§19.4）。
@@ -643,6 +648,7 @@ impl AppState {
             runtime,
             refresh: tasks::RefreshHandle::default(),
             model_sync: tasks::ModelSyncHandle::default(),
+            downstream_refresh: crate::downstream::RefreshHandle::default(),
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
             cost_cache: CostCache::default(),

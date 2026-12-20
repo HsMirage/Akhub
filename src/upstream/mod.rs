@@ -950,12 +950,14 @@ pub fn models_url_for_protocol(base_url: &str, protocol: Protocol) -> Result<Url
 /// 模型列表响应体大小上限（§16.1 第 2 步：限制响应体大小）。
 const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// 上游模型列表中的单条记录：模型 ID 与可选的按次基准单价。
+/// 上游模型列表中的单条记录：模型 ID 与可选的按次/Token 基准定价快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamModelEntry {
     pub id: String,
     /// 上游在模型目录中直接声明的按次基准单价（如 Sub2API `/v1/models` 的 `per_request_pricing`）。
     pub call_price: Option<crate::domain::Multiplier>,
+    /// 上游在模型目录中直接声明的基准定价快照（Token 输入/输出/缓存单价或按次单价）。
+    pub price_quote: Option<crate::multiplier::probe::ModelPriceQuote>,
 }
 
 /// 一次上游模型目录拉取结果。
@@ -1064,16 +1066,21 @@ pub fn parse_model_catalog(
             return;
         }
         let (call_price, has_meta) = extract_entry_call_price(raw_entry);
-        has_pricing_metadata |= has_meta;
+        let price_quote = extract_entry_price_quote(raw_entry, call_price);
+        has_pricing_metadata |= has_meta || price_quote.is_some();
         if let Some(&idx) = index_by_id.get(trimmed) {
             if entries[idx].call_price.is_none() && call_price.is_some() {
                 entries[idx].call_price = call_price;
+            }
+            if entries[idx].price_quote.is_none() && price_quote.is_some() {
+                entries[idx].price_quote = price_quote;
             }
         } else {
             index_by_id.insert(trimmed.to_string(), entries.len());
             entries.push(UpstreamModelEntry {
                 id: trimmed.to_string(),
                 call_price,
+                price_quote,
             });
         }
     };
@@ -1183,6 +1190,23 @@ fn extract_entry_call_price(
     }
 
     (None, has_meta)
+}
+
+fn extract_entry_price_quote(
+    entry: &serde_json::Value,
+    call_price: Option<crate::domain::Multiplier>,
+) -> Option<crate::multiplier::probe::ModelPriceQuote> {
+    let obj = entry.as_object()?;
+    if let Some(pricing) = obj.get("pricing").filter(|v| v.is_object())
+        && let Some(quote) =
+            crate::multiplier::probe::extract_sub2api_model_quote(pricing, call_price)
+    {
+        return Some(quote);
+    }
+    if let Some(quote) = crate::multiplier::probe::extract_sub2api_model_quote(entry, call_price) {
+        return Some(quote);
+    }
+    crate::multiplier::probe::extract_new_api_item_quote(entry, call_price)
 }
 
 #[cfg(test)]
@@ -2113,5 +2137,72 @@ mod tests {
                 assert_eq!(url.as_str(), expected, "base={base} endpoint={label}");
             }
         }
+    }
+
+    #[test]
+    fn parse_model_catalog_extracts_token_and_call_price_quotes() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "data": [
+                {
+                    "id": "gpt-token-meta",
+                    "pricing": {
+                        "billing_mode": "token",
+                        "pricing_currency": "CNY",
+                        "input_price": 2e-6,
+                        "output_price": 8e-6,
+                        "cache_read_price": 2e-7
+                    }
+                },
+                {
+                    "id": "img-call-meta",
+                    "per_request_pricing": {
+                        "1k": 0.04
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let cat = parse_model_catalog(&body).unwrap();
+        assert!(cat.has_pricing_metadata);
+        assert_eq!(cat.entries.len(), 2);
+
+        let token_entry = cat
+            .entries
+            .iter()
+            .find(|e| e.id == "gpt-token-meta")
+            .unwrap();
+        assert_eq!(token_entry.call_price, None);
+        let tq = token_entry.price_quote.as_ref().unwrap();
+        assert_eq!(
+            tq.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Token
+        );
+        assert_eq!(tq.currency.as_deref(), Some("CNY"));
+        assert_eq!(
+            tq.input_per_mtok,
+            Some(crate::domain::Multiplier::parse("2").unwrap())
+        );
+        assert_eq!(
+            tq.output_per_mtok,
+            Some(crate::domain::Multiplier::parse("8").unwrap())
+        );
+        assert_eq!(
+            tq.cache_read_per_mtok,
+            Some(crate::domain::Multiplier::parse("0.2").unwrap())
+        );
+
+        let img_entry = cat
+            .entries
+            .iter()
+            .find(|e| e.id == "img-call-meta")
+            .unwrap();
+        assert_eq!(
+            img_entry.call_price,
+            Some(crate::domain::Multiplier::parse("0.04").unwrap())
+        );
+        assert_eq!(
+            img_entry.price_quote.as_ref().unwrap().billing_mode,
+            crate::multiplier::probe::PriceBillingMode::PerRequest
+        );
     }
 }

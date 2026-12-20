@@ -372,6 +372,12 @@ pub struct Group {
     pub allow_degrade: bool,
     /// 上游不支持原生后台时，是否允许网关托管后台任务（计划 §29.1）。
     pub allow_managed_background: bool,
+    /// 绑定的下游 Sub2API 分组 ID（优先于名称匹配）。
+    pub downstream_group_id: Option<i64>,
+    /// 绑定的下游 Sub2API 分组名（与 ID 均为空时按分组名自动匹配）。
+    pub downstream_group_name: Option<String>,
+    /// 命中下游 Sub2API 分组时是否启用倍率与绝对价格门控（默认开启）。
+    pub enforce_downstream_price: bool,
     pub created_at: OffsetDateTime,
 }
 

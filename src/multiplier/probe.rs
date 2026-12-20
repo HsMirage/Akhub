@@ -882,6 +882,91 @@ fn group_ratio(raw: &serde_json::Value) -> Result<Multiplier> {
 
 // --------------------------------------------------------- 按次价格目录拉取
 
+/// 模型计费模式（供上游采集与下游 Sub2API 定价门控共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriceBillingMode {
+    #[default]
+    Unknown,
+    Token,
+    PerRequest,
+    Image,
+    Video,
+}
+
+impl PriceBillingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Token => "token",
+            Self::PerRequest => "per_request",
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn as_opt_str(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            other => Some(other.as_str()),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "token" | "tokens" | "per_token" => Self::Token,
+            "per_request" | "per_call" | "request" | "fixed" | "times" => Self::PerRequest,
+            "image" | "images" => Self::Image,
+            "video" | "per_second" => Self::Video,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_per_call(self) -> bool {
+        matches!(self, Self::PerRequest | Self::Image)
+    }
+}
+
+/// 单个模型的基准价格快照（未乘账号或分组倍率）。
+///
+/// - `call_price`：按次/按张单价（定点 `10^6`）
+/// - `*_per_mtok`：每百万 Token 单价（定点 `10^6`，对应 `$0.000001/MTok` 精度）
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelPriceQuote {
+    pub billing_mode: PriceBillingMode,
+    /// 币种代码（为空或 `"USD"` 视为美元，`"CNY"` 按配置的汇率折算）。
+    pub currency: Option<String>,
+    pub call_price: Option<Multiplier>,
+    pub input_per_mtok: Option<Multiplier>,
+    pub output_per_mtok: Option<Multiplier>,
+    pub cache_read_per_mtok: Option<Multiplier>,
+    pub cache_write_per_mtok: Option<Multiplier>,
+}
+
+impl ModelPriceQuote {
+    pub fn is_empty(&self) -> bool {
+        self.billing_mode == PriceBillingMode::Unknown
+            && self.call_price.is_none()
+            && self.input_per_mtok.is_none()
+            && self.output_per_mtok.is_none()
+            && self.cache_read_per_mtok.is_none()
+            && self.cache_write_per_mtok.is_none()
+    }
+
+    pub fn has_token_prices(&self) -> bool {
+        self.input_per_mtok.is_some()
+            || self.output_per_mtok.is_some()
+            || self.cache_read_per_mtok.is_some()
+            || self.cache_write_per_mtok.is_some()
+    }
+
+    pub fn normalized_currency(&self) -> &str {
+        match self.currency.as_deref().map(str::trim) {
+            Some(c) if !c.is_empty() => c,
+            _ => "USD",
+        }
+    }
+}
+
 /// 上游站点级模型按次定价目录（New API `/api/pricing`、`/api/ratio_config`
 /// 或 Sub2API `/api/v1/model-plaza`）。
 ///
@@ -891,39 +976,66 @@ fn group_ratio(raw: &serde_json::Value) -> Result<Multiplier> {
 /// - `lookup(m) == None`：该模型未出现在站点定价表中。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PricingCatalog {
-    exact: std::collections::HashMap<String, Option<Multiplier>>,
-    prefixes: Vec<(String, Option<Multiplier>)>,
+    exact: std::collections::HashMap<String, (Option<Multiplier>, Option<ModelPriceQuote>)>,
+    prefixes: Vec<(String, Option<Multiplier>, Option<ModelPriceQuote>)>,
 }
 
 impl PricingCatalog {
     pub fn insert_rule(&mut self, raw_name: &str, call_price: Option<Multiplier>) {
+        self.insert_rule_with_quote(raw_name, call_price, None);
+    }
+
+    pub fn insert_rule_with_quote(
+        &mut self,
+        raw_name: &str,
+        call_price: Option<Multiplier>,
+        quote: Option<ModelPriceQuote>,
+    ) {
         let name = raw_name.trim();
         if name.is_empty() {
             return;
         }
+        let cleaned_quote = quote.filter(|q| !q.is_empty());
         if name != "*"
             && let Some(prefix) = name.strip_suffix('*')
             && !prefix.is_empty()
         {
-            if let Some((_, existing)) = self.prefixes.iter_mut().find(|(p, _)| p == prefix) {
-                *existing = call_price;
+            if let Some((_, existing_price, existing_quote)) =
+                self.prefixes.iter_mut().find(|(p, _, _)| p == prefix)
+            {
+                *existing_price = call_price;
+                *existing_quote = cleaned_quote;
             } else {
-                self.prefixes.push((prefix.to_string(), call_price));
                 self.prefixes
-                    .sort_by_key(|(left, _)| std::cmp::Reverse(left.len()));
+                    .push((prefix.to_string(), call_price, cleaned_quote));
+                self.prefixes
+                    .sort_by_key(|(left, _, _)| std::cmp::Reverse(left.len()));
             }
             return;
         }
-        self.exact.insert(name.to_string(), call_price);
+        self.exact
+            .insert(name.to_string(), (call_price, cleaned_quote));
     }
 
     pub fn lookup(&self, model: &str) -> Option<Option<Multiplier>> {
-        if let Some(found) = self.exact.get(model) {
-            return Some(*found);
+        if let Some((price, _)) = self.exact.get(model) {
+            return Some(*price);
         }
-        for (prefix, price) in &self.prefixes {
+        for (prefix, price, _) in &self.prefixes {
             if model.starts_with(prefix.as_str()) {
                 return Some(*price);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_quote(&self, model: &str) -> Option<&ModelPriceQuote> {
+        if let Some((_, quote)) = self.exact.get(model) {
+            return quote.as_ref();
+        }
+        for (prefix, _, quote) in &self.prefixes {
+            if model.starts_with(prefix.as_str()) {
+                return quote.as_ref();
             }
         }
         None
@@ -934,8 +1046,26 @@ impl PricingCatalog {
     }
 
     pub fn per_call_count(&self) -> usize {
-        self.exact.values().filter(|v| v.is_some()).count()
-            + self.prefixes.iter().filter(|(_, v)| v.is_some()).count()
+        self.exact.values().filter(|(v, _)| v.is_some()).count()
+            + self.prefixes.iter().filter(|(_, v, _)| v.is_some()).count()
+    }
+
+    pub fn token_quote_count(&self) -> usize {
+        self.exact
+            .values()
+            .filter(|(_, q)| {
+                q.as_ref()
+                    .is_some_and(|q| q.billing_mode == PriceBillingMode::Token)
+            })
+            .count()
+            + self
+                .prefixes
+                .iter()
+                .filter(|(_, _, q)| {
+                    q.as_ref()
+                        .is_some_and(|q| q.billing_mode == PriceBillingMode::Token)
+                })
+                .count()
     }
 }
 
@@ -1168,7 +1298,8 @@ pub(crate) fn parse_new_api_pricing_body(body: &[u8]) -> Result<PricingCatalog> 
             continue;
         };
         let call_price = extract_new_api_item_call_price(item);
-        catalog.insert_rule(name, call_price);
+        let quote = extract_new_api_item_quote(item, call_price);
+        catalog.insert_rule_with_quote(name, call_price, quote);
     }
     Ok(catalog)
 }
@@ -1209,15 +1340,53 @@ pub(crate) fn parse_new_api_ratio_config_body(body: &[u8]) -> Result<PricingCata
 
     let mut catalog = PricingCatalog::default();
     if let Some(ratios) = model_ratio {
-        for name in ratios.keys() {
-            catalog.insert_rule(name, None);
+        let comp_ratios = data
+            .get("completion_ratio")
+            .or_else(|| data.get("CompletionRatio"))
+            .and_then(serde_json::Value::as_object);
+        let cache_ratios = data
+            .get("cache_ratio")
+            .or_else(|| data.get("CacheRatio"))
+            .and_then(serde_json::Value::as_object);
+        let two = Multiplier::from_raw(2 * crate::domain::fixed::SCALE);
+        for (name, raw_ratio) in ratios {
+            let quote = parse_json_price(raw_ratio)
+                .filter(|r| *r > Multiplier::ZERO)
+                .map(|r| {
+                    let input = r.mul_ceil(two);
+                    let output = comp_ratios
+                        .and_then(|m| m.get(name))
+                        .and_then(parse_json_price)
+                        .filter(|c| *c > Multiplier::ZERO)
+                        .map(|c| input.mul_ceil(c));
+                    let cache_read = cache_ratios
+                        .and_then(|m| m.get(name))
+                        .and_then(parse_json_price)
+                        .map(|c| input.mul_ceil(c));
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Token,
+                        currency: None,
+                        call_price: None,
+                        input_per_mtok: Some(input),
+                        output_per_mtok: output,
+                        cache_read_per_mtok: cache_read,
+                        cache_write_per_mtok: None,
+                    }
+                });
+            catalog.insert_rule_with_quote(name, None, quote);
         }
     }
     // New API relay 优先查 `model_price`，命中即按次计费，因此后写入覆盖同名 `model_ratio`。
     if let Some(prices) = model_price {
         for (name, raw) in prices {
             if let Some(price) = parse_json_price(raw) {
-                catalog.insert_rule(name, Some(price));
+                let quote = ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: None,
+                    call_price: Some(price),
+                    ..Default::default()
+                };
+                catalog.insert_rule_with_quote(name, Some(price), Some(quote));
             }
         }
     }
@@ -1284,11 +1453,78 @@ pub struct Sub2ApiPlazaHint<'a> {
     pub account_models: &'a [String],
 }
 
-/// Sub2API 公开模型广场 `GET /api/v1/model-plaza` 的兜底按次价格拉取。
+/// 由子域 `base_url` 推导主域公开模型广场 URL（例如 `https://vip.example.com` → `https://example.com/api/v1/model-plaza`）。
+///
+/// 跳过 IP 字面量、少于 3 段标签的域名、`nip.io` / `sslip.io` 与常见多级公共后缀的根域。
+pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let raw_host = url.host_str()?.trim_end_matches('.');
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if host_unbracketed.is_empty() || host_unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let lower = host_unbracketed.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 3 {
+        return None;
+    }
+    let tail2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if matches!(tail2.as_str(), "nip.io" | "sslip.io") {
+        return None;
+    }
+    let is_multi_suffix = matches!(
+        tail2.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "com.hk"
+            | "com.tw"
+            | "co.jp"
+    );
+    let apex = if is_multi_suffix {
+        if labels.len() <= 3 {
+            return None;
+        }
+        format!(
+            "{}.{}.{}",
+            labels[labels.len() - 3],
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        )
+    } else {
+        tail2
+    };
+    let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    reqwest::Url::parse(&format!("{scheme}://{apex}{port_part}/api/v1/model-plaza")).ok()
+}
+
+/// 生成 Sub2API 公开模型广场候选 URL（去重）：`primary` → `apex_fallback`。
+pub(crate) fn candidate_plaza_urls(base_url: &str) -> Result<Vec<reqwest::Url>> {
+    let primary = probe_url(base_url, "api/v1/model-plaza")?;
+    let mut urls = vec![primary.clone()];
+    if let Some(apex) = derive_apex_plaza_url(base_url)
+        && !apex.as_str().eq_ignore_ascii_case(primary.as_str())
+    {
+        urls.push(apex);
+    }
+    Ok(urls)
+}
+
+/// Sub2API 公开模型广场 `GET /api/v1/model-plaza` 的兜底按次与 Token 价格拉取。
 ///
 /// 注意：Sub2API 的 `/api/v1/model-plaza` 使用 `OptionalJWTAuth`（校验用户登录 JWT 而非 `sk-` API Key），
 /// 携带 `Authorization: Bearer sk-...` 会直接被拒为 `401 INVALID_TOKEN`；
 /// 因此必须**优先发无鉴权公开请求**，仅当站点明确要求鉴权（401/403）时才回退尝试 `api_key`。
+/// 当子域广场返回 404/405、非广场 JSON 或空分组时，自动回退尝试主域广场 URL。
 pub async fn sub2api_plaza_call_prices(
     client: &UpstreamClient,
     base_url: &str,
@@ -1296,42 +1532,114 @@ pub async fn sub2api_plaza_call_prices(
     hint: &Sub2ApiPlazaHint<'_>,
     allow_private: bool,
 ) -> Result<PricingCatalog> {
-    let url = probe_url(base_url, "api/v1/model-plaza")?;
-    url_guard::assert_resolvable(&url, allow_private).await?;
-    let endpoint = url.to_string();
+    let candidates = candidate_plaza_urls(base_url)?;
+    sub2api_plaza_call_prices_urls(client, candidates, api_key, hint, allow_private).await
+}
 
-    let mut auth_plan = vec![PricingAuth::Anonymous];
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        auth_plan.push(PricingAuth::ApiKey(key));
-    }
-
+async fn sub2api_plaza_call_prices_urls(
+    client: &UpstreamClient,
+    candidates: Vec<reqwest::Url>,
+    api_key: Option<&str>,
+    hint: &Sub2ApiPlazaHint<'_>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let total_candidates = candidates.len();
     let mut last_error = None;
-    for (idx, auth) in auth_plan.iter().copied().enumerate() {
-        let mut req = client
-            .http_for(allow_private)
-            .get(url.clone())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(PROBE_TIMEOUT);
-        if let PricingAuth::ApiKey(key) = auth {
-            req = req.bearer_auth(key);
+    let mut saw_empty_ok = false;
+
+    for (cand_idx, url) in candidates.into_iter().enumerate() {
+        let has_next = cand_idx + 1 < total_candidates;
+        if let Err(err) = url_guard::assert_resolvable(&url, allow_private).await {
+            if cand_idx > 0 {
+                // 主域回退不可解析时保留主 URL 的结果或错误，不覆盖原始诊断。
+                break;
+            }
+            return Err(err.into());
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
-            })
-            .context("Sub2API 模型广场接口请求失败")?;
-        match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
-            Ok(body) => return parse_sub2api_plaza_body(&body, hint),
-            Err(err) => {
-                if is_auth_error(&err) && idx + 1 < auth_plan.len() {
+        let endpoint = url.to_string();
+        let mut auth_plan = vec![PricingAuth::Anonymous];
+        // 安全边界：上游账号 API Key 只允许发给管理员明确配置的主机（cand_idx == 0），
+        // 绝不跟随自动推导的主域回退发送，避免跨主体泄漏凭据。
+        if cand_idx == 0
+            && let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty())
+        {
+            auth_plan.push(PricingAuth::ApiKey(key));
+        }
+        let mut anon_fallbackable = false;
+        for (idx, auth) in auth_plan.iter().copied().enumerate() {
+            let mut req = client
+                .http_for(allow_private)
+                .get(url.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(PROBE_TIMEOUT);
+            if let PricingAuth::ApiKey(key) = auth {
+                req = req.bearer_auth(key);
+            }
+            let response = match req.send().await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    let err =
+                        anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
+                            .context("Sub2API 模型广场接口请求失败");
+                    if idx == 0 {
+                        anon_fallbackable = true;
+                    }
                     last_error = Some(err);
-                    continue;
+                    break;
                 }
-                return Err(err);
+            };
+            let body = match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
+                Ok(body) => body,
+                Err(err) => {
+                    if idx == 0 {
+                        let status = err
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+                            .map(|s| s.0);
+                        anon_fallbackable = matches!(status, Some(403..=405));
+                    }
+                    if is_auth_error(&err) && idx + 1 < auth_plan.len() {
+                        last_error = Some(err);
+                        continue;
+                    }
+                    last_error = Some(err);
+                    break;
+                }
+            };
+            match parse_sub2api_plaza_body(&body, hint) {
+                Ok(catalog) if !catalog.is_empty() || !has_next => return Ok(catalog),
+                Ok(_) => {
+                    saw_empty_ok = true;
+                    last_error = None;
+                    break;
+                }
+                Err(err) => {
+                    if idx == 0 && err.chain().any(|cause| cause.is::<NotThisApi>()) {
+                        anon_fallbackable = true;
+                    }
+                    last_error = Some(err);
+                    break;
+                }
             }
         }
+        // 非 404/405/403/NotThisApi 且不是空结果时直接返回主 URL 错误；
+        // 否则尝试主域回退以覆盖子域调用、主域托管公开广场的部署形态。
+        if let Some(err) = last_error.as_ref() {
+            let status = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+                .map(|s| s.0);
+            let is_fallbackable = anon_fallbackable
+                || matches!(status, Some(403..=405))
+                || err.chain().any(|cause| cause.is::<NotThisApi>())
+                || err.to_string().contains("模型广场接口请求失败");
+            if !is_fallbackable {
+                break;
+            }
+        }
+    }
+    if saw_empty_ok {
+        return Ok(PricingCatalog::default());
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Sub2API 模型广场接口请求失败")))
 }
@@ -1343,7 +1651,7 @@ struct PlazaGroupParsed {
     rate_multiplier: Option<Multiplier>,
     image_rate_independent: bool,
     image_rate_multiplier: Option<Multiplier>,
-    models: Vec<(String, Option<Multiplier>)>,
+    models: Vec<(String, Option<Multiplier>, Option<ModelPriceQuote>)>,
 }
 
 pub(crate) fn parse_sub2api_plaza_body(
@@ -1380,8 +1688,10 @@ pub(crate) fn parse_sub2api_plaza_body(
             else {
                 continue;
             };
-            let call_price = extract_sub2api_pricing_object(model.get("pricing").unwrap_or(model));
-            models.push((id.to_string(), call_price));
+            let pricing_obj = model.get("pricing").unwrap_or(model);
+            let call_price = extract_sub2api_pricing_object(pricing_obj);
+            let quote = extract_sub2api_model_quote(pricing_obj, call_price);
+            models.push((id.to_string(), call_price, quote));
         }
         if models.is_empty() {
             continue;
@@ -1453,7 +1763,7 @@ pub(crate) fn parse_sub2api_plaza_body(
                 group
                     .models
                     .iter()
-                    .filter(|(m, _)| account_set.contains(m.as_str()))
+                    .filter(|(m, _, _)| account_set.contains(m.as_str()))
                     .count()
             };
             if !id_matched && !group_name_matched && model_overlap == 0 {
@@ -1490,36 +1800,43 @@ pub(crate) fn parse_sub2api_plaza_body(
 
         if let Some((winner, _)) = best_group {
             let mut catalog = PricingCatalog::default();
-            for (id, price) in &winner.models {
-                catalog.insert_rule(id, *price);
+            for (id, price, quote) in &winner.models {
+                catalog.insert_rule_with_quote(id, *price, quote.clone());
             }
             return Ok(catalog);
         }
     }
 
     // 兜底：缺少账号模型集合或无重叠分组时，按模型维度合并（优先匹配 `rate_hint` 的分组）。
-    let mut best: std::collections::HashMap<String, (bool, Option<Multiplier>)> =
-        std::collections::HashMap::new();
+    let mut best: std::collections::HashMap<
+        String,
+        (bool, Option<Multiplier>, Option<ModelPriceQuote>),
+    > = std::collections::HashMap::new();
     for group in &parsed_groups {
         let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
-        for (id, call_price) in &group.models {
+        for (id, call_price, quote) in &group.models {
             let call_price = *call_price;
             match best.get_mut(id) {
                 None => {
-                    best.insert(id.clone(), (rate_matched, call_price));
+                    best.insert(id.clone(), (rate_matched, call_price, quote.clone()));
                 }
-                Some((prev_matched, prev_price)) => {
+                Some((prev_matched, prev_price, prev_quote)) => {
                     if rate_matched && !*prev_matched {
                         *prev_matched = true;
                         *prev_price = call_price;
+                        *prev_quote = quote.clone();
                     } else if rate_matched == *prev_matched
                         && let (Some(curr), Some(prev)) = (call_price, *prev_price)
                         && curr > prev
                     {
                         // 无法区分具体分组时取较高基准价，保持成本估计的保守方向。
                         *prev_price = Some(curr);
+                        *prev_quote = quote.clone();
                     } else if rate_matched == *prev_matched && prev_price.is_none() {
                         *prev_price = call_price;
+                        if prev_quote.is_none() {
+                            *prev_quote = quote.clone();
+                        }
                     }
                 }
             }
@@ -1527,8 +1844,8 @@ pub(crate) fn parse_sub2api_plaza_body(
     }
 
     let mut catalog = PricingCatalog::default();
-    for (id, (_, price)) in best {
-        catalog.insert_rule(&id, price);
+    for (id, (_, price, quote)) in best {
+        catalog.insert_rule_with_quote(&id, price, quote);
     }
     Ok(catalog)
 }
@@ -1659,7 +1976,7 @@ fn score_plaza_group_against_account_name(
         let mut shorthand_price_hit = false;
         let desc_lower = group.description.to_ascii_lowercase();
         for &(hint_price, is_exact_decimal) in account_prices {
-            let model_hit = group.models.iter().any(|(_, p)| *p == Some(hint_price));
+            let model_hit = group.models.iter().any(|(_, p, _)| *p == Some(hint_price));
             let desc_hit = desc_lower.contains(&hint_price.to_string());
             if model_hit || desc_hit {
                 if is_exact_decimal {
@@ -1815,7 +2132,9 @@ fn select_tier_call_price(items: &[serde_json::Value]) -> Option<Multiplier> {
     choose_preferred_tier(&candidates)
 }
 
-fn choose_preferred_tier(candidates: &[(Option<&str>, Multiplier)]) -> Option<Multiplier> {
+pub(crate) fn choose_preferred_tier(
+    candidates: &[(Option<&str>, Multiplier)],
+) -> Option<Multiplier> {
     if candidates.is_empty() {
         return None;
     }
@@ -1880,8 +2199,30 @@ pub(crate) fn extract_new_api_item_call_price(item: &serde_json::Value) -> Optio
         return None;
     }
 
-    // 3. 经典 New API / One-API：`quota_type == 1` + `model_price`。
+    // 3. 经典 New API / One-API：`quota_type == 1` + `model_price`（兼容 `image_price_by_size` 分档图价）。
     if item.get("quota_type").is_some_and(is_per_call_quota_type) {
+        if let Some(p) = item
+            .get("model_price")
+            .or_else(|| item.get("price"))
+            .and_then(parse_json_price)
+            .filter(|p| *p > Multiplier::ZERO)
+        {
+            return Some(p);
+        }
+        if let Some(by_size) = item
+            .get("image_price_by_size")
+            .and_then(serde_json::Value::as_object)
+        {
+            let mut candidates: Vec<(Option<&str>, Multiplier)> = Vec::new();
+            for (label, raw) in by_size {
+                if let Some(p) = parse_json_price(raw).filter(|p| *p > Multiplier::ZERO) {
+                    candidates.push((Some(label.as_str()), p));
+                }
+            }
+            if let Some(chosen) = choose_preferred_tier(&candidates) {
+                return Some(chosen);
+            }
+        }
         return item
             .get("model_price")
             .or_else(|| item.get("price"))
@@ -1889,6 +2230,200 @@ pub(crate) fn extract_new_api_item_call_price(item: &serde_json::Value) -> Optio
     }
 
     None
+}
+
+/// 将 Sub2API 单 Token 价格（例如 `2e-6`）精确换算为每百万 Token 价格（`2.000000`），定点向上取整。
+pub(crate) fn parse_token_price_to_mtok(raw: &serde_json::Value) -> Option<Multiplier> {
+    let text = match raw {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let val: f64 = text.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    // 严格按十进制缩放（先转成无浮点误差的小数串，移位 6 位得到 USD/MTok，再向上取整到 10^-6 USD/MTok）。
+    let scaled_micros = decimal_shift_to_micros(&text, 6)?;
+    (scaled_micros <= MAX_CALL_PRICE_UNITS * crate::domain::fixed::SCALE)
+        .then(|| Multiplier::from_raw(scaled_micros))
+}
+
+/// 把任意非负十进制/科学计数法字符串乘以 `10^(shift_decimals + 6)` 并向上取整为 `i64`。
+fn decimal_shift_to_micros(raw: &str, shift_decimals: i32) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (mantissa, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.trim().parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.is_empty() && frac_part.is_empty())
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let total_exp = exp + shift_decimals + 6 - frac_part.len() as i32;
+    let raw_i128: i128 = if total_exp >= 0 {
+        let base = trimmed.parse::<u128>().ok()?;
+        let pow = 10u128.checked_pow(total_exp as u32)?;
+        i128::try_from(base.checked_mul(pow)?).ok()?
+    } else {
+        let drop = (-total_exp) as usize;
+        if drop >= trimmed.len() {
+            1 // 任意极小正数向上取整为 1 micro（保守保护）
+        } else {
+            let split = trimmed.len() - drop;
+            let keep = trimmed[..split].parse::<u128>().ok()?;
+            let has_rem = trimmed[split..].bytes().any(|b| b != b'0');
+            i128::try_from(keep.checked_add(u128::from(has_rem))?).ok()?
+        }
+    };
+    i64::try_from(raw_i128).ok()
+}
+
+/// 从 Sub2API `pricing` 对象提取统一基准价格快照（Token 转为 USD/MTok，按次/图片保留单次价）。
+pub(crate) fn extract_sub2api_model_quote(
+    pricing: &serde_json::Value,
+    call_price: Option<Multiplier>,
+) -> Option<ModelPriceQuote> {
+    if !pricing.is_object() {
+        return call_price.map(|p| ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: Some(p),
+            ..Default::default()
+        });
+    }
+    let mode = pricing
+        .get("billing_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(PriceBillingMode::parse)
+        .unwrap_or(PriceBillingMode::Unknown);
+    let currency = pricing
+        .get("pricing_currency")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+
+    if matches!(mode, PriceBillingMode::PerRequest | PriceBillingMode::Image) {
+        let quote = ModelPriceQuote {
+            billing_mode: mode,
+            currency,
+            call_price,
+            ..Default::default()
+        };
+        return (!quote.is_empty()).then_some(quote);
+    }
+    if mode == PriceBillingMode::Video {
+        return None;
+    }
+
+    let read_token = |mtok_key: &str, token_key: &str| -> Option<Multiplier> {
+        pricing
+            .get(mtok_key)
+            .and_then(parse_json_price)
+            .or_else(|| pricing.get(token_key).and_then(parse_token_price_to_mtok))
+    };
+    let input = read_token("input_price_per_million", "input_price");
+    let output = read_token("output_price_per_million", "output_price");
+    let cache_read = read_token("cache_read_price_per_million", "cache_read_price");
+    let cache_write = read_token("cache_write_price_per_million", "cache_write_price");
+    if input.is_some() || output.is_some() || cache_read.is_some() || cache_write.is_some() {
+        return Some(ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency,
+            call_price: None,
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cache_read,
+            cache_write_per_mtok: cache_write,
+        });
+    }
+    call_price.map(|p| ModelPriceQuote {
+        billing_mode: if mode == PriceBillingMode::Unknown {
+            PriceBillingMode::PerRequest
+        } else {
+            mode
+        },
+        currency,
+        call_price: Some(p),
+        ..Default::default()
+    })
+}
+
+/// 从 New API `/api/pricing` 条目提取统一基准价格快照（`quota_type != 1` 时按 `model_ratio × $2/MTok` 换算）。
+pub(crate) fn extract_new_api_item_quote(
+    item: &serde_json::Value,
+    call_price: Option<Multiplier>,
+) -> Option<ModelPriceQuote> {
+    if let Some(price) = call_price {
+        let billing_mode = if item
+            .get("image_price_by_size")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            PriceBillingMode::Image
+        } else {
+            PriceBillingMode::PerRequest
+        };
+        return Some(ModelPriceQuote {
+            billing_mode,
+            currency: None,
+            call_price: Some(price),
+            ..Default::default()
+        });
+    }
+    let is_tiered_expr = item
+        .get("billing_mode")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("tiered_expr"));
+    if is_tiered_expr {
+        return None;
+    }
+    let two = Multiplier::from_raw(2 * crate::domain::fixed::SCALE);
+    let model_ratio = item
+        .get("model_ratio")
+        .and_then(parse_json_price)
+        .filter(|r| *r > Multiplier::ZERO)?;
+    let input = model_ratio.mul_ceil(two);
+    let output = item
+        .get("completion_ratio")
+        .and_then(parse_json_price)
+        .filter(|c| *c > Multiplier::ZERO)
+        .map(|c| input.mul_ceil(c));
+    let cache_read = item
+        .get("cache_ratio")
+        .and_then(parse_json_price)
+        .map(|c| input.mul_ceil(c));
+    let cache_write = item
+        .get("cache_creation_ratio")
+        .or_else(|| item.get("create_cache_ratio"))
+        .and_then(parse_json_price)
+        .map(|c| input.mul_ceil(c));
+    Some(ModelPriceQuote {
+        billing_mode: PriceBillingMode::Token,
+        currency: None,
+        call_price: None,
+        input_per_mtok: Some(input),
+        output_per_mtok: output,
+        cache_read_per_mtok: cache_read,
+        cache_write_per_mtok: cache_write,
+    })
 }
 
 fn is_per_call_quota_type(raw: &serde_json::Value) -> bool {
@@ -2894,5 +3429,287 @@ mod tests {
             img_003.lookup("gpt-image-2"),
             Some(Some(multiplier("0.003")))
         );
+    }
+
+    #[test]
+    fn derives_apex_plaza_urls_safely() {
+        assert_eq!(
+            derive_apex_plaza_url("https://vip.example.com/v1")
+                .unwrap()
+                .as_str(),
+            "https://example.com/api/v1/model-plaza"
+        );
+        assert_eq!(
+            derive_apex_plaza_url("https://api.sub.example.co.uk:8443/v1")
+                .unwrap()
+                .as_str(),
+            "https://example.co.uk:8443/api/v1/model-plaza"
+        );
+        assert!(derive_apex_plaza_url("https://example.com/v1").is_none());
+        assert!(derive_apex_plaza_url("https://example.co.uk/v1").is_none());
+        assert!(derive_apex_plaza_url("http://127.0.0.1:8080/v1").is_none());
+        assert!(derive_apex_plaza_url("https://1.2.3.4.nip.io").is_none());
+        let cands = candidate_plaza_urls("https://vip.example.com/v1").unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(
+            cands[0].as_str(),
+            "https://vip.example.com/api/v1/model-plaza"
+        );
+        assert_eq!(cands[1].as_str(), "https://example.com/api/v1/model-plaza");
+    }
+
+    #[test]
+    fn parses_token_prices_and_image_price_by_size() {
+        assert_eq!(
+            parse_token_price_to_mtok(&json!(2e-6)),
+            Some(multiplier("2"))
+        );
+        assert_eq!(
+            parse_token_price_to_mtok(&json!(4e-8)),
+            Some(multiplier("0.04"))
+        );
+        assert_eq!(
+            parse_token_price_to_mtok(&json!("1.5e-7")),
+            Some(multiplier("0.15"))
+        );
+        assert_eq!(
+            parse_token_price_to_mtok(&json!("0.0000000000005")),
+            Some(Multiplier::from_raw(1))
+        );
+
+        let body = serde_json::to_vec(&json!({
+            "success": true,
+            "data": [
+                {
+                    "model_name": "img-tiered",
+                    "quota_type": 1,
+                    "model_price": 0,
+                    "image_price_by_size": { "2k": 0.08, "1k": 0.04, "4k": 0.16 }
+                },
+                {
+                    "model_name": "chat-exp",
+                    "quota_type": 0,
+                    "model_ratio": 1.25,
+                    "completion_ratio": 4,
+                    "cache_ratio": 0.1
+                }
+            ]
+        }))
+        .unwrap();
+        let cat = parse_new_api_pricing_body(&body).unwrap();
+        assert_eq!(cat.lookup("img-tiered"), Some(Some(multiplier("0.04"))));
+        let img_q = cat.lookup_quote("img-tiered").unwrap();
+        assert_eq!(img_q.billing_mode, PriceBillingMode::Image);
+        assert_eq!(img_q.call_price, Some(multiplier("0.04")));
+
+        let chat_q = cat.lookup_quote("chat-exp").unwrap();
+        assert_eq!(chat_q.billing_mode, PriceBillingMode::Token);
+        assert_eq!(chat_q.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(chat_q.output_per_mtok, Some(multiplier("10")));
+        assert_eq!(chat_q.cache_read_per_mtok, Some(multiplier("0.25")));
+    }
+
+    #[tokio::test]
+    async fn sub2api_plaza_urls_falls_back_from_404_to_apex_catalog() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let apex_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let a_hits = Arc::clone(&apex_hits);
+        let app = axum::Router::new()
+            .route(
+                "/primary/api/v1/model-plaza",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&p_hits);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({"error": "not found"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/apex/api/v1/model-plaza",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&a_hits);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "data": {
+                                    "groups": [{
+                                        "id": 1,
+                                        "name": "Standard",
+                                        "rate_multiplier": 0.5,
+                                        "models": [{
+                                            "name": "gpt-6",
+                                            "pricing": {
+                                                "billing_mode": "token",
+                                                "input_price": 2e-6,
+                                                "output_price": 8e-6
+                                            }
+                                        }]
+                                    }]
+                                }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new().unwrap();
+        let candidates = vec![
+            reqwest::Url::parse(&format!("http://{addr}/primary/api/v1/model-plaza")).unwrap(),
+            reqwest::Url::parse(&format!("http://{addr}/apex/api/v1/model-plaza")).unwrap(),
+        ];
+        let hint = Sub2ApiPlazaHint {
+            account_models: &["gpt-6".to_string()],
+            ..Default::default()
+        };
+        let cat = sub2api_plaza_call_prices_urls(&client, candidates, None, &hint, true)
+            .await
+            .unwrap();
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(apex_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cat.token_quote_count(), 1);
+        let q = cat.lookup_quote("gpt-6").unwrap();
+        assert_eq!(q.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(q.output_per_mtok, Some(multiplier("8")));
+    }
+
+    #[test]
+    fn pricing_catalog_exact_unquoted_rule_shadows_wildcard_quote() {
+        let mut cat = PricingCatalog::default();
+        cat.insert_rule_with_quote(
+            "gpt-*",
+            Some(multiplier("0.05")),
+            Some(ModelPriceQuote {
+                billing_mode: PriceBillingMode::PerRequest,
+                call_price: Some(multiplier("0.05")),
+                ..Default::default()
+            }),
+        );
+        // 精确规则存在但无可用报价（例如 tiered_expr），必须遮蔽前缀通配报价。
+        cat.insert_rule_with_quote("gpt-special", None, None);
+        assert_eq!(cat.lookup("gpt-other"), Some(Some(multiplier("0.05"))));
+        assert!(cat.lookup_quote("gpt-other").is_some());
+        assert_eq!(cat.lookup("gpt-special"), Some(None));
+        assert_eq!(cat.lookup_quote("gpt-special"), None);
+    }
+
+    #[tokio::test]
+    async fn sub2api_plaza_fallback_never_sends_key_to_apex_and_keeps_anon_403_fallback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let primary_anon = Arc::new(AtomicUsize::new(0));
+        let primary_auth = Arc::new(AtomicUsize::new(0));
+        let apex_saw_auth = Arc::new(AtomicBool::new(false));
+        let apex_hits = Arc::new(AtomicUsize::new(0));
+
+        let pa = Arc::clone(&primary_anon);
+        let pk = Arc::clone(&primary_auth);
+        let aa = Arc::clone(&apex_saw_auth);
+        let ah = Arc::clone(&apex_hits);
+
+        let app = axum::Router::new()
+            .route(
+                "/primary/api/v1/model-plaza",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let pa = Arc::clone(&pa);
+                    let pk = Arc::clone(&pk);
+                    async move {
+                        if headers.get(axum::http::header::AUTHORIZATION).is_some() {
+                            pk.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({"error": "invalid jwt"})),
+                            )
+                        } else {
+                            pa.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::FORBIDDEN,
+                                axum::Json(serde_json::json!({"error": "forbidden"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/apex/api/v1/model-plaza",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let aa = Arc::clone(&aa);
+                    let ah = Arc::clone(&ah);
+                    async move {
+                        ah.fetch_add(1, Ordering::SeqCst);
+                        if headers.get(axum::http::header::AUTHORIZATION).is_some() {
+                            aa.store(true, Ordering::SeqCst);
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({"error": "key leaked"})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "data": {
+                                    "groups": [{
+                                        "id": 1,
+                                        "name": "Standard",
+                                        "rate_multiplier": 0.5,
+                                        "models": [{
+                                            "name": "gpt-6",
+                                            "pricing": {
+                                                "billing_mode": "token",
+                                                "input_price": 2e-6,
+                                                "output_price": 8e-6
+                                            }
+                                        }]
+                                    }]
+                                }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new().unwrap();
+        let candidates = vec![
+            reqwest::Url::parse(&format!("http://{addr}/primary/api/v1/model-plaza")).unwrap(),
+            reqwest::Url::parse(&format!("http://{addr}/apex/api/v1/model-plaza")).unwrap(),
+        ];
+        let hint = Sub2ApiPlazaHint {
+            account_models: &["gpt-6".to_string()],
+            ..Default::default()
+        };
+        let cat = sub2api_plaza_call_prices_urls(
+            &client,
+            candidates,
+            Some("sk-must-not-leak-to-apex"),
+            &hint,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary_anon.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_auth.load(Ordering::SeqCst), 1);
+        assert_eq!(apex_hits.load(Ordering::SeqCst), 1);
+        assert!(!apex_saw_auth.load(Ordering::SeqCst));
+        assert_eq!(cat.token_quote_count(), 1);
     }
 }

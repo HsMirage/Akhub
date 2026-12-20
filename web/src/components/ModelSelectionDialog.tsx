@@ -1490,6 +1490,25 @@ const ModelRow = memo(function ModelRow({
                 ) : null;
               })()}
             </div>
+          ) : row.upstream_billing_mode === "token" &&
+            (row.upstream_input_price != null || row.upstream_output_price != null) ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span className="mono text-faint" style={{ fontSize: 11 }}>
+                {(() => {
+                  const cur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+                  const prefix =
+                    cur === "" || cur === "USD"
+                      ? "$"
+                      : cur === "CNY" || cur === "RMB"
+                        ? "¥"
+                        : `${cur} `;
+                  return `${prefix}${row.upstream_input_price ?? "—"} / ${prefix}${row.upstream_output_price ?? "—"}`;
+                })()}
+              </span>
+              <span className="text-faint" style={{ fontSize: 10 }}>
+                基准 / MTok
+              </span>
+            </div>
           ) : (
             <span className="text-faint" style={{ fontSize: 12 }}>
               按倍率

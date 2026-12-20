@@ -22,8 +22,10 @@ use crate::storage::Store;
 pub const VERIFIER_KEY: &str = "master_key_verifier";
 /// 分组 Key pepper（已密封）在 `app_settings` 里的键。
 pub const PEPPER_KEY: &str = "group_key_pepper";
-/// 这两条都与本机主密钥绑定，绝不能随备份原样搬到另一台机器。
-pub const MACHINE_BOUND_SETTINGS: [&str; 2] = [VERIFIER_KEY, PEPPER_KEY];
+/// 下游 Sub2API 管理员令牌（已密封）在 `app_settings` 里的键。
+pub const DOWNSTREAM_TOKEN_KEY: &str = crate::downstream::TOKEN_KEY;
+/// 这些都与本机主密钥绑定，绝不能随备份原样搬到另一台机器。
+pub const MACHINE_BOUND_SETTINGS: [&str; 3] = [VERIFIER_KEY, PEPPER_KEY, DOWNSTREAM_TOKEN_KEY];
 
 /// 校验值的明文。内容无所谓，只要固定。
 const VERIFIER_PLAINTEXT: &[u8] = b"akhub:master-key-verifier:v1";

@@ -261,6 +261,14 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/api/auth/logout", post(logout))
         .route("/admin/api/overview", get(r::overview))
         .route(
+            "/admin/api/downstream-pricing",
+            get(r::get_downstream_pricing).put(r::update_downstream_pricing),
+        )
+        .route(
+            "/admin/api/downstream-pricing/refresh",
+            post(r::refresh_downstream_pricing),
+        )
+        .route(
             "/admin/api/groups",
             get(r::list_groups).post(r::create_group),
         )

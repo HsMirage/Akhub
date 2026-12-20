@@ -48,6 +48,8 @@ pub struct TargetView {
     pub manual_call_price: Option<Multiplier>,
     /// 模型级媒体端点能力覆盖（优先于账号级 `account.media_capabilities`）。
     pub media_capabilities: Option<MediaCapabilities>,
+    /// 上游模型基准价格快照（含 Token 计费模式与单价，供下游 Sub2API 定价门控比对）。
+    pub upstream_price: crate::multiplier::probe::ModelPriceQuote,
 }
 
 impl TargetView {
@@ -464,6 +466,7 @@ fn build_with_account_models(
         Option<Multiplier>,
         Option<Multiplier>,
         Option<MediaCapabilities>,
+        crate::multiplier::probe::ModelPriceQuote,
     );
     let model_meta_by_row: HashMap<(String, String), ModelRowMeta> = account_models
         .into_iter()
@@ -474,6 +477,7 @@ fn build_with_account_models(
                     row.upstream_call_price,
                     row.manual_call_price,
                     row.media_capabilities,
+                    row.upstream_price,
                 ),
             )
         })
@@ -534,10 +538,18 @@ fn build_with_account_models(
         }
         // 调度目标不再有独立优先级：统一继承账号默认人工优先级（§9.2 修订）。
         let priority = account.default_priority;
-        let (upstream_call_price, manual_call_price, media_capabilities) = model_meta_by_row
-            .get(&(target.account_id.clone(), target.upstream_model.clone()))
-            .cloned()
-            .unwrap_or((None, None, None));
+        let (upstream_call_price, manual_call_price, media_capabilities, upstream_price) =
+            model_meta_by_row
+                .get(&(target.account_id.clone(), target.upstream_model.clone()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    (
+                        None,
+                        None,
+                        None,
+                        crate::multiplier::probe::ModelPriceQuote::default(),
+                    )
+                });
         targets_by_model
             .entry(target.logical_model_id.clone())
             .or_default()
@@ -548,6 +560,7 @@ fn build_with_account_models(
                 upstream_call_price,
                 manual_call_price,
                 media_capabilities,
+                upstream_price,
             }));
     }
 
@@ -617,6 +630,9 @@ mod tests {
             max_wait_secs: 60,
             allow_managed_background: false,
             allow_degrade: true,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: true,
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }

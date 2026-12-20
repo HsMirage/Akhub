@@ -11,6 +11,8 @@ import type {
   CostView,
   DeleteAccountResult,
   DispatchTarget,
+  DownstreamPricing,
+  DownstreamPricingPatch,
   Group,
   KeyReveal,
   Limits,
@@ -198,6 +200,8 @@ const post = <T>(path: string, body?: unknown, options?: RequestOptions) =>
   request<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined }, options);
 const patch = <T>(path: string, body: unknown) =>
   request<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+const put = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: "PUT", body: JSON.stringify(body) });
 const del = (path: string) => request<void>(path, { method: "DELETE" });
 
 /** 新建分组的输入。倍率一律以字符串传递，避免浮点误差。 */
@@ -208,6 +212,9 @@ export interface GroupInput {
   queue_capacity?: number;
   max_wait_secs?: number;
   allow_degrade?: boolean;
+  downstream_group_id?: number;
+  downstream_group_name?: string;
+  enforce_downstream_price?: boolean;
 }
 
 export interface AccountInput {
@@ -579,4 +586,9 @@ export const api = {
     post<NewApiSite>("/new-api-sites", { base_url, user_id, access_token }),
   deleteNewApiSite: (base_url: string) =>
     del(`/new-api-sites?base_url=${encodeURIComponent(base_url)}`),
+  /** 下游 Sub2API 定价门控配置、状态与手动刷新。 */
+  downstreamPricing: () => request<DownstreamPricing>("/downstream-pricing"),
+  updateDownstreamPricing: (values: DownstreamPricingPatch) =>
+    put<DownstreamPricing>("/downstream-pricing", values),
+  refreshDownstreamPricing: () => post<DownstreamPricing>("/downstream-pricing/refresh"),
 };

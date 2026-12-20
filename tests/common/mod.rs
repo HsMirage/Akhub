@@ -857,6 +857,9 @@ pub async fn spawn_akhub_at(dir: &std::path::Path, key: Option<&str>) -> Option<
                 max_wait_secs: 60,
                 allow_managed_background: false,
                 allow_degrade: true,
+                downstream_group_id: None,
+                downstream_group_name: None,
+                enforce_downstream_price: true,
                 created_at: OffsetDateTime::now_utc(),
             };
             state.store.insert_group(&group).await.unwrap();
@@ -935,6 +938,9 @@ pub async fn spawn_akhub_with(settings: Settings, configure: impl FnOnce(&mut Gr
         max_wait_secs: 60,
         allow_managed_background: false,
         allow_degrade: true,
+        downstream_group_id: None,
+        downstream_group_name: None,
+        enforce_downstream_price: true,
         created_at: OffsetDateTime::now_utc(),
     };
     configure(&mut group);
@@ -1219,6 +1225,7 @@ pub async fn wire_extra_target_with_media(
                 upstream_call_price: None,
                 manual_call_price: None,
                 media_capabilities,
+                upstream_price: akhub::multiplier::probe::ModelPriceQuote::default(),
                 discovered_at: akhub::storage::now_unix(),
             },
         )

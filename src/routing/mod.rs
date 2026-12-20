@@ -30,6 +30,8 @@ pub enum Ineligible {
     Disabled,
     /// 有效倍率高于分组倍率上限（§11.1）。
     MultiplierExceeded,
+    /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，立即停止调用。
+    DownstreamPriceExceeded(String),
     /// 自动倍率未知且已超过宽限期（§11.4）。
     MultiplierUnknown,
     /// 这个账号**结构上**表达不了本次请求（没有可用端点，§14.3、§14.8）。
@@ -51,6 +53,7 @@ impl Ineligible {
         match self {
             Self::Disabled => "已停用".to_string(),
             Self::MultiplierExceeded => "倍率超限".to_string(),
+            Self::DownstreamPriceExceeded(_) => "高于下游售价".to_string(),
             Self::MultiplierUnknown => "倍率未知".to_string(),
             Self::Unsupported(_) => "能力不支持".to_string(),
             Self::Unavailable(reason, key) => {
@@ -81,6 +84,7 @@ impl Ineligible {
     fn describe_detailed(&self) -> String {
         match self {
             Self::Unsupported(detail) => format!("{}（{detail}）", self.describe()),
+            Self::DownstreamPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
             other => other.describe(),
         }
     }
@@ -97,14 +101,18 @@ impl Ineligible {
             Self::Unavailable(reason, _) if reason.is_queueable() => 0,
             Self::Unavailable(_, _) => 2,
             Self::Unsupported(_) => 3,
-            Self::MultiplierExceeded | Self::MultiplierUnknown => 4,
+            Self::MultiplierExceeded
+            | Self::DownstreamPriceExceeded(_)
+            | Self::MultiplierUnknown => 4,
             Self::Disabled => 5,
         }
     }
 
     fn error_code(&self) -> ErrorCode {
         match self {
-            Self::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+            Self::MultiplierExceeded | Self::DownstreamPriceExceeded(_) => {
+                ErrorCode::MultiplierExceeded
+            }
             Self::MultiplierUnknown => ErrorCode::MultiplierUnknown,
             Self::Unsupported(_) => ErrorCode::UnsupportedParameter,
             Self::Unavailable(health::Unavailable::RateLimited, _) => ErrorCode::RateLimited,
@@ -357,6 +365,10 @@ pub struct Context<'a> {
     pub health: &'a health::Registry,
     pub perf: &'a score::Registry,
     pub multipliers: &'a multiplier::View,
+    /// 下游 Sub2API 分组倍率与模型价格快照（可选；为 `None` 时跳过下游门控）。
+    pub downstream: Option<&'a crate::downstream::View>,
+    /// 本次请求对应的逻辑模型名（用于按对外模型名查找下游售价）。
+    pub logical_model: Option<&'a str>,
     /// 账号内 Key 池的快照（§4.2.1）。
     pub credentials: &'a crate::credential::CredentialPool,
     /// 端点成功记录：只作为本次候选的排序提示（§14.3）。
@@ -395,6 +407,8 @@ impl Context<'_> {
             health: self.health,
             perf: self.perf,
             multipliers: self.multipliers,
+            downstream: self.downstream,
+            logical_model: self.logical_model,
             credentials: self.credentials,
             evidence: self.evidence,
             translation: self.translation,
@@ -420,6 +434,16 @@ pub fn check_eligibility(
     target: &TargetView,
     context: &Context<'_>,
 ) -> Result<(Multiplier, Vec<Choice>), Ineligible> {
+    check_eligibility_for_model(group, target, context.logical_model, context)
+}
+
+/// 判定单个目标在指定逻辑模型上是否合格（同时校验倍率上限与下游 Sub2API 售价门控）。
+pub fn check_eligibility_for_model(
+    group: &GroupView,
+    target: &TargetView,
+    logical_model: Option<&str>,
+    context: &Context<'_>,
+) -> Result<(Multiplier, Vec<Choice>), Ineligible> {
     if !target.target.enabled || !target.account.enabled {
         return Err(Ineligible::Disabled);
     }
@@ -436,6 +460,19 @@ pub fn check_eligibility(
     // 倍率门必须在定点域内比较：等于上限允许调用，高于则拒绝（§11.1）。
     if effective.value > group.group.multiplier_limit {
         return Err(Ineligible::MultiplierExceeded);
+    }
+    // 下游 Sub2API 售价门控：有效倍率或折算 USD 绝对价格高于下游售价时立即停调。
+    if let Some(downstream) = context.downstream
+        && let Some(model_name) = logical_model.or(context.logical_model)
+        && let Some(detail) = downstream.evaluate_target(
+            &group.group,
+            target,
+            model_name,
+            effective.value,
+            context.now_unix,
+        )
+    {
+        return Err(Ineligible::DownstreamPriceExceeded(detail));
     }
 
     // Key 级资格：账号必须至少有一把启用的 Key。先于端点与能力判定：没有可用
@@ -615,7 +652,7 @@ pub fn plan(
     let mut wait: Option<Duration> = None;
     for target in &model.targets {
         let is_backup = target.account.is_backup;
-        match check_eligibility(group, target, context) {
+        match check_eligibility_for_model(group, target, Some(&model.model.name), context) {
             Ok((multiplier, choices)) => {
                 let entry = (Arc::clone(target), multiplier, choices, None, false, 0);
                 if is_backup {
@@ -798,7 +835,7 @@ pub(crate) fn recovery_candidate(
         if previous.find(&target.target.id).is_some() {
             continue;
         }
-        match check_eligibility(group, target, context) {
+        match check_eligibility_for_model(group, target, Some(&model.model.name), context) {
             Ok((multiplier, choices)) => {
                 ready.push((Arc::clone(target), multiplier, choices, None, false, 0))
             }
@@ -1263,13 +1300,28 @@ fn failure(
     }
     // 倍率相关的原因最值得单独报出——它是"你的钱包在拦你"，客户端重试没有
     // 意义，必须映射到不可重试的状态码（§18.3）。
-    if all(|r| *r == Ineligible::MultiplierExceeded) {
-        return SelectionFailure {
-            code: ErrorCode::MultiplierExceeded,
-            message: format!(
+    if all(|r| {
+        matches!(
+            r,
+            Ineligible::MultiplierExceeded | Ineligible::DownstreamPriceExceeded(_)
+        )
+    }) {
+        let down_detail = reasons.iter().find_map(|r| match r {
+            Ineligible::DownstreamPriceExceeded(detail) => Some(detail.as_str()),
+            _ => None,
+        });
+        let message = match down_detail {
+            Some(detail) => {
+                format!("逻辑模型 {model_name} 的所有目标都高于分组上限或下游售价：{detail}")
+            }
+            None => format!(
                 "逻辑模型 {model_name} 的所有目标有效倍率都高于分组上限 {}",
                 group.group.multiplier_limit
             ),
+        };
+        return SelectionFailure {
+            code: ErrorCode::MultiplierExceeded,
+            message,
             filtered,
             wait: None,
         };
@@ -1277,7 +1329,9 @@ fn failure(
     if all(|r| {
         matches!(
             r,
-            Ineligible::MultiplierUnknown | Ineligible::MultiplierExceeded
+            Ineligible::MultiplierUnknown
+                | Ineligible::MultiplierExceeded
+                | Ineligible::DownstreamPriceExceeded(_)
         )
     }) {
         return SelectionFailure {
@@ -1496,6 +1550,7 @@ mod tests {
             upstream_call_price: None,
             manual_call_price: None,
             media_capabilities: None,
+            upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
         })
     }
 
@@ -1520,6 +1575,7 @@ mod tests {
             upstream_call_price: None,
             manual_call_price: None,
             media_capabilities: None,
+            upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
         })
     }
 
@@ -1554,6 +1610,9 @@ mod tests {
                 max_wait_secs: 60,
                 allow_managed_background: false,
                 allow_degrade: true,
+                downstream_group_id: None,
+                downstream_group_name: None,
+                enforce_downstream_price: true,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             },
             models,
@@ -1626,6 +1685,8 @@ mod tests {
                 streaming: false,
                 bound_credential: None,
                 request_bytes: 0,
+                downstream: None,
+                logical_model: None,
                 now_unix: 0,
                 now: std::time::Instant::now(),
             }
@@ -1826,6 +1887,8 @@ mod tests {
             streaming: false,
             bound_credential: None,
             request_bytes: 0,
+            downstream: None,
+            logical_model: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -1871,6 +1934,8 @@ mod tests {
             streaming: false,
             bound_credential: None,
             request_bytes: 0,
+            downstream: None,
+            logical_model: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -1921,6 +1986,8 @@ mod tests {
             streaming: false,
             bound_credential: None,
             request_bytes: 0,
+            downstream: None,
+            logical_model: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -2326,6 +2393,8 @@ mod tests {
             streaming: false,
             bound_credential: None,
             request_bytes: 0,
+            downstream: None,
+            logical_model: None,
             now_unix: 1,
             now: std::time::Instant::now(),
         };
@@ -2507,6 +2576,8 @@ mod tests {
             streaming: false,
             bound_credential: None,
             request_bytes: 0,
+            downstream: None,
+            logical_model: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };

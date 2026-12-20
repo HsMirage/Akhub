@@ -28,6 +28,7 @@ export type TargetStatus =
   | "missing_model"
   | "multiplier_unknown"
   | "multiplier_exceeded"
+  | "downstream_price_exceeded"
   | "multiplier_stale";
 
 /** RPM / TPM / 最大并发；null 表示不限（§17.1）。 */
@@ -70,6 +71,14 @@ export interface Group {
   max_wait_secs: number;
   allow_degrade: boolean;
   allow_managed_background: boolean;
+  /** 绑定的下游 Sub2API 分组 ID（可选；优先于名称匹配）。 */
+  downstream_group_id: number | null;
+  /** 绑定的下游 Sub2API 分组名（可选；均空时按分组名自动匹配）。 */
+  downstream_group_name: string | null;
+  /** 命中下游 Sub2API 分组时是否启用倍率与绝对价格门控。 */
+  enforce_downstream_price: boolean;
+  /** 当前命中的下游 Sub2API 分组生效倍率（未启用或未匹配时为 null）。 */
+  downstream_rate_multiplier: string | null;
   logical_models: number;
   dispatch_targets: number;
   /** 该分组当前的告警（§6.3）。 */
@@ -80,6 +89,45 @@ export interface Group {
 export interface GroupAlert {
   level: "danger" | "warn";
   text: string;
+}
+
+export interface DownstreamGroupSummary {
+  id: number;
+  name: string;
+  platform: string;
+  rate_multiplier: string;
+  effective_rate_multiplier: string;
+  image_rate_independent: boolean;
+  image_rate_multiplier: string | null;
+  models: number;
+}
+
+export interface DownstreamPricing {
+  enabled: boolean;
+  base_url: string;
+  allow_private_network: boolean;
+  refresh_secs: number;
+  cny_per_usd: string;
+  max_stale_secs: number;
+  peak_tz_offset_hours: number;
+  has_admin_token: boolean;
+  refreshed_at: number | null;
+  stale: boolean;
+  last_error: string | null;
+  groups: DownstreamGroupSummary[];
+}
+
+export interface DownstreamPricingPatch {
+  enabled?: boolean;
+  base_url?: string;
+  allow_private_network?: boolean;
+  refresh_secs?: number;
+  cny_per_usd?: string;
+  max_stale_secs?: number;
+  peak_tz_offset_hours?: number;
+  /** 留空或省略保持不变；传非空字符串覆盖并密封落库。 */
+  admin_token?: string;
+  clear_admin_token?: boolean;
 }
 
 export interface Account {
@@ -255,6 +303,18 @@ export interface AccountModel {
   effective_call_price?: string | null;
   /** 当前生效按次单价的来源。 */
   call_price_source?: CallPriceSource | null;
+  /** 上游计费模式（token / per_request / image / video）。 */
+  upstream_billing_mode?: string | null;
+  /** 上游报价币种（为空默认 USD）。 */
+  upstream_price_currency?: string | null;
+  /** 上游 Token 输入基准价（每百万 Token，未乘倍率）。 */
+  upstream_input_price?: string | null;
+  /** 上游 Token 输出基准价（每百万 Token，未乘倍率）。 */
+  upstream_output_price?: string | null;
+  /** 上游 Token 缓存读基准价（每百万 Token，未乘倍率）。 */
+  upstream_cache_read_price?: string | null;
+  /** 上游 Token 缓存写基准价（每百万 Token，未乘倍率）。 */
+  upstream_cache_write_price?: string | null;
 }
 
 /** 同步账号模型按次价格的响应。 */
@@ -921,6 +981,7 @@ export const TARGET_STATUS_LABELS: Record<TargetStatus, string> = {
   missing_model: "上游已下架",
   multiplier_unknown: "倍率未知",
   multiplier_exceeded: "倍率超限",
+  downstream_price_exceeded: "超下游售价",
   multiplier_stale: "倍率过期",
 };
 

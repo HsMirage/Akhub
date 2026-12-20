@@ -44,7 +44,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `dearest_call_price`。
 ///
 /// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -189,6 +189,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 32 {
                 migrate_v31_to_v32(pool).await?;
+            }
+            if version < 33 {
+                migrate_v32_to_v33(pool).await?;
             }
         }
         Some(_) => {}
@@ -679,6 +682,60 @@ async fn migrate_v31_to_v32(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// v32 → v33：为 `groups` 新增下游 Sub2API 分组绑定与价格门控列，为 `account_models` 新增上游基准价格快照列。
+async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v33 迁移事务失败")?;
+
+    let group_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 groups 列清单失败")?;
+    for (col, ddl) in [
+        ("downstream_group_id", "INTEGER"),
+        ("downstream_group_name", "TEXT"),
+        ("enforce_downstream_price", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !group_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE groups ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v33 迁移新增 groups.{col} 失败"))?;
+        }
+    }
+
+    let model_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 account_models 列清单失败")?;
+    for (col, ddl) in [
+        ("upstream_billing_mode", "TEXT"),
+        ("upstream_price_currency", "TEXT"),
+        ("upstream_input_price", "INTEGER"),
+        ("upstream_output_price", "INTEGER"),
+        ("upstream_cache_read_price", "INTEGER"),
+        ("upstream_cache_write_price", "INTEGER"),
+    ] {
+        if !model_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE account_models ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v33 迁移新增 account_models.{col} 失败"))?;
+        }
+    }
+
+    write_schema_version_of(&mut tx, 33).await?;
+    tx.commit().await.context("提交 v33 迁移失败")?;
+    tracing::info!("数据库结构已从 v32 升级到 v33");
+    Ok(())
+}
+
 /// 打开一个仅存在于内存中的数据库，供测试使用。
 pub async fn open_in_memory() -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -699,4 +756,81 @@ async fn apply_schema(pool: &SqlitePool) -> Result<()> {
 /// 当前 Unix 秒。
 pub fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migrate_v32_to_v33_adds_columns_and_preserves_existing_rows() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '32', 0);
+            CREATE TABLE groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            INSERT INTO groups (id, name) VALUES ('grp_legacy', 'legacy');
+            CREATE TABLE account_models (
+                account_id TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                PRIMARY KEY (account_id, upstream_model)
+            );
+            INSERT INTO account_models (account_id, upstream_model) VALUES ('acc_1', 'gpt-test');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v32_to_v33(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v32_to_v33(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "33");
+
+        let (down_id, down_name, enforce): (Option<i64>, Option<String>, i64) = sqlx::query_as(
+            "SELECT downstream_group_id, downstream_group_name, enforce_downstream_price FROM groups WHERE id = 'grp_legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(down_id, None);
+        assert_eq!(down_name, None);
+        assert_eq!(enforce, 1);
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "upstream_billing_mode",
+            "upstream_price_currency",
+            "upstream_input_price",
+            "upstream_output_price",
+            "upstream_cache_read_price",
+            "upstream_cache_write_price",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "account_models 缺少列 {expected}"
+            );
+        }
+    }
 }

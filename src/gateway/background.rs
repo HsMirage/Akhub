@@ -744,10 +744,13 @@ fn native_background_available(forward: &crate::gateway::passthrough::Forward) -
         .get("stream")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let downstream = forward.state.runtime.downstream.view();
     let context = crate::routing::Context {
         health: &forward.state.runtime.health,
         perf: &forward.state.runtime.perf,
         multipliers: &multipliers,
+        downstream: Some(&downstream),
+        logical_model: Some(&forward.logical_model),
         credentials: &credentials,
         evidence: &forward.state.runtime.evidence,
         translation: &translation,

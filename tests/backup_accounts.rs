@@ -424,6 +424,7 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
                     upstream_call_price: None,
                     manual_call_price: None,
                     media_capabilities: None,
+                    upstream_price: akhub::multiplier::probe::ModelPriceQuote::default(),
                     discovered_at: 1,
                 },
             )
@@ -526,6 +527,7 @@ async fn admin_api_backup_flags_per_group_independence_alerts_and_backup_restore
                 upstream_call_price: None,
                 manual_call_price: None,
                 media_capabilities: None,
+                upstream_price: akhub::multiplier::probe::ModelPriceQuote::default(),
                 discovered_at: 1,
             },
         )

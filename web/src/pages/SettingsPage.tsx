@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "../lib/api";
 import type { Data, DataPatch } from "../lib/store";
 import type {
+  DownstreamPricing,
   NewApiSite,
   Settings,
   SettingsNumericField,
@@ -10,7 +11,7 @@ import type {
   StorageMaintenanceAction,
   StorageStatsResponse,
 } from "../lib/types";
-import { formatBytes, humanizeSeconds } from "../lib/format";
+import { formatBytes, humanizeSeconds, validateMultiplier } from "../lib/format";
 import { MIN_PASSWORD_LENGTH, USERNAME_STORAGE_KEY } from "../lib/policy";
 import {
   Badge,
@@ -23,10 +24,11 @@ import {
   useToast,
 } from "../components/ui";
 
-type SettingsTab = "runtime" | "sites" | "storage" | "security";
+type SettingsTab = "runtime" | "downstream" | "sites" | "storage" | "security";
 
 const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
   { value: "runtime", label: "运行参数" },
+  { value: "downstream", label: "下游定价门控" },
   { value: "sites", label: "New API 站点" },
   { value: "storage", label: "存储与维护" },
   { value: "security", label: "安全、备份与关于" },
@@ -376,6 +378,126 @@ export function Settings({
     }
   };
 
+  // 下游 Sub2API 定价门控配置与快照状态。
+  const [downstream, setDownstream] = useState<DownstreamPricing | null>(null);
+  const [dsEnabled, setDsEnabled] = useState(false);
+  const [dsBaseUrl, setDsBaseUrl] = useState("");
+  const [dsAllowPrivate, setDsAllowPrivate] = useState(false);
+  const [dsRefreshSecs, setDsRefreshSecs] = useState("300");
+  const [dsMaxStaleSecs, setDsMaxStaleSecs] = useState("3600");
+  const [dsCnyPerUsd, setDsCnyPerUsd] = useState("7.2");
+  const [dsPeakOffset, setDsPeakOffset] = useState("8");
+  const [dsAdminToken, setDsAdminToken] = useState("");
+  const [dsSaving, setDsSaving] = useState(false);
+  const [dsRefreshing, setDsRefreshing] = useState(false);
+  const [dsLoaded, setDsLoaded] = useState(false);
+  const [dsLoadError, setDsLoadError] = useState<string | null>(null);
+
+  const applyDownstreamDto = (dto: DownstreamPricing) => {
+    setDownstream(dto);
+    setDsEnabled(dto.enabled);
+    setDsBaseUrl(dto.base_url);
+    setDsAllowPrivate(dto.allow_private_network);
+    setDsRefreshSecs(String(dto.refresh_secs));
+    setDsMaxStaleSecs(String(dto.max_stale_secs));
+    setDsCnyPerUsd(dto.cny_per_usd);
+    setDsPeakOffset(String(dto.peak_tz_offset_hours));
+  };
+
+  const loadDownstream = useCallback(async () => {
+    setDsLoadError(null);
+    try {
+      const dto = await api.downstreamPricing();
+      applyDownstreamDto(dto);
+      setDsLoaded(true);
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : "读取下游定价配置失败";
+      setDsLoadError(msg);
+      toast.error(msg);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    if (tab === "downstream") void loadDownstream();
+  }, [tab, loadDownstream]);
+
+  const dsRateErr = validateMultiplier(dsCnyPerUsd);
+  const dsRefreshNum = Number(dsRefreshSecs);
+  const dsRefreshErr =
+    Number.isInteger(dsRefreshNum) && dsRefreshNum >= 30 && dsRefreshNum <= 3600
+      ? null
+      : "必须在 30 到 3600 之间";
+  const dsStaleNum = Number(dsMaxStaleSecs);
+  const dsStaleErr =
+    Number.isInteger(dsStaleNum) && dsStaleNum >= 60 && dsStaleNum <= 86400
+      ? null
+      : "必须在 60 到 86400 之间";
+  const dsOffsetNum = Number(dsPeakOffset);
+  const dsOffsetErr =
+    Number.isInteger(dsOffsetNum) && dsOffsetNum >= -12 && dsOffsetNum <= 14
+      ? null
+      : "必须在 -12 到 14 之间";
+  const dsUrlErr =
+    dsEnabled && !dsBaseUrl.trim() ? "启用下游定价门控时必须填写 Sub2API 地址" : null;
+  const dsInvalid = !!dsRateErr || !!dsRefreshErr || !!dsStaleErr || !!dsOffsetErr || !!dsUrlErr;
+
+  const saveDownstream = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!dsLoaded || dsSaving || dsInvalid) return;
+    setDsSaving(true);
+    try {
+      const updated = await api.updateDownstreamPricing({
+        enabled: dsEnabled,
+        base_url: dsBaseUrl.trim(),
+        allow_private_network: dsAllowPrivate,
+        refresh_secs: dsRefreshNum,
+        max_stale_secs: dsStaleNum,
+        cny_per_usd: dsCnyPerUsd.trim(),
+        peak_tz_offset_hours: dsOffsetNum,
+        ...(dsAdminToken.trim() ? { admin_token: dsAdminToken.trim() } : {}),
+      });
+      setDsAdminToken("");
+      applyDownstreamDto(updated);
+      refreshSoon();
+      toast.success(dsEnabled ? "下游定价配置已保存，正在刷新价格快照" : "下游定价门控已保存并关闭");
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "保存下游定价配置失败");
+    } finally {
+      setDsSaving(false);
+    }
+  };
+
+  const clearDownstreamToken = async () => {
+    if (!dsLoaded || dsSaving) return;
+    setDsSaving(true);
+    try {
+      const updated = await api.updateDownstreamPricing({ clear_admin_token: true });
+      setDsAdminToken("");
+      // 仅更新状态摘要，保留管理员尚未保存的表单修改。
+      setDownstream(updated);
+      toast.success("已清除保存的下游管理员令牌");
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "清除令牌失败");
+    } finally {
+      setDsSaving(false);
+    }
+  };
+
+  const refreshDownstreamNow = async () => {
+    setDsRefreshing(true);
+    try {
+      const updated = await api.refreshDownstreamPricing();
+      // 仅更新同步快照摘要，避免覆盖管理员尚未保存的表单编辑。
+      setDownstream(updated);
+      refreshSoon();
+      toast.success(`已刷新下游 Sub2API 分组定价（${updated.groups.length} 个分组）`);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "刷新下游定价失败");
+    } finally {
+      setDsRefreshing(false);
+    }
+  };
+
   useEffect(() => {
     void loadSites();
     // 只在进入设置页时拉一次。
@@ -603,6 +725,263 @@ export function Settings({
             请求体上限按 bytes 保存；只有发生变化的字段会提交。
           </p>
         </form>
+      </section>
+      )}
+
+      {tab === "downstream" && (
+      <section className="section">
+        <header className="section-head">
+          <h2 className="section-title">下游 Sub2API 定价门控</h2>
+          <span className="section-desc">
+            定时读取下游分组倍率与模型价格；高于下游售价的上游目标会在调度热路径自动停调（实时防倒挂）。
+          </span>
+        </header>
+        <div className="section-body">
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            {!dsLoaded ? (
+              <Badge tone={dsLoadError ? "danger" : "neutral"} dot>
+                {dsLoadError ? "读取失败" : "读取配置中…"}
+              </Badge>
+            ) : (
+              <Badge tone={downstream?.enabled ? "success" : "neutral"} dot>
+                {downstream?.enabled ? "已启用" : "未启用"}
+              </Badge>
+            )}
+            {dsLoadError && (
+              <Button type="button" size="sm" variant="secondary" onClick={() => void loadDownstream()}>
+                重试读取
+              </Button>
+            )}
+            {downstream?.stale && (
+              <Badge tone="warn" dot>
+                快照已过期（沿用上次有效值）
+              </Badge>
+            )}
+            <Badge tone="info">
+              已同步 {downstream?.groups.length ?? 0} 个下游分组
+            </Badge>
+            {downstream?.refreshed_at && (
+              <span className="text-faint" style={{ fontSize: 12 }}>
+                上次同步：{new Date(downstream.refreshed_at * 1000).toLocaleString()}
+              </span>
+            )}
+            {downstream?.has_admin_token && (
+              <Badge tone="neutral">已保存管理员令牌（覆盖专属分组）</Badge>
+            )}
+          </div>
+          {downstream?.last_error && (
+            <p className="field-error" style={{ marginBottom: 12 }}>
+              最近错误：{downstream.last_error}
+            </p>
+          )}
+
+          <form className="form-grid" onSubmit={saveDownstream}>
+            <div className="form-row-2">
+              <Field label="启用门控" hint="关闭时仅按各分组手动倍率上限拦截。">
+                {(id) => (
+                  <select
+                    id={id}
+                    className="select"
+                    value={dsEnabled ? "on" : "off"}
+                    onChange={(e) => setDsEnabled(e.target.value === "on")}
+                  >
+                    <option value="off">关闭（默认）</option>
+                    <option value="on">启用（按 Sub2API 售价实时停调超价渠道）</option>
+                  </select>
+                )}
+              </Field>
+              <Field
+                label="允许内网地址"
+                hint="下游 Sub2API 部署在同机/私网时开启，否则按 SSRF 策略拦截。"
+              >
+                {(id) => (
+                  <select
+                    id={id}
+                    className="select"
+                    value={dsAllowPrivate ? "on" : "off"}
+                    onChange={(e) => setDsAllowPrivate(e.target.value === "on")}
+                  >
+                    <option value="off">禁止（默认）</option>
+                    <option value="on">允许</option>
+                  </select>
+                )}
+              </Field>
+            </div>
+
+            <Field
+              label="Sub2API 地址"
+              error={dsUrlErr ?? undefined}
+              hint="填写下游站根地址（例如 https://your-sub2api.example.com），不要带 /api/v1。"
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  className="input mono"
+                  value={dsBaseUrl}
+                  onChange={(e) => setDsBaseUrl(e.target.value)}
+                  placeholder="https://your-sub2api.example.com"
+                />
+              )}
+            </Field>
+
+            <div className="form-row-2">
+              <Field
+                label="刷新间隔（秒）"
+                error={dsRefreshErr ?? undefined}
+                hint="范围 30–3600 秒。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="number"
+                    min={30}
+                    max={3600}
+                    value={dsRefreshSecs}
+                    onChange={(e) => setDsRefreshSecs(e.target.value)}
+                  />
+                )}
+              </Field>
+              <Field
+                label="过期告警阈值（秒）"
+                error={dsStaleErr ?? undefined}
+                hint="超时仅告警并保留上次快照，不会因下游短暂重启中断全部请求。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="number"
+                    min={60}
+                    max={86400}
+                    value={dsMaxStaleSecs}
+                    onChange={(e) => setDsMaxStaleSecs(e.target.value)}
+                  />
+                )}
+              </Field>
+            </div>
+
+            <div className="form-row-2">
+              <Field
+                label="CNY / USD 汇率"
+                error={dsRateErr ?? undefined}
+                hint="用于将人民币计价模型折算为 USD 对比（成本向上取整、售价向下取整）。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    value={dsCnyPerUsd}
+                    onChange={(e) => setDsCnyPerUsd(e.target.value)}
+                    placeholder="7.2"
+                  />
+                )}
+              </Field>
+              <Field
+                label="高峰时段时区偏移（小时）"
+                error={dsOffsetErr ?? undefined}
+                hint="UTC 偏移小时数；东八区填 8（与 Sub2API 默认时区一致）。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="number"
+                    min={-12}
+                    max={14}
+                    value={dsPeakOffset}
+                    onChange={(e) => setDsPeakOffset(e.target.value)}
+                  />
+                )}
+              </Field>
+            </div>
+
+            <Field
+              label="管理员令牌（可选）"
+              hint="留空走公开 /api/v1/model-plaza；填入管理员 API Key 或 JWT 后走 /api/v1/admin/model-plaza（覆盖专属分组），使用主密钥密封落库且不进备份。"
+            >
+              {(id) => (
+                <div className="row" style={{ gap: 8 }}>
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="password"
+                    autoComplete="off"
+                    value={dsAdminToken}
+                    onChange={(e) => setDsAdminToken(e.target.value)}
+                    placeholder={downstream?.has_admin_token ? "已保存，留空保持不变" : "可选：x-api-key 或 JWT"}
+                  />
+                  {downstream?.has_admin_token && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={dsSaving}
+                      onClick={clearDownstreamToken}
+                    >
+                      清空令牌
+                    </Button>
+                  )}
+                </div>
+              )}
+            </Field>
+
+            <div className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={dsRefreshing || !downstream?.enabled}
+                onClick={refreshDownstreamNow}
+              >
+                {dsRefreshing ? "刷新中…" : "立即刷新下游价格"}
+              </Button>
+              <Button type="submit" variant="primary" disabled={!dsLoaded || dsSaving || dsInvalid}>
+                {dsSaving ? "保存中…" : "保存"}
+              </Button>
+            </div>
+          </form>
+
+          <div className="table-wrap" style={{ marginTop: 16 }}>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>分组 ID</th>
+                  <th>分组名</th>
+                  <th>平台</th>
+                  <th>基础倍率</th>
+                  <th>当前生效倍率</th>
+                  <th>图片独立倍率</th>
+                  <th>模型数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!downstream || downstream.groups.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="text-faint">
+                      暂无已同步的下游分组快照。启用并保存后点击「立即刷新下游价格」查看。
+                    </td>
+                  </tr>
+                ) : (
+                  downstream.groups.map((g) => (
+                    <tr key={`${g.id}-${g.name}`}>
+                      <td className="mono">{g.id}</td>
+                      <td className="cell-strong">{g.name}</td>
+                      <td className="cell-dim">{g.platform || "—"}</td>
+                      <td className="mono">{g.rate_multiplier}</td>
+                      <td className="mono">{g.effective_rate_multiplier}</td>
+                      <td className="mono">
+                        {g.image_rate_independent && g.image_rate_multiplier
+                          ? g.image_rate_multiplier
+                          : "—"}
+                      </td>
+                      <td className="mono">{g.models}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
       )}
 

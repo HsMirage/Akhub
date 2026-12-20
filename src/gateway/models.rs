@@ -13,7 +13,7 @@ use crate::app::SharedState;
 use crate::auth::{self, Credential};
 use crate::config::{GroupView, TargetView};
 use crate::credential::CredentialPool;
-use crate::domain::{Multiplier, Protocol};
+use crate::domain::{Group, Protocol};
 use crate::gateway::error::{ErrorCode, GatewayError};
 
 /// 逻辑模型列表。使用 `x-api-key` 的客户端拿到 Anthropic 形状，
@@ -161,19 +161,29 @@ fn resolve_gemini(
 ///
 /// 瞬时故障冷却（`cooldown` / `half_open`）与宽限期内的过期倍率（`multiplier_stale`）
 /// 仍保持可见，防止偶发抖动导致客户端缓存缺模型的列表（§7.3）。
+#[allow(clippy::too_many_arguments)]
 pub fn is_target_listable(
     state: &SharedState,
-    multiplier_limit: Multiplier,
+    group: &Group,
+    logical_model_name: &str,
     target: &TargetView,
     multipliers: &crate::multiplier::View,
+    downstream: &crate::downstream::View,
     credentials: &CredentialPool,
     now_unix: i64,
 ) -> bool {
+    let multiplier_limit = group.multiplier_limit;
     if !target.account.enabled || !target.target.enabled {
         return false;
     }
     let effective = multipliers.effective(&target.account, multiplier_limit, now_unix);
     if !effective.status.is_usable() || effective.value > multiplier_limit {
+        return false;
+    }
+    if downstream
+        .evaluate_target(group, target, logical_model_name, effective.value, now_unix)
+        .is_some()
+    {
         return false;
     }
     if state
@@ -206,9 +216,9 @@ pub fn listable_model_names_by_model(
     group: &GroupView,
 ) -> HashMap<String, Vec<String>> {
     let multipliers = state.runtime.multipliers.view();
+    let downstream = state.runtime.downstream.view();
     let credentials = state.runtime.credentials.current();
     let now_unix = crate::storage::now_unix();
-    let limit = group.group.multiplier_limit;
 
     let mut ordered_models: Vec<_> = group.models.values().collect();
     ordered_models.sort_by(|a, b| a.model.name.cmp(&b.model.name));
@@ -230,7 +240,16 @@ pub fn listable_model_names_by_model(
             .iter()
             .map(std::sync::Arc::as_ref)
             .filter(|target| {
-                is_target_listable(state, limit, target, &multipliers, &credentials, now_unix)
+                is_target_listable(
+                    state,
+                    &group.group,
+                    &model.model.name,
+                    target,
+                    &multipliers,
+                    &downstream,
+                    &credentials,
+                    now_unix,
+                )
             })
             .collect();
         if active_targets.is_empty() {
@@ -439,6 +458,7 @@ mod tests {
                     upstream_call_price: None,
                     manual_call_price: None,
                     media_capabilities: None,
+                    upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
                 })
             })
             .collect();
@@ -469,6 +489,9 @@ mod tests {
                 max_wait_secs: 60,
                 allow_managed_background: false,
                 allow_degrade: true,
+                downstream_group_id: None,
+                downstream_group_name: None,
+                enforce_downstream_price: true,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             },
             models: models

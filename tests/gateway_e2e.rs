@@ -116,6 +116,9 @@ async fn spawn_akhub() -> (String, String, SharedState, tempfile::TempDir) {
         max_wait_secs: 60,
         allow_managed_background: false,
         allow_degrade: true,
+        downstream_group_id: None,
+        downstream_group_name: None,
+        enforce_downstream_price: true,
         created_at: OffsetDateTime::now_utc(),
     };
     state.store.insert_group(&group).await.unwrap();
