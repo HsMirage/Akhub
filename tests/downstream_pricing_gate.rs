@@ -306,4 +306,253 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .collect();
     assert!(names.contains(&"gpt-test-token"));
     assert!(!names.contains(&"gpt-test-overpriced"));
+
+    // 4. 管理台 API 必须准确报告被下游门控拦截的目标状态、暂停原因、份额 0 与上游 Token 单价。
+    let setup_token = std::fs::read_to_string(hub.data_dir().join("setup-token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let admin = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let setup_resp = admin
+        .post(format!("{}/admin/api/setup", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .header("x-akhub-setup-token", &setup_token)
+        .json(&json!({"username": "admin", "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), 200);
+
+    let dp_get: Value = admin
+        .get(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dp_get["enabled"], true);
+    assert_eq!(dp_get["has_admin_token"], true);
+    assert_eq!(dp_get["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(dp_get["groups"][0]["id"], 77);
+
+    // PUT 更新周期但省略 admin_token 时必须保留原有密封令牌，随后 refresh 可正常拉取。
+    let dp_put = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"refresh_secs": 180}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dp_put.status(), 200);
+    let dp_put_body: Value = dp_put.json().await.unwrap();
+    assert_eq!(dp_put_body["refresh_secs"], 180);
+    assert_eq!(dp_put_body["has_admin_token"], true);
+
+    let dp_refresh = admin
+        .post(format!("{}/admin/api/downstream-pricing/refresh", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dp_refresh.status(), 200);
+    assert_eq!(admin_hits.load(Ordering::SeqCst), 2);
+
+    let targets_body: Value = admin
+        .get(format!("{}/admin/api/targets?limit=50&offset=0", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let targets = targets_body["data"].as_array().unwrap();
+    let find_target = |model: &str, acc_id: &str| {
+        targets
+            .iter()
+            .find(|t| t["upstream_model"] == model && t["account_id"] == acc_id)
+            .unwrap()
+    };
+    let trap_t = find_target("gpt-test-token", &trap_wired.account_id);
+    assert_eq!(trap_t["status"], "downstream_price_exceeded");
+    assert!(trap_t["pause_reason"].as_str().is_some_and(|s| s.contains("输出价")));
+    assert_eq!(trap_t["share"].as_f64().unwrap(), 0.0);
+
+    let cheap_t = find_target("gpt-test-token", &cheap_wired.account_id);
+    assert_eq!(cheap_t["status"], "active");
+    assert!(cheap_t["pause_reason"].is_null());
+    assert_eq!(cheap_t["share"].as_f64().unwrap(), 1.0);
+
+    let over_t = targets
+        .iter()
+        .find(|t| t["upstream_model"] == "gpt-test-overpriced")
+        .unwrap();
+    assert_eq!(over_t["status"], "downstream_price_exceeded");
+    assert!(over_t["pause_reason"].as_str().is_some_and(|s| s.contains("倍率")));
+    assert_eq!(over_t["share"].as_f64().unwrap(), 0.0);
+
+    let overview: Value = admin
+        .get(format!("{}/admin/api/overview", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["target_status"]["downstream_price_exceeded"], 2);
+    assert_eq!(overview["target_status"]["active"], 1);
+
+    let trap_models: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, trap_wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tm = trap_models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "gpt-test-token")
+        .unwrap();
+    assert_eq!(tm["upstream_billing_mode"], "token");
+    assert_eq!(tm["upstream_price_currency"], "USD");
+    assert_eq!(tm["upstream_input_price"], "2");
+    assert_eq!(tm["upstream_output_price"], "36");
+}
+
+#[tokio::test]
+async fn mixed_v1_models_and_plaza_preserves_token_quotes() {
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        { "id": "img-one", "per_request_pricing": { "1k": 0.04 } },
+                        { "id": "gpt-mixed-token" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/model-plaza",
+            get(|| async {
+                Json(json!({
+                    "data": {
+                        "groups": [{
+                            "id": 1,
+                            "name": "MixedGroup",
+                            "rate_multiplier": 0.25,
+                            "models": [
+                                {
+                                    "name": "gpt-mixed-token",
+                                    "pricing": {
+                                        "billing_mode": "token",
+                                        "input_price": 2e-6,
+                                        "output_price": 1e-5,
+                                        "cache_read_price": 2e-7
+                                    }
+                                },
+                                {
+                                    "name": "img-one",
+                                    "pricing": {
+                                        "billing_mode": "image",
+                                        "per_request_price": 0.09
+                                    }
+                                }
+                            ]
+                        }]
+                    }
+                }))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}");
+
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "mixed-sub2api",
+            &base_url,
+            Protocol::OpenAiChat,
+            "gpt-mixed-token",
+            "gpt-mixed-token",
+            50,
+        )
+        .multiplier(MultiplierMode::Sub2Api, "0.25"),
+    )
+    .await;
+    for model in ["img-one", "gpt-mixed-token"] {
+        hub.state
+            .store
+            .upsert_account_model(
+                &wired.account_id,
+                &AccountModelRow {
+                    upstream_model: model.into(),
+                    public_name: model.into(),
+                    selected: true,
+                    excluded: false,
+                    missing: false,
+                    upstream_call_price: None,
+                    manual_call_price: None,
+                    media_capabilities: None,
+                    upstream_price: ModelPriceQuote::default(),
+                    discovered_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    hub.state.reload_config().await.unwrap();
+    let account = hub.state.store.account(&wired.account_id).await.unwrap().unwrap();
+    let report = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Any,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.source, "sub2api_models+plaza");
+
+    let rows = hub
+        .state
+        .store
+        .list_account_models(&wired.account_id)
+        .await
+        .unwrap();
+    let img_row = rows.iter().find(|r| r.upstream_model == "img-one").unwrap();
+    assert_eq!(img_row.upstream_call_price, Some(Multiplier::parse("0.04").unwrap()));
+    let tok_row = rows
+        .iter()
+        .find(|r| r.upstream_model == "gpt-mixed-token")
+        .unwrap();
+    assert_eq!(tok_row.upstream_price.billing_mode, PriceBillingMode::Token);
+    assert_eq!(
+        tok_row.upstream_price.input_per_mtok,
+        Some(Multiplier::parse("2").unwrap())
+    );
+    assert_eq!(
+        tok_row.upstream_price.output_per_mtok,
+        Some(Multiplier::parse("10").unwrap())
+    );
+    assert_eq!(
+        tok_row.upstream_price.cache_read_per_mtok,
+        Some(Multiplier::parse("0.2").unwrap())
+    );
 }

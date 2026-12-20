@@ -1058,6 +1058,18 @@ impl PricingCatalog {
         self.exact.values().filter(|v| v.is_some()).count()
             + self.prefixes.iter().filter(|(_, v)| v.is_some()).count()
     }
+
+    pub fn token_quote_count(&self) -> usize {
+        self.exact_quotes
+            .values()
+            .filter(|q| q.billing_mode == PriceBillingMode::Token)
+            .count()
+            + self
+                .prefix_quotes
+                .iter()
+                .filter(|(_, q)| q.billing_mode == PriceBillingMode::Token)
+                .count()
+    }
 }
 
 /// 拉取 New API 站点的模型按次价格目录：优先 `GET /api/pricing`（支持经典 `quota_type=1`
@@ -1526,6 +1538,16 @@ pub async fn sub2api_plaza_call_prices(
     allow_private: bool,
 ) -> Result<PricingCatalog> {
     let candidates = candidate_plaza_urls(base_url)?;
+    sub2api_plaza_call_prices_urls(client, candidates, api_key, hint, allow_private).await
+}
+
+async fn sub2api_plaza_call_prices_urls(
+    client: &UpstreamClient,
+    candidates: Vec<reqwest::Url>,
+    api_key: Option<&str>,
+    hint: &Sub2ApiPlazaHint<'_>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
     let total_candidates = candidates.len();
     let mut last_error = None;
     let mut saw_empty_ok = false;
@@ -3469,5 +3491,83 @@ mod tests {
         assert_eq!(chat_q.input_per_mtok, Some(multiplier("2.5")));
         assert_eq!(chat_q.output_per_mtok, Some(multiplier("10")));
         assert_eq!(chat_q.cache_read_per_mtok, Some(multiplier("0.25")));
+    }
+
+    #[tokio::test]
+    async fn sub2api_plaza_urls_falls_back_from_404_to_apex_catalog() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let apex_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let a_hits = Arc::clone(&apex_hits);
+        let app = axum::Router::new()
+            .route(
+                "/primary/api/v1/model-plaza",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&p_hits);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({"error": "not found"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/apex/api/v1/model-plaza",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&a_hits);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "data": {
+                                    "groups": [{
+                                        "id": 1,
+                                        "name": "Standard",
+                                        "rate_multiplier": 0.5,
+                                        "models": [{
+                                            "name": "gpt-6",
+                                            "pricing": {
+                                                "billing_mode": "token",
+                                                "input_price": 2e-6,
+                                                "output_price": 8e-6
+                                            }
+                                        }]
+                                    }]
+                                }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new().unwrap();
+        let candidates = vec![
+            reqwest::Url::parse(&format!("http://{addr}/primary/api/v1/model-plaza")).unwrap(),
+            reqwest::Url::parse(&format!("http://{addr}/apex/api/v1/model-plaza")).unwrap(),
+        ];
+        let hint = Sub2ApiPlazaHint {
+            account_models: &["gpt-6".to_string()],
+            ..Default::default()
+        };
+        let cat = sub2api_plaza_call_prices_urls(&client, candidates, None, &hint, true)
+            .await
+            .unwrap();
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(apex_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cat.token_quote_count(), 1);
+        let q = cat.lookup_quote("gpt-6").unwrap();
+        assert_eq!(q.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(q.output_per_mtok, Some(multiplier("8")));
     }
 }

@@ -79,14 +79,17 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
     // 用**同一个**判定函数，三处口径不会漂移。
     let mut status_counts = std::collections::BTreeMap::new();
     for group in &config.groups {
-        for target in group.models.values().flat_map(|m| m.targets.iter()) {
-            *status_counts
-                .entry(effective_target_status(
-                    &state,
-                    group.group.multiplier_limit,
-                    target,
-                ))
-                .or_insert(0usize) += 1;
+        for (model_name, model) in &group.models {
+            for target in &model.targets {
+                *status_counts
+                    .entry(effective_target_status(
+                        &state,
+                        &group.group,
+                        model_name,
+                        target,
+                    ))
+                    .or_insert(0usize) += 1;
+            }
         }
     }
 
@@ -1488,9 +1491,11 @@ fn account_key_health_from_state(
 /// 表达，不该在展示层重新推断一遍。
 pub fn effective_target_status(
     state: &SharedState,
-    multiplier_limit: crate::domain::Multiplier,
+    group: &Group,
+    logical_model_name: &str,
     target: &crate::config::TargetView,
 ) -> &'static str {
+    let multiplier_limit = group.multiplier_limit;
     if !target.account.enabled {
         return "disabled";
     }
@@ -1513,6 +1518,15 @@ pub fn effective_target_status(
                 return "multiplier_exceeded";
             }
         }
+    }
+    if state
+        .runtime
+        .downstream
+        .view()
+        .evaluate_target(group, target, logical_model_name, effective.value, now)
+        .is_some()
+    {
+        return "downstream_price_exceeded";
     }
     let account = state.runtime.health.account(&target.account.id);
     let health = state.runtime.health.target(&target.target.id);
@@ -3930,6 +3944,15 @@ fn target_dto(
     let health = state.runtime.health.target(&target.id);
     let account_inflight = state.runtime.health.account(&target.account_id).inflight();
     let diag = health.diagnostics();
+    let group_view = view
+        .and_then(|view| view.account.group_id.as_deref())
+        .and_then(|id| config.group_by_id(id));
+    let logical_model_name = group_view.and_then(|gv| {
+        gv.models
+            .values()
+            .find(|m| m.model.id == target.logical_model_id)
+            .map(|m| m.model.name.as_str())
+    });
     let (
         status,
         upstream_call_price,
@@ -3939,11 +3962,7 @@ fn target_dto(
         call_price_source,
     ) = match view {
         Some(view) => {
-            let limit = view
-                .account
-                .group_id
-                .as_deref()
-                .and_then(|id| config.group_by_id(id))
+            let limit = group_view
                 .map(|group| group.group.multiplier_limit)
                 .unwrap_or(crate::domain::Multiplier::ONE);
             let eff_mult = state
@@ -3956,8 +3975,32 @@ fn target_dto(
                 Some((price, src)) => (Some(price), Some(src.as_str())),
                 None => (None, None),
             };
+            let status = match (group_view, logical_model_name) {
+                (Some(gv), Some(model_name)) => {
+                    effective_target_status(state, &gv.group, model_name, view)
+                }
+                _ => {
+                    let fallback = Group {
+                        id: view.account.group_id.clone().unwrap_or_default(),
+                        name: String::new(),
+                        key_prefix: String::new(),
+                        key_digest_hex: String::new(),
+                        multiplier_limit: limit,
+                        weights: crate::domain::SchedulingWeights::default(),
+                        queue_capacity: 0,
+                        max_wait_secs: 0,
+                        allow_degrade: true,
+                        allow_managed_background: false,
+                        downstream_group_id: None,
+                        downstream_group_name: None,
+                        enforce_downstream_price: false,
+                        created_at: OffsetDateTime::UNIX_EPOCH,
+                    };
+                    effective_target_status(state, &fallback, "", view)
+                }
+            };
             (
-                effective_target_status(state, limit, view),
+                status,
                 view.upstream_call_price,
                 view.manual_call_price,
                 base_price,
@@ -4000,7 +4043,15 @@ fn target_dto(
             }),
         pause_reason: row
             .map(|row| row.pause_reason.clone())
-            .unwrap_or_else(|| pause_reason(state, target, view)),
+            .unwrap_or_else(|| {
+                pause_reason(
+                    state,
+                    group_view.map(|gv| &gv.group),
+                    logical_model_name,
+                    target,
+                    view,
+                )
+            }),
         share: row.map_or(0.0, |row| round4(row.share)),
         base_share: row.map_or(0.0, |row| round4(row.base_share)),
         cache_hit_rate: (stats.cache_samples > 0).then_some(stats.cache_hit),
@@ -4035,6 +4086,8 @@ fn ewma_metric(stats: &Stats, pick: impl Fn(&Stats) -> f64) -> Option<f64> {
 /// 目标返回 None，避免把"慢"也说成"停"。
 fn pause_reason(
     state: &SharedState,
+    group: Option<&Group>,
+    logical_model_name: Option<&str>,
     target: &DispatchTarget,
     view: Option<&std::sync::Arc<crate::config::TargetView>>,
 ) -> Option<String> {
@@ -4052,8 +4105,8 @@ fn pause_reason(
     let key = best_key_state(state, &target.account_id);
     match health.status(&account, key.as_deref()) {
         crate::health::TargetStatus::Active => {
-            // 参与调度也可能因为倍率被拦，这里把倍率原因补上。
-            multiplier_pause_reason(state, view)
+            // 参与调度也可能因为倍率或下游售价门控被拦，这里把原因补上。
+            multiplier_pause_reason(state, group, logical_model_name, view)
         }
         crate::health::TargetStatus::Cooldown => {
             let secs = health
@@ -4073,33 +4126,55 @@ fn pause_reason(
     }
 }
 
-/// 倍率相关的暂停原因（§11.4、§12.2）。
+/// 倍率及下游 Sub2API 定价门控相关的暂停原因（§11.4、§12.2）。
 fn multiplier_pause_reason(
     state: &SharedState,
+    group: Option<&Group>,
+    logical_model_name: Option<&str>,
     view: Option<&std::sync::Arc<crate::config::TargetView>>,
 ) -> Option<String> {
     let view = view?;
     let config = state.config.current();
-    let limit = view
-        .account
-        .group_id
-        .as_deref()
-        .and_then(|id| config.group_by_id(id))
-        .map(|group| group.group.multiplier_limit)
+    let owned_group;
+    let group_ref = match group {
+        Some(g) => Some(g),
+        None => {
+            owned_group = view
+                .account
+                .group_id
+                .as_deref()
+                .and_then(|id| config.group_by_id(id))
+                .map(|g| &g.group);
+            owned_group
+        }
+    };
+    let limit = group_ref
+        .map(|group| group.multiplier_limit)
         .unwrap_or(crate::domain::Multiplier::ONE);
-    let effective = state.runtime.multipliers.view().effective(
-        &view.account,
-        limit,
-        crate::storage::now_unix(),
-    );
+    let now = crate::storage::now_unix();
+    let effective = state
+        .runtime
+        .multipliers
+        .view()
+        .effective(&view.account, limit, now);
     match effective.status {
-        crate::multiplier::Status::Unknown => Some("倍率未知且已超过宽限期".to_string()),
-        _ if effective.value > limit => Some(format!(
-            "有效倍率 {} 高于分组上限 {}",
-            effective.value, limit
-        )),
-        _ => None,
+        crate::multiplier::Status::Unknown => return Some("倍率未知且已超过宽限期".to_string()),
+        _ if effective.value > limit => {
+            return Some(format!(
+                "有效倍率 {} 高于分组上限 {}",
+                effective.value, limit
+            ));
+        }
+        _ => {}
     }
+    if let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name) {
+        return state
+            .runtime
+            .downstream
+            .view()
+            .evaluate_target(group_ref, view, model_name, effective.value, now);
+    }
+    None
 }
 
 /// 全部展示维度：四种下游协议 × 是否流式（§9.4）。
@@ -4563,7 +4638,15 @@ fn target_rows<'a>(
             let pause_reasons: Vec<Option<String>> = model
                 .targets
                 .iter()
-                .map(|target| pause_reason(state, &target.target, Some(target)))
+                .map(|target| {
+                    pause_reason(
+                        state,
+                        Some(&group.group),
+                        Some(model.model.name.as_str()),
+                        &target.target,
+                        Some(target),
+                    )
+                })
                 .collect();
             let mut scores = model_scores(
                 &multipliers,
@@ -4746,6 +4829,18 @@ pub struct AccountModelDto {
     pub effective_call_price: Option<Multiplier>,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
+    /// 上游计费模式（`"token"` / `"per_request"` / `"image"` / `"video"`）。
+    pub upstream_billing_mode: Option<&'static str>,
+    /// 上游报价币种（为空默认 USD，`"CNY"` 按汇率折算）。
+    pub upstream_price_currency: Option<String>,
+    /// 上游 Token 输入基准价（$/MTok，未乘账号倍率）。
+    pub upstream_input_price: Option<Multiplier>,
+    /// 上游 Token 输出基准价（$/MTok，未乘账号倍率）。
+    pub upstream_output_price: Option<Multiplier>,
+    /// 上游 Token 缓存读基准价（$/MTok，未乘账号倍率）。
+    pub upstream_cache_read_price: Option<Multiplier>,
+    /// 上游 Token 缓存写基准价（$/MTok，未乘账号倍率）。
+    pub upstream_cache_write_price: Option<Multiplier>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
 }
@@ -4818,6 +4913,12 @@ fn account_model_dto(
         manual_call_price: row.manual_call_price,
         effective_call_price,
         call_price_source,
+        upstream_billing_mode: row.upstream_price.billing_mode.as_opt_str(),
+        upstream_price_currency: row.upstream_price.currency.clone(),
+        upstream_input_price: row.upstream_price.input_per_mtok,
+        upstream_output_price: row.upstream_price.output_per_mtok,
+        upstream_cache_read_price: row.upstream_price.cache_read_per_mtok,
+        upstream_cache_write_price: row.upstream_price.cache_write_per_mtok,
         media_capabilities: row.media_capabilities.clone(),
     }
 }

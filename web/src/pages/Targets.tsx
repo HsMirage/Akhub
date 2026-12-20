@@ -1161,6 +1161,12 @@ function TargetStatusBadge({
           {TARGET_STATUS_LABELS.multiplier_exceeded}
         </Badge>
       );
+    case "downstream_price_exceeded":
+      return (
+        <Badge tone="warn" dot>
+          {TARGET_STATUS_LABELS.downstream_price_exceeded}
+        </Badge>
+      );
     case "cooldown":
       return (
         <Badge tone="warn" dot>

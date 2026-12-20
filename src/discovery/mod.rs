@@ -123,6 +123,13 @@ impl FetchedCatalog {
             }
             return next;
         }
+        if let Some(quote) = entry.price_quote.as_ref().filter(|q| !q.is_empty()) {
+            let mut next = quote.clone();
+            if next.call_price.is_none() {
+                next.call_price = call_price;
+            }
+            return next;
+        }
         if let Some(price) = entry.call_price {
             return crate::multiplier::probe::ModelPriceQuote {
                 billing_mode: crate::multiplier::probe::PriceBillingMode::PerRequest,
@@ -248,28 +255,48 @@ async fn enrich_catalog_call_prices(
                 .await
                     && openai_cat.has_pricing_metadata
                 {
-                    let by_id: HashMap<String, Option<Multiplier>> = openai_cat
+                    let by_id: HashMap<
+                        String,
+                        (
+                            Option<Multiplier>,
+                            Option<crate::multiplier::probe::ModelPriceQuote>,
+                        ),
+                    > = openai_cat
                         .entries
                         .into_iter()
-                        .map(|e| (e.id, e.call_price))
+                        .map(|e| (e.id, (e.call_price, e.price_quote)))
                         .collect();
                     for entry in &mut catalog.entries {
-                        if entry.call_price.is_none()
-                            && let Some(&price) = by_id.get(&entry.id)
-                        {
-                            entry.call_price = price;
+                        if let Some((price, quote)) = by_id.get(&entry.id) {
+                            if entry.call_price.is_none() {
+                                entry.call_price = *price;
+                            }
+                            if entry.price_quote.is_none() {
+                                entry.price_quote = quote.clone();
+                            }
                         }
                     }
                     catalog.has_pricing_metadata = true;
                 }
             }
             let has_call_prices_in_catalog = catalog.entries.iter().any(|e| e.call_price.is_some());
-            if !catalog.has_pricing_metadata || !has_call_prices_in_catalog {
+            let has_token_quotes_in_catalog = catalog.entries.iter().any(|e| {
+                e.price_quote.as_ref().is_some_and(|q| {
+                    q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
+                })
+            });
+            // 只要 /v1/models 缺按次价或 Token 基准价，就继续尝试公开模型广场补齐 Token 单价。
+            if !catalog.has_pricing_metadata
+                || !has_call_prices_in_catalog
+                || !has_token_quotes_in_catalog
+            {
                 let model_ids: Vec<String> = catalog.entries.iter().map(|e| e.id.clone()).collect();
                 if let Ok(plaza) =
                     fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids).await
                     && !plaza.is_empty()
-                    && (!catalog.has_pricing_metadata || plaza.per_call_count() > 0)
+                    && (!catalog.has_pricing_metadata
+                        || plaza.per_call_count() > 0
+                        || plaza.token_quote_count() > 0)
                 {
                     return Some(plaza);
                 }
@@ -442,6 +469,9 @@ async fn fetch_gemini_model_catalog_tracked(
             if let Some(&idx) = index_by_id.get(&entry.id) {
                 if entries[idx].call_price.is_none() && entry.call_price.is_some() {
                     entries[idx].call_price = entry.call_price;
+                }
+                if entries[idx].price_quote.is_none() && entry.price_quote.is_some() {
+                    entries[idx].price_quote = entry.price_quote;
                 }
             } else {
                 index_by_id.insert(entry.id.clone(), entries.len());
@@ -773,9 +803,21 @@ async fn apply_managed_catalog(
         .await
 }
 
+type ModelCatalogPricingMap = HashMap<
+    String,
+    (
+        Option<Multiplier>,
+        Option<crate::multiplier::probe::ModelPriceQuote>,
+    ),
+>;
+
 enum PricingResolution {
-    ModelCatalog(HashMap<String, Option<Multiplier>>),
+    ModelCatalog(ModelCatalogPricingMap),
     SiteCatalog(PricingCatalog),
+    Combined {
+        models: ModelCatalogPricingMap,
+        site: PricingCatalog,
+    },
 }
 
 /// 同步该账号已有模型目录的上游按次基准价格（不增删目录行、不改勾选状态、不覆盖手动按次价）。
@@ -829,20 +871,50 @@ async fn apply_call_price_resolution(
                 let next_upstream = match &resolution {
                     PricingResolution::ModelCatalog(map) => map
                         .get(&row.upstream_model)
-                        .copied()
-                        .unwrap_or(row.upstream_call_price),
+                        .and_then(|(price, _)| *price)
+                        .or(row.upstream_call_price),
                     PricingResolution::SiteCatalog(site) => site
                         .lookup(&row.upstream_model)
                         .unwrap_or(row.upstream_call_price),
+                    PricingResolution::Combined { models, site } => models
+                        .get(&row.upstream_model)
+                        .and_then(|(price, _)| *price)
+                        .or_else(|| site.lookup(&row.upstream_model).flatten())
+                        .or(row.upstream_call_price),
                 };
                 let next_quote = match &resolution {
-                    PricingResolution::ModelCatalog(_) => {
-                        let mut q = row.upstream_price.clone();
-                        q.call_price = next_upstream;
-                        q
+                    PricingResolution::ModelCatalog(map) => {
+                        if let Some((_, Some(q))) = map.get(&row.upstream_model) {
+                            let mut next = q.clone();
+                            if next.call_price.is_none() {
+                                next.call_price = next_upstream;
+                            }
+                            next
+                        } else {
+                            let mut q = row.upstream_price.clone();
+                            q.call_price = next_upstream;
+                            q
+                        }
                     }
                     PricingResolution::SiteCatalog(site) => {
                         if let Some(q) = site.lookup_quote(&row.upstream_model) {
+                            let mut next = q.clone();
+                            if next.call_price.is_none() {
+                                next.call_price = next_upstream;
+                            }
+                            next
+                        } else {
+                            let mut q = row.upstream_price.clone();
+                            q.call_price = next_upstream;
+                            q
+                        }
+                    }
+                    PricingResolution::Combined { models, site } => {
+                        let model_quote = models
+                            .get(&row.upstream_model)
+                            .and_then(|(_, q)| q.as_ref());
+                        let site_quote = site.lookup_quote(&row.upstream_model);
+                        if let Some(q) = site_quote.or(model_quote) {
                             let mut next = q.clone();
                             if next.call_price.is_none() {
                                 next.call_price = next_upstream;
@@ -926,7 +998,7 @@ async fn fetch_call_price_resolution(
                         let map = cat
                             .entries
                             .into_iter()
-                            .map(|e| (e.id, e.call_price))
+                            .map(|e| (e.id, (e.call_price, e.price_quote)))
                             .collect();
                         return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
                     }
@@ -935,7 +1007,7 @@ async fn fetch_call_price_resolution(
             }
         }
         MultiplierMode::Sub2Api => {
-            let mut models_had_meta: Option<HashMap<String, Option<Multiplier>>> = None;
+            let mut models_had_meta: Option<ModelCatalogPricingMap> = None;
             let mut account_models: Vec<String> = state
                 .store
                 .list_account_models(&account.id)
@@ -952,13 +1024,18 @@ async fn fetch_call_price_resolution(
                     account_models = cat.entries.iter().map(|e| e.id.clone()).collect();
                 }
                 if cat.has_pricing_metadata {
-                    let has_any_call = cat.entries.iter().any(|e| e.call_price.is_some());
-                    let map: HashMap<String, Option<Multiplier>> = cat
+                    let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                    let models_has_token = cat.entries.iter().any(|e| {
+                        e.price_quote.as_ref().is_some_and(|q| {
+                            q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
+                        })
+                    });
+                    let map: ModelCatalogPricingMap = cat
                         .entries
                         .into_iter()
-                        .map(|e| (e.id, e.call_price))
+                        .map(|e| (e.id, (e.call_price, e.price_quote)))
                         .collect();
-                    if has_any_call {
+                    if models_has_call && models_has_token {
                         return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
                     }
                     models_had_meta = Some(map);
@@ -974,11 +1051,17 @@ async fn fetch_call_price_resolution(
             .await
             {
                 Ok(plaza) if !plaza.is_empty() => {
-                    if models_had_meta.is_none() || plaza.per_call_count() > 0 {
-                        return Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"));
-                    }
-                    if let Some(map) = models_had_meta {
-                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    if let Some(models) = models_had_meta {
+                        if plaza.per_call_count() > 0 || plaza.token_quote_count() > 0 {
+                            return Ok((
+                                PricingResolution::Combined {
+                                    models,
+                                    site: plaza,
+                                },
+                                "sub2api_models+plaza",
+                            ));
+                        }
+                        return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
                     }
                     Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"))
                 }
@@ -1002,17 +1085,28 @@ async fn fetch_call_price_resolution(
             }
         }
         MultiplierMode::Manual => {
+            let mut models_map: Option<ModelCatalogPricingMap> = None;
             if let Ok((cat, _, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
                 && cat.has_pricing_metadata
-                && cat.entries.iter().any(|e| e.call_price.is_some())
             {
-                let map = cat
+                let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                let models_has_token = cat.entries.iter().any(|e| {
+                    e.price_quote.as_ref().is_some_and(|q| {
+                        q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
+                    })
+                });
+                let map: ModelCatalogPricingMap = cat
                     .entries
                     .into_iter()
-                    .map(|e| (e.id, e.call_price))
+                    .map(|e| (e.id, (e.call_price, e.price_quote)))
                     .collect();
-                return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                if models_has_call && models_has_token {
+                    return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                }
+                if models_has_call || models_has_token {
+                    models_map = Some(map);
+                }
             }
             if let Ok(site) = probe::new_api_pricing(
                 &state.upstream,
@@ -1026,7 +1120,13 @@ async fn fetch_call_price_resolution(
             .await
                 && !site.is_empty()
             {
-                return Ok((PricingResolution::SiteCatalog(site), "new_api_pricing"));
+                return match models_map {
+                    Some(models) => Ok((
+                        PricingResolution::Combined { models, site },
+                        "sub2api_models+new_api_pricing",
+                    )),
+                    None => Ok((PricingResolution::SiteCatalog(site), "new_api_pricing")),
+                };
             }
             let account_models: Vec<String> = state
                 .store
@@ -1045,7 +1145,19 @@ async fn fetch_call_price_resolution(
             .await
                 && !plaza.is_empty()
             {
-                return Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza"));
+                return match models_map {
+                    Some(models) => Ok((
+                        PricingResolution::Combined {
+                            models,
+                            site: plaza,
+                        },
+                        "sub2api_models+plaza",
+                    )),
+                    None => Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza")),
+                };
+            }
+            if let Some(models) = models_map {
+                return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
             }
             bail!(
                 "未能从上游自动获取按次价格（已尝试 /v1/models 定价字段、New API /api/pricing 与 Sub2API 模型广场）；可在模型列表中直接手动填写单次价格"

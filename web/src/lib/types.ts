@@ -28,6 +28,7 @@ export type TargetStatus =
   | "missing_model"
   | "multiplier_unknown"
   | "multiplier_exceeded"
+  | "downstream_price_exceeded"
   | "multiplier_stale";
 
 /** RPM / TPM / 最大并发；null 表示不限（§17.1）。 */
@@ -302,6 +303,18 @@ export interface AccountModel {
   effective_call_price?: string | null;
   /** 当前生效按次单价的来源。 */
   call_price_source?: CallPriceSource | null;
+  /** 上游计费模式（token / per_request / image / video）。 */
+  upstream_billing_mode?: string | null;
+  /** 上游报价币种（为空默认 USD）。 */
+  upstream_price_currency?: string | null;
+  /** 上游 Token 输入基准价（每百万 Token，未乘倍率）。 */
+  upstream_input_price?: string | null;
+  /** 上游 Token 输出基准价（每百万 Token，未乘倍率）。 */
+  upstream_output_price?: string | null;
+  /** 上游 Token 缓存读基准价（每百万 Token，未乘倍率）。 */
+  upstream_cache_read_price?: string | null;
+  /** 上游 Token 缓存写基准价（每百万 Token，未乘倍率）。 */
+  upstream_cache_write_price?: string | null;
 }
 
 /** 同步账号模型按次价格的响应。 */
@@ -968,6 +981,7 @@ export const TARGET_STATUS_LABELS: Record<TargetStatus, string> = {
   missing_model: "上游已下架",
   multiplier_unknown: "倍率未知",
   multiplier_exceeded: "倍率超限",
+  downstream_price_exceeded: "超下游售价",
   multiplier_stale: "倍率过期",
 };
 

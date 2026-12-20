@@ -756,3 +756,80 @@ async fn apply_schema(pool: &SqlitePool) -> Result<()> {
 pub fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migrate_v32_to_v33_adds_columns_and_preserves_existing_rows() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '32', 0);
+            CREATE TABLE groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            INSERT INTO groups (id, name) VALUES ('grp_legacy', 'legacy');
+            CREATE TABLE account_models (
+                account_id TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                PRIMARY KEY (account_id, upstream_model)
+            );
+            INSERT INTO account_models (account_id, upstream_model) VALUES ('acc_1', 'gpt-test');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v32_to_v33(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v32_to_v33(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "33");
+
+        let (down_id, down_name, enforce): (Option<i64>, Option<String>, i64) = sqlx::query_as(
+            "SELECT downstream_group_id, downstream_group_name, enforce_downstream_price FROM groups WHERE id = 'grp_legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(down_id, None);
+        assert_eq!(down_name, None);
+        assert_eq!(enforce, 1);
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "upstream_billing_mode",
+            "upstream_price_currency",
+            "upstream_input_price",
+            "upstream_output_price",
+            "upstream_cache_read_price",
+            "upstream_cache_write_price",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "account_models 缺少列 {expected}"
+            );
+        }
+    }
+}
