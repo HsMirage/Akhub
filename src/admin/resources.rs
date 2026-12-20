@@ -6632,6 +6632,24 @@ pub async fn import_backup(
     state
         .write_config(Revision::Any, async |_| -> AdminResult<()> { Ok(()) })
         .await?;
+    // 撤销恢复前的下游定价快照并推进代次，防止旧站点的分组倍率继续参与路由。
+    if let Ok((restored_ds, _)) = crate::downstream::load_config(&state.store, &state.cipher).await
+    {
+        if restored_ds.enabled {
+            state
+                .runtime
+                .downstream
+                .clear_for_config_change(&restored_ds);
+            state.downstream_refresh.trigger();
+        } else {
+            state.runtime.downstream.replace_disabled(&restored_ds);
+        }
+    } else {
+        state
+            .runtime
+            .downstream
+            .replace_disabled(&crate::downstream::Config::default());
+    }
     // 设置是内存快照：只写库不刷新的话，运行中的进程会继续用旧设置，
     // 直到下一次重启——那正好是"看起来恢复成功、实际没生效"（§23.5）。
     if let Some(raw) = state
@@ -7168,9 +7186,10 @@ pub async fn update_downstream_pricing(
     admin: Admin,
     Json(patch): Json<DownstreamPricingPatch>,
 ) -> AdminResult<Json<DownstreamPricingDto>> {
-    let (mut cfg, existing_token) = crate::downstream::load_config(&state.store, &state.cipher)
+    let (old_cfg, existing_token) = crate::downstream::load_config(&state.store, &state.cipher)
         .await
         .map_err(AdminError::internal)?;
+    let mut cfg = old_cfg.clone();
     if let Some(enabled) = patch.enabled {
         cfg.enabled = enabled;
     }
@@ -7208,20 +7227,32 @@ pub async fn update_downstream_pricing(
         None
     };
 
-    crate::downstream::save_config(&state.store, &state.cipher, &cfg, token_update)
-        .await
-        .map_err(AdminError::internal)?;
+    let origin_changed = crate::downstream::origin_key(&old_cfg.base_url)
+        != crate::downstream::origin_key(&cfg.base_url);
+    let has_token = state
+        .write_config(admin.revision, async |tx| -> AdminResult<bool> {
+            crate::downstream::save_config_in_tx(
+                tx,
+                &state.cipher,
+                &old_cfg,
+                &cfg,
+                token_update,
+                existing_token.is_some(),
+            )
+            .await
+            .map_err(|e| AdminError::bad_request(e.to_string()))
+        })
+        .await?;
     if !cfg.enabled {
         state.runtime.downstream.replace_disabled(&cfg);
+    } else if origin_changed {
+        state.runtime.downstream.clear_for_config_change(&cfg);
+        state.downstream_refresh.trigger();
     } else {
+        state.runtime.downstream.bump_generation();
         state.downstream_refresh.trigger();
     }
     audit(&state, &admin, "update_downstream_pricing", "downstream").await;
-    let has_token = match token_update {
-        None => existing_token.is_some(),
-        Some(None) => false,
-        Some(Some(_)) => true,
-    };
     Ok(Json(downstream_pricing_dto(&state, &cfg, has_token)))
 }
 

@@ -3840,16 +3840,17 @@ impl Walk<'_> {
         ));
     }
 
-    /// 真正发出请求前的倍率终检（§11.5、§13.1）。
+    /// 真正发出请求前的倍率与下游售价门控终检（§11.5、§13.1）。
     fn recheck_multiplier(
         &self,
         candidate: &routing::Candidate,
     ) -> Result<Multiplier, (ErrorCode, String)> {
+        let now = crate::storage::now_unix();
         let limit = self.forward.group.group.multiplier_limit;
         let effective = self.forward.state.runtime.multipliers.view().effective(
             &candidate.target.account,
             limit,
-            crate::storage::now_unix(),
+            now,
         );
         if !effective.status.is_usable() {
             return Err((
@@ -3868,6 +3869,22 @@ impl Walk<'_> {
                     candidate.target.account.name
                 ),
             ));
+        }
+        if let Some(reason) = self
+            .forward
+            .state
+            .runtime
+            .downstream
+            .view()
+            .evaluate_target(
+                &self.forward.group.group,
+                &candidate.target,
+                &self.forward.logical_model,
+                effective.value,
+                now,
+            )
+        {
+            return Err((ErrorCode::MultiplierExceeded, reason));
         }
         Ok(effective.value)
     }

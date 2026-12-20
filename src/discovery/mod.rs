@@ -114,16 +114,20 @@ impl FetchedCatalog {
         previous: Option<&AccountModelRow>,
         call_price: Option<Multiplier>,
     ) -> crate::multiplier::probe::ModelPriceQuote {
+        let entry_quote = entry.price_quote.as_ref().filter(|q| !q.is_empty());
         if let Some(site) = &self.site_pricing
-            && let Some(quote) = site.lookup_quote(&entry.id)
+            && let Some(site_quote) = site.lookup_quote(&entry.id)
         {
-            let mut next = quote.clone();
+            let mut next = match entry_quote {
+                Some(eq) => merge_price_quote_fields(site_quote, eq),
+                None => site_quote.clone(),
+            };
             if next.call_price.is_none() {
                 next.call_price = call_price;
             }
             return next;
         }
-        if let Some(quote) = entry.price_quote.as_ref().filter(|q| !q.is_empty()) {
+        if let Some(quote) = entry_quote {
             let mut next = quote.clone();
             if next.call_price.is_none() {
                 next.call_price = call_price;
@@ -153,6 +157,33 @@ impl FetchedCatalog {
                 call_price,
                 ..Default::default()
             })
+    }
+}
+
+fn merge_price_quote_fields(
+    primary: &crate::multiplier::probe::ModelPriceQuote,
+    fallback: &crate::multiplier::probe::ModelPriceQuote,
+) -> crate::multiplier::probe::ModelPriceQuote {
+    if primary.billing_mode != fallback.billing_mode
+        || !primary
+            .normalized_currency()
+            .eq_ignore_ascii_case(fallback.normalized_currency())
+    {
+        return primary.clone();
+    }
+    crate::multiplier::probe::ModelPriceQuote {
+        billing_mode: primary.billing_mode,
+        currency: primary
+            .currency
+            .clone()
+            .or_else(|| fallback.currency.clone()),
+        call_price: primary.call_price.or(fallback.call_price),
+        input_per_mtok: primary.input_per_mtok.or(fallback.input_per_mtok),
+        output_per_mtok: primary.output_per_mtok.or(fallback.output_per_mtok),
+        cache_read_per_mtok: primary.cache_read_per_mtok.or(fallback.cache_read_per_mtok),
+        cache_write_per_mtok: primary
+            .cache_write_per_mtok
+            .or(fallback.cache_write_per_mtok),
     }
 }
 
@@ -883,47 +914,81 @@ async fn apply_call_price_resolution(
                         .or(row.upstream_call_price),
                 };
                 let next_quote = match &resolution {
-                    PricingResolution::ModelCatalog(map) => {
-                        if let Some((_, Some(q))) = map.get(&row.upstream_model) {
+                    PricingResolution::ModelCatalog(map) => match map.get(&row.upstream_model) {
+                        Some((_, Some(q))) => {
                             let mut next = q.clone();
                             if next.call_price.is_none() {
                                 next.call_price = next_upstream;
                             }
                             next
-                        } else {
+                        }
+                        // 模型明确存在于权威 /v1/models 返回中但没有可用报价：清空旧报价。
+                        Some((_, None)) => crate::multiplier::probe::ModelPriceQuote {
+                            call_price: next_upstream,
+                            ..Default::default()
+                        },
+                        // 模型不在本次结果中：保留旧报价。
+                        None => {
                             let mut q = row.upstream_price.clone();
                             q.call_price = next_upstream;
                             q
                         }
-                    }
+                    },
                     PricingResolution::SiteCatalog(site) => {
-                        if let Some(q) = site.lookup_quote(&row.upstream_model) {
-                            let mut next = q.clone();
-                            if next.call_price.is_none() {
-                                next.call_price = next_upstream;
+                        match (
+                            site.lookup(&row.upstream_model),
+                            site.lookup_quote(&row.upstream_model),
+                        ) {
+                            (_, Some(q)) => {
+                                let mut next = q.clone();
+                                if next.call_price.is_none() {
+                                    next.call_price = next_upstream;
+                                }
+                                next
                             }
-                            next
-                        } else {
-                            let mut q = row.upstream_price.clone();
-                            q.call_price = next_upstream;
-                            q
+                            // 权威站点目录包含该模型但无可用报价（例如 tiered_expr）：清空旧报价。
+                            (Some(_), None) => crate::multiplier::probe::ModelPriceQuote {
+                                call_price: next_upstream,
+                                ..Default::default()
+                            },
+                            (None, None) => {
+                                let mut q = row.upstream_price.clone();
+                                q.call_price = next_upstream;
+                                q
+                            }
                         }
                     }
                     PricingResolution::Combined { models, site } => {
-                        let model_quote = models
-                            .get(&row.upstream_model)
-                            .and_then(|(_, q)| q.as_ref());
+                        let model_entry = models.get(&row.upstream_model);
+                        let model_quote = model_entry.and_then(|(_, q)| q.as_ref());
+                        let site_lookup = site.lookup(&row.upstream_model);
                         let site_quote = site.lookup_quote(&row.upstream_model);
-                        if let Some(q) = site_quote.or(model_quote) {
-                            let mut next = q.clone();
-                            if next.call_price.is_none() {
-                                next.call_price = next_upstream;
+                        match (site_quote, model_quote) {
+                            (Some(sq), Some(mq)) => {
+                                let mut next = merge_price_quote_fields(sq, mq);
+                                if next.call_price.is_none() {
+                                    next.call_price = next_upstream;
+                                }
+                                next
                             }
-                            next
-                        } else {
-                            let mut q = row.upstream_price.clone();
-                            q.call_price = next_upstream;
-                            q
+                            (Some(q), None) | (None, Some(q)) => {
+                                let mut next = q.clone();
+                                if next.call_price.is_none() {
+                                    next.call_price = next_upstream;
+                                }
+                                next
+                            }
+                            (None, None) if site_lookup.is_some() || model_entry.is_some() => {
+                                crate::multiplier::probe::ModelPriceQuote {
+                                    call_price: next_upstream,
+                                    ..Default::default()
+                                }
+                            }
+                            (None, None) => {
+                                let mut q = row.upstream_price.clone();
+                                q.call_price = next_upstream;
+                                q
+                            }
                         }
                     }
                 };

@@ -976,10 +976,8 @@ impl ModelPriceQuote {
 /// - `lookup(m) == None`：该模型未出现在站点定价表中。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PricingCatalog {
-    exact: std::collections::HashMap<String, Option<Multiplier>>,
-    prefixes: Vec<(String, Option<Multiplier>)>,
-    exact_quotes: std::collections::HashMap<String, ModelPriceQuote>,
-    prefix_quotes: Vec<(String, ModelPriceQuote)>,
+    exact: std::collections::HashMap<String, (Option<Multiplier>, Option<ModelPriceQuote>)>,
+    prefixes: Vec<(String, Option<Multiplier>, Option<ModelPriceQuote>)>,
 }
 
 impl PricingCatalog {
@@ -997,41 +995,33 @@ impl PricingCatalog {
         if name.is_empty() {
             return;
         }
+        let cleaned_quote = quote.filter(|q| !q.is_empty());
         if name != "*"
             && let Some(prefix) = name.strip_suffix('*')
             && !prefix.is_empty()
         {
-            if let Some((_, existing)) = self.prefixes.iter_mut().find(|(p, _)| p == prefix) {
-                *existing = call_price;
+            if let Some((_, existing_price, existing_quote)) =
+                self.prefixes.iter_mut().find(|(p, _, _)| p == prefix)
+            {
+                *existing_price = call_price;
+                *existing_quote = cleaned_quote;
             } else {
-                self.prefixes.push((prefix.to_string(), call_price));
                 self.prefixes
-                    .sort_by_key(|(left, _)| std::cmp::Reverse(left.len()));
-            }
-            if let Some(q) = quote.filter(|q| !q.is_empty()) {
-                if let Some((_, existing)) =
-                    self.prefix_quotes.iter_mut().find(|(p, _)| p == prefix)
-                {
-                    *existing = q;
-                } else {
-                    self.prefix_quotes.push((prefix.to_string(), q));
-                    self.prefix_quotes
-                        .sort_by_key(|(left, _)| std::cmp::Reverse(left.len()));
-                }
+                    .push((prefix.to_string(), call_price, cleaned_quote));
+                self.prefixes
+                    .sort_by_key(|(left, _, _)| std::cmp::Reverse(left.len()));
             }
             return;
         }
-        self.exact.insert(name.to_string(), call_price);
-        if let Some(q) = quote.filter(|q| !q.is_empty()) {
-            self.exact_quotes.insert(name.to_string(), q);
-        }
+        self.exact
+            .insert(name.to_string(), (call_price, cleaned_quote));
     }
 
     pub fn lookup(&self, model: &str) -> Option<Option<Multiplier>> {
-        if let Some(found) = self.exact.get(model) {
-            return Some(*found);
+        if let Some((price, _)) = self.exact.get(model) {
+            return Some(*price);
         }
-        for (prefix, price) in &self.prefixes {
+        for (prefix, price, _) in &self.prefixes {
             if model.starts_with(prefix.as_str()) {
                 return Some(*price);
             }
@@ -1040,12 +1030,12 @@ impl PricingCatalog {
     }
 
     pub fn lookup_quote(&self, model: &str) -> Option<&ModelPriceQuote> {
-        if let Some(found) = self.exact_quotes.get(model) {
-            return Some(found);
+        if let Some((_, quote)) = self.exact.get(model) {
+            return quote.as_ref();
         }
-        for (prefix, quote) in &self.prefix_quotes {
+        for (prefix, _, quote) in &self.prefixes {
             if model.starts_with(prefix.as_str()) {
-                return Some(quote);
+                return quote.as_ref();
             }
         }
         None
@@ -1056,19 +1046,25 @@ impl PricingCatalog {
     }
 
     pub fn per_call_count(&self) -> usize {
-        self.exact.values().filter(|v| v.is_some()).count()
-            + self.prefixes.iter().filter(|(_, v)| v.is_some()).count()
+        self.exact.values().filter(|(v, _)| v.is_some()).count()
+            + self.prefixes.iter().filter(|(_, v, _)| v.is_some()).count()
     }
 
     pub fn token_quote_count(&self) -> usize {
-        self.exact_quotes
+        self.exact
             .values()
-            .filter(|q| q.billing_mode == PriceBillingMode::Token)
+            .filter(|(_, q)| {
+                q.as_ref()
+                    .is_some_and(|q| q.billing_mode == PriceBillingMode::Token)
+            })
             .count()
             + self
-                .prefix_quotes
+                .prefixes
                 .iter()
-                .filter(|(_, q)| q.billing_mode == PriceBillingMode::Token)
+                .filter(|(_, _, q)| {
+                    q.as_ref()
+                        .is_some_and(|q| q.billing_mode == PriceBillingMode::Token)
+                })
                 .count()
     }
 }
@@ -1562,9 +1558,14 @@ async fn sub2api_plaza_call_prices_urls(
         }
         let endpoint = url.to_string();
         let mut auth_plan = vec![PricingAuth::Anonymous];
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        // 安全边界：上游账号 API Key 只允许发给管理员明确配置的主机（cand_idx == 0），
+        // 绝不跟随自动推导的主域回退发送，避免跨主体泄漏凭据。
+        if cand_idx == 0
+            && let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty())
+        {
             auth_plan.push(PricingAuth::ApiKey(key));
         }
+        let mut anon_fallbackable = false;
         for (idx, auth) in auth_plan.iter().copied().enumerate() {
             let mut req = client
                 .http_for(allow_private)
@@ -1580,6 +1581,9 @@ async fn sub2api_plaza_call_prices_urls(
                     let err =
                         anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
                             .context("Sub2API 模型广场接口请求失败");
+                    if idx == 0 {
+                        anon_fallbackable = true;
+                    }
                     last_error = Some(err);
                     break;
                 }
@@ -1587,6 +1591,13 @@ async fn sub2api_plaza_call_prices_urls(
             let body = match read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await {
                 Ok(body) => body,
                 Err(err) => {
+                    if idx == 0 {
+                        let status = err
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+                            .map(|s| s.0);
+                        anon_fallbackable = matches!(status, Some(403..=405));
+                    }
                     if is_auth_error(&err) && idx + 1 < auth_plan.len() {
                         last_error = Some(err);
                         continue;
@@ -1603,6 +1614,9 @@ async fn sub2api_plaza_call_prices_urls(
                     break;
                 }
                 Err(err) => {
+                    if idx == 0 && err.chain().any(|cause| cause.is::<NotThisApi>()) {
+                        anon_fallbackable = true;
+                    }
                     last_error = Some(err);
                     break;
                 }
@@ -1615,7 +1629,8 @@ async fn sub2api_plaza_call_prices_urls(
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<HttpStatus>())
                 .map(|s| s.0);
-            let is_fallbackable = matches!(status, Some(403..=405))
+            let is_fallbackable = anon_fallbackable
+                || matches!(status, Some(403..=405))
                 || err.chain().any(|cause| cause.is::<NotThisApi>())
                 || err.to_string().contains("模型广场接口请求失败");
             if !is_fallbackable {
@@ -3570,5 +3585,131 @@ mod tests {
         let q = cat.lookup_quote("gpt-6").unwrap();
         assert_eq!(q.input_per_mtok, Some(multiplier("2")));
         assert_eq!(q.output_per_mtok, Some(multiplier("8")));
+    }
+
+    #[test]
+    fn pricing_catalog_exact_unquoted_rule_shadows_wildcard_quote() {
+        let mut cat = PricingCatalog::default();
+        cat.insert_rule_with_quote(
+            "gpt-*",
+            Some(multiplier("0.05")),
+            Some(ModelPriceQuote {
+                billing_mode: PriceBillingMode::PerRequest,
+                call_price: Some(multiplier("0.05")),
+                ..Default::default()
+            }),
+        );
+        // 精确规则存在但无可用报价（例如 tiered_expr），必须遮蔽前缀通配报价。
+        cat.insert_rule_with_quote("gpt-special", None, None);
+        assert_eq!(cat.lookup("gpt-other"), Some(Some(multiplier("0.05"))));
+        assert!(cat.lookup_quote("gpt-other").is_some());
+        assert_eq!(cat.lookup("gpt-special"), Some(None));
+        assert_eq!(cat.lookup_quote("gpt-special"), None);
+    }
+
+    #[tokio::test]
+    async fn sub2api_plaza_fallback_never_sends_key_to_apex_and_keeps_anon_403_fallback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let primary_anon = Arc::new(AtomicUsize::new(0));
+        let primary_auth = Arc::new(AtomicUsize::new(0));
+        let apex_saw_auth = Arc::new(AtomicBool::new(false));
+        let apex_hits = Arc::new(AtomicUsize::new(0));
+
+        let pa = Arc::clone(&primary_anon);
+        let pk = Arc::clone(&primary_auth);
+        let aa = Arc::clone(&apex_saw_auth);
+        let ah = Arc::clone(&apex_hits);
+
+        let app = axum::Router::new()
+            .route(
+                "/primary/api/v1/model-plaza",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let pa = Arc::clone(&pa);
+                    let pk = Arc::clone(&pk);
+                    async move {
+                        if headers.get(axum::http::header::AUTHORIZATION).is_some() {
+                            pk.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({"error": "invalid jwt"})),
+                            )
+                        } else {
+                            pa.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::FORBIDDEN,
+                                axum::Json(serde_json::json!({"error": "forbidden"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/apex/api/v1/model-plaza",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let aa = Arc::clone(&aa);
+                    let ah = Arc::clone(&ah);
+                    async move {
+                        ah.fetch_add(1, Ordering::SeqCst);
+                        if headers.get(axum::http::header::AUTHORIZATION).is_some() {
+                            aa.store(true, Ordering::SeqCst);
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({"error": "key leaked"})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "data": {
+                                    "groups": [{
+                                        "id": 1,
+                                        "name": "Standard",
+                                        "rate_multiplier": 0.5,
+                                        "models": [{
+                                            "name": "gpt-6",
+                                            "pricing": {
+                                                "billing_mode": "token",
+                                                "input_price": 2e-6,
+                                                "output_price": 8e-6
+                                            }
+                                        }]
+                                    }]
+                                }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new().unwrap();
+        let candidates = vec![
+            reqwest::Url::parse(&format!("http://{addr}/primary/api/v1/model-plaza")).unwrap(),
+            reqwest::Url::parse(&format!("http://{addr}/apex/api/v1/model-plaza")).unwrap(),
+        ];
+        let hint = Sub2ApiPlazaHint {
+            account_models: &["gpt-6".to_string()],
+            ..Default::default()
+        };
+        let cat = sub2api_plaza_call_prices_urls(
+            &client,
+            candidates,
+            Some("sk-must-not-leak-to-apex"),
+            &hint,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary_anon.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_auth.load(Ordering::SeqCst), 1);
+        assert_eq!(apex_hits.load(Ordering::SeqCst), 1);
+        assert!(!apex_saw_auth.load(Ordering::SeqCst));
+        assert_eq!(cat.token_quote_count(), 1);
     }
 }

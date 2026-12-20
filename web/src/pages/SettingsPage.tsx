@@ -390,6 +390,8 @@ export function Settings({
   const [dsAdminToken, setDsAdminToken] = useState("");
   const [dsSaving, setDsSaving] = useState(false);
   const [dsRefreshing, setDsRefreshing] = useState(false);
+  const [dsLoaded, setDsLoaded] = useState(false);
+  const [dsLoadError, setDsLoadError] = useState<string | null>(null);
 
   const applyDownstreamDto = (dto: DownstreamPricing) => {
     setDownstream(dto);
@@ -403,11 +405,15 @@ export function Settings({
   };
 
   const loadDownstream = useCallback(async () => {
+    setDsLoadError(null);
     try {
       const dto = await api.downstreamPricing();
       applyDownstreamDto(dto);
+      setDsLoaded(true);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "读取下游定价配置失败");
+      const msg = cause instanceof Error ? cause.message : "读取下游定价配置失败";
+      setDsLoadError(msg);
+      toast.error(msg);
     }
   }, [toast]);
 
@@ -437,7 +443,7 @@ export function Settings({
 
   const saveDownstream = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (dsSaving || dsInvalid) return;
+    if (!dsLoaded || dsSaving || dsInvalid) return;
     setDsSaving(true);
     try {
       const updated = await api.updateDownstreamPricing({
@@ -462,12 +468,13 @@ export function Settings({
   };
 
   const clearDownstreamToken = async () => {
-    if (dsSaving) return;
+    if (!dsLoaded || dsSaving) return;
     setDsSaving(true);
     try {
       const updated = await api.updateDownstreamPricing({ clear_admin_token: true });
       setDsAdminToken("");
-      applyDownstreamDto(updated);
+      // 仅更新状态摘要，保留管理员尚未保存的表单修改。
+      setDownstream(updated);
       toast.success("已清除保存的下游管理员令牌");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "清除令牌失败");
@@ -480,7 +487,8 @@ export function Settings({
     setDsRefreshing(true);
     try {
       const updated = await api.refreshDownstreamPricing();
-      applyDownstreamDto(updated);
+      // 仅更新同步快照摘要，避免覆盖管理员尚未保存的表单编辑。
+      setDownstream(updated);
       refreshSoon();
       toast.success(`已刷新下游 Sub2API 分组定价（${updated.groups.length} 个分组）`);
     } catch (cause) {
@@ -730,9 +738,20 @@ export function Settings({
         </header>
         <div className="section-body">
           <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-            <Badge tone={downstream?.enabled ? "success" : "neutral"} dot>
-              {downstream?.enabled ? "已启用" : "未启用"}
-            </Badge>
+            {!dsLoaded ? (
+              <Badge tone={dsLoadError ? "danger" : "neutral"} dot>
+                {dsLoadError ? "读取失败" : "读取配置中…"}
+              </Badge>
+            ) : (
+              <Badge tone={downstream?.enabled ? "success" : "neutral"} dot>
+                {downstream?.enabled ? "已启用" : "未启用"}
+              </Badge>
+            )}
+            {dsLoadError && (
+              <Button type="button" size="sm" variant="secondary" onClick={() => void loadDownstream()}>
+                重试读取
+              </Button>
+            )}
             {downstream?.stale && (
               <Badge tone="warn" dot>
                 快照已过期（沿用上次有效值）
@@ -916,7 +935,7 @@ export function Settings({
               >
                 {dsRefreshing ? "刷新中…" : "立即刷新下游价格"}
               </Button>
-              <Button type="submit" variant="primary" disabled={dsSaving || dsInvalid}>
+              <Button type="submit" variant="primary" disabled={!dsLoaded || dsSaving || dsInvalid}>
                 {dsSaving ? "保存中…" : "保存"}
               </Button>
             </div>

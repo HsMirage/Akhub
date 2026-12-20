@@ -593,6 +593,7 @@ async fn downstream_pricing_refresh(
             return;
         };
         let _forced = handle.take_force();
+        let start_gen = state.runtime.downstream.generation();
         let (cfg, _) = match crate::downstream::load_config(&state.store, &state.cipher).await {
             Ok(pair) => pair,
             Err(error) => {
@@ -602,7 +603,10 @@ async fn downstream_pricing_refresh(
             }
         };
         if !cfg.enabled {
-            state.runtime.downstream.replace_disabled(&cfg);
+            let _ = state
+                .runtime
+                .downstream
+                .replace_disabled_if_gen(start_gen, &cfg);
             next_run = Instant::now() + Duration::from_secs(cfg.refresh_secs.clamp(30, 3600));
             continue;
         }

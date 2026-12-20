@@ -147,6 +147,66 @@ impl Config {
     }
 }
 
+/// 归一化下游 Sub2API 的来源（`scheme://host:effective_port`），用于令牌与快照绑定。
+pub fn origin_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(format!(
+        "{}://{host}:{port}",
+        parsed.scheme().to_ascii_lowercase()
+    ))
+}
+
+/// 从序列化的 `downstream_pricing` 配置 JSON 中提取归一化来源。
+pub fn parse_config_origin(raw: &str) -> Option<String> {
+    serde_json::from_str::<Config>(raw)
+        .ok()
+        .and_then(|cfg| origin_key(&cfg.base_url))
+}
+
+fn is_loopback_or_private_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        Err(_) => false,
+    }
+}
+
+fn ensure_transport_safe_for_token(cfg: &Config, has_token: bool) -> Result<()> {
+    if !has_token {
+        return Ok(());
+    }
+    let trimmed = cfg.base_url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(trimmed).context("下游 Sub2API 地址无法解析")?;
+    if parsed.scheme().eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if cfg.allow_private_network && is_loopback_or_private_host(&parsed) {
+        return Ok(());
+    }
+    bail!("配置下游管理员令牌时必须使用 HTTPS（仅开启内网访问的回环/私有 IP 允许 HTTP）");
+}
+
 /// 高峰时段窗口（按配置的固定时区偏移解释）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeakWindow {
@@ -255,6 +315,7 @@ impl DownstreamGroup {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub enabled: bool,
+    pub source_origin: Option<String>,
     pub cny_per_usd: Multiplier,
     pub max_stale_secs: u64,
     pub peak_tz_offset_secs: i64,
@@ -286,6 +347,7 @@ impl Snapshot {
         }
         Self {
             enabled: cfg.enabled,
+            source_origin: origin_key(&cfg.base_url),
             cny_per_usd: cfg.cny_per_usd,
             max_stale_secs: cfg.max_stale_secs,
             peak_tz_offset_secs: cfg.peak_tz_offset_secs(),
@@ -300,6 +362,7 @@ impl Snapshot {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
+            source_origin: None,
             cny_per_usd: default_cny_per_usd(),
             max_stale_secs: default_max_stale_secs(),
             peak_tz_offset_secs: DEFAULT_PEAK_TZ_OFFSET_SECS,
@@ -322,14 +385,12 @@ impl Snapshot {
     }
 
     /// 将 Akhub 分组匹配到下游 Sub2API 分组：
-    /// 1. 显式 `downstream_group_id`；
-    /// 2. 显式 `downstream_group_name`（忽略大小写）；
+    /// 1. 若配置了显式 `downstream_group_id`，仅按 ID 精确匹配（未命中不回退同名分组）；
+    /// 2. 否则若配置了显式 `downstream_group_name`，仅按该名称匹配（忽略大小写）；
     /// 3. 两者都未填时按 Akhub 分组名精确匹配（忽略大小写）。
     pub fn match_group(&self, group: &Group) -> Option<&DownstreamGroup> {
-        if let Some(id) = group.downstream_group_id
-            && let Some(&idx) = self.by_id.get(&id)
-        {
-            return self.groups.get(idx);
+        if let Some(id) = group.downstream_group_id {
+            return self.by_id.get(&id).and_then(|&idx| self.groups.get(idx));
         }
         if let Some(name) = group
             .downstream_group_name
@@ -389,10 +450,10 @@ impl View {
             || (upstream_call_base.is_some()
                 && dm.is_none_or(|m| m.quote.billing_mode != PriceBillingMode::Token));
 
-        // 1. 非按次/图片模型：上游有效倍率高于下游分组生效倍率时停止调用。
+        // 1. 非按次/图片模型：上游有效倍率高于下游分组生效倍率时停止调用（含零倍率下游分组）。
         if !is_per_call_model {
             let down_mult = dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
-            if down_mult > Multiplier::ZERO && upstream_effective_mult > down_mult {
+            if upstream_effective_mult > down_mult {
                 return Some(format!(
                     "账号「{}」有效倍率 {upstream_effective_mult} 高于下游分组「{}」倍率 {down_mult}",
                     target.account.name, dg.name
@@ -403,15 +464,12 @@ impl View {
         let dm = dm?;
         let tz = snap.peak_tz_offset_secs;
         let down_model_mult = dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, tz);
-        if down_model_mult <= Multiplier::ZERO {
-            return None;
-        }
 
-        // 2. 按次 / 图片模型绝对单价对比（USD 定点比较：成本向上取整，售价向下取整）。
+        // 2. 按次 / 图片模型绝对单价对比（USD 定点比较：成本向上取整，售价向下取整；零售价视作有效 0 价）。
         if dm.quote.billing_mode.is_per_call()
             && let (Some(up_base), Some(down_base)) = (upstream_call_base, dm.quote.call_price)
             && up_base > Multiplier::ZERO
-            && down_base > Multiplier::ZERO
+            && down_base >= Multiplier::ZERO
         {
             let up_eff_raw = up_base.mul_ceil(upstream_effective_mult);
             let up_usd = convert_cost_to_usd(
@@ -465,7 +523,7 @@ impl View {
                 let (Some(up_base), Some(down_base)) = (up_opt, down_opt) else {
                     continue;
                 };
-                if up_base <= Multiplier::ZERO || down_base <= Multiplier::ZERO {
+                if up_base <= Multiplier::ZERO || down_base < Multiplier::ZERO {
                     continue;
                 }
                 let up_eff_raw = up_base.mul_ceil(upstream_effective_mult);
@@ -495,9 +553,11 @@ impl View {
     }
 }
 
-/// 进程级下游定价快照注册表。
+/// 进程级下游定价快照注册表（带配置代次防止过期刷新覆盖新决策）。
 pub struct Registry {
     current: ArcSwap<Snapshot>,
+    generation: std::sync::atomic::AtomicU64,
+    commit_lock: Mutex<()>,
 }
 
 impl Default for Registry {
@@ -510,7 +570,19 @@ impl Registry {
     pub fn new() -> Self {
         Self {
             current: ArcSwap::from_pointee(Snapshot::disabled()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            commit_lock: Mutex::new(()),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
     }
 
     pub fn view(&self) -> View {
@@ -520,11 +592,53 @@ impl Registry {
     }
 
     pub fn replace_success(&self, cfg: &Config, groups: Vec<DownstreamGroup>, now_unix: i64) {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_gen = self.generation();
+        self.replace_success_locked(current_gen, cfg, groups, now_unix);
+    }
+
+    pub fn replace_success_if_gen(
+        &self,
+        expected_gen: u64,
+        cfg: &Config,
+        groups: Vec<DownstreamGroup>,
+        now_unix: i64,
+    ) -> bool {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != expected_gen {
+            return false;
+        }
+        self.replace_success_locked(expected_gen, cfg, groups, now_unix);
+        true
+    }
+
+    fn replace_success_locked(
+        &self,
+        _gen: u64,
+        cfg: &Config,
+        groups: Vec<DownstreamGroup>,
+        now_unix: i64,
+    ) {
+        let next_origin = origin_key(&cfg.base_url);
+        let prev = self.current.load_full();
+        // 同源刷新若异常返回空分组列表，保留原快照并记录错误，避免静默取消门控保护。
+        if groups.is_empty() && prev.source_origin == next_origin && !prev.groups.is_empty() {
+            let mut next = (*prev).clone();
+            next.enabled = cfg.enabled;
+            next.cny_per_usd = cfg.cny_per_usd;
+            next.max_stale_secs = cfg.max_stale_secs;
+            next.peak_tz_offset_secs = cfg.peak_tz_offset_secs();
+            next.last_error = Some("下游 Sub2API 返回空分组列表，已保留原快照".to_string());
+            self.current.store(Arc::new(next));
+            return;
+        }
         self.current
             .store(Arc::new(Snapshot::from_groups(cfg, groups, now_unix)));
     }
 
     pub fn replace_disabled(&self, cfg: &Config) {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.bump_generation();
         let mut snap = Snapshot::disabled();
         snap.cny_per_usd = cfg.cny_per_usd;
         snap.max_stale_secs = cfg.max_stale_secs;
@@ -532,15 +646,64 @@ impl Registry {
         self.current.store(Arc::new(snap));
     }
 
+    pub fn replace_disabled_if_gen(&self, expected_gen: u64, cfg: &Config) -> bool {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != expected_gen {
+            return false;
+        }
+        self.bump_generation();
+        let mut snap = Snapshot::disabled();
+        snap.cny_per_usd = cfg.cny_per_usd;
+        snap.max_stale_secs = cfg.max_stale_secs;
+        snap.peak_tz_offset_secs = cfg.peak_tz_offset_secs();
+        self.current.store(Arc::new(snap));
+        true
+    }
+
+    pub fn clear_for_config_change(&self, cfg: &Config) {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.bump_generation();
+        let mut snap = Snapshot::disabled();
+        snap.enabled = cfg.enabled;
+        snap.source_origin = origin_key(&cfg.base_url);
+        snap.cny_per_usd = cfg.cny_per_usd;
+        snap.max_stale_secs = cfg.max_stale_secs;
+        snap.peak_tz_offset_secs = cfg.peak_tz_offset_secs();
+        self.current.store(Arc::new(snap));
+    }
+
     pub fn record_error(&self, cfg: &Config, err: String) {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_gen = self.generation();
+        let _ = self.record_error_locked(current_gen, cfg, err);
+    }
+
+    pub fn record_error_if_gen(&self, expected_gen: u64, cfg: &Config, err: String) -> bool {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() != expected_gen {
+            return false;
+        }
+        self.record_error_locked(expected_gen, cfg, err)
+    }
+
+    fn record_error_locked(&self, _gen: u64, cfg: &Config, err: String) -> bool {
+        let next_origin = origin_key(&cfg.base_url);
         let prev = self.current.load_full();
-        let mut next = (*prev).clone();
+        let same_origin = prev.source_origin == next_origin;
+        let mut next = if same_origin {
+            (*prev).clone()
+        } else {
+            // 更换下游站点后首次刷新失败：绝不把旧站点的分组倍率和价格套用到新站点。
+            Snapshot::disabled()
+        };
         next.enabled = cfg.enabled;
+        next.source_origin = next_origin;
         next.cny_per_usd = cfg.cny_per_usd;
         next.max_stale_secs = cfg.max_stale_secs;
         next.peak_tz_offset_secs = cfg.peak_tz_offset_secs();
         next.last_error = Some(crate::security::redact::text(&err));
         self.current.store(Arc::new(next));
+        true
     }
 }
 
@@ -571,77 +734,176 @@ impl RefreshHandle {
     }
 }
 
-/// 从 `app_settings` 加载下游配置及已密封管理员令牌。
+#[derive(Debug, Serialize, Deserialize)]
+struct SealedTokenEnvelope {
+    origin: String,
+    token: String,
+}
+
+fn encode_token_envelope(cipher: &Cipher, base_url: &str, token: &str) -> Result<String> {
+    let origin = origin_key(base_url).context("配置下游管理员令牌前必须先填写合法 Sub2API 地址")?;
+    let payload = serde_json::to_vec(&SealedTokenEnvelope {
+        origin,
+        token: token.to_string(),
+    })
+    .context("序列化下游令牌信封失败")?;
+    let sealed = cipher.seal(&payload)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
+}
+
+fn decode_token_envelope(
+    cipher: &Cipher,
+    encoded: &str,
+    cfg_origin: Option<&str>,
+) -> Option<String> {
+    let trimmed_enc = encoded.trim();
+    if trimmed_enc.is_empty() {
+        return None;
+    }
+    let expected_origin = cfg_origin?;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(trimmed_enc)
+        .ok()?;
+    let plain = cipher.open(&sealed).ok()?;
+    let env: SealedTokenEnvelope = serde_json::from_slice(&plain).ok()?;
+    if env.origin != expected_origin {
+        return None;
+    }
+    let token = env.token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// 从 `app_settings` 单次原子读取下游配置与绑定到同一来源的已密封管理员令牌。
 pub async fn load_config(store: &Store, cipher: &Cipher) -> Result<(Config, Option<String>)> {
-    let cfg = match store.app_setting(SETTINGS_KEY).await? {
+    let rows = store.app_settings_pair(SETTINGS_KEY, TOKEN_KEY).await?;
+    let cfg = match rows.0 {
         Some(raw) => serde_json::from_str::<Config>(&raw).context("解析下游定价配置失败")?,
         None => Config::default(),
     };
-    let token = match store.app_setting(TOKEN_KEY).await? {
-        Some(encoded) if !encoded.trim().is_empty() => {
-            let sealed = base64::engine::general_purpose::STANDARD
-                .decode(encoded.trim())
-                .context("解码下游定价令牌密文失败")?;
-            let plain = cipher.open(&sealed).context("解密下游定价令牌失败")?;
-            let text = std::str::from_utf8(&plain).context("下游定价令牌不是合法 UTF-8")?;
-            let trimmed = text.trim().to_string();
-            (!trimmed.is_empty()).then_some(trimmed)
-        }
-        _ => None,
-    };
+    let cfg_origin = origin_key(&cfg.base_url);
+    let token = rows
+        .1
+        .as_deref()
+        .and_then(|enc| decode_token_envelope(cipher, enc, cfg_origin.as_deref()));
     Ok((cfg, token))
 }
 
-/// 保存非敏感配置与可选管理员令牌（`token_update`: `None` 保持不变，`Some(None)` 清空，`Some(Some(tok))` 覆盖）。
+/// 在已开启的配置事务内原子写入配置与来源绑定的密封令牌。
+///
+/// 若 `base_url` 的归一化来源变化且未同时提供新令牌，自动清空旧令牌，防止跨站发送凭据。
+/// 返回保存后是否持有与新来源匹配的令牌。
+pub async fn save_config_in_tx(
+    tx: &mut crate::storage::config::ConfigTx,
+    cipher: &Cipher,
+    old_cfg: &Config,
+    cfg: &Config,
+    token_update: Option<Option<&str>>,
+    existing_token_present: bool,
+) -> Result<bool> {
+    cfg.validate()?;
+    let old_origin = origin_key(&old_cfg.base_url);
+    let new_origin = origin_key(&cfg.base_url);
+    let origin_changed = old_origin != new_origin;
+
+    let effective_has_token = match token_update {
+        Some(None) => false,
+        Some(Some(raw)) => !raw.trim().is_empty(),
+        None => !origin_changed && existing_token_present,
+    };
+    ensure_transport_safe_for_token(cfg, effective_has_token)?;
+
+    let json = serde_json::to_string(cfg).context("序列化下游定价配置失败")?;
+    tx.set_app_setting(SETTINGS_KEY, &json).await?;
+    match token_update {
+        None => {
+            if origin_changed {
+                tx.set_app_setting(TOKEN_KEY, "").await?;
+            }
+        }
+        Some(None) => {
+            tx.set_app_setting(TOKEN_KEY, "").await?;
+        }
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                tx.set_app_setting(TOKEN_KEY, "").await?;
+            } else {
+                let encoded = encode_token_envelope(cipher, &cfg.base_url, trimmed)?;
+                tx.set_app_setting(TOKEN_KEY, &encoded).await?;
+            }
+        }
+    }
+    Ok(effective_has_token)
+}
+
+/// 在单个 SQLite 写事务内原子保存非敏感配置与可选管理员令牌（供测试与内部工具复用）。
 pub async fn save_config(
     store: &Store,
     cipher: &Cipher,
     cfg: &Config,
     token_update: Option<Option<&str>>,
 ) -> Result<()> {
+    let (old_cfg, existing_token) = load_config(store, cipher).await?;
     cfg.validate()?;
+    let old_origin = origin_key(&old_cfg.base_url);
+    let new_origin = origin_key(&cfg.base_url);
+    let origin_changed = old_origin != new_origin;
+
+    let effective_has_token = match token_update {
+        Some(None) => false,
+        Some(Some(raw)) => !raw.trim().is_empty(),
+        None => !origin_changed && existing_token.is_some(),
+    };
+    ensure_transport_safe_for_token(cfg, effective_has_token)?;
+
     let json = serde_json::to_string(cfg).context("序列化下游定价配置失败")?;
-    store.set_app_setting(SETTINGS_KEY, &json).await?;
-    match token_update {
-        None => {}
-        Some(None) => {
-            store.set_app_setting(TOKEN_KEY, "").await?;
-        }
+    let next_token_encoded = match token_update {
+        None => origin_changed.then(String::new),
+        Some(None) => Some(String::new()),
         Some(Some(raw)) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                store.set_app_setting(TOKEN_KEY, "").await?;
+                Some(String::new())
             } else {
-                let sealed = cipher.seal(trimmed.as_bytes())?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(sealed);
-                store.set_app_setting(TOKEN_KEY, &encoded).await?;
+                Some(encode_token_envelope(cipher, &cfg.base_url, trimmed)?)
             }
         }
+    };
+    let mut pairs: Vec<(&str, &str)> = vec![(SETTINGS_KEY, json.as_str())];
+    if let Some(tok_val) = next_token_encoded.as_deref() {
+        pairs.push((TOKEN_KEY, tok_val));
     }
+    store.set_app_settings_atomic(&pairs).await?;
     Ok(())
 }
 
-/// 立即拉取下游 Sub2API 分组倍率与模型价格并更新注册表。
+/// 立即拉取下游 Sub2API 分组倍率与模型价格并更新注册表（提交前校验代次避免旧结果覆盖新配置）。
 pub async fn refresh_once(
     store: &Store,
     cipher: &Cipher,
     upstream: &UpstreamClient,
     registry: &Registry,
 ) -> Result<usize> {
+    let start_gen = registry.generation();
     let (cfg, token) = load_config(store, cipher).await?;
     if !cfg.enabled {
-        registry.replace_disabled(&cfg);
+        let _ = registry.replace_disabled_if_gen(start_gen, &cfg);
         return Ok(0);
     }
     cfg.validate()?;
     match fetch_downstream_groups(upstream, &cfg, token.as_deref()).await {
         Ok(groups) => {
             let count = groups.len();
-            registry.replace_success(&cfg, groups, OffsetDateTime::now_utc().unix_timestamp());
+            let _ = registry.replace_success_if_gen(
+                start_gen,
+                &cfg,
+                groups,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            );
             Ok(count)
         }
         Err(err) => {
-            registry.record_error(&cfg, format!("{err:#}"));
+            let _ = registry.record_error_if_gen(start_gen, &cfg, format!("{err:#}"));
             Err(err)
         }
     }
@@ -659,6 +921,7 @@ pub async fn fetch_downstream_groups(
         .unwrap_or(base)
         .trim_end_matches('/');
     let token = admin_token.map(str::trim).filter(|s| !s.is_empty());
+    ensure_transport_safe_for_token(cfg, token.is_some())?;
     let path = if token.is_some() {
         "api/v1/admin/model-plaza"
     } else {
@@ -1239,5 +1502,135 @@ mod tests {
                 .evaluate_target(&group, &target, "gpt-6", m("0.40"), now)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn explicit_group_id_miss_does_not_fall_back_to_same_name() {
+        let mut group = test_group("GPT-Standard", "0.60");
+        group.downstream_group_id = Some(999);
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            ..Config::default()
+        };
+        let reg = Registry::new();
+        let now = 1_797_724_800;
+        reg.replace_success(&cfg, sample_plaza(), now);
+
+        let target = test_target("up", "gpt-6", None, ModelPriceQuote::default());
+        assert!(
+            reg.view()
+                .evaluate_target(&group, &target, "gpt-6", m("0.40"), now)
+                .is_none(),
+            "显式 ID 999 未命中时不能误套用同名分组 ID 10"
+        );
+    }
+
+    #[test]
+    fn zero_downstream_prices_and_multipliers_still_block_positive_cost() {
+        let body = serde_json::to_vec(&json!({
+            "data": {
+                "groups": [{
+                    "id": 1,
+                    "name": "Free-Tier",
+                    "platform": "openai",
+                    "rate_multiplier": 0.5,
+                    "models": [{
+                        "name": "gpt-zero-cache",
+                        "pricing": {
+                            "billing_mode": "token",
+                            "input_price": 2e-6,
+                            "output_price": 8e-6,
+                            "cache_read_price": 0
+                        }
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        let groups = parse_sub2api_downstream_plaza(&body).unwrap();
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            ..Config::default()
+        };
+        let reg = Registry::new();
+        let now = 1_797_724_800;
+        reg.replace_success(&cfg, groups, now);
+        let group = test_group("Free-Tier", "0.80");
+        let target = test_target(
+            "up",
+            "gpt-zero-cache",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                call_price: None,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                cache_read_per_mtok: Some(m("1")),
+                cache_write_per_mtok: None,
+            },
+        );
+        assert!(
+            reg.view()
+                .evaluate_target(&group, &target, "gpt-zero-cache", m("0.20"), now)
+                .is_some(),
+            "下游缓存读价为 0 时应拦住正成本上游"
+        );
+    }
+
+    #[test]
+    fn registry_guards_generation_origin_and_empty_snapshot() {
+        let cfg_a = Config {
+            enabled: true,
+            base_url: "https://a.example.com".into(),
+            ..Config::default()
+        };
+        let cfg_b = Config {
+            enabled: true,
+            base_url: "https://b.example.com".into(),
+            ..Config::default()
+        };
+        let reg = Registry::new();
+        let now = 1_797_724_800;
+        let gen_old = reg.generation();
+        reg.replace_disabled(&cfg_a);
+        assert!(!reg.replace_success_if_gen(gen_old, &cfg_a, sample_plaza(), now));
+        assert!(!reg.view().snapshot().enabled);
+
+        reg.replace_success(&cfg_a, sample_plaza(), now);
+        // 同源空快照保留原分组。
+        reg.replace_success(&cfg_a, vec![], now + 10);
+        assert_eq!(reg.view().snapshot().groups.len(), 2);
+        assert!(reg.view().snapshot().last_error.is_some());
+
+        // 切换新来源后首次失败必须清掉旧站点分组。
+        reg.record_error(&cfg_b, "boom".into());
+        assert!(reg.view().snapshot().groups.is_empty());
+        assert_eq!(
+            reg.view().snapshot().source_origin.as_deref(),
+            Some("https://b.example.com:443")
+        );
+    }
+
+    #[test]
+    fn transport_safety_rejects_public_http_with_admin_token() {
+        let cfg = Config {
+            enabled: true,
+            base_url: "http://public.example.com".into(),
+            allow_private_network: true,
+            ..Config::default()
+        };
+        assert!(ensure_transport_safe_for_token(&cfg, true).is_err());
+        assert!(ensure_transport_safe_for_token(&cfg, false).is_ok());
+
+        let local_cfg = Config {
+            enabled: true,
+            base_url: "http://127.0.0.1:8080".into(),
+            allow_private_network: true,
+            ..Config::default()
+        };
+        assert!(ensure_transport_safe_for_token(&local_cfg, true).is_ok());
     }
 }

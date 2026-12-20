@@ -576,3 +576,154 @@ async fn mixed_v1_models_and_plaza_preserves_token_quotes() {
         Some(Multiplier::parse("0.2").unwrap())
     );
 }
+
+#[tokio::test]
+async fn downstream_origin_change_revision_conflict_and_backup_roundtrip() {
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.enforce_downstream_price = false;
+    })
+    .await;
+    let setup_token = std::fs::read_to_string(hub.data_dir().join("setup-token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let admin = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let setup_resp = admin
+        .post(format!("{}/admin/api/setup", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .header("x-akhub-setup-token", &setup_token)
+        .json(&json!({"username": "admin", "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), 200);
+
+    // 1. 首次保存带 HTTPS 来源 + 令牌。
+    let r1 = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "enabled": true,
+            "base_url": "https://site-a.example.com",
+            "admin_token": "tok-site-a"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let rev1 = r1
+        .headers()
+        .get("x-akhub-config-version")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body1: Value = r1.json().await.unwrap();
+    assert_eq!(body1["has_admin_token"], true);
+
+    // 2. 用同一旧版本并发保存（未带 "*"）必须推进修订号：先保存成功，再用旧 rev1 必返 409。
+    let r2 = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", &rev1)
+        .json(&json!({ "refresh_secs": 120 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let r_stale = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", &rev1)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stale.status(), 409);
+
+    // 3. 切换 base_url 到站点 B 且未传新令牌：必须自动清空旧站点令牌。
+    let r_switch = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({ "base_url": "https://site-b.example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_switch.status(), 200);
+    let switch_body: Value = r_switch.json().await.unwrap();
+    assert_eq!(switch_body["has_admin_token"], false);
+
+    // 4. 备份恢复：保留 enforce_downstream_price=false（备份 JSON 为数字 0），且跨站恢复清除本机旧令牌。
+    downstream::save_config(
+        &hub.state.store,
+        &hub.state.cipher,
+        &downstream::Config {
+            enabled: true,
+            base_url: "https://site-b.example.com".into(),
+            ..downstream::Config::default()
+        },
+        Some(Some("tok-site-b")),
+    )
+    .await
+    .unwrap();
+    let mut backup = akhub::security::backup::BackupData {
+        format_version: akhub::security::backup::BACKUP_FORMAT_VERSION,
+        created_at: akhub::storage::now_unix(),
+        groups: hub.state.store.backup_groups().await.unwrap(),
+        accounts: hub.state.store.backup_accounts().await.unwrap(),
+        secrets: hub
+            .state
+            .store
+            .backup_secrets(&hub.state.cipher)
+            .await
+            .unwrap(),
+        account_keys: hub
+            .state
+            .store
+            .backup_account_keys(&hub.state.cipher)
+            .await
+            .unwrap(),
+        logical_models: hub.state.store.backup_logical_models().await.unwrap(),
+        dispatch_targets: hub.state.store.backup_targets().await.unwrap(),
+        account_models: hub.state.store.backup_account_models().await.unwrap(),
+        app_settings: hub.state.store.backup_app_settings().await.unwrap(),
+        new_api_sites: hub
+            .state
+            .store
+            .backup_new_api_sites(&hub.state.cipher)
+            .await
+            .unwrap(),
+        group_key_pepper: None,
+    };
+    assert_eq!(backup.groups[0]["enforce_downstream_price"], json!(0));
+    for item in &mut backup.app_settings {
+        if item["key"] == downstream::SETTINGS_KEY {
+            item["value"] = json!(
+                serde_json::to_string(&downstream::Config {
+                    enabled: true,
+                    base_url: "https://site-c.example.com".into(),
+                    ..downstream::Config::default()
+                })
+                .unwrap()
+            );
+        }
+    }
+    hub.state
+        .store
+        .import_backup(&backup, &hub.state.cipher)
+        .await
+        .unwrap();
+    let groups = hub.state.store.list_groups().await.unwrap();
+    assert!(!groups[0].enforce_downstream_price);
+    let (restored_cfg, restored_tok) = downstream::load_config(&hub.state.store, &hub.state.cipher)
+        .await
+        .unwrap();
+    assert_eq!(restored_cfg.base_url, "https://site-c.example.com");
+    assert_eq!(restored_tok, None);
+}
