@@ -675,6 +675,9 @@ async fn videos_security_isolation_blocks_cross_group_and_disabled_account() {
         max_wait_secs: 60,
         allow_managed_background: false,
         allow_degrade: true,
+        downstream_group_id: None,
+        downstream_group_name: None,
+        enforce_downstream_price: true,
         created_at: OffsetDateTime::now_utc(),
     };
     hub.state.store.insert_group(&group2).await.unwrap();

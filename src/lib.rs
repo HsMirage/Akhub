@@ -11,6 +11,7 @@ pub mod config;
 pub mod credential;
 pub mod discovery;
 pub mod domain;
+pub mod downstream;
 pub mod gateway;
 pub mod health;
 pub mod multiplier;

@@ -280,6 +280,9 @@ async fn a_managed_task_is_not_visible_from_another_group() {
         max_wait_secs: 60,
         allow_degrade: true,
         allow_managed_background: false,
+        downstream_group_id: None,
+        downstream_group_name: None,
+        enforce_downstream_price: true,
         created_at: time::OffsetDateTime::now_utc(),
     };
     akhub.state.store.insert_group(&other).await.unwrap();

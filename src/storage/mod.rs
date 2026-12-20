@@ -44,7 +44,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `dearest_call_price`。
 ///
 /// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -189,6 +189,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 32 {
                 migrate_v31_to_v32(pool).await?;
+            }
+            if version < 33 {
+                migrate_v32_to_v33(pool).await?;
             }
         }
         Some(_) => {}
@@ -676,6 +679,59 @@ async fn migrate_v31_to_v32(pool: &SqlitePool) -> Result<()> {
     write_schema_version_of(&mut tx, 32).await?;
     tx.commit().await.context("提交 v32 迁移失败")?;
     tracing::info!("数据库结构已从 v31 升级到 v32");
+    Ok(())
+}
+
+/// v32 → v33：为 `groups` 新增下游 Sub2API 分组绑定与价格门控列，为 `account_models` 新增上游基准价格快照列。
+async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v33 迁移事务失败")?;
+
+    let group_cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
+        .fetch_all(&mut *tx)
+        .await
+        .context("读取 groups 列清单失败")?;
+    for (col, ddl) in [
+        ("downstream_group_id", "INTEGER"),
+        ("downstream_group_name", "TEXT"),
+        ("enforce_downstream_price", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !group_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE groups ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v33 迁移新增 groups.{col} 失败"))?;
+        }
+    }
+
+    let model_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 account_models 列清单失败")?;
+    for (col, ddl) in [
+        ("upstream_billing_mode", "TEXT"),
+        ("upstream_price_currency", "TEXT"),
+        ("upstream_input_price", "INTEGER"),
+        ("upstream_output_price", "INTEGER"),
+        ("upstream_cache_read_price", "INTEGER"),
+        ("upstream_cache_write_price", "INTEGER"),
+    ] {
+        if !model_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE account_models ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v33 迁移新增 account_models.{col} 失败"))?;
+        }
+    }
+
+    write_schema_version_of(&mut tx, 33).await?;
+    tx.commit().await.context("提交 v33 迁移失败")?;
+    tracing::info!("数据库结构已从 v32 升级到 v33");
     Ok(())
 }
 

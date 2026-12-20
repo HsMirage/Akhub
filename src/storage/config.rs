@@ -61,6 +61,8 @@ pub struct AccountModelRow {
     pub manual_call_price: Option<Multiplier>,
     /// 模型级媒体端点能力覆盖；非空时优先于账号级 `media_capabilities`。
     pub media_capabilities: Option<MediaCapabilities>,
+    /// 上游模型基准价格快照（含 Token 计费模式与单价，供下游定价门控逐维比对）。
+    pub upstream_price: crate::multiplier::probe::ModelPriceQuote,
     pub discovered_at: i64,
 }
 
@@ -178,21 +180,48 @@ fn parse_media_capabilities_column(raw: Option<String>) -> Result<Option<MediaCa
 }
 
 fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow> {
+    let upstream_call_price = row
+        .try_get::<Option<i64>, _>("upstream_call_price")?
+        .map(Multiplier::from_raw);
+    let billing_mode = row
+        .try_get::<Option<String>, _>("upstream_billing_mode")?
+        .as_deref()
+        .map(crate::multiplier::probe::PriceBillingMode::parse)
+        .unwrap_or_default();
+    let currency = row
+        .try_get::<Option<String>, _>("upstream_price_currency")?
+        .filter(|s| !s.trim().is_empty());
+    let upstream_price = crate::multiplier::probe::ModelPriceQuote {
+        billing_mode,
+        currency,
+        call_price: upstream_call_price,
+        input_per_mtok: row
+            .try_get::<Option<i64>, _>("upstream_input_price")?
+            .map(Multiplier::from_raw),
+        output_per_mtok: row
+            .try_get::<Option<i64>, _>("upstream_output_price")?
+            .map(Multiplier::from_raw),
+        cache_read_per_mtok: row
+            .try_get::<Option<i64>, _>("upstream_cache_read_price")?
+            .map(Multiplier::from_raw),
+        cache_write_per_mtok: row
+            .try_get::<Option<i64>, _>("upstream_cache_write_price")?
+            .map(Multiplier::from_raw),
+    };
     Ok(AccountModelRow {
         upstream_model: row.try_get("upstream_model")?,
         public_name: row.try_get("public_name")?,
         selected: row.try_get("selected")?,
         excluded: row.try_get("excluded")?,
         missing: row.try_get("missing")?,
-        upstream_call_price: row
-            .try_get::<Option<i64>, _>("upstream_call_price")?
-            .map(Multiplier::from_raw),
+        upstream_call_price,
         manual_call_price: row
             .try_get::<Option<i64>, _>("manual_call_price")?
             .map(Multiplier::from_raw),
         media_capabilities: parse_media_capabilities_column(
             row.try_get::<Option<String>, _>("media_capabilities")?,
         )?,
+        upstream_price,
         discovered_at: row.try_get("discovered_at")?,
     })
 }
@@ -594,8 +623,9 @@ impl ConfigTx {
             "INSERT INTO groups (id, name, key_prefix, key_digest_hex, multiplier_limit,
                 weight_multiplier, weight_reliability, weight_first_token, weight_throughput,
                 weight_cache_hit, queue_capacity, max_wait_secs, allow_degrade,
-                allow_managed_background, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                allow_managed_background, downstream_group_id, downstream_group_name,
+                enforce_downstream_price, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&group.id)
         .bind(&group.name)
@@ -611,6 +641,9 @@ impl ConfigTx {
         .bind(group.max_wait_secs)
         .bind(group.allow_degrade)
         .bind(group.allow_managed_background)
+        .bind(group.downstream_group_id)
+        .bind(&group.downstream_group_name)
+        .bind(group.enforce_downstream_price)
         .bind(group.created_at.unix_timestamp())
         .execute(self.conn())
         .await
@@ -623,7 +656,9 @@ impl ConfigTx {
             "UPDATE groups SET name = ?, key_prefix = ?, key_digest_hex = ?, multiplier_limit = ?,
                 weight_multiplier = ?, weight_reliability = ?, weight_first_token = ?,
                 weight_throughput = ?, weight_cache_hit = ?, queue_capacity = ?,
-                max_wait_secs = ?, allow_degrade = ?, allow_managed_background = ? WHERE id = ?",
+                max_wait_secs = ?, allow_degrade = ?, allow_managed_background = ?,
+                downstream_group_id = ?, downstream_group_name = ?,
+                enforce_downstream_price = ? WHERE id = ?",
         )
         .bind(&group.name)
         .bind(&group.key_prefix)
@@ -638,6 +673,9 @@ impl ConfigTx {
         .bind(group.max_wait_secs)
         .bind(group.allow_degrade)
         .bind(group.allow_managed_background)
+        .bind(group.downstream_group_id)
+        .bind(&group.downstream_group_name)
+        .bind(group.enforce_downstream_price)
         .bind(&group.id)
         .execute(self.conn())
         .await
@@ -928,8 +966,10 @@ impl ConfigTx {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
                     selected, excluded, missing, upstream_call_price, manual_call_price,
-                    media_capabilities, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    media_capabilities, upstream_billing_mode, upstream_price_currency,
+                    upstream_input_price, upstream_output_price, upstream_cache_read_price,
+                    upstream_cache_write_price, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, upstream_model) DO UPDATE SET
                     public_name = excluded.public_name,
                     selected = excluded.selected,
@@ -937,7 +977,13 @@ impl ConfigTx {
                     missing = excluded.missing,
                     upstream_call_price = excluded.upstream_call_price,
                     manual_call_price = excluded.manual_call_price,
-                    media_capabilities = excluded.media_capabilities",
+                    media_capabilities = excluded.media_capabilities,
+                    upstream_billing_mode = excluded.upstream_billing_mode,
+                    upstream_price_currency = excluded.upstream_price_currency,
+                    upstream_input_price = excluded.upstream_input_price,
+                    upstream_output_price = excluded.upstream_output_price,
+                    upstream_cache_read_price = excluded.upstream_cache_read_price,
+                    upstream_cache_write_price = excluded.upstream_cache_write_price",
             )
             .bind(account_id)
             .bind(&row.upstream_model)
@@ -952,6 +998,18 @@ impl ConfigTx {
                     .as_ref()
                     .map(MediaCapabilities::to_json_string),
             )
+            .bind(row.upstream_price.billing_mode.as_opt_str())
+            .bind(
+                row.upstream_price
+                    .currency
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            .bind(row.upstream_price.input_per_mtok.map(Multiplier::raw))
+            .bind(row.upstream_price.output_per_mtok.map(Multiplier::raw))
+            .bind(row.upstream_price.cache_read_per_mtok.map(Multiplier::raw))
+            .bind(row.upstream_price.cache_write_per_mtok.map(Multiplier::raw))
             .bind(row.discovered_at)
             .execute(self.conn())
             .await
@@ -1154,6 +1212,9 @@ fn row_to_group(row: &sqlx::sqlite::SqliteRow) -> Result<Group> {
         max_wait_secs: row.try_get::<i64, _>("max_wait_secs")? as u32,
         allow_degrade: row.try_get("allow_degrade")?,
         allow_managed_background: row.try_get("allow_managed_background")?,
+        downstream_group_id: row.try_get("downstream_group_id")?,
+        downstream_group_name: row.try_get("downstream_group_name")?,
+        enforce_downstream_price: row.try_get::<Option<bool>, _>("enforce_downstream_price")?.unwrap_or(true),
         created_at: to_time(row.try_get("created_at")?),
     })
 }

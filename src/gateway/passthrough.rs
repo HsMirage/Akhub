@@ -1043,10 +1043,13 @@ async fn forward_inner(
     // 凭据快照在整次请求内保持不变：换 Key 只能通过显式的重试发生，配置在
     // 请求中途被改动不会让后半段跑到另一把 Key 上（§4.2.1 的不变量 A）。
     let credentials = forward.state.runtime.credentials.current();
+    let downstream = forward.state.runtime.downstream.view();
     let context = routing::Context {
         health: &forward.state.runtime.health,
         perf: &forward.state.runtime.perf,
         multipliers: &multipliers,
+        downstream: Some(&downstream),
+        logical_model: Some(&forward.logical_model),
         credentials: &credentials,
         evidence: &forward.state.runtime.evidence,
         translation: &translation,
@@ -1582,12 +1585,14 @@ async fn forward_inner(
         && forward.state.config.current().version as i64 == forward.config_version
         && let Some((candidate, bounds)) = routing::recovery_candidate(
             &forward.group, &forward.logical_model,
-            &routing::Context {
-                multipliers: &forward.state.runtime.multipliers.view(),
-                now: Instant::now(),
-                now_unix: crate::storage::now_unix(),
-                ..context
-            }, &plan,
+        &routing::Context {
+            multipliers: &forward.state.runtime.multipliers.view(),
+            downstream: Some(&forward.state.runtime.downstream.view()),
+            logical_model: Some(&forward.logical_model),
+            now: Instant::now(),
+            now_unix: crate::storage::now_unix(),
+            ..context
+        }, &plan,
         )
         && let Picked::Ready(key) = walk.select_credential(&candidate, None, None, None)
         && let Ok(admission) = walk.try_admit(&candidate, Some(&key))
@@ -6947,7 +6952,8 @@ fn resolve_pinned_resource_candidate(
     };
     let (multiplier, endpoints) = eligibility.map_err(|reason| {
         let code = match reason {
-            routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+            routing::Ineligible::MultiplierExceeded
+            | routing::Ineligible::DownstreamPriceExceeded(_) => ErrorCode::MultiplierExceeded,
             routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
             routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
             routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
@@ -6991,7 +6997,12 @@ fn plan_model_less(
             if !target.account.enabled || !target.target.enabled {
                 continue;
             }
-            match routing::check_eligibility(&forward.group, target, context) {
+            match routing::check_eligibility_for_model(
+                &forward.group,
+                target,
+                Some(&model.model.name),
+                context,
+            ) {
                 Ok((multiplier, endpoints)) => {
                     let replace = match best_per_account.get(&target.account.id) {
                         None => true,
@@ -7016,7 +7027,10 @@ fn plan_model_less(
                 }
                 Err(reason) => {
                     let code = match reason {
-                        routing::Ineligible::MultiplierExceeded => ErrorCode::MultiplierExceeded,
+                        routing::Ineligible::MultiplierExceeded
+                        | routing::Ineligible::DownstreamPriceExceeded(_) => {
+                            ErrorCode::MultiplierExceeded
+                        }
                         routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
                         routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
                         routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {

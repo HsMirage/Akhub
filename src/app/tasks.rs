@@ -189,6 +189,11 @@ pub fn spawn(state: &SharedState) {
         let gate = Arc::clone(&model_sync_gate);
         move || model_sync(weak.clone(), handle.clone(), Arc::clone(&gate))
     });
+    supervise("下游定价同步", {
+        let weak = weak.clone();
+        let handle = state.downstream_refresh.clone();
+        move || downstream_pricing_refresh(weak.clone(), handle.clone())
+    });
     supervise("过期清理", move || cleanup(weak.clone()));
 }
 
@@ -570,6 +575,56 @@ fn jitter(base: Duration) -> Duration {
 const CLEANUP_CATCHUP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 过期清理：请求记录保留期、粘性绑定与性能快照（§24.2、§22）。
+/// 周期性同步下游 Sub2API 分组倍率与模型价格快照。
+async fn downstream_pricing_refresh(
+    state: Weak<AppState>,
+    handle: crate::downstream::RefreshHandle,
+) {
+    let mut next_run = Instant::now();
+    loop {
+        let wait = next_run.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = handle.notified() => {}
+            }
+        }
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let _forced = handle.take_force();
+        let (cfg, _) = match crate::downstream::load_config(&state.store, &state.cipher).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(%error, "读取下游定价配置失败");
+                next_run = Instant::now() + Duration::from_secs(60);
+                continue;
+            }
+        };
+        if !cfg.enabled {
+            state.runtime.downstream.replace_disabled(&cfg);
+            next_run = Instant::now() + Duration::from_secs(cfg.refresh_secs.clamp(30, 3600));
+            continue;
+        }
+        match crate::downstream::refresh_once(
+            &state.store,
+            &state.cipher,
+            &state.upstream,
+            &state.runtime.downstream,
+        )
+        .await
+        {
+            Ok(groups) => {
+                tracing::debug!(groups, "下游 Sub2API 定价快照刷新完成");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "刷新下游 Sub2API 定价快照失败，继续保留上一份快照");
+            }
+        }
+        next_run = Instant::now() + Duration::from_secs(cfg.refresh_secs.clamp(30, 3600));
+    }
+}
+
 async fn cleanup(state: Weak<AppState>) {
     loop {
         let Some(state) = state.upgrade() else {

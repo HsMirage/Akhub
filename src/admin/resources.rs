@@ -352,6 +352,12 @@ pub struct GroupPayload {
     pub allow_degrade: Option<bool>,
     /// 允许网关托管后台任务（上游不支持原生后台时才有意义，计划 §29.1）。
     pub allow_managed_background: Option<bool>,
+    /// 绑定的下游 Sub2API 分组 ID（可选；传 `<= 0` 或留空表示按名称自动匹配）。
+    pub downstream_group_id: Option<i64>,
+    /// 绑定的下游 Sub2API 分组名（可选；为空时按 Akhub 分组名自动匹配）。
+    pub downstream_group_name: Option<String>,
+    /// 命中下游 Sub2API 分组时是否启用价格门控（默认 `true`）。
+    pub enforce_downstream_price: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +369,11 @@ pub struct GroupPatch {
     pub max_wait_secs: Option<u32>,
     pub allow_degrade: Option<bool>,
     pub allow_managed_background: Option<bool>,
+    /// 传 `Some(id)`（`id > 0`）设置绑定；传 `Some(0)` 或负数清空绑定。
+    pub downstream_group_id: Option<i64>,
+    /// 传 `Some(name)` 设置绑定；传 `Some("")` 清空绑定。
+    pub downstream_group_name: Option<String>,
+    pub enforce_downstream_price: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -379,6 +390,11 @@ pub struct GroupDto {
     pub allow_degrade: bool,
     /// 允许网关托管后台任务（计划 §29.1）。
     pub allow_managed_background: bool,
+    pub downstream_group_id: Option<i64>,
+    pub downstream_group_name: Option<String>,
+    pub enforce_downstream_price: bool,
+    /// 当前命中的下游 Sub2API 分组生效倍率（未启用或未匹配时为 `None`）。
+    pub downstream_rate_multiplier: Option<Multiplier>,
     pub logical_models: usize,
     pub dispatch_targets: usize,
     /// 该分组当前的告警（§6.3）。分组列表行内直接显示，不必回概览页找。
@@ -396,6 +412,16 @@ pub struct GroupAlertDto {
 fn group_dto(state: &SharedState, group: &Group) -> GroupDto {
     let config = state.config.current();
     let view = config.group_by_id(&group.id);
+    let down_view = state.runtime.downstream.view();
+    let down_snap = down_view.snapshot();
+    let now = crate::storage::now_unix();
+    let downstream_rate_multiplier = if down_snap.enabled {
+        down_snap
+            .match_group(group)
+            .map(|dg| dg.effective_rate_multiplier(now, down_snap.peak_tz_offset_secs))
+    } else {
+        None
+    };
     GroupDto {
         id: group.id.clone(),
         name: group.name.clone(),
@@ -406,6 +432,10 @@ fn group_dto(state: &SharedState, group: &Group) -> GroupDto {
         max_wait_secs: group.max_wait_secs,
         allow_degrade: group.allow_degrade,
         allow_managed_background: group.allow_managed_background,
+        downstream_group_id: group.downstream_group_id,
+        downstream_group_name: group.downstream_group_name.clone(),
+        enforce_downstream_price: group.enforce_downstream_price,
+        downstream_rate_multiplier,
         logical_models: view.map(|v| v.models.len()).unwrap_or(0),
         dispatch_targets: view
             .map(|v| v.models.values().map(|m| m.targets.len()).sum())
@@ -429,6 +459,46 @@ fn group_alerts(
     };
     let now = crate::storage::now_unix();
     let multipliers = state.runtime.multipliers.view();
+    let down_view = state.runtime.downstream.view();
+    let down_snap = down_view.snapshot();
+    if down_snap.enabled && group.enforce_downstream_price && down_snap.is_stale(now) {
+        alerts.push(GroupAlertDto {
+            level: "warn",
+            text: "下游 Sub2API 定价快照已过期，当前沿用最近一次有效价格".to_string(),
+        });
+    }
+    let mut down_blocked = std::collections::BTreeSet::new();
+    for (model_name, model) in &view.models {
+        for target in &model.targets {
+            if !target.account.enabled || !target.target.enabled {
+                continue;
+            }
+            let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
+            if effective.status.is_usable()
+                && effective.value <= group.multiplier_limit
+                && down_view
+                    .evaluate_target(group, target, model_name, effective.value, now)
+                    .is_some()
+            {
+                down_blocked.insert(format!("{} / {model_name}", target.account.name));
+            }
+        }
+    }
+    if !down_blocked.is_empty() {
+        let preview: Vec<_> = down_blocked.iter().take(5).cloned().collect();
+        let suffix = if down_blocked.len() > 5 {
+            format!(" 等 {} 项", down_blocked.len())
+        } else {
+            String::new()
+        };
+        alerts.push(GroupAlertDto {
+            level: "warn",
+            text: format!(
+                "已因高于下游 Sub2API 售价停止调用：{}{suffix}",
+                preview.join("、")
+            ),
+        });
+    }
 
     // 账号维度：硬停与倍率问题都会让整个分组掉能力，所以按账号去重后再报。
     let mut seen = std::collections::HashSet::new();
@@ -676,6 +746,12 @@ pub async fn create_group(
         max_wait_secs: validate_max_wait(payload.max_wait_secs)?,
         allow_managed_background: payload.allow_managed_background.unwrap_or(false),
         allow_degrade: payload.allow_degrade.unwrap_or(true),
+        downstream_group_id: payload.downstream_group_id.filter(|&id| id > 0),
+        downstream_group_name: payload
+            .downstream_group_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        enforce_downstream_price: payload.enforce_downstream_price.unwrap_or(true),
         created_at: OffsetDateTime::now_utc(),
     };
 
@@ -725,6 +801,16 @@ pub async fn update_group(
     }
     if let Some(allow) = patch.allow_degrade {
         group.allow_degrade = allow;
+    }
+    if let Some(down_id) = patch.downstream_group_id {
+        group.downstream_group_id = (down_id > 0).then_some(down_id);
+    }
+    if let Some(down_name) = patch.downstream_group_name {
+        let trimmed = down_name.trim().to_string();
+        group.downstream_group_name = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(enforce) = patch.enforce_downstream_price {
+        group.enforce_downstream_price = enforce;
     }
 
     state
@@ -6883,6 +6969,186 @@ async fn audit_result(
     {
         tracing::warn!(%error, action, "写入审计日志失败");
     }
+}
+
+#[derive(Deserialize)]
+pub struct DownstreamPricingPatch {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub allow_private_network: Option<bool>,
+    pub refresh_secs: Option<u64>,
+    pub cny_per_usd: Option<Multiplier>,
+    pub max_stale_secs: Option<u64>,
+    pub peak_tz_offset_hours: Option<i32>,
+    /// 留空或省略表示保持不变；传非空字符串覆盖并加密落库。
+    pub admin_token: Option<String>,
+    /// 传 `true` 显式清除已保存的管理员令牌。
+    pub clear_admin_token: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct DownstreamGroupSummaryDto {
+    pub id: i64,
+    pub name: String,
+    pub platform: String,
+    pub rate_multiplier: Multiplier,
+    pub effective_rate_multiplier: Multiplier,
+    pub image_rate_independent: bool,
+    pub image_rate_multiplier: Option<Multiplier>,
+    pub models: usize,
+}
+
+#[derive(Serialize)]
+pub struct DownstreamPricingDto {
+    pub enabled: bool,
+    pub base_url: String,
+    pub allow_private_network: bool,
+    pub refresh_secs: u64,
+    pub cny_per_usd: Multiplier,
+    pub max_stale_secs: u64,
+    pub peak_tz_offset_hours: i32,
+    pub has_admin_token: bool,
+    pub refreshed_at: Option<i64>,
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub groups: Vec<DownstreamGroupSummaryDto>,
+}
+
+fn downstream_pricing_dto(
+    state: &SharedState,
+    cfg: &crate::downstream::Config,
+    has_admin_token: bool,
+) -> DownstreamPricingDto {
+    let view = state.runtime.downstream.view();
+    let snap = view.snapshot();
+    let now = crate::storage::now_unix();
+    let groups = snap
+        .groups
+        .iter()
+        .map(|g| DownstreamGroupSummaryDto {
+            id: g.id,
+            name: g.name.clone(),
+            platform: g.platform.clone(),
+            rate_multiplier: g.rate_multiplier,
+            effective_rate_multiplier: g.effective_rate_multiplier(now, snap.peak_tz_offset_secs),
+            image_rate_independent: g.image_rate_independent,
+            image_rate_multiplier: g.image_rate_multiplier,
+            models: g.models.len(),
+        })
+        .collect();
+    DownstreamPricingDto {
+        enabled: cfg.enabled,
+        base_url: cfg.base_url.clone(),
+        allow_private_network: cfg.allow_private_network,
+        refresh_secs: cfg.refresh_secs,
+        cny_per_usd: cfg.cny_per_usd,
+        max_stale_secs: cfg.max_stale_secs,
+        peak_tz_offset_hours: cfg.peak_tz_offset_hours,
+        has_admin_token,
+        refreshed_at: snap.refreshed_at,
+        stale: snap.is_stale(now),
+        last_error: snap.last_error.clone(),
+        groups,
+    }
+}
+
+pub async fn get_downstream_pricing(
+    State(state): State<SharedState>,
+    _admin: Admin,
+) -> AdminResult<Json<DownstreamPricingDto>> {
+    let (cfg, token) = crate::downstream::load_config(&state.store, &state.cipher)
+        .await
+        .map_err(AdminError::internal)?;
+    Ok(Json(downstream_pricing_dto(
+        &state,
+        &cfg,
+        token.is_some(),
+    )))
+}
+
+pub async fn update_downstream_pricing(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Json(patch): Json<DownstreamPricingPatch>,
+) -> AdminResult<Json<DownstreamPricingDto>> {
+    let (mut cfg, existing_token) = crate::downstream::load_config(&state.store, &state.cipher)
+        .await
+        .map_err(AdminError::internal)?;
+    if let Some(enabled) = patch.enabled {
+        cfg.enabled = enabled;
+    }
+    if let Some(base_url) = patch.base_url {
+        cfg.base_url = base_url.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(allow_private) = patch.allow_private_network {
+        cfg.allow_private_network = allow_private;
+    }
+    if let Some(refresh_secs) = patch.refresh_secs {
+        cfg.refresh_secs = refresh_secs;
+    }
+    if let Some(cny_per_usd) = patch.cny_per_usd {
+        cfg.cny_per_usd = cny_per_usd;
+    }
+    if let Some(max_stale_secs) = patch.max_stale_secs {
+        cfg.max_stale_secs = max_stale_secs;
+    }
+    if let Some(offset) = patch.peak_tz_offset_hours {
+        cfg.peak_tz_offset_hours = offset;
+    }
+    cfg.validate()
+        .map_err(|e| AdminError::bad_request(e.to_string()))?;
+
+    let token_update = if patch.clear_admin_token.unwrap_or(false) {
+        Some(None)
+    } else if let Some(raw) = patch.admin_token.as_deref() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Some(trimmed))
+        }
+    } else {
+        None
+    };
+
+    crate::downstream::save_config(&state.store, &state.cipher, &cfg, token_update)
+        .await
+        .map_err(AdminError::internal)?;
+    if !cfg.enabled {
+        state.runtime.downstream.replace_disabled(&cfg);
+    } else {
+        state.downstream_refresh.trigger();
+    }
+    audit(&state, &admin, "update_downstream_pricing", "downstream").await;
+    let has_token = match token_update {
+        None => existing_token.is_some(),
+        Some(None) => false,
+        Some(Some(_)) => true,
+    };
+    Ok(Json(downstream_pricing_dto(&state, &cfg, has_token)))
+}
+
+pub async fn refresh_downstream_pricing(
+    State(state): State<SharedState>,
+    admin: Admin,
+) -> AdminResult<Json<DownstreamPricingDto>> {
+    let (cfg, token) = crate::downstream::load_config(&state.store, &state.cipher)
+        .await
+        .map_err(AdminError::internal)?;
+    crate::downstream::refresh_once(
+        &state.store,
+        &state.cipher,
+        &state.upstream,
+        &state.runtime.downstream,
+    )
+    .await
+    .map_err(|e| AdminError::bad_request(format!("刷新下游 Sub2API 定价失败：{e:#}")))?;
+    audit(&state, &admin, "refresh_downstream_pricing", "downstream").await;
+    Ok(Json(downstream_pricing_dto(
+        &state,
+        &cfg,
+        token.is_some(),
+    )))
 }
 
 #[cfg(test)]

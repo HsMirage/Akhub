@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS groups (
     allow_degrade     INTEGER NOT NULL,
     -- 上游不支持原生后台时，是否允许网关托管后台任务（第二期 §29.1）。默认关。
     allow_managed_background INTEGER NOT NULL DEFAULT 0,
+    -- 下游 Sub2API 分组绑定与价格门控开关（v33）。
+    downstream_group_id      INTEGER,
+    downstream_group_name    TEXT,
+    enforce_downstream_price INTEGER NOT NULL DEFAULT 1,
     created_at        INTEGER NOT NULL
 );
 
@@ -443,6 +447,13 @@ CREATE TABLE IF NOT EXISTS account_models (
     manual_call_price   INTEGER,
     -- 模型级媒体端点能力覆盖（JSON 数组）；非空时优先于账号级 media_capabilities。
     media_capabilities  TEXT,
+    -- 上游模型基准价格快照（v33，供与下游 Sub2API 售价逐维对比；Token 单价为每百万 Token 定点 10^6）。
+    upstream_billing_mode      TEXT,
+    upstream_price_currency    TEXT,
+    upstream_input_price       INTEGER,
+    upstream_output_price      INTEGER,
+    upstream_cache_read_price  INTEGER,
+    upstream_cache_write_price INTEGER,
     discovered_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, upstream_model)
 );

@@ -1446,6 +1446,9 @@ impl Store {
                         "max_wait_secs",
                         "allow_degrade",
                         "allow_managed_background",
+                        "downstream_group_id",
+                        "downstream_group_name",
+                        "enforce_downstream_price",
                         "created_at",
                     ],
                 )
@@ -1598,6 +1601,12 @@ impl Store {
                         "upstream_call_price",
                         "manual_call_price",
                         "media_capabilities",
+                        "upstream_billing_mode",
+                        "upstream_price_currency",
+                        "upstream_input_price",
+                        "upstream_output_price",
+                        "upstream_cache_read_price",
+                        "upstream_cache_write_price",
                         "discovered_at",
                     ],
                 )
@@ -1688,8 +1697,9 @@ impl Store {
                     weight_multiplier, weight_reliability, weight_first_token, weight_throughput,
                     weight_cache_hit,
                     queue_capacity, max_wait_secs, allow_degrade, allow_managed_background,
+                    downstream_group_id, downstream_group_name, enforce_downstream_price,
                     created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(group, "id"))
             .bind(str_field(group, "name"))
@@ -1707,6 +1717,14 @@ impl Store {
             .bind(int_field_or(group, "max_wait_secs", 60))
             .bind(bool_field(group, "allow_degrade"))
             .bind(bool_field(group, "allow_managed_background"))
+            .bind(int_opt_field(group, "downstream_group_id"))
+            .bind(str_opt_field(group, "downstream_group_name"))
+            .bind(
+                group
+                    .get("enforce_downstream_price")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            )
             .bind(int_field(group, "created_at"))
             .execute(&mut *tx)
             .await?;
@@ -1817,8 +1835,10 @@ impl Store {
             sqlx::query(
                 "INSERT INTO account_models (account_id, upstream_model, public_name,
                     selected, excluded, missing, upstream_call_price, manual_call_price,
-                    media_capabilities, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    media_capabilities, upstream_billing_mode, upstream_price_currency,
+                    upstream_input_price, upstream_output_price, upstream_cache_read_price,
+                    upstream_cache_write_price, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -1839,6 +1859,12 @@ impl Store {
                     .and_then(|raw| crate::domain::MediaCapabilities::parse_json(&raw).ok())
                     .map(|caps| caps.to_json_string()),
             )
+            .bind(str_opt_field(row, "upstream_billing_mode"))
+            .bind(str_opt_field(row, "upstream_price_currency"))
+            .bind(int_opt_field(row, "upstream_input_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_output_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_cache_read_price").filter(|&v| v >= 0))
+            .bind(int_opt_field(row, "upstream_cache_write_price").filter(|&v| v >= 0))
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
             .await?;
@@ -3105,6 +3131,9 @@ mod tests {
             max_wait_secs: 60,
             allow_managed_background: false,
             allow_degrade: true,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: true,
             created_at: OffsetDateTime::now_utc(),
         }
     }

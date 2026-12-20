@@ -107,6 +107,46 @@ impl FetchedCatalog {
         }
         previous.and_then(|row| row.upstream_call_price)
     }
+
+    fn resolve_price_quote(
+        &self,
+        entry: &UpstreamModelEntry,
+        previous: Option<&AccountModelRow>,
+        call_price: Option<Multiplier>,
+    ) -> crate::multiplier::probe::ModelPriceQuote {
+        if let Some(site) = &self.site_pricing
+            && let Some(quote) = site.lookup_quote(&entry.id)
+        {
+            let mut next = quote.clone();
+            if next.call_price.is_none() {
+                next.call_price = call_price;
+            }
+            return next;
+        }
+        if let Some(price) = entry.call_price {
+            return crate::multiplier::probe::ModelPriceQuote {
+                billing_mode: crate::multiplier::probe::PriceBillingMode::PerRequest,
+                call_price: Some(price),
+                ..Default::default()
+            };
+        }
+        if self.authoritative_pricing {
+            return crate::multiplier::probe::ModelPriceQuote {
+                call_price,
+                ..Default::default()
+            };
+        }
+        previous
+            .map(|row| {
+                let mut prev = row.upstream_price.clone();
+                prev.call_price = call_price;
+                prev
+            })
+            .unwrap_or_else(|| crate::multiplier::probe::ModelPriceQuote {
+                call_price,
+                ..Default::default()
+            })
+    }
 }
 
 // -------------------------------------------------------------- 拉取与合并
@@ -570,11 +610,13 @@ async fn merge_catalog_in_tx(
         let name = &entry.id;
         let known = previous_by_name.get(name.as_str()).copied();
         let upstream_call_price = fetched.resolve_call_price(entry, known);
+        let upstream_price = fetched.resolve_price_quote(entry, known, upstream_call_price);
         let row = match known {
             // 已启用的保持启用，曾明确取消的保持停用，手动覆盖的按次单价原样保留（§16.2）。
             Some(prev) => AccountModelRow {
                 missing: false,
                 upstream_call_price,
+                upstream_price,
                 ..prev.clone()
             },
             None => AccountModelRow {
@@ -587,6 +629,7 @@ async fn merge_catalog_in_tx(
                 upstream_call_price,
                 manual_call_price: None,
                 media_capabilities: None,
+                upstream_price,
             },
         };
         entries.push(CatalogEntry {
@@ -792,12 +835,33 @@ async fn apply_call_price_resolution(
                         .lookup(&row.upstream_model)
                         .unwrap_or(row.upstream_call_price),
                 };
+                let next_quote = match &resolution {
+                    PricingResolution::ModelCatalog(_) => {
+                        let mut q = row.upstream_price.clone();
+                        q.call_price = next_upstream;
+                        q
+                    }
+                    PricingResolution::SiteCatalog(site) => {
+                        if let Some(q) = site.lookup_quote(&row.upstream_model) {
+                            let mut next = q.clone();
+                            if next.call_price.is_none() {
+                                next.call_price = next_upstream;
+                            }
+                            next
+                        } else {
+                            let mut q = row.upstream_price.clone();
+                            q.call_price = next_upstream;
+                            q
+                        }
+                    }
+                };
                 if next_upstream.is_some() {
                     priced_models += 1;
                 }
-                if next_upstream != row.upstream_call_price {
+                if next_upstream != row.upstream_call_price || next_quote != row.upstream_price {
                     writes.push(AccountModelRow {
                         upstream_call_price: next_upstream,
+                        upstream_price: next_quote,
                         ..row.clone()
                     });
                 }
@@ -1118,6 +1182,10 @@ pub async fn add_manual_model(
                 upstream_call_price,
                 manual_call_price: resolved_manual_price,
                 media_capabilities: resolved_media_capabilities,
+                upstream_price: existing
+                    .as_ref()
+                    .map(|row| row.upstream_price.clone())
+                    .unwrap_or_default(),
             };
             tx.upsert_account_models(&account.id, std::slice::from_ref(&row))
                 .await?;
