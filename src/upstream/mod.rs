@@ -2173,17 +2173,33 @@ mod tests {
             .unwrap();
         assert_eq!(token_entry.call_price, None);
         let tq = token_entry.price_quote.as_ref().unwrap();
-        assert_eq!(tq.billing_mode, crate::multiplier::probe::PriceBillingMode::Token);
+        assert_eq!(
+            tq.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Token
+        );
         assert_eq!(tq.currency.as_deref(), Some("CNY"));
-        assert_eq!(tq.input_per_mtok, Some(crate::domain::Multiplier::parse("2").unwrap()));
-        assert_eq!(tq.output_per_mtok, Some(crate::domain::Multiplier::parse("8").unwrap()));
+        assert_eq!(
+            tq.input_per_mtok,
+            Some(crate::domain::Multiplier::parse("2").unwrap())
+        );
+        assert_eq!(
+            tq.output_per_mtok,
+            Some(crate::domain::Multiplier::parse("8").unwrap())
+        );
         assert_eq!(
             tq.cache_read_per_mtok,
             Some(crate::domain::Multiplier::parse("0.2").unwrap())
         );
 
-        let img_entry = cat.entries.iter().find(|e| e.id == "img-call-meta").unwrap();
-        assert_eq!(img_entry.call_price, Some(crate::domain::Multiplier::parse("0.04").unwrap()));
+        let img_entry = cat
+            .entries
+            .iter()
+            .find(|e| e.id == "img-call-meta")
+            .unwrap();
+        assert_eq!(
+            img_entry.call_price,
+            Some(crate::domain::Multiplier::parse("0.04").unwrap())
+        );
         assert_eq!(
             img_entry.price_quote.as_ref().unwrap().billing_mode,
             crate::multiplier::probe::PriceBillingMode::PerRequest

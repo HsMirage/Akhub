@@ -1311,9 +1311,9 @@ fn failure(
             _ => None,
         });
         let message = match down_detail {
-            Some(detail) => format!(
-                "逻辑模型 {model_name} 的所有目标都高于分组上限或下游售价：{detail}"
-            ),
+            Some(detail) => {
+                format!("逻辑模型 {model_name} 的所有目标都高于分组上限或下游售价：{detail}")
+            }
             None => format!(
                 "逻辑模型 {model_name} 的所有目标有效倍率都高于分组上限 {}",
                 group.group.multiplier_limit

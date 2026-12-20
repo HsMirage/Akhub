@@ -1214,7 +1214,9 @@ fn row_to_group(row: &sqlx::sqlite::SqliteRow) -> Result<Group> {
         allow_managed_background: row.try_get("allow_managed_background")?,
         downstream_group_id: row.try_get("downstream_group_id")?,
         downstream_group_name: row.try_get("downstream_group_name")?,
-        enforce_downstream_price: row.try_get::<Option<bool>, _>("enforce_downstream_price")?.unwrap_or(true),
+        enforce_downstream_price: row
+            .try_get::<Option<bool>, _>("enforce_downstream_price")?
+            .unwrap_or(true),
         created_at: to_time(row.try_get("created_at")?),
     })
 }

@@ -272,11 +272,7 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    fn from_groups(
-        cfg: &Config,
-        groups: Vec<DownstreamGroup>,
-        refreshed_at: i64,
-    ) -> Self {
+    fn from_groups(cfg: &Config, groups: Vec<DownstreamGroup>, refreshed_at: i64) -> Self {
         let mut by_id = HashMap::with_capacity(groups.len());
         let mut by_name = HashMap::with_capacity(groups.len());
         for (idx, g) in groups.iter().enumerate() {
@@ -444,8 +440,16 @@ impl View {
             && upstream_quote.billing_mode == PriceBillingMode::Token
         {
             let dims = [
-                ("输入价", upstream_quote.input_per_mtok, dm.quote.input_per_mtok),
-                ("输出价", upstream_quote.output_per_mtok, dm.quote.output_per_mtok),
+                (
+                    "输入价",
+                    upstream_quote.input_per_mtok,
+                    dm.quote.input_per_mtok,
+                ),
+                (
+                    "输出价",
+                    upstream_quote.output_per_mtok,
+                    dm.quote.output_per_mtok,
+                ),
                 (
                     "缓存读价",
                     upstream_quote.cache_read_per_mtok,
@@ -650,7 +654,10 @@ pub async fn fetch_downstream_groups(
     admin_token: Option<&str>,
 ) -> Result<Vec<DownstreamGroup>> {
     let base = cfg.base_url.trim().trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1")
+        .unwrap_or(base)
+        .trim_end_matches('/');
     let token = admin_token.map(str::trim).filter(|s| !s.is_empty());
     let path = if token.is_some() {
         "api/v1/admin/model-plaza"
@@ -789,7 +796,9 @@ pub fn parse_sub2api_downstream_plaza(body: &[u8]) -> Result<Vec<DownstreamGroup
                 let mut call_price = extract_sub2api_pricing_object(pricing);
                 // 若 Sub2API 图片/按次模型仅通过 intervals 给出分档价，与探针使用同源优选档位逻辑。
                 if call_price.is_none()
-                    && let Some(ivs) = pricing.get("intervals").and_then(serde_json::Value::as_array)
+                    && let Some(ivs) = pricing
+                        .get("intervals")
+                        .and_then(serde_json::Value::as_array)
                 {
                     let mut cands = Vec::new();
                     for iv in ivs {

@@ -1009,7 +1009,8 @@ impl PricingCatalog {
                     .sort_by_key(|(left, _)| std::cmp::Reverse(left.len()));
             }
             if let Some(q) = quote.filter(|q| !q.is_empty()) {
-                if let Some((_, existing)) = self.prefix_quotes.iter_mut().find(|(p, _)| p == prefix)
+                if let Some((_, existing)) =
+                    self.prefix_quotes.iter_mut().find(|(p, _)| p == prefix)
                 {
                     *existing = q;
                 } else {
@@ -1467,9 +1468,7 @@ pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
         return None;
     }
     let raw_host = url.host_str()?.trim_end_matches('.');
-    let host_unbracketed = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
     if host_unbracketed.is_empty() || host_unbracketed.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
@@ -1578,11 +1577,9 @@ async fn sub2api_plaza_call_prices_urls(
             let response = match req.send().await {
                 Ok(resp) => resp,
                 Err(error) => {
-                    let err = anyhow::anyhow!(
-                        "{}",
-                        crate::security::redact::text(&error.to_string())
-                    )
-                    .context("Sub2API 模型广场接口请求失败");
+                    let err =
+                        anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
+                            .context("Sub2API 模型广场接口请求失败");
                     last_error = Some(err);
                     break;
                 }
@@ -1796,8 +1793,10 @@ pub(crate) fn parse_sub2api_plaza_body(
     }
 
     // 兜底：缺少账号模型集合或无重叠分组时，按模型维度合并（优先匹配 `rate_hint` 的分组）。
-    let mut best: std::collections::HashMap<String, (bool, Option<Multiplier>, Option<ModelPriceQuote>)> =
-        std::collections::HashMap::new();
+    let mut best: std::collections::HashMap<
+        String,
+        (bool, Option<Multiplier>, Option<ModelPriceQuote>),
+    > = std::collections::HashMap::new();
     for group in &parsed_groups {
         let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
         for (id, call_price, quote) in &group.models {
@@ -2118,7 +2117,9 @@ fn select_tier_call_price(items: &[serde_json::Value]) -> Option<Multiplier> {
     choose_preferred_tier(&candidates)
 }
 
-pub(crate) fn choose_preferred_tier(candidates: &[(Option<&str>, Multiplier)]) -> Option<Multiplier> {
+pub(crate) fn choose_preferred_tier(
+    candidates: &[(Option<&str>, Multiplier)],
+) -> Option<Multiplier> {
     if candidates.is_empty() {
         return None;
     }

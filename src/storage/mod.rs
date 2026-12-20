@@ -689,10 +689,11 @@ async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
         .await
         .context("开始 v33 迁移事务失败")?;
 
-    let group_cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
-        .fetch_all(&mut *tx)
-        .await
-        .context("读取 groups 列清单失败")?;
+    let group_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 groups 列清单失败")?;
     for (col, ddl) in [
         ("downstream_group_id", "INTEGER"),
         ("downstream_group_name", "TEXT"),

@@ -355,7 +355,10 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
     assert_eq!(dp_put_body["has_admin_token"], true);
 
     let dp_refresh = admin
-        .post(format!("{}/admin/api/downstream-pricing/refresh", hub.base_url))
+        .post(format!(
+            "{}/admin/api/downstream-pricing/refresh",
+            hub.base_url
+        ))
         .header("x-akhub-csrf", "1")
         .header("x-akhub-config-version", "*")
         .send()
@@ -365,7 +368,10 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
     assert_eq!(admin_hits.load(Ordering::SeqCst), 2);
 
     let targets_body: Value = admin
-        .get(format!("{}/admin/api/targets?limit=50&offset=0", hub.base_url))
+        .get(format!(
+            "{}/admin/api/targets?limit=50&offset=0",
+            hub.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -381,7 +387,11 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
     };
     let trap_t = find_target("gpt-test-token", &trap_wired.account_id);
     assert_eq!(trap_t["status"], "downstream_price_exceeded");
-    assert!(trap_t["pause_reason"].as_str().is_some_and(|s| s.contains("输出价")));
+    assert!(
+        trap_t["pause_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("输出价"))
+    );
     assert_eq!(trap_t["share"].as_f64().unwrap(), 0.0);
 
     let cheap_t = find_target("gpt-test-token", &cheap_wired.account_id);
@@ -394,7 +404,11 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .find(|t| t["upstream_model"] == "gpt-test-overpriced")
         .unwrap();
     assert_eq!(over_t["status"], "downstream_price_exceeded");
-    assert!(over_t["pause_reason"].as_str().is_some_and(|s| s.contains("倍率")));
+    assert!(
+        over_t["pause_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("倍率"))
+    );
     assert_eq!(over_t["share"].as_f64().unwrap(), 0.0);
 
     let overview: Value = admin
@@ -520,14 +534,17 @@ async fn mixed_v1_models_and_plaza_preserves_token_quotes() {
             .unwrap();
     }
     hub.state.reload_config().await.unwrap();
-    let account = hub.state.store.account(&wired.account_id).await.unwrap().unwrap();
-    let report = akhub::discovery::refresh_call_prices(
-        &hub.state,
-        &account,
-        akhub::config::Revision::Any,
-    )
-    .await
-    .unwrap();
+    let account = hub
+        .state
+        .store
+        .account(&wired.account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let report =
+        akhub::discovery::refresh_call_prices(&hub.state, &account, akhub::config::Revision::Any)
+            .await
+            .unwrap();
     assert_eq!(report.source, "sub2api_models+plaza");
 
     let rows = hub
@@ -537,7 +554,10 @@ async fn mixed_v1_models_and_plaza_preserves_token_quotes() {
         .await
         .unwrap();
     let img_row = rows.iter().find(|r| r.upstream_model == "img-one").unwrap();
-    assert_eq!(img_row.upstream_call_price, Some(Multiplier::parse("0.04").unwrap()));
+    assert_eq!(
+        img_row.upstream_call_price,
+        Some(Multiplier::parse("0.04").unwrap())
+    );
     let tok_row = rows
         .iter()
         .find(|r| r.upstream_model == "gpt-mixed-token")

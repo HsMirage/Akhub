@@ -4041,17 +4041,15 @@ fn target_dto(
                 protocol: dimension.protocol,
                 streaming: dimension.streaming,
             }),
-        pause_reason: row
-            .map(|row| row.pause_reason.clone())
-            .unwrap_or_else(|| {
-                pause_reason(
-                    state,
-                    group_view.map(|gv| &gv.group),
-                    logical_model_name,
-                    target,
-                    view,
-                )
-            }),
+        pause_reason: row.map(|row| row.pause_reason.clone()).unwrap_or_else(|| {
+            pause_reason(
+                state,
+                group_view.map(|gv| &gv.group),
+                logical_model_name,
+                target,
+                view,
+            )
+        }),
         share: row.map_or(0.0, |row| round4(row.share)),
         base_share: row.map_or(0.0, |row| round4(row.base_share)),
         cache_hit_rate: (stats.cache_samples > 0).then_some(stats.cache_hit),
@@ -4168,11 +4166,13 @@ fn multiplier_pause_reason(
         _ => {}
     }
     if let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name) {
-        return state
-            .runtime
-            .downstream
-            .view()
-            .evaluate_target(group_ref, view, model_name, effective.value, now);
+        return state.runtime.downstream.view().evaluate_target(
+            group_ref,
+            view,
+            model_name,
+            effective.value,
+            now,
+        );
     }
     None
 }
@@ -7160,11 +7160,7 @@ pub async fn get_downstream_pricing(
     let (cfg, token) = crate::downstream::load_config(&state.store, &state.cipher)
         .await
         .map_err(AdminError::internal)?;
-    Ok(Json(downstream_pricing_dto(
-        &state,
-        &cfg,
-        token.is_some(),
-    )))
+    Ok(Json(downstream_pricing_dto(&state, &cfg, token.is_some())))
 }
 
 pub async fn update_downstream_pricing(
@@ -7245,11 +7241,7 @@ pub async fn refresh_downstream_pricing(
     .await
     .map_err(|e| AdminError::bad_request(format!("刷新下游 Sub2API 定价失败：{e:#}")))?;
     audit(&state, &admin, "refresh_downstream_pricing", "downstream").await;
-    Ok(Json(downstream_pricing_dto(
-        &state,
-        &cfg,
-        token.is_some(),
-    )))
+    Ok(Json(downstream_pricing_dto(&state, &cfg, token.is_some())))
 }
 
 #[cfg(test)]
