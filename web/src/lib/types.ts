@@ -70,6 +70,14 @@ export interface Group {
   max_wait_secs: number;
   allow_degrade: boolean;
   allow_managed_background: boolean;
+  /** 绑定的下游 Sub2API 分组 ID（可选；优先于名称匹配）。 */
+  downstream_group_id: number | null;
+  /** 绑定的下游 Sub2API 分组名（可选；均空时按分组名自动匹配）。 */
+  downstream_group_name: string | null;
+  /** 命中下游 Sub2API 分组时是否启用倍率与绝对价格门控。 */
+  enforce_downstream_price: boolean;
+  /** 当前命中的下游 Sub2API 分组生效倍率（未启用或未匹配时为 null）。 */
+  downstream_rate_multiplier: string | null;
   logical_models: number;
   dispatch_targets: number;
   /** 该分组当前的告警（§6.3）。 */
@@ -80,6 +88,45 @@ export interface Group {
 export interface GroupAlert {
   level: "danger" | "warn";
   text: string;
+}
+
+export interface DownstreamGroupSummary {
+  id: number;
+  name: string;
+  platform: string;
+  rate_multiplier: string;
+  effective_rate_multiplier: string;
+  image_rate_independent: boolean;
+  image_rate_multiplier: string | null;
+  models: number;
+}
+
+export interface DownstreamPricing {
+  enabled: boolean;
+  base_url: string;
+  allow_private_network: boolean;
+  refresh_secs: number;
+  cny_per_usd: string;
+  max_stale_secs: number;
+  peak_tz_offset_hours: number;
+  has_admin_token: boolean;
+  refreshed_at: number | null;
+  stale: boolean;
+  last_error: string | null;
+  groups: DownstreamGroupSummary[];
+}
+
+export interface DownstreamPricingPatch {
+  enabled?: boolean;
+  base_url?: string;
+  allow_private_network?: boolean;
+  refresh_secs?: number;
+  cny_per_usd?: string;
+  max_stale_secs?: number;
+  peak_tz_offset_hours?: number;
+  /** 留空或省略保持不变；传非空字符串覆盖并密封落库。 */
+  admin_token?: string;
+  clear_admin_token?: boolean;
 }
 
 export interface Account {
