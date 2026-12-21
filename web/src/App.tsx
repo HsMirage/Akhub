@@ -608,6 +608,7 @@ function Console({
                     data={data}
                     patch={patch}
                     refreshSoon={refreshSoon}
+                    navigate={navigate}
                     onOpenVersion={() => setVersionOpen(true)}
                   />
                 )}

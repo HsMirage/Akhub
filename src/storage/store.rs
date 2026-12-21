@@ -1492,6 +1492,8 @@ impl Store {
                         "downstream_group_id",
                         "downstream_group_name",
                         "enforce_downstream_price",
+                        "call_price_limit",
+                        "per_call_lowest_price_first",
                         "created_at",
                     ],
                 )
@@ -1598,7 +1600,19 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
-            .map(|row| Self::backup_row(row, &["id", "group_id", "name", "enabled", "created_at"]))
+            .map(|row| {
+                Self::backup_row(
+                    row,
+                    &[
+                        "id",
+                        "group_id",
+                        "name",
+                        "enabled",
+                        "call_price_limit",
+                        "created_at",
+                    ],
+                )
+            })
             .collect()
     }
 
@@ -1650,6 +1664,9 @@ impl Store {
                         "upstream_output_price",
                         "upstream_cache_read_price",
                         "upstream_cache_write_price",
+                        "upstream_call_price_tiers",
+                        "upstream_video_price",
+                        "upstream_video_price_tiers",
                         "discovered_at",
                     ],
                 )
@@ -1741,8 +1758,9 @@ impl Store {
                     weight_cache_hit,
                     queue_capacity, max_wait_secs, allow_degrade, allow_managed_background,
                     downstream_group_id, downstream_group_name, enforce_downstream_price,
+                    call_price_limit, per_call_lowest_price_first,
                     created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(group, "id"))
             .bind(str_field(group, "name"))
@@ -1763,6 +1781,11 @@ impl Store {
             .bind(int_opt_field(group, "downstream_group_id"))
             .bind(str_opt_field(group, "downstream_group_name"))
             .bind(bool_field_or(group, "enforce_downstream_price", true))
+            .bind(
+                int_opt_field(group, "call_price_limit")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(bool_field_or(group, "per_call_lowest_price_first", false))
             .bind(int_field(group, "created_at"))
             .execute(&mut *tx)
             .await?;
@@ -1840,13 +1863,17 @@ impl Store {
             .context("恢复账号 Key 池失败")?;
         for model in &data.logical_models {
             sqlx::query(
-                "INSERT INTO logical_models (id, group_id, name, enabled, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO logical_models (id, group_id, name, enabled, call_price_limit, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(model, "id"))
             .bind(str_field(model, "group_id"))
             .bind(str_field(model, "name"))
             .bind(bool_field(model, "enabled"))
+            .bind(
+                int_opt_field(model, "call_price_limit")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
             .bind(int_field(model, "created_at"))
             .execute(&mut *tx)
             .await?;
@@ -1875,8 +1902,9 @@ impl Store {
                     selected, excluded, missing, upstream_call_price, manual_call_price,
                     media_capabilities, upstream_billing_mode, upstream_price_currency,
                     upstream_input_price, upstream_output_price, upstream_cache_read_price,
-                    upstream_cache_write_price, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    upstream_cache_write_price, upstream_call_price_tiers,
+                    upstream_video_price, upstream_video_price_tiers, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -1903,6 +1931,20 @@ impl Store {
             .bind(int_opt_field(row, "upstream_output_price").filter(|&v| v >= 0))
             .bind(int_opt_field(row, "upstream_cache_read_price").filter(|&v| v >= 0))
             .bind(int_opt_field(row, "upstream_cache_write_price").filter(|&v| v >= 0))
+            .bind(crate::multiplier::probe::serialize_price_tiers(
+                &crate::multiplier::probe::parse_price_tiers_json(
+                    str_opt_field(row, "upstream_call_price_tiers").as_deref(),
+                ),
+            ))
+            .bind(
+                int_opt_field(row, "upstream_video_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(crate::multiplier::probe::serialize_price_tiers(
+                &crate::multiplier::probe::parse_price_tiers_json(
+                    str_opt_field(row, "upstream_video_price_tiers").as_deref(),
+                ),
+            ))
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
             .await?;
@@ -3220,6 +3262,8 @@ mod tests {
             downstream_group_id: None,
             downstream_group_name: None,
             enforce_downstream_price: true,
+            call_price_limit: None,
+            per_call_lowest_price_first: false,
             created_at: OffsetDateTime::now_utc(),
         }
     }
@@ -3302,6 +3346,7 @@ mod tests {
             group_id: group.id.clone(),
             name: "claude-sonnet-4-5".into(),
             enabled: true,
+            call_price_limit: None,
             created_at: OffsetDateTime::now_utc(),
         };
         store.insert_logical_model(&model).await.unwrap();
@@ -3545,6 +3590,7 @@ mod tests {
             group_id: group.id.clone(),
             name: "glm-4.6".into(),
             enabled: true,
+            call_price_limit: None,
             created_at: OffsetDateTime::now_utc(),
         };
         store.insert_logical_model(&model).await.unwrap();
@@ -3616,6 +3662,7 @@ mod tests {
             group_id: group.id.clone(),
             name: "glm-4.6".into(),
             enabled: true,
+            call_price_limit: None,
             created_at: OffsetDateTime::now_utc(),
         };
         store.insert_logical_model(&model).await.unwrap();

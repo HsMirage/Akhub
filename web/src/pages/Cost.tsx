@@ -23,7 +23,13 @@ const PERIODS: { value: "day" | "month"; label: string }[] = [
   { value: "month", label: "本月" },
 ];
 
-type CostSort = "requests" | "tokens" | "saving" | "multiplier" | "call_price";
+type CostSort =
+  | "requests"
+  | "tokens"
+  | "saving"
+  | "multiplier"
+  | "call_price"
+  | "call_price_asc";
 type BillingFilter = "all" | "per_call" | "multiplier";
 
 const VIZ_COLORS = [
@@ -116,11 +122,22 @@ export function Cost({
             Number.parseFloat(b.weighted_avg_multiplier ?? "0") -
             Number.parseFloat(a.weighted_avg_multiplier ?? "0")
           );
-        case "call_price":
-          return (
-            Number.parseFloat(b.weighted_avg_call_price ?? "-1") -
-            Number.parseFloat(a.weighted_avg_call_price ?? "-1")
-          );
+        case "call_price": {
+          const av = a.weighted_avg_call_price != null ? Number.parseFloat(a.weighted_avg_call_price) : null;
+          const bv = b.weighted_avg_call_price != null ? Number.parseFloat(b.weighted_avg_call_price) : null;
+          if (av === null && bv === null) return b.requests - a.requests;
+          if (av === null) return 1;
+          if (bv === null) return -1;
+          return bv - av || b.requests - a.requests;
+        }
+        case "call_price_asc": {
+          const av = a.weighted_avg_call_price != null ? Number.parseFloat(a.weighted_avg_call_price) : null;
+          const bv = b.weighted_avg_call_price != null ? Number.parseFloat(b.weighted_avg_call_price) : null;
+          if (av === null && bv === null) return b.requests - a.requests;
+          if (av === null) return 1;
+          if (bv === null) return -1;
+          return av - bv || b.requests - a.requests;
+        }
         case "requests":
         default:
           return b.requests - a.requests;
@@ -241,7 +258,8 @@ export function Cost({
               <option value="requests">按请求量排序</option>
               <option value="tokens">按 Token 量排序</option>
               <option value="saving">按可再省比例排序</option>
-              <option value="call_price">按均单次价排序</option>
+              <option value="call_price">按均单次价从高到低</option>
+              <option value="call_price_asc">按均单次价从低到高</option>
               <option value="multiplier">按均倍率排序</option>
             </select>
             <span className="toolbar-spacer" />

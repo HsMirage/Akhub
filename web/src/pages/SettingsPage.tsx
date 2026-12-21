@@ -2,7 +2,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import type { Data, DataPatch } from "../lib/store";
+import type { Route } from "../routes";
 import type {
+  DownstreamPreviewBlock,
   DownstreamPricing,
   NewApiSite,
   Settings,
@@ -157,11 +159,13 @@ export function Settings({
   data,
   patch,
   refreshSoon,
+  navigate,
   onOpenVersion,
 }: {
   data: Data;
   patch: DataPatch;
   refreshSoon: () => void;
+  navigate?: (route: Route, params?: Record<string, string>) => void;
   onOpenVersion?: () => void;
 }) {
   const toast = useToast();
@@ -387,6 +391,8 @@ export function Settings({
   const [dsMaxStaleSecs, setDsMaxStaleSecs] = useState("3600");
   const [dsCnyPerUsd, setDsCnyPerUsd] = useState("7.2");
   const [dsPeakOffset, setDsPeakOffset] = useState("8");
+  const [dsFailClosedMissing, setDsFailClosedMissing] = useState(true);
+  const [dsFailClosedStale, setDsFailClosedStale] = useState(true);
   const [dsAdminToken, setDsAdminToken] = useState("");
   const [dsSaving, setDsSaving] = useState(false);
   const [dsRefreshing, setDsRefreshing] = useState(false);
@@ -402,6 +408,8 @@ export function Settings({
     setDsMaxStaleSecs(String(dto.max_stale_secs));
     setDsCnyPerUsd(dto.cny_per_usd);
     setDsPeakOffset(String(dto.peak_tz_offset_hours));
+    setDsFailClosedMissing(dto.fail_closed_on_missing_price ?? true);
+    setDsFailClosedStale(dto.fail_closed_on_stale ?? true);
   };
 
   const loadDownstream = useCallback(async () => {
@@ -454,6 +462,8 @@ export function Settings({
         max_stale_secs: dsStaleNum,
         cny_per_usd: dsCnyPerUsd.trim(),
         peak_tz_offset_hours: dsOffsetNum,
+        fail_closed_on_missing_price: dsFailClosedMissing,
+        fail_closed_on_stale: dsFailClosedStale,
         ...(dsAdminToken.trim() ? { admin_token: dsAdminToken.trim() } : {}),
       });
       setDsAdminToken("");
@@ -865,7 +875,7 @@ export function Settings({
               <Field
                 label="CNY / USD 汇率"
                 error={dsRateErr ?? undefined}
-                hint="用于将人民币计价模型折算为 USD 对比（成本向上取整、售价向下取整）。"
+                hint="仅用于按 Token 计价的人民币模型折算为 USD；中转站按次 / 图片 / 视频口径按 1 CNY = 1 USD 直接对比。"
               >
                 {(id) => (
                   <input
@@ -892,6 +902,41 @@ export function Settings({
                     value={dsPeakOffset}
                     onChange={(e) => setDsPeakOffset(e.target.value)}
                   />
+                )}
+              </Field>
+            </div>
+
+            <div className="form-row-2">
+              <Field
+                label="上游缺失按次/视频价时严格拦截"
+                hint="开启后，下游按次/生图/视频收费而上游未同步到单价时拒绝放行，避免盲打亏本（推荐开启）。"
+              >
+                {(id) => (
+                  <select
+                    id={id}
+                    className="select"
+                    value={dsFailClosedMissing ? "on" : "off"}
+                    onChange={(e) => setDsFailClosedMissing(e.target.value === "on")}
+                  >
+                    <option value="on">开启（默认，严格防倒挂）</option>
+                    <option value="off">关闭（缺价时允许放行）</option>
+                  </select>
+                )}
+              </Field>
+              <Field
+                label="下游快照过期或未就绪时严格拦截"
+                hint="开启后，启用门控但快照未同步或超过过期阈值时拒绝放行，避免价格漂移（推荐开启）。"
+              >
+                {(id) => (
+                  <select
+                    id={id}
+                    className="select"
+                    value={dsFailClosedStale ? "on" : "off"}
+                    onChange={(e) => setDsFailClosedStale(e.target.value === "on")}
+                  >
+                    <option value="on">开启（默认，快照异常时止损）</option>
+                    <option value="off">关闭（允许沿用旧快照或放行）</option>
+                  </select>
                 )}
               </Field>
             </div>
@@ -930,7 +975,18 @@ export function Settings({
               <Button
                 type="button"
                 variant="secondary"
-                disabled={dsRefreshing || !downstream?.enabled}
+                disabled={
+                  dsRefreshing ||
+                  !downstream?.base_url ||
+                  dsBaseUrl.trim() !== downstream.base_url
+                }
+                title={
+                  !downstream?.base_url || dsBaseUrl.trim() !== downstream.base_url
+                    ? "请先保存 Sub2API 地址后再刷新下游价格快照"
+                    : !downstream?.enabled
+                      ? "未启用门控时也会拉取预览快照并计算下方影响预览，不会拦截线上流量"
+                      : "立即从下游 Sub2API 拉取最新分组定价"
+                }
                 onClick={refreshDownstreamNow}
               >
                 {dsRefreshing ? "刷新中…" : "立即刷新下游价格"}
@@ -958,7 +1014,7 @@ export function Settings({
                 {!downstream || downstream.groups.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="text-faint">
-                      暂无已同步的下游分组快照。启用并保存后点击「立即刷新下游价格」查看。
+                      暂无已同步的下游分组快照。填写地址并保存后点击「立即刷新下游价格」即可预览（未启用时不影响线上流量）。
                     </td>
                   </tr>
                 ) : (
@@ -980,6 +1036,104 @@ export function Settings({
                 )}
               </tbody>
             </table>
+          </div>
+
+          <div style={{ marginTop: 20 }}>
+            <div className="row" style={{ gap: 8, marginBottom: 8, alignItems: "center" }}>
+              <h3 className="section-title" style={{ fontSize: 14, margin: 0 }}>
+                影响预览 / 待补齐价格账号
+              </h3>
+              <Badge tone={(downstream?.preview_blocked.length ?? 0) > 0 ? "warn" : "success"}>
+                {(downstream?.preview_blocked.length ?? 0) > 0
+                  ? `${downstream?.preview_blocked.length} 条命中`
+                  : "暂无命中"}
+              </Badge>
+              {!downstream?.enabled && (downstream?.groups.length ?? 0) > 0 && (
+                <span className="text-faint" style={{ fontSize: 12 }}>
+                  当前门控未启用：以下为模拟开启后的拦截影响预览
+                </span>
+              )}
+            </div>
+            <div className="table-wrap">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>分组</th>
+                    <th>模型</th>
+                    <th>账号 / 上游模型</th>
+                    <th>原因类型</th>
+                    <th>说明</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {!downstream || downstream.preview_blocked.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="text-faint">
+                        {downstream && downstream.groups.length > 0
+                          ? "按当前快照与严格开关评估，没有会被拦截的目标。"
+                          : "请先同步一次下游定价快照以查看影响预览。"}
+                      </td>
+                    </tr>
+                  ) : (
+                    downstream.preview_blocked.map((item: DownstreamPreviewBlock, idx: number) => {
+                      const badgeMeta: {
+                        label: string;
+                        tone: "danger" | "warn" | "info" | "neutral";
+                      } =
+                        item.kind === "binding_unmatched"
+                          ? { label: "绑定未命中", tone: "danger" }
+                          : item.kind === "snapshot_stale"
+                            ? { label: "快照过期", tone: "danger" }
+                            : item.kind === "missing_price"
+                              ? { label: "缺失上游价", tone: "warn" }
+                              : { label: "超价倒挂", tone: "warn" };
+                      return (
+                        <tr
+                          key={`${item.group_id}-${item.logical_model}-${item.account_id}-${item.upstream_model}-${idx}`}
+                        >
+                          <td>{item.group_name}</td>
+                          <td className="mono">{item.logical_model}</td>
+                          <td>
+                            <div className="stack" style={{ gap: 2 }}>
+                              {navigate ? (
+                                <button
+                                  type="button"
+                                  className="link-button"
+                                  style={{ textAlign: "left" }}
+                                  onClick={() =>
+                                    navigate("accounts", {
+                                      account: item.account_id,
+                                      manage: "1",
+                                    })
+                                  }
+                                >
+                                  {item.account_name}
+                                </button>
+                              ) : (
+                                <span>{item.account_name}</span>
+                              )}
+                              <span className="mono text-faint" style={{ fontSize: 11 }}>
+                                {item.upstream_model}
+                              </span>
+                            </div>
+                          </td>
+                          <td>
+                            <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                          </td>
+                          <td style={{ fontSize: 12 }}>{item.reason}</td>
+                          <td>
+                            <Badge tone={item.would_block_now ? "danger" : "warn"}>
+                              {item.would_block_now ? "立即拦截" : "开启后拦截"}
+                            </Badge>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>

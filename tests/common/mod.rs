@@ -860,6 +860,8 @@ pub async fn spawn_akhub_at(dir: &std::path::Path, key: Option<&str>) -> Option<
                 downstream_group_id: None,
                 downstream_group_name: None,
                 enforce_downstream_price: true,
+                call_price_limit: None,
+                per_call_lowest_price_first: false,
                 created_at: OffsetDateTime::now_utc(),
             };
             state.store.insert_group(&group).await.unwrap();
@@ -941,6 +943,8 @@ pub async fn spawn_akhub_with(settings: Settings, configure: impl FnOnce(&mut Gr
         downstream_group_id: None,
         downstream_group_name: None,
         enforce_downstream_price: true,
+        call_price_limit: None,
+        per_call_lowest_price_first: false,
         created_at: OffsetDateTime::now_utc(),
     };
     configure(&mut group);
@@ -1193,6 +1197,7 @@ pub async fn wire_extra_target_with_media(
                 group_id: akhub.group_id.clone(),
                 name: logical_model.into(),
                 enabled: true,
+                call_price_limit: None,
                 created_at: OffsetDateTime::now_utc(),
             };
             state.store.insert_logical_model(&model).await.unwrap();

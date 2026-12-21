@@ -119,6 +119,8 @@ async fn spawn_akhub() -> (String, String, SharedState, tempfile::TempDir) {
         downstream_group_id: None,
         downstream_group_name: None,
         enforce_downstream_price: true,
+        call_price_limit: None,
+        per_call_lowest_price_first: false,
         created_at: OffsetDateTime::now_utc(),
     };
     state.store.insert_group(&group).await.unwrap();
@@ -187,6 +189,7 @@ async fn wire_target(
                 group_id,
                 name: logical_model.into(),
                 enabled: true,
+                call_price_limit: None,
                 created_at: OffsetDateTime::now_utc(),
             };
             state.store.insert_logical_model(&model).await.unwrap();

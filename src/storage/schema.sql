@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS groups (
     downstream_group_id      INTEGER,
     downstream_group_name    TEXT,
     enforce_downstream_price INTEGER NOT NULL DEFAULT 1,
+    -- 独立按次单价上限与同层严格最低价优先开关（v34）。
+    call_price_limit            INTEGER,
+    per_call_lowest_price_first INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL
 );
 
@@ -130,6 +133,8 @@ CREATE TABLE IF NOT EXISTS logical_models (
     group_id   TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     name       TEXT NOT NULL,
     enabled    INTEGER NOT NULL,
+    -- 模型级独立按次单价上限（v34）；非空时覆盖分组级 call_price_limit。
+    call_price_limit INTEGER,
     created_at INTEGER NOT NULL,
     UNIQUE (group_id, name)
 );
@@ -454,6 +459,10 @@ CREATE TABLE IF NOT EXISTS account_models (
     upstream_output_price      INTEGER,
     upstream_cache_read_price  INTEGER,
     upstream_cache_write_price INTEGER,
+    -- 多档位按次单价与视频按秒基准价快照（v34，JSON 对象：档位名 -> 10^6 定点字符串或整数）。
+    upstream_call_price_tiers  TEXT,
+    upstream_video_price       INTEGER,
+    upstream_video_price_tiers TEXT,
     discovered_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, upstream_model)
 );

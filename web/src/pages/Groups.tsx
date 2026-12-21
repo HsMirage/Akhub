@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
-import { validateMultiplier } from "../lib/format";
+import { validateMultiplier, validateOptionalCallPrice } from "../lib/format";
 import type { Data, DataPatch } from "../lib/store";
 import {
   Badge,
@@ -213,6 +213,16 @@ export function Groups({
                         <td className="mono cell-dim">{group.key_prefix}…</td>
                         <td className="mono">
                           <div>{group.multiplier_limit}</div>
+                          {group.call_price_limit != null && (
+                            <div className="text-faint" style={{ fontSize: 11 }}>
+                              按次 ≤ {group.call_price_limit}
+                            </div>
+                          )}
+                          {group.per_call_lowest_price_first && (
+                            <div className="text-faint" style={{ fontSize: 11 }}>
+                              按次最低优先
+                            </div>
+                          )}
                           {group.enforce_downstream_price === false ? (
                             <div className="text-faint" style={{ fontSize: 11 }}>
                               下游门控已关
@@ -428,6 +438,10 @@ function GroupDrawer({
   const editing = group !== null;
   const [name, setName] = useState(group?.name ?? "");
   const [limit, setLimit] = useState(group?.multiplier_limit ?? "1");
+  const [callPriceLimit, setCallPriceLimit] = useState(group?.call_price_limit ?? "");
+  const [perCallLowestFirst, setPerCallLowestFirst] = useState(
+    group?.per_call_lowest_price_first ?? false,
+  );
   // 空串表示「不限」：与后端 QUEUE_UNLIMITED 对应，界面上比让用户填
   // 一个 4294967295 好懂得多。
   const QUEUE_UNLIMITED = 4294967295;
@@ -457,6 +471,7 @@ function GroupDrawer({
   const [busy, setBusy] = useState(false);
 
   const limitError = validateMultiplier(limit);
+  const callPriceLimitError = validateOptionalCallPrice(callPriceLimit);
   // 后端会对重名返回 409；在这里先拦一次，避免用户白填一整屏再看到报错。
   const duplicateName = existingGroups.some(
     (candidate) => candidate.id !== group?.id && candidate.name === name.trim(),
@@ -490,6 +505,7 @@ function GroupDrawer({
     !name.trim() ||
     duplicateName ||
     !!limitError ||
+    !!callPriceLimitError ||
     !!weightsError ||
     !!queueError ||
     !!maxWaitError ||
@@ -499,6 +515,8 @@ function GroupDrawer({
   const dirty =
     name !== (group?.name ?? "") ||
     limit !== (group?.multiplier_limit ?? "1") ||
+    callPriceLimit.trim() !== (group?.call_price_limit ?? "") ||
+    perCallLowestFirst !== (group?.per_call_lowest_price_first ?? false) ||
     queue !==
       (group === null || group.queue_capacity === QUEUE_UNLIMITED
         ? ""
@@ -523,6 +541,12 @@ function GroupDrawer({
 
   const impactSummary = [
     `倍率上限 ${limit.trim() || "—"}：有效倍率高于它的目标会被暂停`,
+    callPriceLimit.trim()
+      ? `按次单价上限 ${callPriceLimit.trim()}：有效单次价高于它的目标会被拦截（模型级可覆盖）`
+      : "不设分组级按次单价硬顶",
+    perCallLowestFirst
+      ? "按次模型同层严格优先选有效单次价最低目标"
+      : "按次模型同层沿用综合评分（上限余量与同层比价双基准）",
     queueValue === 0
       ? "队列容量 0：任何需要等待的请求都会被直接拒绝"
       : queueValue === QUEUE_UNLIMITED
@@ -540,6 +564,8 @@ function GroupDrawer({
       const basePayload = {
         name: name.trim(),
         multiplier_limit: limit.trim(),
+        call_price_limit: callPriceLimit.trim() || null,
+        per_call_lowest_price_first: perCallLowestFirst,
         queue_capacity: queueValue,
         max_wait_secs: maxWaitValue,
         allow_degrade: allowDegrade,
@@ -640,6 +666,39 @@ function GroupDrawer({
                 onChange={(e) => setLimit(e.target.value)}
                 placeholder="1"
               />
+            )}
+          </Field>
+
+          <Field
+            label="分组按次单价上限（可选）"
+            error={callPriceLimitError ?? undefined}
+            hint="独立硬红线，无需下游 Sub2API：有效按次单价高于此值的目标会暂停（模型级可覆盖）；留空表示不设固定硬顶。"
+          >
+            {(id) => (
+              <input
+                id={id}
+                className="input mono"
+                value={callPriceLimit}
+                onChange={(e) => setCallPriceLimit(e.target.value)}
+                placeholder="留空不限，例如 0.05"
+              />
+            )}
+          </Field>
+
+          <Field
+            label="按次模型选路策略"
+            hint="中转站按次/图片/视频口径按 1 CNY = 1 USD 直接比较有效单次价。开启严格优先后，同优先级层只从最低价子桶中按评分与并发阻尼分配。"
+          >
+            {(id) => (
+              <select
+                id={id}
+                className="select"
+                value={perCallLowestFirst ? "lowest" : "score"}
+                onChange={(e) => setPerCallLowestFirst(e.target.value === "lowest")}
+              >
+                <option value="score">综合评分（双基准：有上限时余量与同层比价各半）</option>
+                <option value="lowest">按次最低价严格优先（同价再按综合评分与阻尼）</option>
+              </select>
             )}
           </Field>
         </FormSection>

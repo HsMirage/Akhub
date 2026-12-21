@@ -678,6 +678,8 @@ async fn videos_security_isolation_blocks_cross_group_and_disabled_account() {
         downstream_group_id: None,
         downstream_group_name: None,
         enforce_downstream_price: true,
+        call_price_limit: None,
+        per_call_lowest_price_first: false,
         created_at: OffsetDateTime::now_utc(),
     };
     hub.state.store.insert_group(&group2).await.unwrap();

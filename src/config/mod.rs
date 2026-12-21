@@ -77,6 +77,41 @@ impl TargetView {
             .map(|(base, _)| base.mul_ceil(effective_multiplier))
     }
 
+    /// 按候选档位键解析生效的按次单价（手动覆盖价优先，未命中档位回退默认按次价；统一乘有效倍率向上取整）。
+    pub fn effective_call_price_for_candidates(
+        &self,
+        effective_multiplier: Multiplier,
+        candidates: &[String],
+    ) -> Option<(Option<String>, Multiplier)> {
+        if let Some(manual) = self.manual_call_price {
+            return Some((None, manual.mul_ceil(effective_multiplier)));
+        }
+        if let Some((tier, base)) = self.upstream_price.call_price_for_candidates(candidates) {
+            return Some((
+                tier.map(str::to_string),
+                base.mul_ceil(effective_multiplier),
+            ));
+        }
+        self.base_call_price()
+            .map(|(base, _)| (None, base.mul_ceil(effective_multiplier)))
+    }
+
+    /// 按候选档位键解析生效的视频按秒单价（未命中档位回退默认按秒价；统一乘有效倍率向上取整）。
+    pub fn effective_video_price_for_candidates(
+        &self,
+        effective_multiplier: Multiplier,
+        candidates: &[String],
+    ) -> Option<(Option<String>, Multiplier)> {
+        self.upstream_price
+            .video_price_for_candidates(candidates)
+            .map(|(tier, base)| {
+                (
+                    tier.map(str::to_string),
+                    base.mul_ceil(effective_multiplier),
+                )
+            })
+    }
+
     /// 该目标生效的媒体端点能力集合：模型级覆盖优先于账号级默认值；
     /// 两者均未显式配置（`None`）时沿用传统协议族推测规则。
     pub fn effective_media_capabilities(&self) -> Option<&MediaCapabilities> {
@@ -633,6 +668,8 @@ mod tests {
             downstream_group_id: None,
             downstream_group_name: None,
             enforce_downstream_price: true,
+            call_price_limit: None,
+            per_call_lowest_price_first: false,
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
@@ -670,6 +707,7 @@ mod tests {
             group_id: group_id.into(),
             name: name.into(),
             enabled: true,
+            call_price_limit: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }

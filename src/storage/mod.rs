@@ -44,7 +44,13 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `dearest_call_price`。
 ///
 /// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
-pub const SCHEMA_VERSION: i64 = 33;
+///
+/// v33：`groups` 新增下游 Sub2API 分组绑定与价格门控列，`account_models` 新增上游基准价格快照列。
+///
+/// v34：`groups` 新增 `call_price_limit` / `per_call_lowest_price_first`，`logical_models` 新增
+/// `call_price_limit`，`account_models` 新增 `upstream_call_price_tiers` / `upstream_video_price` /
+/// `upstream_video_price_tiers`。
+pub const SCHEMA_VERSION: i64 = 34;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -192,6 +198,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 33 {
                 migrate_v32_to_v33(pool).await?;
+            }
+            if version < 34 {
+                migrate_v33_to_v34(pool).await?;
             }
         }
         Some(_) => {}
@@ -736,6 +745,68 @@ async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// v33 → v34：新增分组/模型级按次单价上限、按次最低价严格优先开关，以及多档位按次价与视频按秒价列。
+async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v34 迁移事务失败")?;
+
+    let group_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 groups 列清单失败")?;
+    for (col, ddl) in [
+        ("call_price_limit", "INTEGER"),
+        ("per_call_lowest_price_first", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !group_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE groups ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v34 迁移新增 groups.{col} 失败"))?;
+        }
+    }
+
+    let logical_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('logical_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 logical_models 列清单失败")?;
+    if !logical_cols.iter().any(|name| name == "call_price_limit") {
+        sqlx::query("ALTER TABLE logical_models ADD COLUMN call_price_limit INTEGER")
+            .execute(&mut *tx)
+            .await
+            .context("v34 迁移新增 logical_models.call_price_limit 失败")?;
+    }
+
+    let model_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 account_models 列清单失败")?;
+    for (col, ddl) in [
+        ("upstream_call_price_tiers", "TEXT"),
+        ("upstream_video_price", "INTEGER"),
+        ("upstream_video_price_tiers", "TEXT"),
+    ] {
+        if !model_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE account_models ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v34 迁移新增 account_models.{col} 失败"))?;
+        }
+    }
+
+    write_schema_version_of(&mut tx, 34).await?;
+    tx.commit().await.context("提交 v34 迁移失败")?;
+    tracing::info!("数据库结构已从 v33 升级到 v34");
+    Ok(())
+}
+
 /// 打开一个仅存在于内存中的数据库，供测试使用。
 pub async fn open_in_memory() -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -826,6 +897,86 @@ mod tests {
             "upstream_output_price",
             "upstream_cache_read_price",
             "upstream_cache_write_price",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "account_models 缺少列 {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_v33_to_v34_adds_columns_and_is_idempotent() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '33', 0);
+            CREATE TABLE groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            INSERT INTO groups (id, name) VALUES ('grp_1', 'legacy');
+            CREATE TABLE logical_models (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            INSERT INTO logical_models (id, name) VALUES ('lm_1', 'gpt-image-1');
+            CREATE TABLE account_models (
+                account_id TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                PRIMARY KEY (account_id, upstream_model)
+            );
+            INSERT INTO account_models (account_id, upstream_model) VALUES ('acc_1', 'gpt-image-1');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v33_to_v34(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v33_to_v34(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "34");
+
+        let (call_limit, lowest_first): (Option<i64>, i64) = sqlx::query_as(
+            "SELECT call_price_limit, per_call_lowest_price_first FROM groups WHERE id = 'grp_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(call_limit, None);
+        assert_eq!(lowest_first, 0);
+
+        let lm_limit: Option<i64> =
+            sqlx::query_scalar("SELECT call_price_limit FROM logical_models WHERE id = 'lm_1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lm_limit, None);
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "upstream_call_price_tiers",
+            "upstream_video_price",
+            "upstream_video_price_tiers",
         ] {
             assert!(
                 cols.iter().any(|c| c == expected),

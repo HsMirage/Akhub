@@ -171,6 +171,14 @@ fn merge_price_quote_fields(
     {
         return primary.clone();
     }
+    let mut call_price_tiers = primary.call_price_tiers.clone();
+    for (k, v) in &fallback.call_price_tiers {
+        call_price_tiers.entry(k.clone()).or_insert(*v);
+    }
+    let mut video_price_tiers = primary.video_price_tiers.clone();
+    for (k, v) in &fallback.video_price_tiers {
+        video_price_tiers.entry(k.clone()).or_insert(*v);
+    }
     crate::multiplier::probe::ModelPriceQuote {
         billing_mode: primary.billing_mode,
         currency: primary
@@ -178,6 +186,9 @@ fn merge_price_quote_fields(
             .clone()
             .or_else(|| fallback.currency.clone()),
         call_price: primary.call_price.or(fallback.call_price),
+        call_price_tiers,
+        video_per_sec: primary.video_per_sec.or(fallback.video_per_sec),
+        video_price_tiers,
         input_per_mtok: primary.input_per_mtok.or(fallback.input_per_mtok),
         output_per_mtok: primary.output_per_mtok.or(fallback.output_per_mtok),
         cache_read_per_mtok: primary.cache_read_per_mtok.or(fallback.cache_read_per_mtok),
@@ -1654,6 +1665,7 @@ fn ensure_logical_model(
         group_id: group_id.to_string(),
         name: name.to_string(),
         enabled: true,
+        call_price_limit: None,
         created_at: OffsetDateTime::now_utc(),
     };
     models.push(model.clone());

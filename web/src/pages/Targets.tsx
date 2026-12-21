@@ -17,7 +17,7 @@ import type {
   TargetStatsSample,
 } from "../lib/types";
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
-import { formatLimits } from "../lib/format";
+import { formatLimits, validateOptionalCallPrice } from "../lib/format";
 import type { Data } from "../lib/store";
 import { useRouteParams } from "../lib/store";
 import type { Route } from "../routes";
@@ -54,6 +54,8 @@ interface ResolvedTarget {
 interface ModelEntry {
   model: LogicalModel;
   groupName: string;
+  groupCallPriceLimit: string | null;
+  perCallLowestPriceFirst: boolean;
   targets: ResolvedTarget[];
   /** 下游也能用来调用同一模型的其它名字（未隐藏的上游模型名）。 */
   aliases: string[];
@@ -105,6 +107,10 @@ function TargetList({
   const toast = useToast();
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("all");
+  const [billingFilter, setBillingFilter] = useState<"all" | "per_call" | "multiplier">("all");
+  const [intraSort, setIntraSort] = useState<"default" | "call_price_asc" | "call_price_desc">(
+    "default",
+  );
   const [onlyIssues, setOnlyIssues] = useState(false);
   /**
    * 已展开的模型卡片。
@@ -175,7 +181,7 @@ function TargetList({
 
   const entries = useMemo<ModelEntry[]>(() => {
     const accounts = new Map(data.accounts.map((account) => [account.id, account]));
-    const groupNames = new Map(data.groups.map((group) => [group.id, group.name]));
+    const groupsById = new Map(data.groups.map((group) => [group.id, group]));
     // O(T) 预先按 logical_model_id 建桶，避免 O(M × T) 反复扫描全量目标表。
     const targetsByModel = new Map<string, DispatchTarget[]>();
     for (const target of targets) {
@@ -184,8 +190,15 @@ function TargetList({
       else targetsByModel.set(target.logical_model_id, [target]);
     }
 
+    const callPriceValue = (t: DispatchTarget): number | null => {
+      if (t.effective_call_price != null) return Number.parseFloat(t.effective_call_price);
+      if (t.effective_video_per_sec != null) return Number.parseFloat(t.effective_video_per_sec);
+      return null;
+    };
+
     return data.models
       .map((model) => {
+        const group = groupsById.get(model.group_id);
         const raw = (targetsByModel.get(model.id) ?? [])
           .map<Omit<ResolvedTarget, "layer" | "share">>((target) => {
             const account = accounts.get(target.account_id);
@@ -196,12 +209,21 @@ function TargetList({
             };
           })
           .sort((left, right) => {
-            // 正常账号永远排在备用账号之前；同角色内按优先级降序、评分降序。
+            // 正常账号永远排在备用账号之前；同角色内按优先级降序。
             if (left.isBackup !== right.isBackup) {
               return left.isBackup ? 1 : -1;
             }
             if (right.target.priority !== left.target.priority) {
               return right.target.priority - left.target.priority;
+            }
+            if (intraSort === "call_price_asc" || intraSort === "call_price_desc") {
+              const lp = callPriceValue(left.target);
+              const rp = callPriceValue(right.target);
+              if (lp !== null && rp !== null && lp !== rp) {
+                return intraSort === "call_price_asc" ? lp - rp : rp - lp;
+              }
+              if (lp === null && rp !== null) return 1;
+              if (lp !== null && rp === null) return -1;
             }
             const leftScore = left.target.score?.total ?? 0;
             const rightScore = right.target.score?.total ?? 0;
@@ -240,13 +262,15 @@ function TargetList({
 
         return {
           model,
-          groupName: groupNames.get(model.group_id) ?? model.group_id,
+          groupName: group?.name ?? model.group_id,
+          groupCallPriceLimit: group?.call_price_limit ?? null,
+          perCallLowestPriceFirst: group?.per_call_lowest_price_first ?? false,
           targets: resolved,
           aliases,
         };
       })
       .filter((entry) => entry.targets.length > 0);
-  }, [data, targets]);
+  }, [data, targets, intraSort]);
 
   const handleClearTargetFaults = useCallback(
     async (target: DispatchTarget) => {
@@ -287,10 +311,34 @@ function TargetList({
     [refreshSoon, toast],
   );
 
+  const handleUpdateCallPriceLimit = useCallback(
+    async (modelId: string, nextLimit: string | null) => {
+      try {
+        await api.updateLogicalModel(modelId, { call_price_limit: nextLimit });
+        toast.success(
+          nextLimit ? `已设置模型按次单价上限 ${nextLimit}` : "已清空模型按次单价上限，恢复继承分组设置",
+        );
+        refreshSoon?.();
+      } catch (err) {
+        toast.error(err instanceof ApiError ? err.message : "保存模型按次上限失败");
+        throw err;
+      }
+    },
+    [refreshSoon, toast],
+  );
+
   const visible = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
     return entries.filter((entry) => {
       if (groupFilter !== "all" && entry.model.group_id !== groupFilter) return false;
+      const hasPerCallTarget = entry.targets.some(
+        ({ target }) =>
+          target.effective_call_price != null ||
+          target.effective_video_per_sec != null ||
+          target.video_per_sec != null,
+      );
+      if (billingFilter === "per_call" && !hasPerCallTarget) return false;
+      if (billingFilter === "multiplier" && hasPerCallTarget) return false;
       if (
         needle &&
         !entry.model.name.toLowerCase().includes(needle) &&
@@ -306,7 +354,7 @@ function TargetList({
       if (!onlyIssues) return true;
       return entry.targets.some(({ target, account }) => targetHasIssue(target, account));
     });
-  }, [entries, groupFilter, onlyIssues, deferredQuery]);
+  }, [entries, groupFilter, billingFilter, onlyIssues, deferredQuery]);
 
   const targetTotal = useMemo(
     () => entries.reduce((sum, entry) => sum + entry.targets.length, 0),
@@ -411,6 +459,32 @@ function TargetList({
                   </option>
                 ))}
               </select>
+              <select
+                className="select toolbar-select"
+                value={billingFilter}
+                aria-label="按计费方式筛选"
+                onChange={(event) =>
+                  setBillingFilter(event.target.value as "all" | "per_call" | "multiplier")
+                }
+              >
+                <option value="all">全部计费</option>
+                <option value="per_call">仅按次/视频</option>
+                <option value="multiplier">仅按倍率</option>
+              </select>
+              <select
+                className="select toolbar-select"
+                value={intraSort}
+                aria-label="层内展示排序"
+                onChange={(event) =>
+                  setIntraSort(
+                    event.target.value as "default" | "call_price_asc" | "call_price_desc",
+                  )
+                }
+              >
+                <option value="default">默认（评分）</option>
+                <option value="call_price_asc">按单次价从低到高</option>
+                <option value="call_price_desc">按单次价从高到低</option>
+              </select>
               <label className="filter-toggle">
                 <input
                   type="checkbox"
@@ -461,6 +535,16 @@ function TargetList({
                       <span className="routing-group-mark" aria-hidden="true" />
                       <span className="routing-group-label">分组</span>
                       <span className="routing-group-name">{group.name}</span>
+                      {group.per_call_lowest_price_first && (
+                        <Badge tone="accent" title="该分组对按次模型开启了同层最低价严格优先">
+                          按次最低价严格优先
+                        </Badge>
+                      )}
+                      {group.call_price_limit != null && (
+                        <Badge tone="info" title="分组级独立按次单价上限（模型级可覆盖）">
+                          按次 ≤ {group.call_price_limit}
+                        </Badge>
+                      )}
                       <span className="text-faint">{groupEntries.length} 个模型</span>
                     </header>
                     <div className="routing-model-list">
@@ -475,6 +559,7 @@ function TargetList({
                           onClearFaults={handleClearTargetFaults}
                           onResetPerf={handleResetTargetPerf}
                           onClearSticky={handleClearTargetSticky}
+                          onUpdateCallPriceLimit={handleUpdateCallPriceLimit}
                         />
                       ))}
                     </div>
@@ -534,6 +619,7 @@ const ModelBlock = memo(function ModelBlock({
   onClearFaults,
   onResetPerf,
   onClearSticky,
+  onUpdateCallPriceLimit,
 }: {
   entry: ModelEntry;
   highlight: string | null;
@@ -544,8 +630,27 @@ const ModelBlock = memo(function ModelBlock({
   onClearFaults: (target: DispatchTarget) => void;
   onResetPerf: (target: DispatchTarget) => void;
   onClearSticky: (target: DispatchTarget) => void;
+  onUpdateCallPriceLimit: (modelId: string, nextLimit: string | null) => Promise<void>;
 }) {
-  const { model, aliases, targets } = entry;
+  const { model, aliases, targets, groupCallPriceLimit, perCallLowestPriceFirst } = entry;
+  const [editingLimit, setEditingLimit] = useState(false);
+  const [limitDraft, setLimitDraft] = useState(model.call_price_limit ?? "");
+  const [savingLimit, setSavingLimit] = useState(false);
+  const limitDraftError = validateOptionalCallPrice(limitDraft);
+  const effectiveCallLimit = model.effective_call_price_limit ?? model.call_price_limit ?? groupCallPriceLimit;
+  const limitInherited = model.call_price_limit == null && groupCallPriceLimit != null;
+  const saveLimit = async () => {
+    if (limitDraftError || savingLimit) return;
+    setSavingLimit(true);
+    try {
+      await onUpdateCallPriceLimit(model.id, limitDraft.trim() || null);
+      setEditingLimit(false);
+    } catch {
+      // 错误已由父级 toast 提示，保留编辑框方便修正。
+    } finally {
+      setSavingLimit(false);
+    }
+  };
   const handleToggle = () => onToggle(model.id);
   const issueCount = targets.filter(({ target, account }) => targetHasIssue(target, account)).length;
   const isTargetActive = ({ target, account }: ResolvedTarget) =>
@@ -587,7 +692,10 @@ const ModelBlock = memo(function ModelBlock({
   const pricedInPool = comparisonPool
     .map((item) => item.target.effective_call_price)
     .filter((price): price is string => price != null);
-  const modelHasCallPrice = targets.some((item) => item.target.effective_call_price != null);
+  const modelHasCallPrice = targets.some(
+    (item) =>
+      item.target.effective_call_price != null || item.target.effective_video_per_sec != null,
+  );
   const mixedCallPricing =
     pricedInPool.length > 0 && pricedInPool.length < comparisonPool.length;
   const callPriceRange = (() => {
@@ -657,6 +765,19 @@ const ModelBlock = memo(function ModelBlock({
               按次 {callPriceRange}
             </Badge>
           )}
+          {effectiveCallLimit && (
+            <Badge
+              tone="info"
+              title={
+                limitInherited
+                  ? `继承分组按次单价上限 ${effectiveCallLimit}`
+                  : `模型独立按次单价上限 ${effectiveCallLimit}`
+              }
+            >
+              限价 ≤ {effectiveCallLimit}
+              {limitInherited ? " (组)" : ""}
+            </Badge>
+          )}
           {mixedCallPricing && (
             <Badge
               tone="warn"
@@ -718,6 +839,69 @@ const ModelBlock = memo(function ModelBlock({
 
       {expanded && (
       <div className="routing-layers">
+        <div
+          className="row"
+          style={{
+            gap: 8,
+            flexWrap: "wrap",
+            padding: "8px 14px",
+            borderBottom: "1px solid var(--border-subtle, var(--border))",
+            fontSize: 12,
+          }}
+        >
+          <span className="text-faint">模型按次单价上限：</span>
+          {editingLimit ? (
+            <>
+              <input
+                className="input mono"
+                style={{ width: 140, height: 28 }}
+                value={limitDraft}
+                aria-label={`${model.name} 按次单价上限`}
+                placeholder={groupCallPriceLimit ? `留空继承 ${groupCallPriceLimit}` : "留空不限"}
+                onChange={(e) => setLimitDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void saveLimit();
+                  if (e.key === "Escape") setEditingLimit(false);
+                }}
+              />
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={savingLimit || !!limitDraftError}
+                onClick={() => void saveLimit()}
+              >
+                {savingLimit ? "保存中…" : "保存"}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setEditingLimit(false)}>
+                取消
+              </Button>
+              {limitDraftError && <span className="field-error">{limitDraftError}</span>}
+            </>
+          ) : (
+            <>
+              <span className="mono">
+                {model.call_price_limit != null
+                  ? model.call_price_limit
+                  : groupCallPriceLimit != null
+                    ? `${groupCallPriceLimit}（继承分组）`
+                    : "不限"}
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setLimitDraft(model.call_price_limit ?? "");
+                  setEditingLimit(true);
+                }}
+              >
+                设置上限
+              </Button>
+            </>
+          )}
+          {perCallLowestPriceFirst && (
+            <Badge tone="accent">同层按次最低价严格优先</Badge>
+          )}
+        </div>
         {layers.map((layer, index) => {
           const isPrimaryNormal = !layer.isBackup && index === 0;
           const isActiveBackup = layer.isBackup && backupActive;
@@ -858,6 +1042,29 @@ const ModelBlock = memo(function ModelBlock({
                                 ? ` · ${target.call_price_source === "manual" ? "手动" : "API"}`
                                 : ""}
                             </span>
+                            {target.call_price_tiers &&
+                              Object.keys(target.call_price_tiers).length > 0 && (
+                                <span className="text-faint" style={{ fontSize: 10 }}>
+                                  {Object.entries(target.call_price_tiers)
+                                    .map(([tier, price]) => `${tier}: ${price}`)
+                                    .join(" · ")}
+                                </span>
+                              )}
+                          </div>
+                        ) : target.effective_video_per_sec != null ? (
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span className="cell-strong">{target.effective_video_per_sec}/秒</span>
+                            <span className="text-faint" style={{ fontSize: 11 }}>
+                              视频 · 倍率 {account?.effective_multiplier ?? "—"}
+                            </span>
+                            {target.video_price_tiers &&
+                              Object.keys(target.video_price_tiers).length > 0 && (
+                                <span className="text-faint" style={{ fontSize: 10 }}>
+                                  {Object.entries(target.video_price_tiers)
+                                    .map(([tier, price]) => `${tier}: ${price}`)
+                                    .join(" · ")}
+                                </span>
+                              )}
                           </div>
                         ) : (
                           account?.effective_multiplier ?? "—"
@@ -873,7 +1080,11 @@ const ModelBlock = memo(function ModelBlock({
                                   {score.pricing_basis === "per_call" ? (
                                     <>
                                       按次价格 {score.multiplier.toFixed(2)}（贡献{" "}
-                                      {(contrib?.multiplier ?? 0).toFixed(3)} · 按同层最便宜有效单次价相对比值）
+                                      {(contrib?.multiplier ?? 0).toFixed(3)} ·{" "}
+                                      {score.has_call_price_limit
+                                        ? "双基准：上限余量与同层比价各半"
+                                        : "按同层最便宜有效单次价相对比值"}
+                                      ）
                                     </>
                                   ) : (
                                     <>
@@ -934,6 +1145,23 @@ const ModelBlock = memo(function ModelBlock({
                         {target.pause_reason && (
                           <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
                             {target.pause_reason}
+                          </div>
+                        )}
+                        {target.price_block_reason &&
+                          target.price_block_reason !== target.pause_reason && (
+                            <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+                              {target.price_block_reason}
+                            </div>
+                          )}
+                        {target.tier_risk_notice && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              marginTop: 2,
+                              color: "var(--warn, var(--warning, #d97706))",
+                            }}
+                          >
+                            {target.tier_risk_notice}
                           </div>
                         )}
                         {(target.last_upstream_status != null || target.last_error_code) && (
@@ -1159,6 +1387,12 @@ function TargetStatusBadge({
       return (
         <Badge tone="warn" dot>
           {TARGET_STATUS_LABELS.multiplier_exceeded}
+        </Badge>
+      );
+    case "call_price_exceeded":
+      return (
+        <Badge tone="warn" dot>
+          {TARGET_STATUS_LABELS.call_price_exceeded}
         </Badge>
       );
     case "downstream_price_exceeded":

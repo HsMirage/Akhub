@@ -122,6 +122,7 @@ export function ModelSelectionDialog({
   const [query, setQuery] = useState("");
   const [onlyEnabled, setOnlyEnabled] = useState(false);
   const [onlyPerCall, setOnlyPerCall] = useState(false);
+  const [sortBy, setSortBy] = useState<"name" | "call_price_asc" | "call_price_desc">("name");
   const [notice, setNotice] = useState<string | null>(null);
   /** 「移除消失模型」的二次确认：唯一会连带撤下调度目标的批量清理。 */
   const [confirmRemoveMissing, setConfirmRemoveMissing] = useState(false);
@@ -388,17 +389,47 @@ export function ModelSelectionDialog({
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return [...rows]
-      .sort((a, b) => a.public_name.localeCompare(b.public_name, "zh-CN"))
+      .sort((a, b) => {
+        if (sortBy === "call_price_asc" || sortBy === "call_price_desc") {
+          const ap =
+            a.effective_call_price != null
+              ? Number.parseFloat(a.effective_call_price)
+              : a.effective_video_price != null
+                ? Number.parseFloat(a.effective_video_price)
+                : null;
+          const bp =
+            b.effective_call_price != null
+              ? Number.parseFloat(b.effective_call_price)
+              : b.effective_video_price != null
+                ? Number.parseFloat(b.effective_video_price)
+                : null;
+          if (ap === null && bp === null) {
+            return a.public_name.localeCompare(b.public_name, "zh-CN");
+          }
+          if (ap === null) return 1;
+          if (bp === null) return -1;
+          const diff = sortBy === "call_price_asc" ? ap - bp : bp - ap;
+          if (diff !== 0) return diff;
+        }
+        return a.public_name.localeCompare(b.public_name, "zh-CN");
+      })
       .filter((row) => {
         if (onlyEnabled && !row.selected) return false;
-        if (onlyPerCall && row.effective_call_price == null) return false;
+        if (
+          onlyPerCall &&
+          row.effective_call_price == null &&
+          row.effective_video_price == null &&
+          row.upstream_video_price == null
+        ) {
+          return false;
+        }
         if (!needle) return true;
         return (
           row.upstream_model.toLowerCase().includes(needle) ||
           row.public_name.toLowerCase().includes(needle)
         );
       });
-  }, [rows, onlyEnabled, onlyPerCall, query]);
+  }, [rows, onlyEnabled, onlyPerCall, query, sortBy]);
 
   /** 当前列表里可操作的行：上游已消失的行不能选、也不能批量改。 */
   const selectable = useMemo(() => visible.filter((row) => !row.missing), [visible]);
@@ -439,7 +470,12 @@ export function ModelSelectionDialog({
   /** 上游已消失、留在目录里等它回来的行数：提示条与一键清理按钮都看它。 */
   const missingCount = rows.filter((row) => row.missing).length;
   const renamedCount = rows.filter(hasDownstreamName).length;
-  const pricedCount = rows.filter((row) => row.effective_call_price != null).length;
+  const pricedCount = rows.filter(
+    (row) =>
+      row.effective_call_price != null ||
+      row.effective_video_price != null ||
+      row.upstream_video_price != null,
+  ).length;
   const accountMultiplier = account?.effective_multiplier ?? "1";
   const blockedCount = hideOriginal ? rows.filter((row) => !hasDownstreamName(row)).length : 0;
   /** 被移除的行数：底部状态行与「撤销移除」都看它。 */
@@ -939,6 +975,18 @@ export function ModelSelectionDialog({
                 只看按次{pricedCount > 0 ? ` (${pricedCount})` : ""}
               </label>
             )}
+            <select
+              className="select select-sm"
+              value={sortBy}
+              aria-label="模型排序方式"
+              onChange={(event) =>
+                setSortBy(event.target.value as "name" | "call_price_asc" | "call_price_desc")
+              }
+            >
+              <option value="name">按名称</option>
+              <option value="call_price_asc">按按次价从低到高</option>
+              <option value="call_price_desc">按按次价从高到低</option>
+            </select>
             <span className="spacer" />
             <Button
               variant="ghost"
@@ -1489,6 +1537,40 @@ const ModelRow = memo(function ModelRow({
                   </span>
                 ) : null;
               })()}
+              {row.upstream_call_price_tiers &&
+                Object.keys(row.upstream_call_price_tiers).length > 0 && (
+                  <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                    档位{" "}
+                    {Object.entries(row.upstream_call_price_tiers)
+                      .map(([tier, price]) => `${tier}: ${price}`)
+                      .join(" · ")}
+                  </span>
+                )}
+            </div>
+          ) : row.effective_video_price != null || row.upstream_video_price != null ? (
+            <div className="stack" style={{ gap: 2 }}>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="mono cell-strong">
+                  {row.effective_video_price ?? row.upstream_video_price}/秒
+                </span>
+                <Badge tone="info">视频</Badge>
+              </div>
+              {row.upstream_video_price != null &&
+                row.effective_video_price != null &&
+                row.upstream_video_price !== row.effective_video_price && (
+                  <span className="text-faint mono" style={{ fontSize: 11 }}>
+                    基准 {row.upstream_video_price} × 倍率 {accountMultiplier}
+                  </span>
+                )}
+              {row.upstream_video_price_tiers &&
+                Object.keys(row.upstream_video_price_tiers).length > 0 && (
+                  <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                    档位{" "}
+                    {Object.entries(row.upstream_video_price_tiers)
+                      .map(([tier, price]) => `${tier}: ${price}`)
+                      .join(" · ")}
+                  </span>
+                )}
             </div>
           ) : row.upstream_billing_mode === "token" &&
             (row.upstream_input_price != null || row.upstream_output_price != null) ? (

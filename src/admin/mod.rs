@@ -11,7 +11,7 @@ use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -379,6 +379,10 @@ pub fn router() -> Router<SharedState> {
             post(r::remove_missing_account_models),
         )
         .route("/admin/api/logical-models", get(r::list_logical_models))
+        .route(
+            "/admin/api/logical-models/{id}",
+            patch(r::update_logical_model),
+        )
         .route("/admin/api/targets", get(r::list_targets))
         .route(
             "/admin/api/targets/{id}/clear-faults",

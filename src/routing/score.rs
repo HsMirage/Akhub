@@ -904,7 +904,7 @@ enum LatencyMode {
     None,
 }
 
-/// 评分参照系的附加语义上下文（分组倍率上限、是否流式、跨层价格覆盖）。
+/// 评分参照系的附加语义上下文（分组倍率上限、按次单价上限、是否流式、跨层价格覆盖）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameOptions {
     /// 手动覆盖参照系里的最便宜倍率（测试或跨层统一口径用）。
@@ -913,6 +913,8 @@ pub struct FrameOptions {
     pub cheapest_call_in_group: Option<Multiplier>,
     /// 分组倍率上限：提供时（对纯倍率候选）倍率分融合 50% 相对分组上限余量 + 50% 相对同层在役健康最便宜目标比价。
     pub multiplier_limit: Option<Multiplier>,
+    /// 生效的按次单价上限（模型/分组独立上限与下游售价取严）：提供时（对按次候选）价格分融合 50% 相对上限余量 + 50% 同层最便宜比价。
+    pub call_price_limit: Option<Multiplier>,
     /// 当前维度是否流式：`Some(false)` 时延迟参照系严格使用 `LatencyMode::Total`。
     pub streaming: Option<bool>,
 }
@@ -927,6 +929,7 @@ struct Reference {
     has_free_call: bool,
     cheapest_call_paid: f64,
     multiplier_limit: Option<f64>,
+    call_price_limit: Option<f64>,
     latency_mode: LatencyMode,
     fastest_latency: f64,
     highest_tps: f64,
@@ -937,6 +940,10 @@ struct Reference {
 impl Reference {
     fn of(candidates: &[Candidate], options: FrameOptions, now: i64) -> Self {
         let multiplier_limit = options.multiplier_limit.map(Multiplier::to_f64);
+        let call_price_limit = options
+            .call_price_limit
+            .map(Multiplier::to_f64)
+            .filter(|v| *v > 0.0);
         let all_call_priced =
             !candidates.is_empty() && candidates.iter().all(|c| c.call_price.is_some());
         let (has_call_price, has_free_call, cheapest_call_paid) =
@@ -1066,6 +1073,7 @@ impl Reference {
                 has_free_call,
                 cheapest_call_paid,
                 multiplier_limit,
+                call_price_limit,
                 latency_mode: LatencyMode::None,
                 fastest_latency: f64::INFINITY,
                 highest_tps: 0.0,
@@ -1133,6 +1141,7 @@ impl Reference {
             has_free_call,
             cheapest_call_paid,
             multiplier_limit,
+            call_price_limit,
             latency_mode,
             fastest_latency,
             highest_tps,
@@ -1150,6 +1159,7 @@ pub struct FrameSummary {
     pub has_cache_dim: bool,
     pub has_call_price: bool,
     pub all_call_priced: bool,
+    pub has_call_price_limit: bool,
 }
 
 /// 返回该参照帧下真正参与总分加权的维度摘要（与 `score_all_with_frame` 完全同源）。
@@ -1185,6 +1195,7 @@ pub fn frame_summary_with_options(
         has_cache_dim: reference.has_cache_dim,
         has_call_price: reference.has_call_price,
         all_call_priced: reference.all_call_priced,
+        has_call_price_limit: reference.call_price_limit.is_some(),
     }
 }
 
@@ -1386,25 +1397,40 @@ fn score_one(
     now: i64,
 ) -> Score {
     let multiplier = match candidate.call_price {
-        // 按次计费目标：以有效按次单价（`基准按次价 × 有效倍率`）直接按 100% 相对最便宜按次目标比值打分。
-        // 不掺入 `1 - multiplier / multiplier_limit`：否则 `1.0x @ 0.30/次` 会被倍率上限余量误伤，
-        // 反而不如 `0.5x @ 1.20 = 0.60/次` 的更贵目标。分组倍率上限硬门控仍已在资格检查阶段生效。
+        // 按次计费目标：复用倍率双基准算法。
+        // 若存在生效按次单价上限（模型/分组上限与下游售价取严），融合 50% 相对上限余量 + 50% 同层最便宜比值；
+        // 否则退化为 100% 相对同层最便宜按次目标比值。
         Some(call_price) if reference.has_call_price => {
             let own_call = call_price.to_f64();
             if own_call <= 0.0 {
                 1.0
-            } else if reference.has_free_call {
-                if reference.cheapest_call_paid > 0.0 {
-                    ((reference.cheapest_call_paid / own_call).clamp(0.0, 1.0)
-                        * PAID_VS_FREE_FACTOR)
-                        .clamp(MIN_SCORE, 1.0)
-                } else {
-                    MIN_SCORE
-                }
-            } else if reference.cheapest_call_paid > 0.0 {
-                (reference.cheapest_call_paid / own_call).clamp(MIN_SCORE, 1.0)
             } else {
-                1.0
+                let limit_score = reference
+                    .call_price_limit
+                    .map(|lim| (1.0 - own_call / lim).clamp(0.0, 1.0));
+                let rel_score = if reference.has_free_call {
+                    if reference.cheapest_call_paid > 0.0 {
+                        Some(
+                            ((reference.cheapest_call_paid / own_call).clamp(0.0, 1.0)
+                                * PAID_VS_FREE_FACTOR)
+                                .clamp(MIN_SCORE, 1.0),
+                        )
+                    } else {
+                        Some(MIN_SCORE)
+                    }
+                } else if reference.cheapest_call_paid > 0.0 {
+                    Some((reference.cheapest_call_paid / own_call).clamp(MIN_SCORE, 1.0))
+                } else {
+                    None
+                };
+                match (limit_score, rel_score) {
+                    (Some(ls), Some(rs)) => {
+                        MULTIPLIER_LIMIT_WEIGHT * ls + (1.0 - MULTIPLIER_LIMIT_WEIGHT) * rs
+                    }
+                    (Some(ls), None) => ls,
+                    (None, Some(rs)) => rs,
+                    (None, None) => 1.0,
+                }
             }
         }
         Some(_) => 1.0,
@@ -3472,6 +3498,7 @@ mod tests {
             cheapest_in_group: None,
             cheapest_call_in_group: None,
             multiplier_limit: limit,
+            call_price_limit: None,
             streaming: Some(true),
         };
         let t35 = warm("0.35", 1.0, 1_000.0, 50.0);
@@ -3865,6 +3892,61 @@ mod tests {
             "有效按次价更低的目标总分必须胜出：{:?} vs {:?}",
             scores[0],
             scores[1]
+        );
+    }
+
+    #[test]
+    fn per_call_scoring_uses_dual_benchmark_when_call_price_limit_is_set() {
+        let mut t1 = warm("1", 1.0, 400.0, 60.0);
+        t1.target_id = "call_025".into();
+        t1.call_price = Some(multiplier("0.25"));
+
+        let mut t2 = warm("1", 1.0, 400.0, 60.0);
+        t2.target_id = "call_050".into();
+        t2.call_price = Some(multiplier("0.50"));
+
+        let frame = [t1, t2];
+        // 有按次上限 1.0：50% 上限余量（1 - p/1.0）+ 50% 同层比价（min/p）。
+        let capped = score_all_with_options(
+            &frame,
+            &frame,
+            SchedulingWeights::default(),
+            FrameOptions {
+                call_price_limit: Some(multiplier("1.0")),
+                ..FrameOptions::default()
+            },
+            NOW,
+        );
+        // call_025: 0.5*(1 - 0.25/1.0) + 0.5*(0.25/0.25) = 0.5*0.75 + 0.5*1.0 = 0.875
+        // call_050: 0.5*(1 - 0.50/1.0) + 0.5*(0.25/0.50) = 0.5*0.50 + 0.5*0.5 = 0.500
+        assert!(
+            (capped[0].multiplier - 0.875).abs() < 1e-6,
+            "{:?}",
+            capped[0]
+        );
+        assert!(
+            (capped[1].multiplier - 0.500).abs() < 1e-6,
+            "{:?}",
+            capped[1]
+        );
+
+        // 无按次上限：退回纯同层比价（min/p）。
+        let uncapped = score_all_with_options(
+            &frame,
+            &frame,
+            SchedulingWeights::default(),
+            FrameOptions::default(),
+            NOW,
+        );
+        assert!(
+            (uncapped[0].multiplier - 1.0).abs() < 1e-6,
+            "{:?}",
+            uncapped[0]
+        );
+        assert!(
+            (uncapped[1].multiplier - 0.5).abs() < 1e-6,
+            "{:?}",
+            uncapped[1]
         );
     }
 }

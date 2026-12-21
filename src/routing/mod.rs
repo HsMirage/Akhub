@@ -30,7 +30,9 @@ pub enum Ineligible {
     Disabled,
     /// 有效倍率高于分组倍率上限（§11.1）。
     MultiplierExceeded,
-    /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，立即停止调用。
+    /// 有效按次单价高于分组或逻辑模型级独立按次单价上限。
+    CallPriceExceeded(String),
+    /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，或严格模式下缺价/过期/绑定未命中。
     DownstreamPriceExceeded(String),
     /// 自动倍率未知且已超过宽限期（§11.4）。
     MultiplierUnknown,
@@ -53,6 +55,7 @@ impl Ineligible {
         match self {
             Self::Disabled => "已停用".to_string(),
             Self::MultiplierExceeded => "倍率超限".to_string(),
+            Self::CallPriceExceeded(_) => "按次超限".to_string(),
             Self::DownstreamPriceExceeded(_) => "高于下游售价".to_string(),
             Self::MultiplierUnknown => "倍率未知".to_string(),
             Self::Unsupported(_) => "能力不支持".to_string(),
@@ -84,6 +87,7 @@ impl Ineligible {
     fn describe_detailed(&self) -> String {
         match self {
             Self::Unsupported(detail) => format!("{}（{detail}）", self.describe()),
+            Self::CallPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
             Self::DownstreamPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
             other => other.describe(),
         }
@@ -102,6 +106,7 @@ impl Ineligible {
             Self::Unavailable(_, _) => 2,
             Self::Unsupported(_) => 3,
             Self::MultiplierExceeded
+            | Self::CallPriceExceeded(_)
             | Self::DownstreamPriceExceeded(_)
             | Self::MultiplierUnknown => 4,
             Self::Disabled => 5,
@@ -110,9 +115,9 @@ impl Ineligible {
 
     fn error_code(&self) -> ErrorCode {
         match self {
-            Self::MultiplierExceeded | Self::DownstreamPriceExceeded(_) => {
-                ErrorCode::MultiplierExceeded
-            }
+            Self::MultiplierExceeded
+            | Self::CallPriceExceeded(_)
+            | Self::DownstreamPriceExceeded(_) => ErrorCode::MultiplierExceeded,
             Self::MultiplierUnknown => ErrorCode::MultiplierUnknown,
             Self::Unsupported(_) => ErrorCode::UnsupportedParameter,
             Self::Unavailable(health::Unavailable::RateLimited, _) => ErrorCode::RateLimited,
@@ -369,6 +374,8 @@ pub struct Context<'a> {
     pub downstream: Option<&'a crate::downstream::View>,
     /// 本次请求对应的逻辑模型名（用于按对外模型名查找下游售价）。
     pub logical_model: Option<&'a str>,
+    /// 本次请求解析出的按次/视频分辨率档位提示（用于动态核价与评分）。
+    pub pricing_hint: Option<&'a crate::downstream::RequestPricingHint>,
     /// 账号内 Key 池的快照（§4.2.1）。
     pub credentials: &'a crate::credential::CredentialPool,
     /// 端点成功记录：只作为本次候选的排序提示（§14.3）。
@@ -409,6 +416,7 @@ impl Context<'_> {
             multipliers: self.multipliers,
             downstream: self.downstream,
             logical_model: self.logical_model,
+            pricing_hint: self.pricing_hint,
             credentials: self.credentials,
             evidence: self.evidence,
             translation: self.translation,
@@ -437,7 +445,36 @@ pub fn check_eligibility(
     check_eligibility_for_model(group, target, context.logical_model, context)
 }
 
-/// 判定单个目标在指定逻辑模型上是否合格（同时校验倍率上限与下游 Sub2API 售价门控）。
+/// 校验分组或逻辑模型级的独立按次单价上限（不依赖下游 Sub2API，中转站 1:1 额度/次）。
+/// 返回 `Some(可读拒绝原因)` 表示超限必须拦截。
+pub fn check_call_price_limit(
+    group: &crate::domain::Group,
+    model: &crate::domain::LogicalModel,
+    target: &TargetView,
+    effective_mult: Multiplier,
+    hint: Option<&crate::downstream::RequestPricingHint>,
+) -> Option<String> {
+    let limit = model.effective_call_price_limit(group)?;
+    let candidates = hint
+        .map(|h| h.call_tier_candidates.as_slice())
+        .unwrap_or(&[]);
+    let (tier, price) = target.effective_call_price_for_candidates(effective_mult, candidates)?;
+    if price > limit {
+        let scope = if model.call_price_limit.is_some() {
+            format!("模型 {} 上限 {limit}", model.name)
+        } else {
+            format!("分组「{}」上限 {limit}", group.name)
+        };
+        let tier_label = tier.map(|t| format!("（{t} 档）")).unwrap_or_default();
+        return Some(format!(
+            "账号「{}」模型 {}{tier_label} 有效按次价 {price} 高于{scope}",
+            target.account.name, model.name
+        ));
+    }
+    None
+}
+
+/// 判定单个目标在指定逻辑模型上是否合格（同时校验倍率上限、独立按次单价上限与下游 Sub2API 售价门控）。
 pub fn check_eligibility_for_model(
     group: &GroupView,
     target: &TargetView,
@@ -461,18 +498,32 @@ pub fn check_eligibility_for_model(
     if effective.value > group.group.multiplier_limit {
         return Err(Ineligible::MultiplierExceeded);
     }
-    // 下游 Sub2API 售价门控：有效倍率或折算 USD 绝对价格高于下游售价时立即停调。
+    // 独立按次单价上限红线（模型级覆盖分组级；不依赖下游 Sub2API）。
+    if let Some(model_name) = logical_model.or(context.logical_model)
+        && let Some(model_view) = group.find_model(model_name)
+        && let Some(detail) = check_call_price_limit(
+            &group.group,
+            &model_view.model,
+            target,
+            effective.value,
+            context.pricing_hint,
+        )
+    {
+        return Err(Ineligible::CallPriceExceeded(detail));
+    }
+    // 下游 Sub2API 售价门控：有效倍率、按次/视频多档位价或 Token 绝对价格越线/缺价/过期/绑定未命中时停调。
     if let Some(downstream) = context.downstream
         && let Some(model_name) = logical_model.or(context.logical_model)
-        && let Some(detail) = downstream.evaluate_target(
+        && let Some(decision) = downstream.evaluate_target_detailed(
             &group.group,
             target,
             model_name,
             effective.value,
+            context.pricing_hint,
             context.now_unix,
         )
     {
-        return Err(Ineligible::DownstreamPriceExceeded(detail));
+        return Err(Ineligible::DownstreamPriceExceeded(decision.reason));
     }
 
     // Key 级资格：账号必须至少有一把启用的 Key。先于端点与能力判定：没有可用
@@ -788,6 +839,7 @@ pub fn plan(
         normal_entries,
         false,
         group,
+        &model.model,
         context,
         &requested,
         if has_normal { affinity } else { None },
@@ -797,6 +849,7 @@ pub fn plan(
         backup_entries,
         true,
         group,
+        &model.model,
         context,
         &requested,
         if has_normal { None } else { affinity },
@@ -892,6 +945,7 @@ pub(crate) fn recovery_candidate(
         entries,
         is_backup,
         group,
+        &model.model,
         context,
         &requested,
         None,
@@ -919,10 +973,12 @@ pub(crate) struct PoolPriceBounds {
 }
 
 /// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率与按次单价区间。
+#[allow(clippy::too_many_arguments)]
 fn build_pool_layers(
     entries: Vec<EligibleEntry>,
     is_backup: bool,
     group: &GroupView,
+    model: &crate::domain::LogicalModel,
     context: &Context<'_>,
     requested: &[&'static str],
     affinity: Option<&str>,
@@ -932,6 +988,29 @@ fn build_pool_layers(
         return (Vec::new(), PoolPriceBounds::default());
     }
 
+    let call_tier_cands = context
+        .pricing_hint
+        .map(|h| h.call_tier_candidates.as_slice())
+        .unwrap_or(&[]);
+    let model_call_limit = model.effective_call_price_limit(&group.group);
+    let downstream_call_limit = context.downstream.and_then(|ds| {
+        entries.iter().find_map(|(target, ..)| {
+            ds.effective_sell_call_price(
+                &group.group,
+                &model.name,
+                &target.target.upstream_model,
+                context.pricing_hint,
+                context.now_unix,
+            )
+        })
+    });
+    let effective_call_limit = match (model_call_limit, downstream_call_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     // 参照系按优先级层独立计算：避免低优先级备线压缩主力层的倍率/按次价与延迟区分度，
     // 同时单次查询每个目标的倍率、有效按次单价与跨维度统计，消除重复计算。
     let scoring: Vec<score::Candidate> = entries
@@ -939,7 +1018,9 @@ fn build_pool_layers(
         .map(|(target, multiplier, _, _, _, _)| score::Candidate {
             target_id: target.target.id.clone(),
             multiplier: *multiplier,
-            call_price: target.effective_call_price(*multiplier),
+            call_price: target
+                .effective_call_price_for_candidates(*multiplier, call_tier_cands)
+                .map(|(_, price)| price),
             multiplier_stale: context
                 .multipliers
                 .effective(
@@ -996,6 +1077,7 @@ fn build_pool_layers(
                 cheapest_in_group: None,
                 cheapest_call_in_group: None,
                 multiplier_limit: Some(group.group.multiplier_limit),
+                call_price_limit: effective_call_limit,
                 streaming: Some(context.streaming),
             },
             context.now_unix,
@@ -1025,7 +1107,9 @@ fn build_pool_layers(
                 stats,
             )| {
                 let catalog_discouraged = catalog_discouraged(&target, requested);
-                let call_price = target.effective_call_price(multiplier);
+                let call_price = target
+                    .effective_call_price_for_candidates(multiplier, call_tier_cands)
+                    .map(|(_, price)| price);
                 (
                     Candidate {
                         target,
@@ -1053,6 +1137,7 @@ fn build_pool_layers(
     let layers = into_layers(
         candidates,
         is_backup,
+        group.group.per_call_lowest_price_first,
         context.health,
         affinity,
         context.request_bytes,
@@ -1098,9 +1183,11 @@ fn catalog_discouraged(target: &TargetView, requested: &[&'static str]) -> bool 
 /// 排最前；能无损表达但目录存疑的排中间；只能降级表达的排最后。这就是
 /// "降级只在故障切换时生效"——层内的无损目标全部试完之前，需要丢弃 thinking
 /// 的目标根本轮不到。
+#[allow(clippy::too_many_arguments)]
 fn into_layers(
     mut candidates: Vec<(Candidate, score::Stats)>,
     is_backup: bool,
+    per_call_lowest_price_first: bool,
     health: &health::Registry,
     affinity: Option<&str>,
     request_bytes: usize,
@@ -1130,7 +1217,7 @@ fn into_layers(
 
         // 按偏好档与兜底健康档分成 9 段（3 偏好档 × 3 健康档）：
         // 偏好档之间是硬顺序（无损 → 目录存疑 → 降级），同偏好档下兜底试探先试冷却中、
-        // 再试额度耗尽、最后试 Key 失效；档内才按评分与在途负载加权抽签。
+        // 再试额度耗尽、最后试 Key 失效；档内才按评分与在途负载加权抽签（或严格低价优先）。
         let mut buckets: [Vec<Candidate>; 9] = std::array::from_fn(|_| Vec::new());
         for (candidate, _) in items {
             let slot =
@@ -1140,7 +1227,29 @@ fn into_layers(
         let ordered = buckets
             .into_iter()
             .filter(|bucket| !bucket.is_empty())
-            .flat_map(|bucket| shuffle(bucket, health, affinity, request_bytes, random))
+            .flat_map(|bucket| {
+                if per_call_lowest_price_first && bucket.iter().any(|c| c.call_price.is_some()) {
+                    let mut by_price: std::collections::BTreeMap<i64, Vec<Candidate>> =
+                        std::collections::BTreeMap::new();
+                    let mut unpriced: Vec<Candidate> = Vec::new();
+                    for candidate in bucket {
+                        match candidate.call_price {
+                            Some(p) => by_price.entry(p.raw()).or_default().push(candidate),
+                            None => unpriced.push(candidate),
+                        }
+                    }
+                    let mut seq = Vec::new();
+                    for (_, sub) in by_price {
+                        seq.extend(shuffle(sub, health, affinity, request_bytes, random));
+                    }
+                    if !unpriced.is_empty() {
+                        seq.extend(shuffle(unpriced, health, affinity, request_bytes, random));
+                    }
+                    seq
+                } else {
+                    shuffle(bucket, health, affinity, request_bytes, random)
+                }
+            })
             .collect();
         layers.push(Layer {
             priority,
@@ -1303,18 +1412,27 @@ fn failure(
     if all(|r| {
         matches!(
             r,
-            Ineligible::MultiplierExceeded | Ineligible::DownstreamPriceExceeded(_)
+            Ineligible::MultiplierExceeded
+                | Ineligible::CallPriceExceeded(_)
+                | Ineligible::DownstreamPriceExceeded(_)
         )
     }) {
+        let call_detail = reasons.iter().find_map(|r| match r {
+            Ineligible::CallPriceExceeded(detail) => Some(detail.as_str()),
+            _ => None,
+        });
         let down_detail = reasons.iter().find_map(|r| match r {
             Ineligible::DownstreamPriceExceeded(detail) => Some(detail.as_str()),
             _ => None,
         });
-        let message = match down_detail {
-            Some(detail) => {
+        let message = match (call_detail, down_detail) {
+            (Some(detail), _) => {
+                format!("逻辑模型 {model_name} 的所有目标都超过成本上限：{detail}")
+            }
+            (None, Some(detail)) => {
                 format!("逻辑模型 {model_name} 的所有目标都高于分组上限或下游售价：{detail}")
             }
-            None => format!(
+            (None, None) => format!(
                 "逻辑模型 {model_name} 的所有目标有效倍率都高于分组上限 {}",
                 group.group.multiplier_limit
             ),
@@ -1331,6 +1449,7 @@ fn failure(
             r,
             Ineligible::MultiplierUnknown
                 | Ineligible::MultiplierExceeded
+                | Ineligible::CallPriceExceeded(_)
                 | Ineligible::DownstreamPriceExceeded(_)
         )
     }) {
@@ -1591,6 +1710,7 @@ mod tests {
                     group_id: "g1".into(),
                     name: "glm-4.6".into(),
                     enabled: true,
+                    call_price_limit: None,
                     created_at: OffsetDateTime::UNIX_EPOCH,
                 },
                 targets: sorted,
@@ -1613,6 +1733,8 @@ mod tests {
                 downstream_group_id: None,
                 downstream_group_name: None,
                 enforce_downstream_price: true,
+                call_price_limit: None,
+                per_call_lowest_price_first: false,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             },
             models,
@@ -1687,6 +1809,7 @@ mod tests {
                 request_bytes: 0,
                 downstream: None,
                 logical_model: None,
+                pricing_hint: None,
                 now_unix: 0,
                 now: std::time::Instant::now(),
             }
@@ -1889,6 +2012,7 @@ mod tests {
             request_bytes: 0,
             downstream: None,
             logical_model: None,
+            pricing_hint: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -1936,6 +2060,7 @@ mod tests {
             request_bytes: 0,
             downstream: None,
             logical_model: None,
+            pricing_hint: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -1988,6 +2113,7 @@ mod tests {
             request_bytes: 0,
             downstream: None,
             logical_model: None,
+            pricing_hint: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -2395,6 +2521,7 @@ mod tests {
             request_bytes: 0,
             downstream: None,
             logical_model: None,
+            pricing_hint: None,
             now_unix: 1,
             now: std::time::Instant::now(),
         };
@@ -2578,6 +2705,7 @@ mod tests {
             request_bytes: 0,
             downstream: None,
             logical_model: None,
+            pricing_hint: None,
             now_unix: 0,
             now: std::time::Instant::now(),
         };
@@ -3011,5 +3139,185 @@ mod tests {
         assert!(planned.layers[1].is_backup);
         assert_eq!(planned.layers[1].candidates[0].target.target.id, "backup");
         assert!(planned.layers[1].candidates[0].fallback_probe);
+    }
+
+    fn priced_target(
+        id: &str,
+        account: Arc<Account>,
+        priority: i32,
+        call_price: &str,
+    ) -> Arc<TargetView> {
+        Arc::new(TargetView {
+            target: DispatchTarget {
+                id: id.into(),
+                logical_model_id: "m1".into(),
+                account_id: account.id.clone(),
+                upstream_model: "glm-4.6".into(),
+                limits: Limits::default(),
+                enabled: true,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+            },
+            account,
+            priority,
+            upstream_call_price: Some(Multiplier::parse(call_price).unwrap()),
+            manual_call_price: None,
+            media_capabilities: None,
+            upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
+        })
+    }
+
+    #[test]
+    fn per_call_lowest_price_first_orders_strictly_and_shuffles_ties() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let mut group = group_with(
+            "2.0",
+            vec![
+                priced_target(
+                    "expensive",
+                    account("a1", "1.0", Protocol::OpenAiChat, true),
+                    50,
+                    "0.20",
+                ),
+                priced_target(
+                    "cheap-a",
+                    account("a2", "1.0", Protocol::OpenAiChat, true),
+                    50,
+                    "0.05",
+                ),
+                priced_target(
+                    "cheap-b",
+                    account("a3", "1.0", Protocol::OpenAiChat, true),
+                    50,
+                    "0.05",
+                ),
+            ],
+        );
+        group.group.per_call_lowest_price_first = true;
+
+        let p1 = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.1),
+        )
+        .unwrap();
+        let order1: Vec<_> = p1
+            .attempts()
+            .into_iter()
+            .map(|c| c.target.target.id.as_str())
+            .collect();
+        assert_eq!(order1[2], "expensive", "高价目标必须排在最后: {order1:?}");
+
+        let mut saw_a_first = false;
+        let mut saw_b_first = false;
+        for u in [0.05, 0.25, 0.55, 0.85, 0.99] {
+            let p = plan(
+                &group,
+                "glm-4.6",
+                &context!(fixture, view, translation),
+                None,
+                &mut fixed(u),
+            )
+            .unwrap();
+            let first = p.attempts()[0].target.target.id.as_str();
+            assert_ne!(first, "expensive");
+            if first == "cheap-a" {
+                saw_a_first = true;
+            }
+            if first == "cheap-b" {
+                saw_b_first = true;
+            }
+        }
+        assert!(saw_a_first && saw_b_first, "同价子桶应能均匀打散");
+    }
+
+    #[test]
+    fn call_price_limit_blocks_targets_and_model_overrides_group() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let mut group = group_with(
+            "2.0",
+            vec![
+                priced_target(
+                    "cheap",
+                    account("a1", "1.0", Protocol::OpenAiChat, true),
+                    50,
+                    "0.04",
+                ),
+                priced_target(
+                    "mid",
+                    account("a2", "1.0", Protocol::OpenAiChat, true),
+                    50,
+                    "0.08",
+                ),
+            ],
+        );
+        // 分组上限 0.05：仅 cheap 合格。
+        group.group.call_price_limit = Some(Multiplier::parse("0.05").unwrap());
+        let p_group = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        let ids_group: Vec<_> = p_group
+            .attempts()
+            .into_iter()
+            .map(|c| c.target.target.id.as_str())
+            .collect();
+        assert_eq!(ids_group, vec!["cheap"]);
+
+        // 模型上限覆盖放宽到 0.10：cheap 与 mid 都合格。
+        let old = group.models.get("glm-4.6").unwrap();
+        let mut model = old.model.clone();
+        model.call_price_limit = Some(Multiplier::parse("0.10").unwrap());
+        let loosened = LogicalModelView {
+            model,
+            targets: old.targets.clone(),
+            exposed: old.exposed,
+            aliases: old.aliases.clone(),
+        };
+        group.models.insert("glm-4.6".into(), Arc::new(loosened));
+        let p_loosen = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        assert_eq!(p_loosen.attempts().len(), 2);
+
+        // 模型上限覆盖收紧到 0.02：全部被拦，返回 CallPriceExceeded。
+        let old = group.models.get("glm-4.6").unwrap();
+        let mut model = old.model.clone();
+        model.call_price_limit = Some(Multiplier::parse("0.02").unwrap());
+        let tightened = LogicalModelView {
+            model,
+            targets: old.targets.clone(),
+            exposed: old.exposed,
+            aliases: old.aliases.clone(),
+        };
+        group.models.insert("glm-4.6".into(), Arc::new(tightened));
+        let err = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap_err();
+        assert!(matches!(err.code, ErrorCode::MultiplierExceeded), "{err:?}");
+        assert!(err.message.contains("有效按次价"), "{err:?}");
+        assert!(
+            err.filtered.iter().any(|f| f.label == "按次超限"),
+            "{err:?}"
+        );
     }
 }
