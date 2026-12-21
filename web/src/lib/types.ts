@@ -787,6 +787,25 @@ export interface NewApiSite {
   user_id: string;
 }
 
+/** Sub2API 站点级登录会话凭据摘要（令牌经主密钥密封落库，绝不回吐明文）。 */
+export interface Sub2ApiSite {
+  base_url: string;
+  has_refresh_token: boolean;
+  has_access_token: boolean;
+  access_expires_at: number | null;
+  last_refreshed_at: number | null;
+  last_error: string | null;
+  updated_at: number;
+}
+
+/** 测试 Sub2API 站点会话凭据并返回模型广场拉取统计的结果。 */
+export interface Sub2ApiSiteTestResult {
+  site: Sub2ApiSite;
+  groups: number;
+  models: number;
+  per_call_models: number;
+}
+
 /** 同步执行倍率探测后的结果。 */
 export interface MultiplierRefreshResult {
   refreshed: boolean;

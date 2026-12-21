@@ -14,12 +14,12 @@ use crate::security::url_guard;
 use crate::upstream::UpstreamClient;
 
 /// 探针独立超时，不受请求总超时影响。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 响应体上限。倍率信息只有几百字节，超过这个量级说明拿错了东西。
-const MAX_BODY: usize = 64 * 1024;
+pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// 站点定价目录响应体上限（4 MiB）。`/api/pricing` 与 `/api/v1/model-plaza`
 /// 往往携带全站数百个模型的完整价格表，需要独立于单号倍率探针的上限。
-const MAX_PRICING_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PRICING_BODY: usize = 4 * 1024 * 1024;
 /// 单次调用基准价格的合理上限（1,000,000 / 次），避免异常脏数据导致定点累加溢出。
 const MAX_CALL_PRICE_UNITS: i64 = 1_000_000;
 
@@ -1157,7 +1157,7 @@ fn build_pricing_auth_plan<'a>(
     plan
 }
 
-fn is_auth_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_auth_error(error: &anyhow::Error) -> bool {
     let status = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<HttpStatus>())
@@ -1505,6 +1505,104 @@ pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
     };
     let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     reqwest::Url::parse(&format!("{scheme}://{apex}{port_part}/api/v1/model-plaza")).ok()
+}
+
+/// Sub2API 模型广场测试探测统计（供管理台「测试连接」反馈分组/模型/按次模型数量）。
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct Sub2ApiPlazaProbeStats {
+    pub groups: usize,
+    pub models: usize,
+    pub per_call_models: usize,
+}
+
+/// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）请求 Sub2API `/api/v1/model-plaza`。
+///
+/// 安全边界：用户会话凭据仅发给管理员显式配置的 `base_url`，绝不跟随自动推导的主域回退。
+pub async fn sub2api_plaza_call_prices_with_bearer(
+    client: &UpstreamClient,
+    base_url: &str,
+    bearer_token: &str,
+    hint: &Sub2ApiPlazaHint<'_>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let body =
+        fetch_sub2api_plaza_body_with_bearer(client, base_url, bearer_token, allow_private).await?;
+    parse_sub2api_plaza_body(&body, hint)
+}
+
+/// 携带用户会话 JWT 测试拉取 `/api/v1/model-plaza`，返回解析出的分组、模型与按次模型计数。
+pub async fn sub2api_plaza_stats_with_bearer(
+    client: &UpstreamClient,
+    base_url: &str,
+    bearer_token: &str,
+    allow_private: bool,
+) -> Result<Sub2ApiPlazaProbeStats> {
+    let body =
+        fetch_sub2api_plaza_body_with_bearer(client, base_url, bearer_token, allow_private).await?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).context("Sub2API /api/v1/model-plaza 响应不是合法 JSON")?;
+    let groups_raw = value
+        .get("data")
+        .and_then(|d| d.get("groups"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("groups").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| anyhow::anyhow!("Sub2API /api/v1/model-plaza 缺少 groups 数组"))?;
+
+    let mut unique_models = std::collections::HashSet::<String>::new();
+    let mut unique_per_call = std::collections::HashSet::<String>::new();
+    let mut valid_groups = 0usize;
+    for group in groups_raw {
+        let Some(models_raw) = group.get("models").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        if !models_raw.is_empty() {
+            valid_groups += 1;
+        }
+        for model in models_raw {
+            let Some(id) = model
+                .get("id")
+                .or_else(|| model.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            unique_models.insert(id.to_string());
+            let call_price = extract_sub2api_pricing_object(model.get("pricing").unwrap_or(model));
+            if call_price.is_some() {
+                unique_per_call.insert(id.to_string());
+            }
+        }
+    }
+    Ok(Sub2ApiPlazaProbeStats {
+        groups: valid_groups,
+        models: unique_models.len(),
+        per_call_models: unique_per_call.len(),
+    })
+}
+
+async fn fetch_sub2api_plaza_body_with_bearer(
+    client: &UpstreamClient,
+    site_base_url: &str,
+    bearer_token: &str,
+    allow_private: bool,
+) -> Result<Vec<u8>> {
+    let url = site_endpoint_url(site_base_url, "api/v1/model-plaza")?;
+    crate::multiplier::sub2api_session::validate_site_transport(&url, Some(allow_private))?;
+    url_guard::assert_resolvable(&url, allow_private).await?;
+    let endpoint = url.to_string();
+    let response = client
+        .http_for(allow_private)
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(bearer_token.trim())
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string())))
+        .context("Sub2API 模型广场接口请求失败")?;
+    read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await
 }
 
 /// 生成 Sub2API 公开模型广场候选 URL（去重）：`primary` → `apex_fallback`。
@@ -2735,7 +2833,19 @@ fn normalize_decimal(text: &str) -> Result<String> {
 /// 规则只有一条：末段正好是 `v1` 才剥掉，其余路径原样当作前缀。所以
 /// `https://host/proxy` 与 `https://host/api/v1` 都会保留前缀（后者留下 `/api`），
 /// 这两种填法本来就少见，而错误文本里带着实际请求的完整地址，猜错一次就能看清。
-fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
+/// 基于**已规范化**的 Sub2API 站点地址直接拼接路径，保留大小写与已有挂载前缀（不再二次剥离 `/v1`）。
+pub(crate) fn site_endpoint_url(site_base_url: &str, path: &str) -> Result<reqwest::Url> {
+    let trimmed = site_base_url.trim().trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed).context("Sub2API 站点地址非法")?;
+    url.set_query(None);
+    url.set_fragment(None);
+    let prefix = url.path().trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    url.set_path(&format!("{prefix}/{suffix}"));
+    Ok(url)
+}
+
+pub(crate) fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let mut url = reqwest::Url::parse(trimmed).context("账号 Base URL 非法")?;
     // 查询串与片段不属于路径的一部分，在拼之前就去掉。
@@ -2770,7 +2880,7 @@ async fn read_json_body(endpoint: &str, response: reqwest::Response) -> Result<V
     read_json_body_capped(endpoint, response, MAX_BODY).await
 }
 
-async fn read_json_body_capped(
+pub(crate) async fn read_json_body_capped(
     endpoint: &str,
     response: reqwest::Response,
     max_bytes: usize,

@@ -69,7 +69,7 @@ pub fn header_value(name: &str, value: &str) -> String {
 
 /// 密钥前缀。上游把 Key 回显在错误正文里的情况并不少见，转发这类文本前
 /// 必须先过一遍脱敏。
-const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "akh-", "AIza"];
+const KEY_PREFIXES: &[&str] = &["sk-", "sk_", "akh-", "AIza", "uak_"];
 /// 没有前缀但足够长的连续 Token 字符也按密钥处理。
 const OPAQUE_LEN: usize = 32;
 /// 词两侧允许剥掉的标点。

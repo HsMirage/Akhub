@@ -1666,7 +1666,7 @@ impl Store {
     /// 机器上解不开。pepper 以明文单独进备份（`group_key_pepper`）。
     pub async fn backup_app_settings(&self) -> Result<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM app_settings WHERE key NOT IN ('schema_version', 'config_revision')",
+            "SELECT * FROM app_settings WHERE key NOT IN ('schema_version', 'config_revision', 'sub2api_site_gen_seq')",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1702,6 +1702,39 @@ impl Store {
             .collect()
     }
 
+    /// Sub2API 站点级登录会话凭据。令牌明文随加密备份导出，恢复时用本机主密钥重新 seal。
+    pub async fn backup_sub2api_sites(
+        &self,
+        cipher: &crate::security::Cipher,
+    ) -> Result<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at
+             FROM sub2api_sites
+             ORDER BY base_url",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let sealed_rt: Vec<u8> = row.try_get("sealed_refresh_token")?;
+                let refresh_token = String::from_utf8_lossy(&cipher.open(&sealed_rt)?).into_owned();
+                let sealed_at: Option<Vec<u8>> = row.try_get("sealed_access_token")?;
+                let access_token = match sealed_at {
+                    Some(bytes) if !bytes.is_empty() => {
+                        Some(String::from_utf8_lossy(&cipher.open(&bytes)?).into_owned())
+                    }
+                    _ => None,
+                };
+                Ok(serde_json::json!({
+                    "base_url": row.try_get::<String, _>("base_url")?,
+                    "refresh_token": refresh_token,
+                    "access_token": access_token,
+                    "access_expires_at": row.try_get::<Option<i64>, _>("access_expires_at")?,
+                }))
+            })
+            .collect()
+    }
+
     /// 恢复一份配置快照：单事务内清空现有配置并整体写入（§23.5）。
     ///
     /// 引用校验在调用方完成；这里保证原子性——任何一步失败整体回滚，
@@ -1710,7 +1743,7 @@ impl Store {
         &self,
         data: &crate::security::backup::BackupData,
         cipher: &crate::security::Cipher,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
 
         // 子表先删：外键级联会带走账号的选择集、别名与凭据。
@@ -1724,7 +1757,25 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM groups").execute(&mut *tx).await?;
+        // 在删除现有 sub2api_sites 之前读取代次水位，确保恢复后的站点代次严格单调递增，
+        // 不会让恢复前仍在上游执行的旧刷新通过 CAS 覆盖刚恢复的凭据。
+        let prev_gen_seq: i64 = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|v: String| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let prev_max_gen: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(generation), 0) FROM sub2api_sites")
+                .fetch_one(&mut *tx)
+                .await?;
+        let pre_restore_watermark = prev_gen_seq.max(prev_max_gen);
+        let mut next_site_gen = pre_restore_watermark;
+
         sqlx::query("DELETE FROM new_api_sites")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sub2api_sites")
             .execute(&mut *tx)
             .await?;
 
@@ -1926,6 +1977,7 @@ impl Store {
             if key.is_empty()
                 || key == "schema_version"
                 || key == "config_revision"
+                || key == crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY
                 || crate::security::keyring::MACHINE_BOUND_SETTINGS.contains(&key.as_str())
             {
                 continue;
@@ -1977,6 +2029,59 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        for site in &data.sub2api_sites {
+            // 备份保存的是已规范化的站点键，此处绝不再二次剥离 `/v1` 或 `/v1beta`。
+            let base_url =
+                crate::storage::config::canonical_sub2api_site_key(&str_field(site, "base_url"));
+            let refresh_raw = str_field(site, "refresh_token");
+            let refresh_token = refresh_raw.trim();
+            if base_url.is_empty() || refresh_token.is_empty() {
+                continue;
+            }
+            let sealed_rt = cipher
+                .seal(refresh_token.as_bytes())
+                .context("备份恢复时重新加密 Sub2API 站点刷新令牌失败")?;
+            let sealed_at = site
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|token| {
+                    cipher
+                        .seal(token.as_bytes())
+                        .context("备份恢复时重新加密 Sub2API 站点访问令牌失败")
+                })
+                .transpose()?;
+            let access_expires_at = site.get("access_expires_at").and_then(Value::as_i64);
+            next_site_gen = next_site_gen.saturating_add(1);
+            sqlx::query(
+                "INSERT INTO sub2api_sites (
+                    base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                    generation, last_refreshed_at, last_error, updated_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
+            )
+            .bind(&base_url)
+            .bind(&sealed_rt)
+            .bind(sealed_at.as_deref())
+            .bind(access_expires_at)
+            .bind(next_site_gen)
+            .bind(crate::storage::now_unix())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if next_site_gen > prev_gen_seq {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                updated_at = excluded.updated_at",
+            )
+            .bind(crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY)
+            .bind(next_site_gen.to_string())
+            .bind(crate::storage::now_unix())
+            .execute(&mut *tx)
+            .await?;
+        }
         // pepper 跟着备份走：备份里的分组摘要是用它算的。旧备份没有它时保留
         // 本机现有 pepper（那种备份本来也不带摘要）。
         if let Some(pepper) = data.group_key_pepper()? {
@@ -1993,7 +2098,7 @@ impl Store {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(pre_restore_watermark)
     }
 
     // ------------------------------------------------------------ 校准记录

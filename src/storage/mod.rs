@@ -44,7 +44,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `dearest_call_price`。
 ///
 /// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
-pub const SCHEMA_VERSION: i64 = 33;
+///
+/// v33：`groups` 新增下游定价门控列，`account_models` 新增上游完整价格报价列。
+///
+/// v34：新增 `sub2api_sites` 表，保存 Sub2API 站点级登录会话凭据以支持受保护模型广场自动续期拉取。
+pub const SCHEMA_VERSION: i64 = 34;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -192,6 +196,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 33 {
                 migrate_v32_to_v33(pool).await?;
+            }
+            if version < 34 {
+                migrate_v33_to_v34(pool).await?;
             }
         }
         Some(_) => {}
@@ -736,6 +743,32 @@ async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// v33 → v34：新增 `sub2api_sites` 表保存 Sub2API 站点级登录会话凭据。
+async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await.context("启动 v34 迁移事务失败")?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sub2api_sites (
+            base_url             TEXT PRIMARY KEY,
+            sealed_refresh_token BLOB NOT NULL,
+            sealed_access_token  BLOB,
+            access_expires_at    INTEGER,
+            generation           INTEGER NOT NULL DEFAULT 1,
+            last_refreshed_at    INTEGER,
+            last_error           TEXT,
+            updated_at           INTEGER NOT NULL
+        )",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("v34 迁移创建 sub2api_sites 表失败")?;
+
+    write_schema_version_of(&mut tx, 34).await?;
+    tx.commit().await.context("提交 v34 迁移失败")?;
+    tracing::info!("数据库结构已从 v33 升级到 v34");
+    Ok(())
+}
+
 /// 打开一个仅存在于内存中的数据库，供测试使用。
 pub async fn open_in_memory() -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -830,6 +863,59 @@ mod tests {
             assert!(
                 cols.iter().any(|c| c == expected),
                 "account_models 缺少列 {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_v33_to_v34_creates_sub2api_sites_table_idempotently() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '33', 0);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v33_to_v34(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v33_to_v34(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "34");
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sub2api_sites')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "base_url",
+            "sealed_refresh_token",
+            "sealed_access_token",
+            "access_expires_at",
+            "generation",
+            "last_refreshed_at",
+            "last_error",
+            "updated_at",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "sub2api_sites 缺少列 {expected}"
             );
         }
     }
