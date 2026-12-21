@@ -1702,6 +1702,39 @@ impl Store {
             .collect()
     }
 
+    /// Sub2API 站点级登录会话凭据。令牌明文随加密备份导出，恢复时用本机主密钥重新 seal。
+    pub async fn backup_sub2api_sites(
+        &self,
+        cipher: &crate::security::Cipher,
+    ) -> Result<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at
+             FROM sub2api_sites
+             ORDER BY base_url",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let sealed_rt: Vec<u8> = row.try_get("sealed_refresh_token")?;
+                let refresh_token = String::from_utf8_lossy(&cipher.open(&sealed_rt)?).into_owned();
+                let sealed_at: Option<Vec<u8>> = row.try_get("sealed_access_token")?;
+                let access_token = match sealed_at {
+                    Some(bytes) if !bytes.is_empty() => {
+                        Some(String::from_utf8_lossy(&cipher.open(&bytes)?).into_owned())
+                    }
+                    _ => None,
+                };
+                Ok(serde_json::json!({
+                    "base_url": row.try_get::<String, _>("base_url")?,
+                    "refresh_token": refresh_token,
+                    "access_token": access_token,
+                    "access_expires_at": row.try_get::<Option<i64>, _>("access_expires_at")?,
+                }))
+            })
+            .collect()
+    }
+
     /// 恢复一份配置快照：单事务内清空现有配置并整体写入（§23.5）。
     ///
     /// 引用校验在调用方完成；这里保证原子性——任何一步失败整体回滚，
@@ -1725,6 +1758,9 @@ impl Store {
             .await?;
         sqlx::query("DELETE FROM groups").execute(&mut *tx).await?;
         sqlx::query("DELETE FROM new_api_sites")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sub2api_sites")
             .execute(&mut *tx)
             .await?;
 
@@ -1973,6 +2009,44 @@ impl Store {
             .bind(str_field(site, "base_url"))
             .bind(str_field(site, "user_id"))
             .bind(&sealed)
+            .bind(crate::storage::now_unix())
+            .execute(&mut *tx)
+            .await?;
+        }
+        for site in &data.sub2api_sites {
+            let base_url =
+                crate::storage::config::normalize_sub2api_site(&str_field(site, "base_url"));
+            let refresh_raw = str_field(site, "refresh_token");
+            let refresh_token = refresh_raw.trim();
+            if base_url.is_empty() || refresh_token.is_empty() {
+                continue;
+            }
+            let sealed_rt = cipher
+                .seal(refresh_token.as_bytes())
+                .context("备份恢复时重新加密 Sub2API 站点刷新令牌失败")?;
+            let sealed_at = site
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|token| {
+                    cipher
+                        .seal(token.as_bytes())
+                        .context("备份恢复时重新加密 Sub2API 站点访问令牌失败")
+                })
+                .transpose()?;
+            let access_expires_at = site.get("access_expires_at").and_then(Value::as_i64);
+            sqlx::query(
+                "INSERT INTO sub2api_sites (
+                    base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                    generation, last_refreshed_at, last_error, updated_at
+                 )
+                 VALUES (?, ?, ?, ?, 1, NULL, NULL, ?)",
+            )
+            .bind(&base_url)
+            .bind(&sealed_rt)
+            .bind(sealed_at.as_deref())
+            .bind(access_expires_at)
             .bind(crate::storage::now_unix())
             .execute(&mut *tx)
             .await?;

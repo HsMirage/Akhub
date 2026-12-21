@@ -3081,6 +3081,168 @@ pub async fn delete_new_api_site(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct Sub2ApiSitePayload {
+    pub base_url: String,
+    /// 从上游 Sub2API 网页登录后复制的 `refresh_token`（或新版个人密钥 `uak_...`）。
+    pub refresh_token: Option<String>,
+    /// 可选：一并粘贴当前 `auth_token`（JWT），未过期前可直接复用，无需首次立刻刷新。
+    pub access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Sub2ApiSiteQuery {
+    pub base_url: String,
+}
+
+#[derive(Deserialize)]
+pub struct Sub2ApiSiteTestPayload {
+    pub base_url: String,
+    pub allow_private_network: Option<bool>,
+}
+
+/// 列出已配置的 Sub2API 站点级登录会话凭据摘要（令牌绝不回吐）。
+pub async fn list_sub2api_sites(
+    State(state): State<SharedState>,
+    _: Admin,
+) -> AdminResult<Json<Value>> {
+    let sites = state
+        .store
+        .list_sub2api_sites()
+        .await
+        .map_err(AdminError::internal)?;
+    Ok(Json(json!({ "sites": sites })))
+}
+
+/// 保存或覆盖 Sub2API 站点级登录会话凭据：供开启 `model_plaza_require_auth` 的上游自动拉取模型广场。
+pub async fn save_sub2api_site(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Json(payload): Json<Sub2ApiSitePayload>,
+) -> AdminResult<Json<Value>> {
+    let raw_url = payload.base_url.trim();
+    if raw_url.is_empty() {
+        return Err(AdminError::bad_request("管理地址不能为空"));
+    }
+    if let Err(error) = crate::security::url_guard::validate_base_url(raw_url)
+        && !matches!(
+            error,
+            crate::security::url_guard::UrlGuardError::BlockedAddress(_)
+        )
+    {
+        return Err(AdminError::bad_request(format!("管理地址不可用：{error}")));
+    }
+    let base_url = crate::storage::config::normalize_sub2api_site(raw_url);
+
+    let refresh_token = payload
+        .refresh_token
+        .as_deref()
+        .map(crate::multiplier::sub2api_session::sanitize_pasted_token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AdminError::bad_request("必须提供 Sub2API refresh_token（或个人密钥 uak_...）")
+        })?;
+
+    let access_token = payload
+        .access_token
+        .as_deref()
+        .map(crate::multiplier::sub2api_session::sanitize_pasted_token)
+        .filter(|s| !s.is_empty());
+    let access_expires_at = access_token
+        .as_deref()
+        .and_then(crate::multiplier::sub2api_session::decode_jwt_exp);
+
+    let sealed_rt = seal(&state, &refresh_token)?;
+    let sealed_at = access_token
+        .as_deref()
+        .map(|tok| seal(&state, tok))
+        .transpose()?;
+
+    let summary = state
+        .write_config(admin.revision, async |tx| {
+            tx.upsert_sub2api_site(
+                &base_url,
+                &sealed_rt,
+                sealed_at.as_deref(),
+                access_expires_at,
+            )
+            .await
+            .map_err(AdminError::internal)
+        })
+        .await?;
+    audit(&state, &admin, "save_sub2api_site", &base_url).await;
+    Ok(Json(json!(summary)))
+}
+
+/// 测试已保存的 Sub2API 站点会话凭据（必要时自动调用 `/api/v1/auth/refresh` 续期并试拉 `/api/v1/model-plaza`）。
+pub async fn test_sub2api_site(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Json(payload): Json<Sub2ApiSiteTestPayload>,
+) -> AdminResult<Json<Value>> {
+    let raw_url = payload.base_url.trim();
+    if raw_url.is_empty() {
+        return Err(AdminError::bad_request("管理地址不能为空"));
+    }
+    let base_url = crate::storage::config::normalize_sub2api_site(raw_url);
+    let allow_private = match payload.allow_private_network {
+        Some(flag) => flag,
+        None => {
+            let accounts = state
+                .store
+                .list_accounts()
+                .await
+                .map_err(AdminError::internal)?;
+            accounts.iter().any(|acc| {
+                acc.allow_private_network
+                    && crate::storage::config::normalize_sub2api_site(acc.management_url())
+                        == base_url
+            })
+        }
+    };
+
+    match crate::multiplier::sub2api_session::test_site_session(&state, &base_url, allow_private)
+        .await
+    {
+        Ok((site, stats)) => {
+            audit(&state, &admin, "test_sub2api_site", &base_url).await;
+            Ok(Json(json!({
+                "site": site,
+                "groups": stats.groups,
+                "models": stats.models,
+                "per_call_models": stats.per_call_models,
+            })))
+        }
+        Err(error) => {
+            audit_result(&state, &admin, "test_sub2api_site", &base_url, "failed").await;
+            let text = crate::security::redact::text(&format!("{error:#}"));
+            Err(AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("测试 Sub2API 站点会话失败：{text}"),
+            ))
+        }
+    }
+}
+
+/// 删除 Sub2API 站点级登录会话凭据。
+pub async fn delete_sub2api_site(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Query(query): Query<Sub2ApiSiteQuery>,
+) -> AdminResult<StatusCode> {
+    let base_url = crate::storage::config::normalize_sub2api_site(&query.base_url);
+    state
+        .write_config(admin.revision, async |tx| -> AdminResult<bool> {
+            tx.delete_sub2api_site(&base_url)
+                .await
+                .map_err(AdminError::internal)
+        })
+        .await?;
+    state.runtime.sub2api_sessions.remove(&base_url);
+    audit(&state, &admin, "delete_sub2api_site", &base_url).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn seal(state: &SharedState, plaintext: &str) -> AdminResult<Vec<u8>> {
     state
         .cipher

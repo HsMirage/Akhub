@@ -496,6 +496,20 @@ CREATE TABLE IF NOT EXISTS new_api_sites (
     updated_at  INTEGER NOT NULL
 );
 
+-- Sub2API 站点级登录会话凭据：供开启 `model_plaza_require_auth` 的 Sub2API 上游
+-- 拉取 `/api/v1/model-plaza`，并通过 `POST /api/v1/auth/refresh` 自动续期轮换。
+-- 同一管理地址只需配一次，该站点下的所有账号共享；令牌全部经主密钥密封落库。
+CREATE TABLE IF NOT EXISTS sub2api_sites (
+    base_url             TEXT PRIMARY KEY,
+    sealed_refresh_token BLOB NOT NULL,
+    sealed_access_token  BLOB,
+    access_expires_at    INTEGER,
+    generation           INTEGER NOT NULL DEFAULT 1,
+    last_refreshed_at    INTEGER,
+    last_error           TEXT,
+    updated_at           INTEGER NOT NULL
+);
+
 -- 网关托管的后台任务（计划 §29.1）。状态与执行者都落 SQLite：
 -- 进程重启后能明确区分"还在跑""跟着上游走""已中断"，绝不停留在 in_progress。
 CREATE TABLE IF NOT EXISTS background_tasks (

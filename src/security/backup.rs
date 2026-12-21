@@ -60,6 +60,9 @@ pub struct BackupData {
     /// New API 站点级凭据：`{base_url, user_id, token}`，令牌明文（整体加密保护）。
     #[serde(default)]
     pub new_api_sites: Vec<Value>,
+    /// Sub2API 站点级会话凭据：`{base_url, refresh_token, access_token?, access_expires_at?}`（整体加密保护）。
+    #[serde(default)]
+    pub sub2api_sites: Vec<Value>,
     /// 分组 Key 摘要用的 pepper（hex）。分组摘要只有配上它才能在别的机器上
     /// 验证下游 Key（§20.2）。早期备份没有这一项。
     #[serde(default)]
@@ -110,6 +113,7 @@ pub async fn export_backup(
         account_models: store.backup_account_models().await?,
         app_settings: store.backup_app_settings().await?,
         new_api_sites: store.backup_new_api_sites(cipher).await?,
+        sub2api_sites: store.backup_sub2api_sites(cipher).await?,
         group_key_pepper: Some(hex::encode(
             crate::security::keyring::load_pepper(store, cipher).await?,
         )),
@@ -187,6 +191,17 @@ pub fn validate_restorable(data: &BackupData) -> Result<()> {
             }
         }
     }
+    for site in &data.sub2api_sites {
+        let raw = site
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Err(error) = validate_base_url(raw)
+            && !matches!(error, UrlGuardError::BlockedAddress(_))
+        {
+            bail!("备份里的 Sub2API 站点 {raw} 不可用：{error}");
+        }
+    }
     Ok(())
 }
 
@@ -256,6 +271,7 @@ mod tests {
             account_keys: vec![],
             app_settings: vec![],
             new_api_sites: vec![],
+            sub2api_sites: vec![],
             group_key_pepper: None,
         };
         let bytes = encrypt_envelope(&serde_json::to_vec(&data).unwrap(), "口令123").unwrap();
@@ -283,6 +299,7 @@ mod tests {
             account_keys: vec![],
             app_settings: vec![],
             new_api_sites: vec![],
+            sub2api_sites: vec![],
             group_key_pepper: None,
         };
         let mut bytes = encrypt_envelope(&serde_json::to_vec(&data).unwrap(), "pw").unwrap();

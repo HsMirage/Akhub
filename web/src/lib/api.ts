@@ -31,6 +31,8 @@ import type {
   NewApiPreviewInput,
   NewApiPreviewResult,
   NewApiSite,
+  Sub2ApiSite,
+  Sub2ApiSiteTestResult,
   TestResult,
   DetectMultiplierResult,
   MultiplierRefreshResult,
@@ -586,6 +588,18 @@ export const api = {
     post<NewApiSite>("/new-api-sites", { base_url, user_id, access_token }),
   deleteNewApiSite: (base_url: string) =>
     del(`/new-api-sites?base_url=${encodeURIComponent(base_url)}`),
+  /** Sub2API 站点级登录会话凭据（用于开启强制登录模型广场的上游自动续期拉取）。 */
+  sub2ApiSites: () => request<{ sites: Sub2ApiSite[] }>("/sub2api-sites"),
+  saveSub2ApiSite: (base_url: string, refresh_token: string, access_token?: string) =>
+    post<Sub2ApiSite>("/sub2api-sites", {
+      base_url,
+      refresh_token,
+      ...(access_token ? { access_token } : {}),
+    }),
+  testSub2ApiSite: (base_url: string) =>
+    post<Sub2ApiSiteTestResult>("/sub2api-sites/test", { base_url }),
+  deleteSub2ApiSite: (base_url: string) =>
+    del(`/sub2api-sites?base_url=${encodeURIComponent(base_url)}`),
   /** 下游 Sub2API 定价门控配置、状态与手动刷新。 */
   downstreamPricing: () => request<DownstreamPricing>("/downstream-pricing"),
   updateDownstreamPricing: (values: DownstreamPricingPatch) =>

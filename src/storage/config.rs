@@ -109,9 +109,53 @@ fn to_time(raw: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(raw).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// Sub2API 站点级登录会话凭据的完整持久化记录（含密封令牌）。
+#[derive(Debug, Clone)]
+pub struct Sub2ApiSiteRecord {
+    pub base_url: String,
+    pub sealed_refresh_token: Vec<u8>,
+    pub sealed_access_token: Option<Vec<u8>>,
+    pub access_expires_at: Option<i64>,
+    pub generation: i64,
+    pub last_refreshed_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Sub2API 站点级登录会话凭据的对外摘要（绝不包含令牌明文或密文）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Sub2ApiSiteSummary {
+    pub base_url: String,
+    pub has_refresh_token: bool,
+    pub has_access_token: bool,
+    pub access_expires_at: Option<i64>,
+    pub last_refreshed_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}
+
 /// 站点级凭据的匹配键：去掉首尾空白与结尾斜杠，大小写不敏感。
 fn normalize_site(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Sub2API 站点会话的匹配键：在 `normalize_site` 基础上剥离 query/fragment 与末尾 `/v1`、`/v1beta`，
+/// 确保账号填 `https://host/v1`、站点凭据填 `https://host` 时能够自然匹配。
+pub fn normalize_sub2api_site(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if let Ok(mut url) = reqwest::Url::parse(trimmed) {
+        url.set_query(None);
+        url.set_fragment(None);
+        let path = url.path().trim_end_matches('/').to_string();
+        let stripped = path
+            .strip_suffix("/v1beta")
+            .or_else(|| path.strip_suffix("/v1"))
+            .unwrap_or(&path)
+            .trim_end_matches('/');
+        url.set_path(stripped);
+        return url.as_str().trim_end_matches('/').to_ascii_lowercase();
+    }
+    normalize_site(base_url)
 }
 
 // ------------------------------------------------------------------ 共享读
@@ -275,6 +319,35 @@ async fn read_new_api_site<'e>(
         .transpose()
 }
 
+fn row_to_sub2api_site(row: &sqlx::sqlite::SqliteRow) -> Result<Sub2ApiSiteRecord> {
+    Ok(Sub2ApiSiteRecord {
+        base_url: row.try_get("base_url")?,
+        sealed_refresh_token: row.try_get("sealed_refresh_token")?,
+        sealed_access_token: row.try_get("sealed_access_token")?,
+        access_expires_at: row.try_get("access_expires_at")?,
+        generation: row.try_get("generation")?,
+        last_refreshed_at: row.try_get("last_refreshed_at")?,
+        last_error: row.try_get("last_error")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+async fn read_sub2api_site<'e>(
+    e: impl SqliteExecutor<'e>,
+    base_url: &str,
+) -> Result<Option<Sub2ApiSiteRecord>> {
+    let key = normalize_sub2api_site(base_url);
+    let row = sqlx::query(
+        "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                generation, last_refreshed_at, last_error, updated_at
+         FROM sub2api_sites WHERE base_url = ?",
+    )
+    .bind(&key)
+    .fetch_optional(e)
+    .await?;
+    row.as_ref().map(row_to_sub2api_site).transpose()
+}
+
 async fn read_revision<'e>(e: impl SqliteExecutor<'e>) -> Result<u64> {
     let stored: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
         .bind(REVISION_KEY)
@@ -380,6 +453,124 @@ impl Store {
         rows.iter()
             .map(|row| Ok((row.try_get("base_url")?, row.try_get("user_id")?)))
             .collect()
+    }
+
+    /// 读取某个管理地址的 Sub2API 站点级登录会话凭据（自动剥离末尾 `/v1`）。
+    pub async fn sub2api_site(&self, base_url: &str) -> Result<Option<Sub2ApiSiteRecord>> {
+        read_sub2api_site(self.pool(), base_url).await
+    }
+
+    /// 列出已配置的 Sub2API 站点级登录会话摘要（绝不回吐令牌）。
+    pub async fn list_sub2api_sites(&self) -> Result<Vec<Sub2ApiSiteSummary>> {
+        let rows = sqlx::query(
+            "SELECT base_url,
+                    (length(sealed_refresh_token) > 0) AS has_refresh_token,
+                    (sealed_access_token IS NOT NULL AND length(sealed_access_token) > 0) AS has_access_token,
+                    access_expires_at,
+                    last_refreshed_at,
+                    last_error,
+                    updated_at
+             FROM sub2api_sites
+             ORDER BY base_url",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Sub2ApiSiteSummary {
+                    base_url: row.try_get("base_url")?,
+                    has_refresh_token: row.try_get::<i64, _>("has_refresh_token")? != 0,
+                    has_access_token: row.try_get::<i64, _>("has_access_token")? != 0,
+                    access_expires_at: row.try_get("access_expires_at")?,
+                    last_refreshed_at: row.try_get("last_refreshed_at")?,
+                    last_error: row.try_get("last_error")?,
+                    updated_at: row.try_get("updated_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// 自动续期成功后按 `generation` CAS 回写轮换后的 `refresh_token` 与 `access_token`。
+    ///
+    /// 不走配置版本锁：即使后台自动同步触发刷新也不会因并发配置修改而丢失轮换出的新令牌；
+    /// 若管理员期间手工覆盖或删除了该站点，CAS 命中 0 行，旧刷新结果被安全丢弃。
+    pub async fn update_sub2api_site_tokens_cas(
+        &self,
+        base_url: &str,
+        expected_generation: i64,
+        sealed_refresh_token: &[u8],
+        sealed_access_token: &[u8],
+        access_expires_at: Option<i64>,
+        refreshed_at: i64,
+    ) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE sub2api_sites
+             SET sealed_refresh_token = ?,
+                 sealed_access_token  = ?,
+                 access_expires_at    = ?,
+                 last_refreshed_at    = ?,
+                 last_error           = NULL,
+                 updated_at           = ?
+             WHERE base_url = ? AND generation = ?",
+        )
+        .bind(sealed_refresh_token)
+        .bind(sealed_access_token)
+        .bind(access_expires_at)
+        .bind(refreshed_at)
+        .bind(refreshed_at)
+        .bind(normalize_sub2api_site(base_url))
+        .bind(expected_generation)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 续期或验证失败时按 `generation` CAS 记录脱敏错误信息，供设置页提示管理员及时更新。
+    pub async fn record_sub2api_site_error_cas(
+        &self,
+        base_url: &str,
+        expected_generation: i64,
+        error_text: Option<&str>,
+    ) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE sub2api_sites
+             SET last_error = ?,
+                 updated_at = ?
+             WHERE base_url = ? AND generation = ?",
+        )
+        .bind(error_text)
+        .bind(now_unix())
+        .bind(normalize_sub2api_site(base_url))
+        .bind(expected_generation)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 静态个人密钥（如 `uak_`）验证或拉取成功后按 `generation` CAS 清错并更新 `last_refreshed_at`。
+    pub async fn record_sub2api_site_verified_cas(
+        &self,
+        base_url: &str,
+        expected_generation: i64,
+        verified_at: i64,
+    ) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE sub2api_sites
+             SET last_refreshed_at = ?,
+                 last_error        = NULL,
+                 updated_at        = ?
+             WHERE base_url = ? AND generation = ?",
+        )
+        .bind(verified_at)
+        .bind(verified_at)
+        .bind(normalize_sub2api_site(base_url))
+        .bind(expected_generation)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
     }
 
     /// 一次性返回所有已配置独立 New API 令牌的账号 ID 集合，消除 `list_accounts` 的 N+1 查询。
@@ -1130,6 +1321,58 @@ impl ConfigTx {
     pub async fn delete_new_api_site(&mut self, base_url: &str) -> Result<bool> {
         let affected = sqlx::query("DELETE FROM new_api_sites WHERE base_url = ?")
             .bind(normalize_site(base_url))
+            .execute(self.conn())
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 写入或覆盖 Sub2API 站点级会话凭据，并递增 `generation` 使在途旧刷新失效。
+    pub async fn upsert_sub2api_site(
+        &mut self,
+        base_url: &str,
+        sealed_refresh_token: &[u8],
+        sealed_access_token: Option<&[u8]>,
+        access_expires_at: Option<i64>,
+    ) -> Result<Sub2ApiSiteSummary> {
+        let key = normalize_sub2api_site(base_url);
+        let now = now_unix();
+        sqlx::query(
+            "INSERT INTO sub2api_sites (
+                base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                generation, last_refreshed_at, last_error, updated_at
+             )
+             VALUES (?, ?, ?, ?, 1, NULL, NULL, ?)
+             ON CONFLICT(base_url) DO UPDATE SET
+                sealed_refresh_token = excluded.sealed_refresh_token,
+                sealed_access_token  = excluded.sealed_access_token,
+                access_expires_at    = excluded.access_expires_at,
+                generation           = sub2api_sites.generation + 1,
+                last_refreshed_at    = NULL,
+                last_error           = NULL,
+                updated_at           = excluded.updated_at",
+        )
+        .bind(&key)
+        .bind(sealed_refresh_token)
+        .bind(sealed_access_token)
+        .bind(access_expires_at)
+        .bind(now)
+        .execute(self.conn())
+        .await?;
+        Ok(Sub2ApiSiteSummary {
+            base_url: key,
+            has_refresh_token: !sealed_refresh_token.is_empty(),
+            has_access_token: sealed_access_token.is_some_and(|b| !b.is_empty()),
+            access_expires_at,
+            last_refreshed_at: None,
+            last_error: None,
+            updated_at: now,
+        })
+    }
+
+    pub async fn delete_sub2api_site(&mut self, base_url: &str) -> Result<bool> {
+        let affected = sqlx::query("DELETE FROM sub2api_sites WHERE base_url = ?")
+            .bind(normalize_sub2api_site(base_url))
             .execute(self.conn())
             .await?
             .rows_affected();

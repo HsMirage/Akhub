@@ -1273,6 +1273,16 @@ async fn fetch_sub2api_plaza_with_hints(
         account_name: Some(account.name.as_str()),
         account_models,
     };
+    if let Some(catalog) = crate::multiplier::sub2api_session::fetch_plaza_with_site_session(
+        state,
+        account.management_url(),
+        &hint,
+        account.allow_private_network,
+    )
+    .await?
+    {
+        return Ok(catalog);
+    }
     probe::sub2api_plaza_call_prices(
         &state.upstream,
         account.management_url(),

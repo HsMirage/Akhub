@@ -414,6 +414,13 @@ pub fn router() -> Router<SharedState> {
                 .post(r::save_new_api_site)
                 .delete(r::delete_new_api_site),
         )
+        .route(
+            "/admin/api/sub2api-sites",
+            get(r::list_sub2api_sites)
+                .post(r::save_sub2api_site)
+                .delete(r::delete_sub2api_site),
+        )
+        .route("/admin/api/sub2api-sites/test", post(r::test_sub2api_site))
         // 静态资源必须排在 API 之后：matchit 优先匹配静态段，所以
         // `/admin/api/...` 不会被这里的通配捕获。
         .route(
