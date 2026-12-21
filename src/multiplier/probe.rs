@@ -929,13 +929,19 @@ impl PriceBillingMode {
 /// 单个模型的基准价格快照（未乘账号或分组倍率）。
 ///
 /// - `call_price`：按次/按张单价（定点 `10^6`）
+/// - `call_price_tiers`：按次/按张分档基准单价（如 `"1k"` / `"2k"` / `"4k"` / `"standard"` / `"hd"`）
+/// - `video_per_sec`：视频按秒默认基准单价（定点 `10^6`）
+/// - `video_price_tiers`：视频分辨率分档按秒基准单价（如 `"480p"` / `"720p"` / `"1080p"` / `"4k"`）
 /// - `*_per_mtok`：每百万 Token 单价（定点 `10^6`，对应 `$0.000001/MTok` 精度）
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelPriceQuote {
     pub billing_mode: PriceBillingMode,
-    /// 币种代码（为空或 `"USD"` 视为美元，`"CNY"` 按配置的汇率折算）。
+    /// 币种代码（Token 模型为空或 `"USD"` 视为美元、`"CNY"` 按汇率折算；按次/图片/视频按中转站 1:1 比较）。
     pub currency: Option<String>,
     pub call_price: Option<Multiplier>,
+    pub call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    pub video_per_sec: Option<Multiplier>,
+    pub video_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     pub input_per_mtok: Option<Multiplier>,
     pub output_per_mtok: Option<Multiplier>,
     pub cache_read_per_mtok: Option<Multiplier>,
@@ -946,6 +952,9 @@ impl ModelPriceQuote {
     pub fn is_empty(&self) -> bool {
         self.billing_mode == PriceBillingMode::Unknown
             && self.call_price.is_none()
+            && self.call_price_tiers.is_empty()
+            && self.video_per_sec.is_none()
+            && self.video_price_tiers.is_empty()
             && self.input_per_mtok.is_none()
             && self.output_per_mtok.is_none()
             && self.cache_read_per_mtok.is_none()
@@ -959,12 +968,163 @@ impl ModelPriceQuote {
             || self.cache_write_per_mtok.is_some()
     }
 
+    pub fn has_any_call_price(&self) -> bool {
+        self.call_price.is_some() || !self.call_price_tiers.is_empty()
+    }
+
+    pub fn has_any_video_price(&self) -> bool {
+        self.video_per_sec.is_some() || !self.video_price_tiers.is_empty()
+    }
+
+    /// 按候选档位键顺序查找按次基准单价，未命中回退默认 `call_price`。
+    pub fn call_price_for_candidates(
+        &self,
+        candidates: &[String],
+    ) -> Option<(Option<&str>, Multiplier)> {
+        for cand in candidates {
+            let key = normalize_tier_label(cand);
+            if !key.is_empty()
+                && let Some((matched_key, price)) = self.call_price_tiers.get_key_value(&key)
+            {
+                return Some((Some(matched_key.as_str()), *price));
+            }
+        }
+        self.call_price.map(|p| (None, p))
+    }
+
+    /// 按候选档位键顺序查找视频按秒基准单价，未命中回退默认 `video_per_sec`。
+    pub fn video_price_for_candidates(
+        &self,
+        candidates: &[String],
+    ) -> Option<(Option<&str>, Multiplier)> {
+        for cand in candidates {
+            let key = normalize_tier_label(cand);
+            if !key.is_empty()
+                && let Some((matched_key, price)) = self.video_price_tiers.get_key_value(&key)
+            {
+                return Some((Some(matched_key.as_str()), *price));
+            }
+        }
+        self.video_per_sec.map(|p| (None, p))
+    }
+
     pub fn normalized_currency(&self) -> &str {
         match self.currency.as_deref().map(str::trim) {
             Some(c) if !c.is_empty() => c,
             _ => "USD",
         }
     }
+}
+
+/// 规范化档位标签：去空白并转小写，对常见分辨率/档位别名保持统一键值。
+pub(crate) fn normalize_tier_label(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "price_1k" | "image_price_1k" | "1k" => "1k".to_string(),
+        "price_2k" | "image_price_2k" | "2k" => "2k".to_string(),
+        "price_4k" | "image_price_4k" | "4k" => "4k".to_string(),
+        "480" | "480p" => "480p".to_string(),
+        "720" | "720p" => "720p".to_string(),
+        "1080" | "1080p" => "1080p".to_string(),
+        "2160" | "2160p" => "4k".to_string(),
+        "std" => "standard".to_string(),
+        _ => trimmed,
+    }
+}
+
+/// 解析 `WxH` 像素尺寸（如 `1024x1024`、`2048*1152`），返回 `(width, height)`。
+fn parse_dimensions(raw: &str) -> Option<(u32, u32)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (w, h) = lower.split_once('x').or_else(|| lower.split_once('*'))?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// 将图片尺寸或标签映射为通用分辨率档位（`"1k"` / `"2k"` / `"4k"`）。
+pub(crate) fn size_to_image_tier(size: &str) -> Option<&'static str> {
+    let lower = size.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "1k" | "2k" | "4k") {
+        return match lower.as_str() {
+            "1k" => Some("1k"),
+            "2k" => Some("2k"),
+            _ => Some("4k"),
+        };
+    }
+    let (w, h) = parse_dimensions(&lower)?;
+    let max_side = w.max(h);
+    if max_side <= 1792 {
+        Some("1k")
+    } else if max_side <= 2560 {
+        Some("2k")
+    } else {
+        Some("4k")
+    }
+}
+
+/// 将视频分辨率或 `WxH` 尺寸映射为通用档位（`"480p"` / `"720p"` / `"1080p"` / `"4k"`）。
+pub(crate) fn size_to_video_tier(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "480" | "480p" => return Some("480p"),
+        "720" | "720p" => return Some("720p"),
+        "1080" | "1080p" => return Some("1080p"),
+        "2160" | "2160p" | "4k" => return Some("4k"),
+        _ => {}
+    }
+    let (w, h) = parse_dimensions(&lower)?;
+    let short_side = w.min(h);
+    if short_side <= 540 {
+        Some("480p")
+    } else if short_side <= 800 {
+        Some("720p")
+    } else if short_side <= 1200 {
+        Some("1080p")
+    } else {
+        Some("4k")
+    }
+}
+
+/// 将分档单价表序列化为 JSON 字符串（空表返回 `None`）。
+pub(crate) fn serialize_price_tiers(
+    tiers: &std::collections::BTreeMap<String, Multiplier>,
+) -> Option<String> {
+    if tiers.is_empty() {
+        return None;
+    }
+    let map: std::collections::BTreeMap<&str, i64> =
+        tiers.iter().map(|(k, v)| (k.as_str(), v.raw())).collect();
+    serde_json::to_string(&map).ok()
+}
+
+/// 从 JSON 文本反序列化分档单价表（兼容定点整数 `raw` 与十进制字符串/浮点；损坏文本容错返回空表）。
+pub(crate) fn parse_price_tiers_json(
+    raw: Option<&str>,
+) -> std::collections::BTreeMap<String, Multiplier> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out;
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return out;
+    };
+    for (k, v) in map {
+        let key = normalize_tier_label(&k);
+        if key.is_empty() {
+            continue;
+        }
+        let price = match &v {
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .filter(|r| (0..=MAX_CALL_PRICE_UNITS * crate::domain::fixed::SCALE).contains(r))
+                .map(Multiplier::from_raw),
+            _ => parse_json_price(&v),
+        };
+        if let Some(p) = price {
+            out.insert(key, p);
+        }
+    }
+    out
 }
 
 /// 上游站点级模型按次定价目录（New API `/api/pricing`、`/api/ratio_config`
@@ -1371,6 +1531,7 @@ pub(crate) fn parse_new_api_ratio_config_body(body: &[u8]) -> Result<PricingCata
                         output_per_mtok: output,
                         cache_read_per_mtok: cache_read,
                         cache_write_per_mtok: None,
+                        ..Default::default()
                     }
                 });
             catalog.insert_rule_with_quote(name, None, quote);
@@ -2394,7 +2555,7 @@ fn decimal_shift_to_micros(raw: &str, shift_decimals: i32) -> Option<i64> {
     i64::try_from(raw_i128).ok()
 }
 
-/// 从 Sub2API `pricing` 对象提取统一基准价格快照（Token 转为 USD/MTok，按次/图片保留单次价）。
+/// 从 Sub2API `pricing` 对象提取统一基准价格快照（Token 转为 USD/MTok，按次/图片/视频保留默认价与分档价）。
 pub(crate) fn extract_sub2api_model_quote(
     pricing: &serde_json::Value,
     call_price: Option<Multiplier>,
@@ -2419,16 +2580,37 @@ pub(crate) fn extract_sub2api_model_quote(
         .map(|s| s.to_ascii_uppercase());
 
     if matches!(mode, PriceBillingMode::PerRequest | PriceBillingMode::Image) {
+        let call_price_tiers = extract_sub2api_call_price_tiers(pricing);
+        let chosen_call_price = call_price.or_else(|| {
+            if call_price_tiers.is_empty() {
+                None
+            } else {
+                let cands: Vec<(Option<&str>, Multiplier)> = call_price_tiers
+                    .iter()
+                    .map(|(k, v)| (Some(k.as_str()), *v))
+                    .collect();
+                choose_preferred_tier(&cands)
+            }
+        });
         let quote = ModelPriceQuote {
             billing_mode: mode,
             currency,
-            call_price,
+            call_price: chosen_call_price,
+            call_price_tiers,
             ..Default::default()
         };
         return (!quote.is_empty()).then_some(quote);
     }
     if mode == PriceBillingMode::Video {
-        return None;
+        let (video_per_sec, video_price_tiers) = extract_sub2api_video_pricing(pricing);
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::Video,
+            currency,
+            video_per_sec,
+            video_price_tiers,
+            ..Default::default()
+        };
+        return (quote.has_any_video_price()).then_some(quote);
     }
 
     let read_token = |mtok_key: &str, token_key: &str| -> Option<Multiplier> {
@@ -2450,18 +2632,181 @@ pub(crate) fn extract_sub2api_model_quote(
             output_per_mtok: output,
             cache_read_per_mtok: cache_read,
             cache_write_per_mtok: cache_write,
+            ..Default::default()
         });
     }
-    call_price.map(|p| ModelPriceQuote {
-        billing_mode: if mode == PriceBillingMode::Unknown {
-            PriceBillingMode::PerRequest
+    let call_price_tiers = extract_sub2api_call_price_tiers(pricing);
+    let chosen_call_price = call_price.or_else(|| {
+        let cands: Vec<(Option<&str>, Multiplier)> = call_price_tiers
+            .iter()
+            .map(|(k, v)| (Some(k.as_str()), *v))
+            .collect();
+        choose_preferred_tier(&cands)
+    });
+    if chosen_call_price.is_some() || !call_price_tiers.is_empty() {
+        return Some(ModelPriceQuote {
+            billing_mode: if mode == PriceBillingMode::Unknown {
+                PriceBillingMode::PerRequest
+            } else {
+                mode
+            },
+            currency,
+            call_price: chosen_call_price,
+            call_price_tiers,
+            ..Default::default()
+        });
+    }
+    None
+}
+
+fn collect_call_price_tiers_from_obj(
+    obj: &serde_json::Value,
+    out: &mut std::collections::BTreeMap<String, Multiplier>,
+) {
+    let Some(map) = obj.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        let norm = normalize_tier_label(k);
+        if matches!(
+            norm.as_str(),
+            "1k" | "2k" | "4k" | "standard" | "hd" | "low" | "medium" | "high" | "normal" | "base"
+        ) && let Some(price) = parse_json_price(v)
+        {
+            out.entry(norm).or_insert(price);
+        }
+    }
+    for list_key in ["intervals", "tiers"] {
+        if let Some(arr) = map.get(list_key).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                let price = item
+                    .get("per_request_price")
+                    .or_else(|| item.get("per_request"))
+                    .or_else(|| item.get("price"))
+                    .and_then(parse_json_price);
+                let label = item
+                    .get("tier_label")
+                    .or_else(|| item.get("label"))
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("tier"))
+                    .and_then(serde_json::Value::as_str);
+                if let (Some(raw_label), Some(p)) = (label, price) {
+                    let key = normalize_tier_label(raw_label);
+                    if !key.is_empty() {
+                        out.entry(key).or_insert(p);
+                    }
+                }
+            }
+        }
+    }
+    for dict_key in ["by_size", "by_tier", "by_context", "image_price_by_size"] {
+        if let Some(sub) = map.get(dict_key).and_then(serde_json::Value::as_object) {
+            for (raw_label, raw_val) in sub {
+                if let Some(p) = parse_json_price(raw_val) {
+                    let key = normalize_tier_label(raw_label);
+                    if !key.is_empty() {
+                        out.entry(key).or_insert(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_sub2api_call_price_tiers(
+    pricing: &serde_json::Value,
+) -> std::collections::BTreeMap<String, Multiplier> {
+    let mut tiers = std::collections::BTreeMap::new();
+    for nested_key in ["per_request_pricing", "image_pricing"] {
+        if let Some(nested) = pricing.get(nested_key) {
+            collect_call_price_tiers_from_obj(nested, &mut tiers);
+        }
+    }
+    collect_call_price_tiers_from_obj(pricing, &mut tiers);
+    tiers
+}
+
+fn extract_sub2api_video_pricing(
+    pricing: &serde_json::Value,
+) -> (
+    Option<Multiplier>,
+    std::collections::BTreeMap<String, Multiplier>,
+) {
+    let mut tiers = std::collections::BTreeMap::new();
+    let sources = [pricing.get("video_pricing"), Some(pricing)];
+    let mut direct: Option<Multiplier> = None;
+    for src in sources.into_iter().flatten() {
+        if direct.is_none() {
+            direct = src
+                .get("per_second_price")
+                .or_else(|| src.get("price_per_second"))
+                .or_else(|| src.get("video_price"))
+                .or_else(|| src.get("unit_price"))
+                .or_else(|| src.get("price"))
+                .and_then(parse_json_price);
+        }
+        if let Some(map) = src.as_object() {
+            for list_key in ["intervals", "tiers"] {
+                if let Some(arr) = map.get(list_key).and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        let price = item
+                            .get("per_second_price")
+                            .or_else(|| item.get("price_per_second"))
+                            .or_else(|| item.get("unit_price"))
+                            .or_else(|| item.get("price"))
+                            .and_then(parse_json_price);
+                        let label = item
+                            .get("tier_label")
+                            .or_else(|| item.get("resolution"))
+                            .or_else(|| item.get("label"))
+                            .or_else(|| item.get("name"))
+                            .or_else(|| item.get("tier"))
+                            .and_then(serde_json::Value::as_str);
+                        if let Some(p) = price {
+                            if let Some(raw_label) = label {
+                                let key = size_to_video_tier(raw_label)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| normalize_tier_label(raw_label));
+                                if !key.is_empty() {
+                                    tiers.entry(key).or_insert(p);
+                                }
+                            } else if direct.is_none() {
+                                direct = Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+            for dict_key in ["by_resolution", "by_tier", "by_size"] {
+                if let Some(sub) = map.get(dict_key).and_then(serde_json::Value::as_object) {
+                    for (raw_label, raw_val) in sub {
+                        if let Some(p) = parse_json_price(raw_val) {
+                            let key = size_to_video_tier(raw_label)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| normalize_tier_label(raw_label));
+                            if !key.is_empty() {
+                                tiers.entry(key).or_insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let default_price = direct.or_else(|| {
+        if tiers.is_empty() {
+            None
         } else {
-            mode
-        },
-        currency,
-        call_price: Some(p),
-        ..Default::default()
-    })
+            const VIDEO_PREFERRED: &[&str] = &["720p", "480p", "1080p", "standard", "default"];
+            for key in VIDEO_PREFERRED {
+                if let Some(&p) = tiers.get(*key) {
+                    return Some(p);
+                }
+            }
+            tiers.values().copied().min()
+        }
+    });
+    (default_price, tiers)
 }
 
 /// 从 New API `/api/pricing` 条目提取统一基准价格快照（`quota_type != 1` 时按 `model_ratio × $2/MTok` 换算）。
@@ -2469,20 +2814,38 @@ pub(crate) fn extract_new_api_item_quote(
     item: &serde_json::Value,
     call_price: Option<Multiplier>,
 ) -> Option<ModelPriceQuote> {
-    if let Some(price) = call_price {
-        let billing_mode = if item
-            .get("image_price_by_size")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|m| !m.is_empty())
-        {
+    let mut call_price_tiers = std::collections::BTreeMap::new();
+    if let Some(by_size) = item
+        .get("image_price_by_size")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (raw_label, raw_val) in by_size {
+            if let Some(p) = parse_json_price(raw_val).filter(|p| *p > Multiplier::ZERO) {
+                let key = normalize_tier_label(raw_label);
+                if !key.is_empty() {
+                    call_price_tiers.entry(key).or_insert(p);
+                }
+            }
+        }
+    }
+    if call_price.is_some() || !call_price_tiers.is_empty() {
+        let billing_mode = if !call_price_tiers.is_empty() {
             PriceBillingMode::Image
         } else {
             PriceBillingMode::PerRequest
         };
+        let chosen_call_price = call_price.or_else(|| {
+            let cands: Vec<(Option<&str>, Multiplier)> = call_price_tiers
+                .iter()
+                .map(|(k, v)| (Some(k.as_str()), *v))
+                .collect();
+            choose_preferred_tier(&cands)
+        });
         return Some(ModelPriceQuote {
             billing_mode,
             currency: None,
-            call_price: Some(price),
+            call_price: chosen_call_price,
+            call_price_tiers,
             ..Default::default()
         });
     }
@@ -2521,6 +2884,7 @@ pub(crate) fn extract_new_api_item_quote(
         output_per_mtok: output,
         cache_read_per_mtok: cache_read,
         cache_write_per_mtok: cache_write,
+        ..Default::default()
     })
 }
 

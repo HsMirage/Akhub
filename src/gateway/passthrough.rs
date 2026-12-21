@@ -627,7 +627,10 @@ struct Telemetry {
 
 /// 一次请求在候选之间游走时的全部可变状态。
 struct Walk<'a> {
+    /// 本次请求对应的逻辑模型和上游模型，写入记录与诊断。
     forward: &'a Forward,
+    /// 本次请求解析出的按次/视频分辨率档位提示（供复核与结算复用）。
+    pricing_hint: crate::downstream::RequestPricingHint,
     /// 三个协议的转换缓存。同协议目标不碰它（§14.1）。
     translation: &'a Translation<'a>,
     telemetry: Telemetry,
@@ -1044,12 +1047,14 @@ async fn forward_inner(
     // 请求中途被改动不会让后半段跑到另一把 Key 上（§4.2.1 的不变量 A）。
     let credentials = forward.state.runtime.credentials.current();
     let downstream = forward.state.runtime.downstream.view();
+    let pricing_hint = crate::downstream::RequestPricingHint::from_request_body(&forward.body);
     let context = routing::Context {
         health: &forward.state.runtime.health,
         perf: &forward.state.runtime.perf,
         multipliers: &multipliers,
         downstream: Some(&downstream),
         logical_model: Some(&forward.logical_model),
+        pricing_hint: Some(&pricing_hint),
         credentials: &credentials,
         evidence: &forward.state.runtime.evidence,
         translation: &translation,
@@ -1073,6 +1078,7 @@ async fn forward_inner(
     };
     let mut walk = Walk {
         forward: &forward,
+        pricing_hint: pricing_hint.clone(),
         translation: &translation,
         telemetry: Telemetry::default(),
         streaming,
@@ -1589,6 +1595,7 @@ async fn forward_inner(
             multipliers: &forward.state.runtime.multipliers.view(),
             downstream: Some(&forward.state.runtime.downstream.view()),
             logical_model: Some(&forward.logical_model),
+            pricing_hint: Some(&pricing_hint),
             now: Instant::now(),
             now_unix: crate::storage::now_unix(),
             ..context
@@ -2217,7 +2224,13 @@ impl Walk<'_> {
                 // 跨过价格时段或刷新倍率后，记录使用终检时实际允许的价格。
                 refreshed = routing::Candidate {
                     multiplier: effective,
-                    call_price: candidate.target.effective_call_price(effective),
+                    call_price: candidate
+                        .target
+                        .effective_call_price_for_candidates(
+                            effective,
+                            &self.pricing_hint.call_tier_candidates,
+                        )
+                        .map(|(_, price)| price),
                     ..candidate.clone()
                 };
                 &refreshed
@@ -3870,21 +3883,33 @@ impl Walk<'_> {
                 ),
             ));
         }
-        if let Some(reason) = self
+        if let Some(model_view) = self.forward.group.find_model(&self.forward.logical_model)
+            && let Some(reason) = routing::check_call_price_limit(
+                &self.forward.group.group,
+                &model_view.model,
+                &candidate.target,
+                effective.value,
+                Some(&self.pricing_hint),
+            )
+        {
+            return Err((ErrorCode::MultiplierExceeded, reason));
+        }
+        if let Some(decision) = self
             .forward
             .state
             .runtime
             .downstream
             .view()
-            .evaluate_target(
+            .evaluate_target_detailed(
                 &self.forward.group.group,
                 &candidate.target,
                 &self.forward.logical_model,
                 effective.value,
+                Some(&self.pricing_hint),
                 now,
             )
         {
-            return Err((ErrorCode::MultiplierExceeded, reason));
+            return Err((ErrorCode::MultiplierExceeded, decision.reason));
         }
         Ok(effective.value)
     }
@@ -6983,7 +7008,15 @@ fn resolve_pinned_resource_candidate(
             format!("资源所属账号「{}」当前不可用", target.account.name),
         )
     })?;
-    let call_price = target.effective_call_price(multiplier);
+    let call_price = context
+        .pricing_hint
+        .map(|h| h.call_tier_candidates.as_slice())
+        .and_then(|cands| {
+            target
+                .effective_call_price_for_candidates(multiplier, cands)
+                .map(|(_, p)| p)
+        })
+        .or_else(|| target.effective_call_price(multiplier));
     Ok(routing::Candidate {
         target,
         multiplier,
@@ -7045,6 +7078,7 @@ fn plan_model_less(
                 Err(reason) => {
                     let code = match reason {
                         routing::Ineligible::MultiplierExceeded
+                        | routing::Ineligible::CallPriceExceeded(_)
                         | routing::Ineligible::DownstreamPriceExceeded(_) => {
                             ErrorCode::MultiplierExceeded
                         }

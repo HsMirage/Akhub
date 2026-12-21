@@ -378,6 +378,10 @@ pub struct Group {
     pub downstream_group_name: Option<String>,
     /// 命中下游 Sub2API 分组时是否启用倍率与绝对价格门控（默认开启）。
     pub enforce_downstream_price: bool,
+    /// 分组级独立按次单价上限（中转站统一额度/次，1 CNY = 1 USD）；`None` 表示不设固定按次硬顶。
+    pub call_price_limit: Option<Multiplier>,
+    /// 按次模型路由开关：开启后同层严格优先选有效单次价最低的目标，同价再按综合评分加权随机。
+    pub per_call_lowest_price_first: bool,
     pub created_at: OffsetDateTime,
 }
 
@@ -463,7 +467,16 @@ pub struct LogicalModel {
     pub group_id: String,
     pub name: String,
     pub enabled: bool,
+    /// 逻辑模型级独立按次单价上限；`Some(v)` 覆盖分组级 `call_price_limit`，`None` 继承分组级上限。
+    pub call_price_limit: Option<Multiplier>,
     pub created_at: OffsetDateTime,
+}
+
+impl LogicalModel {
+    /// 计算该逻辑模型生效的独立按次单价上限（模型级覆盖分组级）。
+    pub fn effective_call_price_limit(&self, group: &Group) -> Option<Multiplier> {
+        self.call_price_limit.or(group.call_price_limit)
+    }
 }
 
 /// 调度目标：`分组 + 上游账号 + 具体上游模型`（§4.5）。

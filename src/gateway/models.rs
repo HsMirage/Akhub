@@ -172,6 +172,31 @@ pub fn is_target_listable(
     credentials: &CredentialPool,
     now_unix: i64,
 ) -> bool {
+    is_target_listable_for_model(
+        state,
+        group,
+        None,
+        logical_model_name,
+        target,
+        multipliers,
+        downstream,
+        credentials,
+        now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn is_target_listable_for_model(
+    state: &SharedState,
+    group: &Group,
+    logical_model: Option<&crate::domain::LogicalModel>,
+    logical_model_name: &str,
+    target: &TargetView,
+    multipliers: &crate::multiplier::View,
+    downstream: &crate::downstream::View,
+    credentials: &CredentialPool,
+    now_unix: i64,
+) -> bool {
     let multiplier_limit = group.multiplier_limit;
     if !target.account.enabled || !target.target.enabled {
         return false;
@@ -180,8 +205,21 @@ pub fn is_target_listable(
     if !effective.status.is_usable() || effective.value > multiplier_limit {
         return false;
     }
+    if let Some(model) = logical_model
+        && crate::routing::check_call_price_limit(group, model, target, effective.value, None)
+            .is_some()
+    {
+        return false;
+    }
     if downstream
-        .evaluate_target(group, target, logical_model_name, effective.value, now_unix)
+        .evaluate_target_detailed(
+            group,
+            target,
+            logical_model_name,
+            effective.value,
+            None,
+            now_unix,
+        )
         .is_some()
     {
         return false;
@@ -240,9 +278,10 @@ pub fn listable_model_names_by_model(
             .iter()
             .map(std::sync::Arc::as_ref)
             .filter(|target| {
-                is_target_listable(
+                is_target_listable_for_model(
                     state,
                     &group.group,
+                    Some(&model.model),
                     &model.model.name,
                     target,
                     &multipliers,
@@ -468,6 +507,7 @@ mod tests {
                 group_id: "g1".into(),
                 name: name.into(),
                 enabled,
+                call_price_limit: None,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             },
             targets,
@@ -492,6 +532,8 @@ mod tests {
                 downstream_group_id: None,
                 downstream_group_name: None,
                 enforce_downstream_price: true,
+                call_price_limit: None,
+                per_call_lowest_price_first: false,
                 created_at: OffsetDateTime::UNIX_EPOCH,
             },
             models: models

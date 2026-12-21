@@ -278,10 +278,24 @@ fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow
     let currency = row
         .try_get::<Option<String>, _>("upstream_price_currency")?
         .filter(|s| !s.trim().is_empty());
+    let call_price_tiers = crate::multiplier::probe::parse_price_tiers_json(
+        row.try_get::<Option<String>, _>("upstream_call_price_tiers")?
+            .as_deref(),
+    );
+    let video_per_sec = row
+        .try_get::<Option<i64>, _>("upstream_video_price")?
+        .map(Multiplier::from_raw);
+    let video_price_tiers = crate::multiplier::probe::parse_price_tiers_json(
+        row.try_get::<Option<String>, _>("upstream_video_price_tiers")?
+            .as_deref(),
+    );
     let upstream_price = crate::multiplier::probe::ModelPriceQuote {
         billing_mode,
         currency,
         call_price: upstream_call_price,
+        call_price_tiers,
+        video_per_sec,
+        video_price_tiers,
         input_per_mtok: row
             .try_get::<Option<i64>, _>("upstream_input_price")?
             .map(Multiplier::from_raw),
@@ -858,8 +872,9 @@ impl ConfigTx {
                 weight_multiplier, weight_reliability, weight_first_token, weight_throughput,
                 weight_cache_hit, queue_capacity, max_wait_secs, allow_degrade,
                 allow_managed_background, downstream_group_id, downstream_group_name,
-                enforce_downstream_price, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                enforce_downstream_price, call_price_limit, per_call_lowest_price_first,
+                created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&group.id)
         .bind(&group.name)
@@ -878,6 +893,8 @@ impl ConfigTx {
         .bind(group.downstream_group_id)
         .bind(&group.downstream_group_name)
         .bind(group.enforce_downstream_price)
+        .bind(group.call_price_limit.map(Multiplier::raw))
+        .bind(group.per_call_lowest_price_first)
         .bind(group.created_at.unix_timestamp())
         .execute(self.conn())
         .await
@@ -892,7 +909,8 @@ impl ConfigTx {
                 weight_throughput = ?, weight_cache_hit = ?, queue_capacity = ?,
                 max_wait_secs = ?, allow_degrade = ?, allow_managed_background = ?,
                 downstream_group_id = ?, downstream_group_name = ?,
-                enforce_downstream_price = ? WHERE id = ?",
+                enforce_downstream_price = ?, call_price_limit = ?,
+                per_call_lowest_price_first = ? WHERE id = ?",
         )
         .bind(&group.name)
         .bind(&group.key_prefix)
@@ -910,6 +928,8 @@ impl ConfigTx {
         .bind(group.downstream_group_id)
         .bind(&group.downstream_group_name)
         .bind(group.enforce_downstream_price)
+        .bind(group.call_price_limit.map(Multiplier::raw))
+        .bind(group.per_call_lowest_price_first)
         .bind(&group.id)
         .execute(self.conn())
         .await
@@ -1202,8 +1222,9 @@ impl ConfigTx {
                     selected, excluded, missing, upstream_call_price, manual_call_price,
                     media_capabilities, upstream_billing_mode, upstream_price_currency,
                     upstream_input_price, upstream_output_price, upstream_cache_read_price,
-                    upstream_cache_write_price, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    upstream_cache_write_price, upstream_call_price_tiers,
+                    upstream_video_price, upstream_video_price_tiers, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, upstream_model) DO UPDATE SET
                     public_name = excluded.public_name,
                     selected = excluded.selected,
@@ -1217,7 +1238,10 @@ impl ConfigTx {
                     upstream_input_price = excluded.upstream_input_price,
                     upstream_output_price = excluded.upstream_output_price,
                     upstream_cache_read_price = excluded.upstream_cache_read_price,
-                    upstream_cache_write_price = excluded.upstream_cache_write_price",
+                    upstream_cache_write_price = excluded.upstream_cache_write_price,
+                    upstream_call_price_tiers = excluded.upstream_call_price_tiers,
+                    upstream_video_price = excluded.upstream_video_price,
+                    upstream_video_price_tiers = excluded.upstream_video_price_tiers",
             )
             .bind(account_id)
             .bind(&row.upstream_model)
@@ -1244,6 +1268,13 @@ impl ConfigTx {
             .bind(row.upstream_price.output_per_mtok.map(Multiplier::raw))
             .bind(row.upstream_price.cache_read_per_mtok.map(Multiplier::raw))
             .bind(row.upstream_price.cache_write_per_mtok.map(Multiplier::raw))
+            .bind(crate::multiplier::probe::serialize_price_tiers(
+                &row.upstream_price.call_price_tiers,
+            ))
+            .bind(row.upstream_price.video_per_sec.map(Multiplier::raw))
+            .bind(crate::multiplier::probe::serialize_price_tiers(
+                &row.upstream_price.video_price_tiers,
+            ))
             .bind(row.discovered_at)
             .execute(self.conn())
             .await
@@ -1281,14 +1312,15 @@ impl ConfigTx {
     ) -> Result<()> {
         for model in models {
             sqlx::query(
-                "INSERT INTO logical_models (id, group_id, name, enabled, created_at)
-                 VALUES (?, ?, ?, ?, ?)
+                "INSERT INTO logical_models (id, group_id, name, enabled, call_price_limit, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO NOTHING",
             )
             .bind(&model.id)
             .bind(&model.group_id)
             .bind(&model.name)
             .bind(model.enabled)
+            .bind(model.call_price_limit.map(Multiplier::raw))
             .bind(model.created_at.unix_timestamp())
             .execute(self.conn())
             .await
@@ -1333,6 +1365,22 @@ impl ConfigTx {
                 .await?;
         }
         Ok(())
+    }
+
+    /// 更新逻辑模型级独立按次单价上限（`None` 表示清空并恢复继承分组级上限）。
+    pub async fn update_logical_model_call_price_limit(
+        &mut self,
+        id: &str,
+        call_price_limit: Option<Multiplier>,
+    ) -> Result<bool> {
+        let affected = sqlx::query("UPDATE logical_models SET call_price_limit = ? WHERE id = ?")
+            .bind(call_price_limit.map(Multiplier::raw))
+            .bind(id)
+            .execute(self.conn())
+            .await
+            .context("更新逻辑模型按次单价上限失败")?
+            .rows_affected();
+        Ok(affected > 0)
     }
 
     // ---------------------------------------------------- 站点凭据与校准
@@ -1517,6 +1565,12 @@ fn row_to_group(row: &sqlx::sqlite::SqliteRow) -> Result<Group> {
         enforce_downstream_price: row
             .try_get::<Option<bool>, _>("enforce_downstream_price")?
             .unwrap_or(true),
+        call_price_limit: row
+            .try_get::<Option<i64>, _>("call_price_limit")?
+            .map(Multiplier::from_raw),
+        per_call_lowest_price_first: row
+            .try_get::<Option<bool>, _>("per_call_lowest_price_first")?
+            .unwrap_or(false),
         created_at: to_time(row.try_get("created_at")?),
     })
 }
@@ -1576,6 +1630,9 @@ fn row_to_logical_model(row: &sqlx::sqlite::SqliteRow) -> Result<LogicalModel> {
         group_id: row.try_get("group_id")?,
         name: row.try_get("name")?,
         enabled: row.try_get("enabled")?,
+        call_price_limit: row
+            .try_get::<Option<i64>, _>("call_price_limit")?
+            .map(Multiplier::from_raw),
         created_at: to_time(row.try_get("created_at")?),
     })
 }

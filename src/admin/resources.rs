@@ -82,9 +82,10 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         for (model_name, model) in &group.models {
             for target in &model.targets {
                 *status_counts
-                    .entry(effective_target_status(
+                    .entry(effective_target_status_for_model(
                         &state,
                         &group.group,
+                        Some(&model.model),
                         model_name,
                         target,
                     ))
@@ -361,6 +362,11 @@ pub struct GroupPayload {
     pub downstream_group_name: Option<String>,
     /// 命中下游 Sub2API 分组时是否启用价格门控（默认 `true`）。
     pub enforce_downstream_price: Option<bool>,
+    /// 分组级独立按次单价上限（可选；传空串或 `null` 表示不设固定硬顶）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub call_price_limit: Option<serde_json::Value>,
+    /// 按次模型开关：开启后同层严格优先选有效单次价最低的目标。
+    pub per_call_lowest_price_first: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +383,10 @@ pub struct GroupPatch {
     /// 传 `Some(name)` 设置绑定；传 `Some("")` 清空绑定。
     pub downstream_group_name: Option<String>,
     pub enforce_downstream_price: Option<bool>,
+    /// 传非空数字/字符串设置上限；传 `""` 或 `null` 清空上限。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub call_price_limit: Option<serde_json::Value>,
+    pub per_call_lowest_price_first: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -396,6 +406,8 @@ pub struct GroupDto {
     pub downstream_group_id: Option<i64>,
     pub downstream_group_name: Option<String>,
     pub enforce_downstream_price: bool,
+    pub call_price_limit: Option<Multiplier>,
+    pub per_call_lowest_price_first: bool,
     /// 当前命中的下游 Sub2API 分组生效倍率（未启用或未匹配时为 `None`）。
     pub downstream_rate_multiplier: Option<Multiplier>,
     pub logical_models: usize,
@@ -438,6 +450,8 @@ fn group_dto(state: &SharedState, group: &Group) -> GroupDto {
         downstream_group_id: group.downstream_group_id,
         downstream_group_name: group.downstream_group_name.clone(),
         enforce_downstream_price: group.enforce_downstream_price,
+        call_price_limit: group.call_price_limit,
+        per_call_lowest_price_first: group.per_call_lowest_price_first,
         downstream_rate_multiplier,
         logical_models: view.map(|v| v.models.len()).unwrap_or(0),
         dispatch_targets: view
@@ -465,11 +479,32 @@ fn group_alerts(
     let down_view = state.runtime.downstream.view();
     let down_snap = down_view.snapshot();
     if down_snap.enabled && group.enforce_downstream_price && down_snap.is_stale(now) {
+        if down_snap.fail_closed_on_stale {
+            alerts.push(GroupAlertDto {
+                level: "danger",
+                text: "下游 Sub2API 定价快照已过期或未就绪，严格模式已停调本组".to_string(),
+            });
+        } else {
+            alerts.push(GroupAlertDto {
+                level: "warn",
+                text: "下游 Sub2API 定价快照已过期，当前沿用最近一次有效价格".to_string(),
+            });
+        }
+    } else if down_snap.enabled
+        && group.enforce_downstream_price
+        && (group.downstream_group_id.is_some()
+            || group
+                .downstream_group_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+        && down_snap.match_group(group).is_none()
+    {
         alerts.push(GroupAlertDto {
-            level: "warn",
-            text: "下游 Sub2API 定价快照已过期，当前沿用最近一次有效价格".to_string(),
+            level: "danger",
+            text: "显式绑定的下游 Sub2API 分组未命中，本组已停调".to_string(),
         });
     }
+    let mut call_blocked = std::collections::BTreeSet::new();
     let mut down_blocked = std::collections::BTreeSet::new();
     for (model_name, model) in &view.models {
         for target in &model.targets {
@@ -477,15 +512,40 @@ fn group_alerts(
                 continue;
             }
             let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
-            if effective.status.is_usable()
-                && effective.value <= group.multiplier_limit
-                && down_view
-                    .evaluate_target(group, target, model_name, effective.value, now)
+            if effective.status.is_usable() && effective.value <= group.multiplier_limit {
+                if crate::routing::check_call_price_limit(
+                    group,
+                    &model.model,
+                    target,
+                    effective.value,
+                    None,
+                )
+                .is_some()
+                {
+                    call_blocked.insert(format!("{} / {model_name}", target.account.name));
+                } else if down_view
+                    .evaluate_target_detailed(group, target, model_name, effective.value, None, now)
                     .is_some()
-            {
-                down_blocked.insert(format!("{} / {model_name}", target.account.name));
+                {
+                    down_blocked.insert(format!("{} / {model_name}", target.account.name));
+                }
             }
         }
+    }
+    if !call_blocked.is_empty() {
+        let preview: Vec<_> = call_blocked.iter().take(5).cloned().collect();
+        let suffix = if call_blocked.len() > 5 {
+            format!(" 等 {} 项", call_blocked.len())
+        } else {
+            String::new()
+        };
+        alerts.push(GroupAlertDto {
+            level: "warn",
+            text: format!(
+                "已因超过独立按次单价上限停止调用：{}{suffix}",
+                preview.join("、")
+            ),
+        });
     }
     if !down_blocked.is_empty() {
         let preview: Vec<_> = down_blocked.iter().take(5).cloned().collect();
@@ -496,10 +556,7 @@ fn group_alerts(
         };
         alerts.push(GroupAlertDto {
             level: "warn",
-            text: format!(
-                "已因高于下游 Sub2API 售价停止调用：{}{suffix}",
-                preview.join("、")
-            ),
+            text: format!("已因下游定价门控停止调用：{}{suffix}", preview.join("、")),
         });
     }
 
@@ -755,6 +812,8 @@ pub async fn create_group(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         enforce_downstream_price: payload.enforce_downstream_price.unwrap_or(true),
+        call_price_limit: parse_call_price_patch(payload.call_price_limit.as_ref())?.flatten(),
+        per_call_lowest_price_first: payload.per_call_lowest_price_first.unwrap_or(false),
         created_at: OffsetDateTime::now_utc(),
     };
 
@@ -814,6 +873,12 @@ pub async fn update_group(
     }
     if let Some(enforce) = patch.enforce_downstream_price {
         group.enforce_downstream_price = enforce;
+    }
+    if let Some(call_limit) = parse_call_price_patch(patch.call_price_limit.as_ref())? {
+        group.call_price_limit = call_limit;
+    }
+    if let Some(lowest_first) = patch.per_call_lowest_price_first {
+        group.per_call_lowest_price_first = lowest_first;
     }
 
     state
@@ -1495,6 +1560,16 @@ pub fn effective_target_status(
     logical_model_name: &str,
     target: &crate::config::TargetView,
 ) -> &'static str {
+    effective_target_status_for_model(state, group, None, logical_model_name, target)
+}
+
+pub fn effective_target_status_for_model(
+    state: &SharedState,
+    group: &Group,
+    logical_model: Option<&crate::domain::LogicalModel>,
+    logical_model_name: &str,
+    target: &crate::config::TargetView,
+) -> &'static str {
     let multiplier_limit = group.multiplier_limit;
     if !target.account.enabled {
         return "disabled";
@@ -1519,11 +1594,24 @@ pub fn effective_target_status(
             }
         }
     }
+    if let Some(model) = logical_model
+        && crate::routing::check_call_price_limit(group, model, target, effective.value, None)
+            .is_some()
+    {
+        return "call_price_exceeded";
+    }
     if state
         .runtime
         .downstream
         .view()
-        .evaluate_target(group, target, logical_model_name, effective.value, now)
+        .evaluate_target_detailed(
+            group,
+            target,
+            logical_model_name,
+            effective.value,
+            None,
+            now,
+        )
         .is_some()
     {
         return "downstream_price_exceeded";
@@ -3870,11 +3958,90 @@ pub struct LogicalModelDto {
     pub group_id: String,
     pub name: String,
     pub enabled: bool,
+    /// 模型级按次单价上限（`null` 表示继承分组级上限）。
+    pub call_price_limit: Option<Multiplier>,
+    /// 生效的按次单价上限（模型级覆盖分组级）。
+    pub effective_call_price_limit: Option<Multiplier>,
     pub dispatch_targets: usize,
     /// 搜索、筛选和模型管理只需要映射关系，不必加载评分和全部动态状态。
     pub targets: Vec<TargetRef>,
     /// 是否会出现在 `/v1/models` 中。
     pub listed: bool,
+}
+
+#[derive(Deserialize)]
+pub struct LogicalModelPatch {
+    /// 传非空数值/字符串设置模型级按次单价上限；传 `""` 或 `null` 清空恢复继承分组上限。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub call_price_limit: Option<serde_json::Value>,
+}
+
+/// 更新逻辑模型配置（当前支持设置/清空模型级独立按次单价上限）。
+pub async fn update_logical_model(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+    Json(patch): Json<LogicalModelPatch>,
+) -> AdminResult<Json<LogicalModelDto>> {
+    let call_limit_patch = parse_call_price_patch(patch.call_price_limit.as_ref())?;
+    let (group_id, model_name) = {
+        let config = state.config.current();
+        config
+            .groups
+            .iter()
+            .find_map(|g| {
+                g.models
+                    .values()
+                    .find(|m| m.model.id == id)
+                    .map(|m| (g.group.id.clone(), m.model.name.clone()))
+            })
+            .ok_or_else(|| AdminError::not_found("逻辑模型不存在"))?
+    };
+    if let Some(new_limit) = call_limit_patch {
+        state
+            .write_config(admin.revision, async |tx| -> AdminResult<()> {
+                let updated = tx
+                    .update_logical_model_call_price_limit(&id, new_limit)
+                    .await
+                    .map_err(AdminError::internal)?;
+                if !updated {
+                    return Err(AdminError::not_found("逻辑模型不存在"));
+                }
+                Ok(())
+            })
+            .await?;
+        audit(&state, &admin, "update_logical_model", &id).await;
+    }
+    let config = state.config.current();
+    let group_view = config
+        .group_by_id(&group_id)
+        .ok_or_else(|| AdminError::not_found("逻辑模型所属分组不存在"))?;
+    let view = group_view
+        .models
+        .get(&model_name)
+        .ok_or_else(|| AdminError::not_found("逻辑模型不存在"))?;
+    let model = &view.model;
+    let listed = crate::gateway::models::listable_model_names_by_model(&state, group_view)
+        .contains_key(&model.name);
+    Ok(Json(LogicalModelDto {
+        id: model.id.clone(),
+        group_id: model.group_id.clone(),
+        name: model.name.clone(),
+        enabled: model.enabled,
+        call_price_limit: model.call_price_limit,
+        effective_call_price_limit: model.effective_call_price_limit(&group_view.group),
+        dispatch_targets: view.targets.len(),
+        listed,
+        targets: view
+            .targets
+            .iter()
+            .map(|t| TargetRef {
+                id: t.target.id.clone(),
+                account_id: t.account.id.clone(),
+                upstream_model: t.target.upstream_model.clone(),
+            })
+            .collect(),
+    }))
 }
 
 #[derive(Serialize)]
@@ -3947,6 +4114,10 @@ pub async fn list_logical_models(
                 group_id: model.group_id.clone(),
                 name: model.name.clone(),
                 enabled: model.enabled,
+                call_price_limit: model.call_price_limit,
+                effective_call_price_limit: config
+                    .group_by_id(&model.group_id)
+                    .and_then(|g| model.effective_call_price_limit(&g.group)),
                 dispatch_targets: view.targets.len(),
                 listed,
                 targets: view
@@ -4023,6 +4194,18 @@ pub struct TargetDto {
     pub effective_call_price: Option<Multiplier>,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
+    /// 生效的分档按次单价（已乘账号有效倍率；手动覆盖价时为空表）。
+    pub call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    /// 视频按秒基准单价（未乘有效倍率）。
+    pub video_per_sec: Option<Multiplier>,
+    /// 生效的视频按秒单价（已乘账号有效倍率）。
+    pub effective_video_per_sec: Option<Multiplier>,
+    /// 生效的视频分辨率分档按秒单价（已乘账号有效倍率）。
+    pub video_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    /// 若被按次上限或下游定价门控拦截，返回具体可读原因。
+    pub price_block_reason: Option<String>,
+    /// 若静态放行但某些高档位（如 4K / 1080p）存在倒挂风险，返回提示文案。
+    pub tier_risk_notice: Option<String>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 生效的媒体端点能力集合（模型级优先于账号级）。
@@ -4073,6 +4256,8 @@ pub struct ScoreDto {
     pub latency_mode: &'static str,
     /// 成本维度的计分基准：`"per_call"`（按有效单次价格）或 `"multiplier"`（按有效倍率）。
     pub pricing_basis: &'static str,
+    /// 按次价格分是否叠加了生效按次单价上限（50% 上限余量 + 50% 同层比价）。
+    pub has_call_price_limit: bool,
     /// 当前真正参与总分动态归一化的性能维度。
     pub active_dimensions: ActiveDimensionsDto,
     /// 静态权重贡献（得分 × 配置权重 ÷ 100，保持向后兼容）。
@@ -4155,6 +4340,12 @@ fn target_dto(
         base_call_price,
         effective_call_price,
         call_price_source,
+        call_price_tiers,
+        video_per_sec,
+        effective_video_per_sec,
+        video_price_tiers,
+        price_block_reason,
+        tier_risk_notice,
     ) = match view {
         Some(view) => {
             let limit = group_view
@@ -4170,10 +4361,18 @@ fn target_dto(
                 Some((price, src)) => (Some(price), Some(src.as_str())),
                 None => (None, None),
             };
+            let logical_model_ref = group_view
+                .zip(logical_model_name)
+                .and_then(|(gv, name)| gv.models.get(name))
+                .map(|mv| &mv.model);
             let status = match (group_view, logical_model_name) {
-                (Some(gv), Some(model_name)) => {
-                    effective_target_status(state, &gv.group, model_name, view)
-                }
+                (Some(gv), Some(model_name)) => effective_target_status_for_model(
+                    state,
+                    &gv.group,
+                    logical_model_ref,
+                    model_name,
+                    view,
+                ),
                 _ => {
                     let fallback = Group {
                         id: view.account.group_id.clone().unwrap_or_default(),
@@ -4189,10 +4388,55 @@ fn target_dto(
                         downstream_group_id: None,
                         downstream_group_name: None,
                         enforce_downstream_price: false,
+                        call_price_limit: None,
+                        per_call_lowest_price_first: false,
                         created_at: OffsetDateTime::UNIX_EPOCH,
                     };
                     effective_target_status(state, &fallback, "", view)
                 }
+            };
+            let eff_tiers: std::collections::BTreeMap<String, Multiplier> =
+                if view.manual_call_price.is_some() {
+                    std::collections::BTreeMap::new()
+                } else {
+                    view.upstream_price
+                        .call_price_tiers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.mul_ceil(eff_mult)))
+                        .collect()
+                };
+            let eff_video_tiers: std::collections::BTreeMap<String, Multiplier> = view
+                .upstream_price
+                .video_price_tiers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.mul_ceil(eff_mult)))
+                .collect();
+            let eff_video_sec = view
+                .upstream_price
+                .video_per_sec
+                .map(|v| v.mul_ceil(eff_mult));
+            let price_block_reason =
+                if status == "call_price_exceeded" || status == "downstream_price_exceeded" {
+                    multiplier_pause_reason(
+                        state,
+                        group_view.map(|gv| &gv.group),
+                        logical_model_ref,
+                        logical_model_name,
+                        Some(view),
+                    )
+                } else {
+                    None
+                };
+            let tier_risk_notice = if price_block_reason.is_none()
+                && let (Some(gv), Some(model_name)) = (group_view, logical_model_name)
+            {
+                state
+                    .runtime
+                    .downstream
+                    .view()
+                    .evaluate_tier_risks(&gv.group, view, model_name, eff_mult, now)
+            } else {
+                None
             };
             (
                 status,
@@ -4201,9 +4445,28 @@ fn target_dto(
                 base_price,
                 base_price.map(|base| base.mul_ceil(eff_mult)),
                 price_src,
+                eff_tiers,
+                view.upstream_price.video_per_sec,
+                eff_video_sec,
+                eff_video_tiers,
+                price_block_reason,
+                tier_risk_notice,
             )
         }
-        None => ("active", None, None, None, None, None),
+        None => (
+            "active",
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+        ),
     };
 
     TargetDto {
@@ -4237,9 +4500,14 @@ fn target_dto(
                 streaming: dimension.streaming,
             }),
         pause_reason: row.map(|row| row.pause_reason.clone()).unwrap_or_else(|| {
+            let logical_model_ref = group_view
+                .zip(logical_model_name)
+                .and_then(|(gv, name)| gv.models.get(name))
+                .map(|mv| &mv.model);
             pause_reason(
                 state,
                 group_view.map(|gv| &gv.group),
+                logical_model_ref,
                 logical_model_name,
                 target,
                 view,
@@ -4258,6 +4526,12 @@ fn target_dto(
         base_call_price,
         effective_call_price,
         call_price_source,
+        call_price_tiers,
+        video_per_sec,
+        effective_video_per_sec,
+        video_price_tiers,
+        price_block_reason,
+        tier_risk_notice,
         media_capabilities: view.and_then(|v| v.media_capabilities.clone()),
         effective_media_capabilities: view.and_then(|v| v.effective_media_capabilities().cloned()),
     }
@@ -4280,6 +4554,7 @@ fn ewma_metric(stats: &Stats, pick: impl Fn(&Stats) -> f64) -> Option<f64> {
 fn pause_reason(
     state: &SharedState,
     group: Option<&Group>,
+    logical_model: Option<&crate::domain::LogicalModel>,
     logical_model_name: Option<&str>,
     target: &DispatchTarget,
     view: Option<&std::sync::Arc<crate::config::TargetView>>,
@@ -4298,8 +4573,8 @@ fn pause_reason(
     let key = best_key_state(state, &target.account_id);
     match health.status(&account, key.as_deref()) {
         crate::health::TargetStatus::Active => {
-            // 参与调度也可能因为倍率或下游售价门控被拦，这里把原因补上。
-            multiplier_pause_reason(state, group, logical_model_name, view)
+            // 参与调度也可能因为倍率、按次上限或下游售价门控被拦，这里把原因补上。
+            multiplier_pause_reason(state, group, logical_model, logical_model_name, view)
         }
         crate::health::TargetStatus::Cooldown => {
             let secs = health
@@ -4323,6 +4598,7 @@ fn pause_reason(
 fn multiplier_pause_reason(
     state: &SharedState,
     group: Option<&Group>,
+    logical_model: Option<&crate::domain::LogicalModel>,
     logical_model_name: Option<&str>,
     view: Option<&std::sync::Arc<crate::config::TargetView>>,
 ) -> Option<String> {
@@ -4360,14 +4636,19 @@ fn multiplier_pause_reason(
         }
         _ => {}
     }
+    if let (Some(group_ref), Some(model)) = (group_ref, logical_model)
+        && let Some(reason) =
+            crate::routing::check_call_price_limit(group_ref, model, view, effective.value, None)
+    {
+        return Some(reason);
+    }
     if let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name) {
-        return state.runtime.downstream.view().evaluate_target(
-            group_ref,
-            view,
-            model_name,
-            effective.value,
-            now,
-        );
+        return state
+            .runtime
+            .downstream
+            .view()
+            .evaluate_target_detailed(group_ref, view, model_name, effective.value, None, now)
+            .map(|d| d.reason);
     }
     None
 }
@@ -4481,6 +4762,7 @@ fn target_display_stats_from_map(
 #[allow(clippy::too_many_arguments)]
 fn model_scores(
     multipliers: &crate::multiplier::View,
+    downstream: &crate::downstream::View,
     group: &GroupView,
     model: &LogicalModelView,
     normal_dimension: Dimension,
@@ -4557,16 +4839,34 @@ fn model_scores(
         .filter(|value| value.schedulable && value.is_backup)
         .map(candidate)
         .collect();
+    let model_call_limit = model.model.effective_call_price_limit(&group.group);
+    let downstream_call_limit = model.targets.iter().find_map(|target| {
+        downstream.effective_sell_call_price(
+            &group.group,
+            &model.model.name,
+            &target.target.upstream_model,
+            None,
+            now,
+        )
+    });
+    let effective_call_limit = match (model_call_limit, downstream_call_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let normal_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
+        call_price_limit: effective_call_limit,
         streaming: Some(normal_dimension.streaming),
     };
     let backup_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
+        call_price_limit: effective_call_limit,
         streaming: Some(backup_dimension.streaming),
     };
     let normal_summary =
@@ -4742,6 +5042,7 @@ fn model_scores(
                 effective_total_ms: (eff_tot > 0.0).then(|| round4(eff_tot)),
                 latency_mode: summary.latency_mode,
                 pricing_basis,
+                has_call_price_limit: summary.has_call_price_limit,
                 active_dimensions: ActiveDimensionsDto {
                     latency: latency_active,
                     throughput: summary.has_throughput_dim,
@@ -4798,6 +5099,7 @@ fn target_rows<'a>(
 ) -> HashMap<&'a str, TargetRow<'a>> {
     let mut rows = HashMap::new();
     let multipliers = state.runtime.multipliers.view();
+    let downstream = state.runtime.downstream.view();
     let now = crate::storage::now_unix();
 
     for group in &config.groups {
@@ -4837,6 +5139,7 @@ fn target_rows<'a>(
                     pause_reason(
                         state,
                         Some(&group.group),
+                        Some(&model.model),
                         Some(model.model.name.as_str()),
                         &target.target,
                         Some(target),
@@ -4845,6 +5148,7 @@ fn target_rows<'a>(
                 .collect();
             let mut scores = model_scores(
                 &multipliers,
+                &downstream,
                 group,
                 model,
                 normal_dimension,
@@ -4866,11 +5170,50 @@ fn target_rows<'a>(
                         .max(state.runtime.health.target(&target.target.id).inflight())
                 })
                 .collect();
+            // 开启“按次最低价严格优先”时，同层仅最低有效单次价子桶参与实时预计份额分摊与在途阻尼基线。
+            let mut layer_min_call_price: HashMap<(bool, i32), Multiplier> = HashMap::new();
+            if group.group.per_call_lowest_price_first {
+                for (target, reason) in model.targets.iter().zip(&pause_reasons) {
+                    if reason.is_none() {
+                        let eff_mult = multipliers
+                            .effective(&target.account, group.group.multiplier_limit, now)
+                            .value;
+                        if let Some(cp) = target.effective_call_price(eff_mult) {
+                            layer_min_call_price
+                                .entry((target.account.is_backup, target.priority))
+                                .and_modify(|m| *m = (*m).min(cp))
+                                .or_insert(cp);
+                        }
+                    }
+                }
+            }
+            let out_ranked_flags: Vec<bool> = model
+                .targets
+                .iter()
+                .map(|target| {
+                    let layer_key = (target.account.is_backup, target.priority);
+                    if let Some(&min_cp) = layer_min_call_price.get(&layer_key) {
+                        let eff_mult = multipliers
+                            .effective(&target.account, group.group.multiplier_limit, now)
+                            .value;
+                        match target.effective_call_price(eff_mult) {
+                            Some(cp) => cp > min_cp,
+                            None => true,
+                        }
+                    } else {
+                        false
+                    }
+                })
+                .collect();
             let mut layer_min_inflight: HashMap<(bool, i32), u32> = HashMap::new();
-            for ((target, reason), &inflight) in
-                model.targets.iter().zip(&pause_reasons).zip(&inflights)
+            for (((target, reason), &inflight), &out_ranked) in model
+                .targets
+                .iter()
+                .zip(&pause_reasons)
+                .zip(&inflights)
+                .zip(&out_ranked_flags)
             {
-                if reason.is_none() {
+                if reason.is_none() && !out_ranked {
                     layer_min_inflight
                         .entry((target.account.is_backup, target.priority))
                         .and_modify(|m| *m = (*m).min(inflight))
@@ -4879,18 +5222,17 @@ fn target_rows<'a>(
             }
             let mut base_weights = Vec::with_capacity(model.targets.len());
             let mut weights = Vec::with_capacity(model.targets.len());
-            for (((target, reason), score), &inflight) in model
+            for ((((target, reason), score), &inflight), &out_ranked_by_price) in model
                 .targets
                 .iter()
                 .zip(&pause_reasons)
                 .zip(scores.iter_mut())
                 .zip(&inflights)
+                .zip(&out_ranked_flags)
             {
-                if reason.is_none() {
-                    let min_inf = layer_min_inflight
-                        .get(&(target.account.is_backup, target.priority))
-                        .copied()
-                        .unwrap_or(0);
+                let layer_key = (target.account.is_backup, target.priority);
+                if reason.is_none() && !out_ranked_by_price {
+                    let min_inf = layer_min_inflight.get(&layer_key).copied().unwrap_or(0);
                     let max_conc = target
                         .target
                         .limits
@@ -5036,6 +5378,14 @@ pub struct AccountModelDto {
     pub upstream_cache_read_price: Option<Multiplier>,
     /// 上游 Token 缓存写基准价（$/MTok，未乘账号倍率）。
     pub upstream_cache_write_price: Option<Multiplier>,
+    /// 上游按次/生图多档位基准单价（未乘账号倍率）。
+    pub upstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    /// 上游视频按秒基准单价（未乘账号倍率）。
+    pub upstream_video_price: Option<Multiplier>,
+    /// 结合账号当前有效倍率计算出的有效视频按秒单价。
+    pub effective_video_price: Option<Multiplier>,
+    /// 上游视频分辨率分档按秒基准单价（未乘账号倍率）。
+    pub upstream_video_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
 }
@@ -5114,6 +5464,13 @@ fn account_model_dto(
         upstream_output_price: row.upstream_price.output_per_mtok,
         upstream_cache_read_price: row.upstream_price.cache_read_per_mtok,
         upstream_cache_write_price: row.upstream_price.cache_write_per_mtok,
+        upstream_call_price_tiers: row.upstream_price.call_price_tiers.clone(),
+        upstream_video_price: row.upstream_price.video_per_sec,
+        effective_video_price: row
+            .upstream_price
+            .video_per_sec
+            .map(|p| p.mul_ceil(effective_multiplier)),
+        upstream_video_price_tiers: row.upstream_price.video_price_tiers.clone(),
         media_capabilities: row.media_capabilities.clone(),
     }
 }
@@ -7298,10 +7655,25 @@ pub struct DownstreamPricingPatch {
     pub cny_per_usd: Option<Multiplier>,
     pub max_stale_secs: Option<u64>,
     pub peak_tz_offset_hours: Option<i32>,
+    pub fail_closed_on_missing_price: Option<bool>,
+    pub fail_closed_on_stale: Option<bool>,
     /// 留空或省略表示保持不变；传非空字符串覆盖并加密落库。
     pub admin_token: Option<String>,
     /// 传 `true` 显式清除已保存的管理员令牌。
     pub clear_admin_token: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct DownstreamPreviewBlockDto {
+    pub group_id: String,
+    pub group_name: String,
+    pub logical_model: String,
+    pub account_id: String,
+    pub account_name: String,
+    pub upstream_model: String,
+    pub kind: &'static str,
+    pub reason: String,
+    pub would_block_now: bool,
 }
 
 #[derive(Serialize)]
@@ -7325,11 +7697,14 @@ pub struct DownstreamPricingDto {
     pub cny_per_usd: Multiplier,
     pub max_stale_secs: u64,
     pub peak_tz_offset_hours: i32,
+    pub fail_closed_on_missing_price: bool,
+    pub fail_closed_on_stale: bool,
     pub has_admin_token: bool,
     pub refreshed_at: Option<i64>,
     pub stale: bool,
     pub last_error: Option<String>,
     pub groups: Vec<DownstreamGroupSummaryDto>,
+    pub preview_blocked: Vec<DownstreamPreviewBlockDto>,
 }
 
 fn downstream_pricing_dto(
@@ -7354,6 +7729,65 @@ fn downstream_pricing_dto(
             models: g.models.len(),
         })
         .collect();
+    let mut preview_blocked = Vec::new();
+    // 只有已拉取到下游快照（或门控已启用）时才做全站模拟预览，避免未配置时误报全站 snapshot_stale。
+    if cfg.enabled || !snap.groups.is_empty() {
+        let config = state.config.current();
+        let multipliers = state.runtime.multipliers.view();
+        for group_view in &config.groups {
+            if !group_view.group.enforce_downstream_price {
+                continue;
+            }
+            for (model_name, model_view) in &group_view.models {
+                for target in &model_view.targets {
+                    if !target.account.enabled || !target.target.enabled {
+                        continue;
+                    }
+                    let effective = multipliers.effective(
+                        &target.account,
+                        group_view.group.multiplier_limit,
+                        now,
+                    );
+                    if !effective.status.is_usable()
+                        || effective.value > group_view.group.multiplier_limit
+                    {
+                        continue;
+                    }
+                    if let Some(decision) = view.preview_target_detailed(
+                        cfg.fail_closed_on_missing_price,
+                        cfg.fail_closed_on_stale,
+                        &group_view.group,
+                        target,
+                        model_name,
+                        effective.value,
+                        now,
+                    ) {
+                        preview_blocked.push(DownstreamPreviewBlockDto {
+                            group_id: group_view.group.id.clone(),
+                            group_name: group_view.group.name.clone(),
+                            logical_model: model_name.clone(),
+                            account_id: target.account.id.clone(),
+                            account_name: target.account.name.clone(),
+                            upstream_model: target.target.upstream_model.clone(),
+                            kind: decision.kind.as_str(),
+                            reason: decision.reason,
+                            would_block_now: cfg.enabled,
+                        });
+                    }
+                }
+            }
+        }
+        // 最多展示 200 条影响预览，按类型与分组名稳定排序。
+        preview_blocked.sort_by(|a, b| {
+            (a.kind, &a.group_name, &a.logical_model, &a.account_name).cmp(&(
+                b.kind,
+                &b.group_name,
+                &b.logical_model,
+                &b.account_name,
+            ))
+        });
+        preview_blocked.truncate(200);
+    }
     DownstreamPricingDto {
         enabled: cfg.enabled,
         base_url: cfg.base_url.clone(),
@@ -7362,11 +7796,14 @@ fn downstream_pricing_dto(
         cny_per_usd: cfg.cny_per_usd,
         max_stale_secs: cfg.max_stale_secs,
         peak_tz_offset_hours: cfg.peak_tz_offset_hours,
+        fail_closed_on_missing_price: cfg.fail_closed_on_missing_price,
+        fail_closed_on_stale: cfg.fail_closed_on_stale,
         has_admin_token,
         refreshed_at: snap.refreshed_at,
         stale: snap.is_stale(now),
         last_error: snap.last_error.clone(),
         groups,
+        preview_blocked,
     }
 }
 
@@ -7410,6 +7847,12 @@ pub async fn update_downstream_pricing(
     if let Some(offset) = patch.peak_tz_offset_hours {
         cfg.peak_tz_offset_hours = offset;
     }
+    if let Some(flag) = patch.fail_closed_on_missing_price {
+        cfg.fail_closed_on_missing_price = flag;
+    }
+    if let Some(flag) = patch.fail_closed_on_stale {
+        cfg.fail_closed_on_stale = flag;
+    }
     cfg.validate()
         .map_err(|e| AdminError::bad_request(e.to_string()))?;
 
@@ -7442,14 +7885,16 @@ pub async fn update_downstream_pricing(
             .map_err(|e| AdminError::bad_request(e.to_string()))
         })
         .await?;
-    if !cfg.enabled {
-        state.runtime.downstream.replace_disabled(&cfg);
-    } else if origin_changed {
+    if origin_changed {
         state.runtime.downstream.clear_for_config_change(&cfg);
-        state.downstream_refresh.trigger();
+        if cfg.enabled {
+            state.downstream_refresh.trigger();
+        }
     } else {
-        state.runtime.downstream.bump_generation();
-        state.downstream_refresh.trigger();
+        state.runtime.downstream.apply_runtime_flags(&cfg);
+        if cfg.enabled {
+            state.downstream_refresh.trigger();
+        }
     }
     audit(&state, &admin, "update_downstream_pricing", "downstream").await;
     Ok(Json(downstream_pricing_dto(&state, &cfg, has_token)))
@@ -7462,7 +7907,7 @@ pub async fn refresh_downstream_pricing(
     let (cfg, token) = crate::downstream::load_config(&state.store, &state.cipher)
         .await
         .map_err(AdminError::internal)?;
-    crate::downstream::refresh_once(
+    crate::downstream::refresh_for_preview_or_live(
         &state.store,
         &state.cipher,
         &state.upstream,

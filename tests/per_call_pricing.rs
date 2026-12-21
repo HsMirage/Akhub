@@ -975,3 +975,331 @@ async fn sub2api_plaza_anonymous_auth_and_multi_group_disambiguation_78ai_shape(
         );
     }
 }
+
+#[tokio::test]
+async fn call_price_limit_lowest_first_and_video_pricing_closed_loop() {
+    let (akhub, client) = spawn_admin_with_settings(akhub::app::Settings::default()).await;
+
+    // 建分组：开启按次最低价严格优先，并设置分组级按次单价上限 0.05。
+    let g_resp = admin_post(
+        &client,
+        format!("{}/admin/api/groups", akhub.base_url),
+        json!({
+            "name": "按次闭环组",
+            "multiplier_limit": "2.0",
+            "call_price_limit": "0.05",
+            "per_call_lowest_price_first": true
+        }),
+    )
+    .await;
+    assert_eq!(g_resp.status(), 201);
+    let g_body: Value = g_resp.json().await.unwrap();
+    let group_id = g_body["group"]["id"].as_str().unwrap().to_string();
+    let group_key = g_body["key"].as_str().unwrap().to_string();
+    assert_eq!(g_body["group"]["call_price_limit"], "0.05");
+    assert_eq!(g_body["group"]["per_call_lowest_price_first"], true);
+
+    // 上游 A（0.03/次 + 视频 0.12/s），上游 B（0.04/次），上游 C（0.08/次，超分组上限 0.05）。
+    let up_a = FakeUpstream::spawn().await;
+    up_a.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "img-loop"}, {"id": "vid-loop"}]
+    })));
+    up_a.set_billing(Some(json!({
+        "object": "sub2api.key_billing",
+        "schema_version": 1,
+        "effective_rate_multiplier": 1.0
+    })));
+    up_a.set_model_plaza(Some(json!({
+        "data": {
+            "groups": [{
+                "id": 1,
+                "name": "default",
+                "rate_multiplier": 1.0,
+                "models": [
+                    {"name": "img-loop", "pricing": {"billing_mode": "image", "per_request": 0.03}},
+                    {"name": "vid-loop", "pricing": {"billing_mode": "video", "intervals": [{"min_seconds": 0, "per_second_price": 0.12}]}}
+                ]
+            }]
+        }
+    })));
+    up_a.fallback(common::Behavior::Json(
+        200,
+        json!({"id": "from-a-003", "choices": [{"index": 0, "message": {"role": "assistant", "content": "a"}, "finish_reason": "stop"}]}),
+    ));
+
+    let up_b = FakeUpstream::spawn().await;
+    up_b.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "img-loop"}]
+    })));
+    up_b.fallback(common::Behavior::Json(
+        200,
+        json!({"id": "from-b-004", "choices": [{"index": 0, "message": {"role": "assistant", "content": "b"}, "finish_reason": "stop"}]}),
+    ));
+
+    let up_c = FakeUpstream::spawn().await;
+    up_c.set_models(Some(json!({
+        "object": "list",
+        "data": [{"id": "img-loop"}]
+    })));
+    up_c.fallback(common::Behavior::Json(
+        200,
+        json!({"id": "from-c-008", "choices": [{"index": 0, "message": {"role": "assistant", "content": "c"}, "finish_reason": "stop"}]}),
+    ));
+
+    let create_acc = |name: &str, url: &str| {
+        json!({
+            "group_id": group_id,
+            "name": name,
+            "base_url": url,
+            "preferred_protocol": Protocol::OpenAiChat,
+            "default_priority": 50,
+            "multiplier_mode": "manual",
+            "manual_multiplier": "1.0",
+            "allow_private_network": true,
+            "keys": [{"label": "k", "api_key": "sk-test", "enabled": true}]
+        })
+    };
+
+    let acc_a: Value = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        create_acc("acc-a-003", &up_a.base_url),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let acc_a_id = acc_a["id"].as_str().unwrap().to_string();
+
+    let acc_b: Value = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        create_acc("acc-b-004", &up_b.base_url),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let acc_b_id = acc_b["id"].as_str().unwrap().to_string();
+
+    let acc_c: Value = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        create_acc("acc-c-008", &up_c.base_url),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let acc_c_id = acc_c["id"].as_str().unwrap().to_string();
+
+    for id in [&acc_a_id, &acc_b_id, &acc_c_id] {
+        assert_eq!(
+            admin_post(
+                &client,
+                format!("{}/admin/api/accounts/{id}/models/refresh", akhub.base_url),
+                json!({})
+            )
+            .await
+            .status(),
+            200
+        );
+    }
+
+    // 同步上游 A（含图片按次与视频按秒）。
+    let sync_a: Value = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_a_id}/models/refresh-call-prices",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let vid_row = sync_a["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "vid-loop")
+        .unwrap();
+    assert_eq!(vid_row["upstream_video_price"], "0.12");
+    assert_eq!(vid_row["effective_video_price"], "0.12");
+
+    // 启用三个账号的 img-loop（B 手动 0.04，C 手动 0.08），A 同步已拿到 0.03。
+    assert_eq!(
+        admin_post(
+            &client,
+            format!(
+                "{}/admin/api/accounts/{acc_a_id}/models/apply",
+                akhub.base_url
+            ),
+            json!({"changes": [{"upstream_model": "img-loop", "selected": true}]})
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        admin_post(
+            &client,
+            format!("{}/admin/api/accounts/{acc_b_id}/models/apply", akhub.base_url),
+            json!({"changes": [{"upstream_model": "img-loop", "selected": true, "manual_call_price": "0.04"}]})
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        admin_post(
+            &client,
+            format!("{}/admin/api/accounts/{acc_c_id}/models/apply", akhub.base_url),
+            json!({"changes": [{"upstream_model": "img-loop", "selected": true, "manual_call_price": "0.08"}]})
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // 1. per_call_lowest_price_first=true：连续 5 次请求全部严格命中 0.03 的 A。
+    for _ in 0..5 {
+        let body: Value = common::client()
+            .post(format!("{}/v1/chat/completions", akhub.base_url))
+            .bearer_auth(&group_key)
+            .json(&json!({
+                "model": "img-loop",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["id"], "from-a-003");
+    }
+
+    // 2. 通过 PATCH /admin/api/logical-models/{id} 收紧模型按次上限到 0.02：
+    //    /v1/models 必须隐藏 img-loop，直接请求返回 403。
+    let models_list: Value = client
+        .get(format!("{}/admin/api/logical-models", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img_lm_id = models_list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "img-loop" && m["group_id"] == group_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let patch_res = client
+        .patch(format!(
+            "{}/admin/api/logical-models/{img_lm_id}",
+            akhub.base_url
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"call_price_limit": "0.02"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), 200);
+    let patched: Value = patch_res.json().await.unwrap();
+    assert_eq!(patched["call_price_limit"], "0.02");
+    assert_eq!(patched["effective_call_price_limit"], "0.02");
+
+    let v1_models: Value = common::client()
+        .get(format!("{}/v1/models", akhub.base_url))
+        .bearer_auth(&group_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !v1_models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "img-loop"),
+        "全部目标超过模型按次上限时 /v1/models 必须隐藏 img-loop: {v1_models}"
+    );
+
+    let blocked = common::client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&group_key)
+        .json(&json!({
+            "model": "img-loop",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 403);
+
+    // 3. 传 null 清空模型按次上限 → 恢复继承分组上限 0.05，/v1/models 重新列出 img-loop。
+    let clear_model_res = client
+        .patch(format!(
+            "{}/admin/api/logical-models/{img_lm_id}",
+            akhub.base_url
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"call_price_limit": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_model_res.status(), 200);
+    let cleared_model: Value = clear_model_res.json().await.unwrap();
+    assert!(
+        cleared_model["call_price_limit"].is_null(),
+        "模型上限应被 null 清空: {cleared_model}"
+    );
+    assert_eq!(cleared_model["effective_call_price_limit"], "0.05");
+
+    let v1_models_after: Value = common::client()
+        .get(format!("{}/v1/models", akhub.base_url))
+        .bearer_auth(&group_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        v1_models_after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "img-loop"),
+        "清空模型上限并恢复继承分组 0.05 后 /v1/models 应重新列出 img-loop: {v1_models_after}"
+    );
+
+    // 4. 传 null 清空分组按次上限。
+    let clear_group_res = client
+        .patch(format!("{}/admin/api/groups/{group_id}", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"call_price_limit": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_group_res.status(), 200);
+    let cleared_group: Value = clear_group_res.json().await.unwrap();
+    assert!(
+        cleared_group["call_price_limit"].is_null(),
+        "分组上限应被 null 清空: {cleared_group}"
+    );
+}

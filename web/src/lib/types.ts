@@ -28,6 +28,7 @@ export type TargetStatus =
   | "missing_model"
   | "multiplier_unknown"
   | "multiplier_exceeded"
+  | "call_price_exceeded"
   | "downstream_price_exceeded"
   | "multiplier_stale";
 
@@ -77,6 +78,10 @@ export interface Group {
   downstream_group_name: string | null;
   /** 命中下游 Sub2API 分组时是否启用倍率与绝对价格门控。 */
   enforce_downstream_price: boolean;
+  /** 分组级独立按次单价上限（不依赖下游 Sub2API；null 表示不设固定硬顶）。 */
+  call_price_limit: string | null;
+  /** 按次模型开关：开启后同层严格优先选有效单次价最低的目标。 */
+  per_call_lowest_price_first: boolean;
   /** 当前命中的下游 Sub2API 分组生效倍率（未启用或未匹配时为 null）。 */
   downstream_rate_multiplier: string | null;
   logical_models: number;
@@ -102,6 +107,18 @@ export interface DownstreamGroupSummary {
   models: number;
 }
 
+export interface DownstreamPreviewBlock {
+  group_id: string;
+  group_name: string;
+  logical_model: string;
+  account_id: string;
+  account_name: string;
+  upstream_model: string;
+  kind: "snapshot_stale" | "binding_unmatched" | "missing_price" | "price_exceeded";
+  reason: string;
+  would_block_now: boolean;
+}
+
 export interface DownstreamPricing {
   enabled: boolean;
   base_url: string;
@@ -110,11 +127,14 @@ export interface DownstreamPricing {
   cny_per_usd: string;
   max_stale_secs: number;
   peak_tz_offset_hours: number;
+  fail_closed_on_missing_price: boolean;
+  fail_closed_on_stale: boolean;
   has_admin_token: boolean;
   refreshed_at: number | null;
   stale: boolean;
   last_error: string | null;
   groups: DownstreamGroupSummary[];
+  preview_blocked: DownstreamPreviewBlock[];
 }
 
 export interface DownstreamPricingPatch {
@@ -125,6 +145,8 @@ export interface DownstreamPricingPatch {
   cny_per_usd?: string;
   max_stale_secs?: number;
   peak_tz_offset_hours?: number;
+  fail_closed_on_missing_price?: boolean;
+  fail_closed_on_stale?: boolean;
   /** 留空或省略保持不变；传非空字符串覆盖并密封落库。 */
   admin_token?: string;
   clear_admin_token?: boolean;
@@ -315,6 +337,14 @@ export interface AccountModel {
   upstream_cache_read_price?: string | null;
   /** 上游 Token 缓存写基准价（每百万 Token，未乘倍率）。 */
   upstream_cache_write_price?: string | null;
+  /** 上游按次/生图多档位基准单价（未乘倍率）。 */
+  upstream_call_price_tiers?: Record<string, string>;
+  /** 上游视频按秒基准单价（未乘倍率）。 */
+  upstream_video_price?: string | null;
+  /** 结合当前有效倍率折算的有效视频按秒单价。 */
+  effective_video_price?: string | null;
+  /** 上游视频分辨率分档按秒基准单价（未乘倍率）。 */
+  upstream_video_price_tiers?: Record<string, string>;
 }
 
 /** 同步账号模型按次价格的响应。 */
@@ -347,6 +377,10 @@ export interface LogicalModel {
   group_id: string;
   name: string;
   enabled: boolean;
+  /** 模型级按次单价上限（null 表示继承分组级上限）。 */
+  call_price_limit?: string | null;
+  /** 生效的按次单价上限（模型级覆盖分组级）。 */
+  effective_call_price_limit?: string | null;
   dispatch_targets: number;
   targets: TargetRef[];
   /** 是否会出现在 /v1/models 中。 */
@@ -395,6 +429,8 @@ export interface Score {
   latency_mode?: "first_token" | "total" | "none";
   /** 成本维度的计分基准：按有效单次价格相对比值，或按有效倍率。 */
   pricing_basis?: "per_call" | "multiplier";
+  /** 按次价格分是否叠加了生效按次单价上限（50% 上限余量 + 50% 同层比价）。 */
+  has_call_price_limit?: boolean;
   active_dimensions?: {
     latency: boolean;
     throughput: boolean;
@@ -484,6 +520,18 @@ export interface DispatchTarget {
   effective_call_price?: string | null;
   /** 按次单价来源。 */
   call_price_source?: CallPriceSource | null;
+  /** 生效的分档按次单价（已乘账号有效倍率；手动覆盖价时为空表）。 */
+  call_price_tiers?: Record<string, string>;
+  /** 视频按秒基准单价（未乘有效倍率）。 */
+  video_per_sec?: string | null;
+  /** 生效的视频按秒单价（已乘账号有效倍率）。 */
+  effective_video_per_sec?: string | null;
+  /** 生效的视频分辨率分档按秒单价（已乘账号有效倍率）。 */
+  video_price_tiers?: Record<string, string>;
+  /** 若被按次上限或下游定价门控拦截，返回具体可读原因。 */
+  price_block_reason?: string | null;
+  /** 若静态放行但某些高档位（如 4K / 1080p）存在倒挂风险，返回提示文案。 */
+  tier_risk_notice?: string | null;
 }
 
 export interface RequestRecord {
@@ -1000,6 +1048,7 @@ export const TARGET_STATUS_LABELS: Record<TargetStatus, string> = {
   missing_model: "上游已下架",
   multiplier_unknown: "倍率未知",
   multiplier_exceeded: "倍率超限",
+  call_price_exceeded: "按次超限",
   downstream_price_exceeded: "超下游售价",
   multiplier_stale: "倍率过期",
 };

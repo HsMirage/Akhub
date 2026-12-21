@@ -217,6 +217,8 @@ export interface GroupInput {
   downstream_group_id?: number;
   downstream_group_name?: string;
   enforce_downstream_price?: boolean;
+  call_price_limit?: string | null;
+  per_call_lowest_price_first?: boolean;
 }
 
 export interface AccountInput {
@@ -505,6 +507,8 @@ export const api = {
     post<{ removed: number }>(`/accounts/${id}/models/remove-missing`),
 
   models: () => requestAllPages<LogicalModel>("/logical-models"),
+  updateLogicalModel: (id: string, input: { call_price_limit: string | null }) =>
+    patch<LogicalModel>(`/logical-models/${id}`, input),
   targets: () => requestAllPages<DispatchTarget>("/targets"),
   requests: (filters: RequestFilters = {}) => {
     const params = new URLSearchParams();

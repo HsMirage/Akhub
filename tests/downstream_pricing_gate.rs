@@ -127,6 +127,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         cny_per_usd: Multiplier::parse("7.2").unwrap(),
         max_stale_secs: 3600,
         peak_tz_offset_hours: 8,
+        ..downstream::Config::default()
     };
     downstream::save_config(
         &hub.state.store,
@@ -190,6 +191,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
                     output_per_mtok: Some(Multiplier::parse("36").unwrap()),
                     cache_read_per_mtok: None,
                     cache_write_per_mtok: None,
+                    ..Default::default()
                 },
                 discovered_at: 1,
             },
@@ -232,6 +234,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
                     output_per_mtok: Some(Multiplier::parse("8").unwrap()),
                     cache_read_per_mtok: None,
                     cache_write_per_mtok: None,
+                    ..Default::default()
                 },
                 discovered_at: 1,
             },
@@ -732,4 +735,384 @@ async fn downstream_origin_change_revision_conflict_and_backup_roundtrip() {
         .unwrap();
     assert_eq!(restored_cfg.base_url, "https://site-c.example.com");
     assert_eq!(restored_tok, None);
+}
+
+#[tokio::test]
+async fn multi_tier_4k_failover_preview_while_disabled_and_strict_toggles() {
+    use std::collections::BTreeMap;
+
+    let app = Router::new().route(
+        "/api/v1/model-plaza",
+        get(|| async {
+            Json(json!({
+                "data": {
+                    "groups": [{
+                        "id": 88,
+                        "name": "主力",
+                        "platform": "gemini",
+                        "rate_multiplier": 1.0,
+                        "image_price_1k": 0.04,
+                        "image_price_4k": 0.08,
+                        "models": [
+                            {
+                                "name": "img-tier-e2e",
+                                "pricing": {
+                                    "billing_mode": "image",
+                                    "per_request": 0.04
+                                }
+                            },
+                            {
+                                "name": "img-cny-e2e",
+                                "pricing": {
+                                    "billing_mode": "image",
+                                    "per_request": 0.05
+                                }
+                            }
+                        ]
+                    }]
+                }
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let plaza_url = format!("http://{addr}");
+
+    let up_1k_only = FakeUpstream::spawn().await;
+    up_1k_only.fallback(Behavior::Json(
+        200,
+        json!({"id": "from-1k-cheap", "choices": [{"index": 0, "message": {"role": "assistant", "content": "1k"}, "finish_reason": "stop"}]}),
+    ));
+    let up_4k_safe = FakeUpstream::spawn().await;
+    up_4k_safe.fallback(Behavior::Json(
+        200,
+        json!({"id": "from-4k-safe", "choices": [{"index": 0, "message": {"role": "assistant", "content": "4k"}, "finish_reason": "stop"}]}),
+    ));
+    let up_cny_hi = FakeUpstream::spawn().await;
+    up_cny_hi.fallback(Behavior::Json(
+        200,
+        json!({"id": "from-cny-hi", "choices": [{"index": 0, "message": {"role": "assistant", "content": "cny"}, "finish_reason": "stop"}]}),
+    ));
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.multiplier_limit = Multiplier::parse("2.0").unwrap();
+        g.downstream_group_id = Some(88);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+
+    // 账号 A：优先级高（80），1K=0.03（合格），4K=0.10（倒挂 > 下游 0.08）。
+    let a = wire_target(
+        &hub,
+        TargetSpec::new(
+            "cheap-1k-bad-4k",
+            &up_1k_only.base_url,
+            Protocol::OpenAiChat,
+            "img-tier-e2e",
+            "img-tier-e2e",
+            80,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &a.account_id,
+            &AccountModelRow {
+                upstream_model: "img-tier-e2e".into(),
+                public_name: "img-tier-e2e".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.03").unwrap()),
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Image,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.03").unwrap()),
+                    call_price_tiers: BTreeMap::from([
+                        ("1k".into(), Multiplier::parse("0.03").unwrap()),
+                        ("4k".into(), Multiplier::parse("0.10").unwrap()),
+                    ]),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 账号 B：优先级低（40），1K=0.04，4K=0.07（全档安全）。
+    let b = wire_target(
+        &hub,
+        TargetSpec::new(
+            "safe-4k",
+            &up_4k_safe.base_url,
+            Protocol::OpenAiChat,
+            "img-tier-e2e",
+            "img-tier-e2e",
+            40,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &b.account_id,
+            &AccountModelRow {
+                upstream_model: "img-tier-e2e".into(),
+                public_name: "img-tier-e2e".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Image,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    call_price_tiers: BTreeMap::from([
+                        ("1k".into(), Multiplier::parse("0.04").unwrap()),
+                        ("4k".into(), Multiplier::parse("0.07").unwrap()),
+                    ]),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 账号 C：CNY 0.06 vs 下游 USD 0.05（按 1:1 必拦）。
+    let c = wire_target(
+        &hub,
+        TargetSpec::new(
+            "cny-overpriced",
+            &up_cny_hi.base_url,
+            Protocol::OpenAiChat,
+            "img-cny-e2e",
+            "img-cny-e2e",
+            80,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &c.account_id,
+            &AccountModelRow {
+                upstream_model: "img-cny-e2e".into(),
+                public_name: "img-cny-e2e".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.06").unwrap()),
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Image,
+                    currency: Some("CNY".into()),
+                    call_price: Some(Multiplier::parse("0.06").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 账号 D：缺失按次价格（测试 fail_closed_on_missing_price）。
+    let _d = wire_target(
+        &hub,
+        TargetSpec::new(
+            "missing-price-acc",
+            &up_cny_hi.base_url,
+            Protocol::OpenAiChat,
+            "img-cny-e2e",
+            "img-cny-e2e",
+            20,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state.reload_config().await.unwrap();
+
+    // 登录管理台。
+    let admin = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(hub.data_dir().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    let setup = admin
+        .post(format!("{}/admin/api/setup", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({"username": "admin", "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), 200);
+
+    // 1. 门控未启用时保存地址并刷新 → 返回 preview_blocked，但线上流量不拦。
+    let put_disabled = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "enabled": false,
+            "base_url": plaza_url,
+            "allow_private_network": true,
+            "fail_closed_on_missing_price": true,
+            "fail_closed_on_stale": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_disabled.status(), 200);
+
+    let refreshed: Value = admin
+        .post(format!(
+            "{}/admin/api/downstream-pricing/refresh",
+            hub.base_url
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["enabled"], false);
+    assert_eq!(refreshed["groups"].as_array().unwrap().len(), 1);
+    let preview = refreshed["preview_blocked"].as_array().unwrap();
+    assert!(
+        preview
+            .iter()
+            .any(|p| p["account_name"] == "cny-overpriced" && p["kind"] == "price_exceeded"),
+        "preview_blocked 应包含 CNY 1:1 超价项: {preview:?}"
+    );
+    assert!(
+        preview
+            .iter()
+            .any(|p| p["account_name"] == "missing-price-acc" && p["kind"] == "missing_price"),
+        "preview_blocked 应包含缺价项: {preview:?}"
+    );
+
+    // 未启用时不拦 cny-overpriced。
+    let resp_off: Value = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "img-cny-e2e",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp_off["id"], "from-cny-hi");
+
+    // 2. 启用门控（严格默认 true）→ 1K 命中 A，4K 绕过 A 命中 B；img-cny-e2e 两渠道全拦返回 403。
+    let put_enabled = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "enabled": true,
+            "base_url": plaza_url,
+            "allow_private_network": true,
+            "fail_closed_on_missing_price": true,
+            "fail_closed_on_stale": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_enabled.status(), 200);
+
+    let r1k: Value = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "img-tier-e2e",
+            "size": "1024x1024",
+            "messages": [{"role": "user", "content": "1k"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1k["id"], "from-1k-cheap");
+
+    let r4k: Value = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "img-tier-e2e",
+            "generationConfig": {"imageConfig": {"imageSize": "4K"}},
+            "messages": [{"role": "user", "content": "4k"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r4k["id"], "from-4k-safe");
+
+    let r_cny_strict = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "img-cny-e2e",
+            "messages": [{"role": "user", "content": "cny"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cny_strict.status(), 403);
+
+    // 3. 关闭 fail_closed_on_missing_price → 缺价账号可放行（超价账号仍拦）。
+    let put_loose_missing = admin
+        .put(format!("{}/admin/api/downstream-pricing", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "fail_closed_on_missing_price": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_loose_missing.status(), 200);
+    let r_cny_loose = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "img-cny-e2e",
+            "messages": [{"role": "user", "content": "cny"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cny_loose.status(), 200);
 }

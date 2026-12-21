@@ -22,6 +22,8 @@ async fn add_group(state: &SharedState, name: &str) -> String {
         downstream_group_id: None,
         downstream_group_name: None,
         enforce_downstream_price: true,
+        call_price_limit: None,
+        per_call_lowest_price_first: false,
         created_at: OffsetDateTime::now_utc(),
     };
     state.store.insert_group(&group).await.unwrap();
@@ -106,4 +108,192 @@ async fn a_backup_pointing_at_metadata_endpoints_is_rejected() {
     // 显式开启内网访问的账号照常放行。
     data.accounts.last_mut().unwrap()["allow_private_network"] = serde_json::json!(true);
     akhub::security::backup::validate_restorable(&data).unwrap();
+}
+
+#[tokio::test]
+async fn per_call_pricing_fields_round_trip_and_legacy_backups_default_safely() {
+    use akhub::domain::{Account, Limits, LogicalModel, MultiplierMode, Protocol};
+    use akhub::multiplier::probe::{ModelPriceQuote, PriceBillingMode};
+    use akhub::storage::store::AccountModelRow;
+    use std::collections::BTreeMap;
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = AppState::bootstrap(source_dir.path(), Settings::default())
+        .await
+        .unwrap();
+    let (key, prefix) = akhub::security::generate_group_key().unwrap();
+    let group = Group {
+        id: ids::group(),
+        name: "按次分组".into(),
+        key_prefix: prefix,
+        key_digest_hex: source.key_digest.digest_hex(&key),
+        multiplier_limit: Multiplier::ONE,
+        weights: SchedulingWeights::default(),
+        queue_capacity: 100,
+        max_wait_secs: 60,
+        allow_managed_background: false,
+        allow_degrade: true,
+        downstream_group_id: None,
+        downstream_group_name: None,
+        enforce_downstream_price: true,
+        call_price_limit: Some(Multiplier::parse("0.05").unwrap()),
+        per_call_lowest_price_first: true,
+        created_at: OffsetDateTime::now_utc(),
+    };
+    source.store.insert_group(&group).await.unwrap();
+    let account = Account {
+        id: ids::account(),
+        group_id: Some(group.id.clone()),
+        name: "acc".into(),
+        base_url: "https://api.example.com".into(),
+        management_url: None,
+        preferred_protocol: Protocol::OpenAiChat,
+        adaptive_protocol: true,
+        media_capabilities: None,
+        default_priority: 50,
+        calibration: Multiplier::ONE,
+        multiplier_mode: MultiplierMode::Manual,
+        manual_multiplier: Multiplier::ONE,
+        new_api_user_id: None,
+        new_api_group: None,
+        limits: Limits::default(),
+        allow_private_network: false,
+        enabled: true,
+        is_backup: false,
+        hide_original: false,
+        auto_sync: false,
+        model_synced_at: None,
+        created_at: OffsetDateTime::now_utc(),
+    };
+    source.store.insert_account(&account).await.unwrap();
+    let lm = LogicalModel {
+        id: ids::logical_model(),
+        group_id: group.id.clone(),
+        name: "img-pro".into(),
+        enabled: true,
+        call_price_limit: Some(Multiplier::parse("0.08").unwrap()),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    source.store.insert_logical_model(&lm).await.unwrap();
+    source
+        .store
+        .upsert_account_model(
+            &account.id,
+            &AccountModelRow {
+                upstream_model: "img-pro".into(),
+                public_name: "img-pro".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.03").unwrap()),
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Video,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.03").unwrap()),
+                    call_price_tiers: BTreeMap::from([
+                        ("1k".into(), Multiplier::parse("0.02").unwrap()),
+                        ("4k".into(), Multiplier::parse("0.06").unwrap()),
+                    ]),
+                    video_per_sec: Some(Multiplier::parse("0.15").unwrap()),
+                    video_price_tiers: BTreeMap::from([(
+                        "1080p".into(),
+                        Multiplier::parse("0.30").unwrap(),
+                    )]),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let bytes = akhub::security::backup::export_backup(&source.store, &source.cipher, "pw")
+        .await
+        .unwrap();
+    let data = akhub::security::backup::decrypt_backup(&bytes, "pw").unwrap();
+
+    let dst_dir = tempfile::tempdir().unwrap();
+    let dst = AppState::bootstrap(dst_dir.path(), Settings::default())
+        .await
+        .unwrap();
+    dst.store.import_backup(&data, &dst.cipher).await.unwrap();
+
+    let g = dst.store.list_groups().await.unwrap().pop().unwrap();
+    assert_eq!(g.call_price_limit, Some(Multiplier::parse("0.05").unwrap()));
+    assert!(g.per_call_lowest_price_first);
+    let restored_lm = dst
+        .store
+        .list_logical_models()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        restored_lm.call_price_limit,
+        Some(Multiplier::parse("0.08").unwrap())
+    );
+    let restored_am = dst
+        .store
+        .list_account_models(&account.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        restored_am.upstream_price.call_price_tiers.get("4k"),
+        Some(&Multiplier::parse("0.06").unwrap())
+    );
+    assert_eq!(
+        restored_am.upstream_price.video_per_sec,
+        Some(Multiplier::parse("0.15").unwrap())
+    );
+    assert_eq!(
+        restored_am.upstream_price.video_price_tiers.get("1080p"),
+        Some(&Multiplier::parse("0.30").unwrap())
+    );
+
+    // 模拟旧版备份去掉新字段，恢复时应回退到安全默认值。
+    let mut legacy = data;
+    for g in &mut legacy.groups {
+        if let Some(obj) = g.as_object_mut() {
+            obj.remove("call_price_limit");
+            obj.remove("per_call_lowest_price_first");
+        }
+    }
+    for m in &mut legacy.logical_models {
+        if let Some(obj) = m.as_object_mut() {
+            obj.remove("call_price_limit");
+        }
+    }
+    for am in &mut legacy.account_models {
+        if let Some(obj) = am.as_object_mut() {
+            obj.remove("upstream_call_price_tiers");
+            obj.remove("upstream_video_price");
+            obj.remove("upstream_video_price_tiers");
+        }
+    }
+    dst.store.import_backup(&legacy, &dst.cipher).await.unwrap();
+    let lg = dst.store.list_groups().await.unwrap().pop().unwrap();
+    assert_eq!(lg.call_price_limit, None);
+    assert!(!lg.per_call_lowest_price_first);
+    let llm = dst
+        .store
+        .list_logical_models()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(llm.call_price_limit, None);
+    let lam = dst
+        .store
+        .list_account_models(&account.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(lam.upstream_price.call_price_tiers.is_empty());
+    assert_eq!(lam.upstream_price.video_per_sec, None);
+    assert!(lam.upstream_price.video_price_tiers.is_empty());
 }
