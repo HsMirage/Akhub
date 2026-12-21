@@ -701,4 +701,62 @@ async fn sub2api_site_rejects_public_http_and_keeps_generation_monotonic_on_rest
         g3 > g2,
         "备份恢复后 generation 必须严格递增：g2={g2}, g3={g3}"
     );
+
+    // 3. `/proxy/v1/v1` 首次保存为 `/proxy/v1`，更新保存与备份恢复均不得二次剥离为 `/proxy`。
+    let nested_raw = format!("{upstream_url}/proxy/v1/v1");
+    let nested_expected = format!("{upstream_url}/proxy/v1");
+    let save_nested = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": nested_raw,
+            "refresh_token": "rt_nested_1"
+        }),
+    )
+    .await;
+    assert_eq!(save_nested.status(), 200);
+    let body_nested: Value = save_nested.json().await.unwrap();
+    assert_eq!(body_nested["base_url"], nested_expected);
+
+    let update_nested = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": nested_expected,
+            "refresh_token": "rt_nested_2"
+        }),
+    )
+    .await;
+    assert_eq!(update_nested.status(), 200);
+    let body_updated: Value = update_nested.json().await.unwrap();
+    assert_eq!(body_updated["base_url"], nested_expected);
+
+    let export_nested = admin_post(
+        &client,
+        format!("{}/admin/api/backup/export", akhub.base_url),
+        json!({"password": "nested-backup-password"}),
+    )
+    .await;
+    assert_eq!(export_nested.status(), 200);
+    let nested_backup = export_nested.bytes().await.unwrap();
+    let import_nested = admin_post(
+        &client,
+        format!("{}/admin/api/backup/import", akhub.base_url),
+        json!({
+            "password": "nested-backup-password",
+            "content": String::from_utf8(nested_backup.to_vec()).unwrap()
+        }),
+    )
+    .await;
+    assert_eq!(import_nested.status(), 200);
+    assert!(
+        akhub
+            .state
+            .store
+            .sub2api_site(&nested_expected)
+            .await
+            .unwrap()
+            .is_some(),
+        "备份恢复后 `/proxy/v1` 站点键必须完整保留"
+    );
 }

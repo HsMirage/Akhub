@@ -1743,7 +1743,7 @@ impl Store {
         &self,
         data: &crate::security::backup::BackupData,
         cipher: &crate::security::Cipher,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
 
         // 子表先删：外键级联会带走账号的选择集、别名与凭据。
@@ -1769,7 +1769,8 @@ impl Store {
             sqlx::query_scalar("SELECT COALESCE(MAX(generation), 0) FROM sub2api_sites")
                 .fetch_one(&mut *tx)
                 .await?;
-        let mut next_site_gen = prev_gen_seq.max(prev_max_gen);
+        let pre_restore_watermark = prev_gen_seq.max(prev_max_gen);
+        let mut next_site_gen = pre_restore_watermark;
 
         sqlx::query("DELETE FROM new_api_sites")
             .execute(&mut *tx)
@@ -2029,8 +2030,9 @@ impl Store {
             .await?;
         }
         for site in &data.sub2api_sites {
+            // 备份保存的是已规范化的站点键，此处绝不再二次剥离 `/v1` 或 `/v1beta`。
             let base_url =
-                crate::storage::config::normalize_sub2api_site(&str_field(site, "base_url"));
+                crate::storage::config::canonical_sub2api_site_key(&str_field(site, "base_url"));
             let refresh_raw = str_field(site, "refresh_token");
             let refresh_token = refresh_raw.trim();
             if base_url.is_empty() || refresh_token.is_empty() {
@@ -2096,7 +2098,7 @@ impl Store {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(pre_restore_watermark)
     }
 
     // ------------------------------------------------------------ 校准记录

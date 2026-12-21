@@ -3136,7 +3136,8 @@ pub async fn save_sub2api_site(
     };
     crate::multiplier::sub2api_session::validate_site_transport(&parsed, None)
         .map_err(|error| AdminError::bad_request(format!("{error}")))?;
-    let base_url = crate::storage::config::normalize_sub2api_site(raw_url);
+    // 更新已有站点时前端会回传已规范化键（如 `/proxy/v1`），优先精确匹配避免二次剥离 `/v1`。
+    let base_url = resolve_existing_sub2api_site_key(&state, raw_url).await?;
 
     let refresh_token = payload
         .refresh_token
@@ -3162,7 +3163,7 @@ pub async fn save_sub2api_site(
         .map(|tok| seal(&state, tok))
         .transpose()?;
 
-    let summary = state
+    let (summary, new_generation) = state
         .write_config(admin.revision, async |tx| {
             tx.upsert_sub2api_site(
                 &base_url,
@@ -3174,7 +3175,10 @@ pub async fn save_sub2api_site(
             .map_err(AdminError::internal)
         })
         .await?;
-    state.runtime.sub2api_sessions.clear_pending(&base_url);
+    state
+        .runtime
+        .sub2api_sessions
+        .clear_pending_before(&base_url, new_generation);
     audit(&state, &admin, "save_sub2api_site", &base_url).await;
     Ok(Json(json!(summary)))
 }
@@ -3254,14 +3258,19 @@ pub async fn delete_sub2api_site(
     Query(query): Query<Sub2ApiSiteQuery>,
 ) -> AdminResult<StatusCode> {
     let base_url = resolve_existing_sub2api_site_key(&state, &query.base_url).await?;
-    state
-        .write_config(admin.revision, async |tx| -> AdminResult<bool> {
+    let deleted_gen = state
+        .write_config(admin.revision, async |tx| -> AdminResult<Option<i64>> {
             tx.delete_sub2api_site(&base_url)
                 .await
                 .map_err(AdminError::internal)
         })
         .await?;
-    state.runtime.sub2api_sessions.clear_pending(&base_url);
+    if let Some(generation) = deleted_gen {
+        state
+            .runtime
+            .sub2api_sessions
+            .clear_pending_up_to(&base_url, generation);
+    }
     state.runtime.sub2api_sessions.remove(&base_url);
     audit(&state, &admin, "delete_sub2api_site", &base_url).await;
     Ok(StatusCode::NO_CONTENT)
@@ -6801,7 +6810,7 @@ pub async fn import_backup(
         }
     }
 
-    state
+    let pre_restore_watermark = state
         .store
         .import_backup(&data, &state.cipher)
         .await
@@ -6813,7 +6822,10 @@ pub async fn import_backup(
     // 了一批。不清的话成本页还会按恢复前的账号显示当日用量与倍率样本——管理员
     // 看到的会是「恢复成功、数字对不上」。
     state.runtime.live.clear();
-    state.runtime.sub2api_sessions.clear_all_pending();
+    state
+        .runtime
+        .sub2api_sessions
+        .clear_all_pending_up_to(pre_restore_watermark);
     // 恢复自己开事务写库；这里只推进修订号并切换快照。写入已成事实，不能再因
     // 版本冲突报失败。
     state

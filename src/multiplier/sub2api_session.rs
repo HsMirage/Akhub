@@ -88,15 +88,34 @@ impl SiteLocks {
         guard.get(&key).cloned()
     }
 
-    pub fn clear_pending(&self, site_key: &str) {
+    /// 仅移除代次严格小于 `min_valid_generation` 的旧待提交轮换，绝不误清提交后新产生的轮换结果。
+    pub fn clear_pending_before(&self, site_key: &str, min_valid_generation: i64) {
         let key = canonical_sub2api_site_key(site_key);
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&key);
+        if guard
+            .get(&key)
+            .is_some_and(|pending| pending.generation < min_valid_generation)
+        {
+            guard.remove(&key);
+        }
     }
 
-    pub fn clear_all_pending(&self) {
+    /// 仅移除代次不高于 `max_stale_generation` 的旧待提交轮换（用于删除与备份恢复）。
+    pub fn clear_pending_up_to(&self, site_key: &str, max_stale_generation: i64) {
+        let key = canonical_sub2api_site_key(site_key);
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        if guard
+            .get(&key)
+            .is_some_and(|pending| pending.generation <= max_stale_generation)
+        {
+            guard.remove(&key);
+        }
+    }
+
+    /// 仅移除代次不高于 `max_stale_generation` 的全部站点旧待提交轮换（备份恢复使用）。
+    pub fn clear_all_pending_up_to(&self, max_stale_generation: i64) {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, pending| pending.generation > max_stale_generation);
     }
 }
 
@@ -369,7 +388,10 @@ async fn persist_pending_rotation(
             .await
         {
             Ok(updated) => {
-                state.runtime.sub2api_sessions.clear_pending(site_base_url);
+                state
+                    .runtime
+                    .sub2api_sessions
+                    .clear_pending_up_to(site_base_url, pending.generation);
                 return Ok(updated);
             }
             Err(db_err) => {
@@ -446,7 +468,7 @@ async fn resolve_plaza_bearer(
         state
             .runtime
             .sub2api_sessions
-            .clear_pending(&record.base_url);
+            .clear_pending_up_to(&record.base_url, record.generation);
         return Ok(None);
     };
     let latest_rt_plain = state
@@ -461,7 +483,7 @@ async fn resolve_plaza_bearer(
         state
             .runtime
             .sub2api_sessions
-            .clear_pending(&latest.base_url);
+            .clear_pending_up_to(&latest.base_url, latest.generation);
         return Ok(Some(ResolvedBearer {
             site_base_url: latest.base_url,
             token: latest_rt,
@@ -476,7 +498,7 @@ async fn resolve_plaza_bearer(
             state
                 .runtime
                 .sub2api_sessions
-                .clear_pending(&latest.base_url);
+                .clear_pending_up_to(&latest.base_url, pending.generation);
         } else {
             let committed = persist_pending_rotation(state, &latest.base_url, &pending).await?;
             if !committed {
@@ -862,5 +884,47 @@ mod tests {
         let persisted = state.store.sub2api_site(site).await.unwrap().unwrap();
         let persisted_rt = state.cipher.open(&persisted.sealed_refresh_token).unwrap();
         assert_eq!(persisted_rt.as_slice(), b"rt_new_rotated");
+    }
+
+    #[test]
+    fn clear_pending_guards_preserve_newer_generations() {
+        let locks = SiteLocks::default();
+        let now = now_unix();
+        locks.set_pending(
+            "https://sub2api.example.com/Proxy",
+            PendingRotation {
+                generation: 5,
+                refresh_token: Zeroizing::new("rt5".into()),
+                access_token: Zeroizing::new("at5".into()),
+                expires_at: Some(now + 3600),
+                refreshed_at: now,
+            },
+        );
+        // 旧代清理不得误删 generation=5 的新缓存。
+        locks.clear_pending_before("https://sub2api.example.com/Proxy", 5);
+        assert!(
+            locks
+                .get_pending("https://sub2api.example.com/Proxy")
+                .is_some()
+        );
+        locks.clear_pending_up_to("https://sub2api.example.com/Proxy", 4);
+        assert!(
+            locks
+                .get_pending("https://sub2api.example.com/Proxy")
+                .is_some()
+        );
+        locks.clear_all_pending_up_to(4);
+        assert!(
+            locks
+                .get_pending("https://sub2api.example.com/Proxy")
+                .is_some()
+        );
+        // 目标代次本身或更高水位才允许清除。
+        locks.clear_pending_up_to("https://sub2api.example.com/Proxy", 5);
+        assert!(
+            locks
+                .get_pending("https://sub2api.example.com/Proxy")
+                .is_none()
+        );
     }
 }

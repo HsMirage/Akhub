@@ -1371,14 +1371,14 @@ impl ConfigTx {
     }
 
     /// 写入或覆盖 Sub2API 站点级会话凭据，并分配跨删除单调递增的 `generation` 使在途旧刷新失效。
-    /// 调用方传入的 `base_url` 应为已通过 `normalize_sub2api_site` 规范化一次的站点键。
+    /// 调用方传入的 `base_url` 应为已通过 `normalize_sub2api_site` 或精确查找规范化后的站点键。
     pub async fn upsert_sub2api_site(
         &mut self,
         base_url: &str,
         sealed_refresh_token: &[u8],
         sealed_access_token: Option<&[u8]>,
         access_expires_at: Option<i64>,
-    ) -> Result<Sub2ApiSiteSummary> {
+    ) -> Result<(Sub2ApiSiteSummary, i64)> {
         let key = canonical_sub2api_site_key(base_url);
         let now = now_unix();
         let next_gen = next_sub2api_site_generation(self.conn()).await?;
@@ -1405,24 +1405,35 @@ impl ConfigTx {
         .bind(now)
         .execute(self.conn())
         .await?;
-        Ok(Sub2ApiSiteSummary {
-            base_url: key,
-            has_refresh_token: !sealed_refresh_token.is_empty(),
-            has_access_token: sealed_access_token.is_some_and(|b| !b.is_empty()),
-            access_expires_at,
-            last_refreshed_at: None,
-            last_error: None,
-            updated_at: now,
-        })
+        Ok((
+            Sub2ApiSiteSummary {
+                base_url: key,
+                has_refresh_token: !sealed_refresh_token.is_empty(),
+                has_access_token: sealed_access_token.is_some_and(|b| !b.is_empty()),
+                access_expires_at,
+                last_refreshed_at: None,
+                last_error: None,
+                updated_at: now,
+            },
+            next_gen,
+        ))
     }
 
-    pub async fn delete_sub2api_site(&mut self, base_url: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM sub2api_sites WHERE base_url = ?")
-            .bind(canonical_sub2api_site_key(base_url))
-            .execute(self.conn())
-            .await?
-            .rows_affected();
-        Ok(affected > 0)
+    /// 删除 Sub2API 站点级会话凭据，并返回被删除记录的 `generation`（未命中返回 `None`）。
+    pub async fn delete_sub2api_site(&mut self, base_url: &str) -> Result<Option<i64>> {
+        let key = canonical_sub2api_site_key(base_url);
+        let deleted_gen: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM sub2api_sites WHERE base_url = ?")
+                .bind(&key)
+                .fetch_optional(self.conn())
+                .await?;
+        if deleted_gen.is_some() {
+            sqlx::query("DELETE FROM sub2api_sites WHERE base_url = ?")
+                .bind(&key)
+                .execute(self.conn())
+                .await?;
+        }
+        Ok(deleted_gen)
     }
 
     /// 写一条校准对账记录（§6.8）。与改账号校准系数同一事务。
