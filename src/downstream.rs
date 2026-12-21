@@ -185,7 +185,7 @@ pub fn parse_config_origin(raw: &str) -> Option<String> {
         .and_then(|cfg| origin_key(&cfg.base_url))
 }
 
-fn is_loopback_or_private_host(url: &reqwest::Url) -> bool {
+pub(crate) fn is_loopback_or_private_host(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };

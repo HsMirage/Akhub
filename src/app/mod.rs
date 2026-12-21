@@ -292,6 +292,8 @@ pub struct Runtime {
     pub snapshot_lock: tokio::sync::Mutex<()>,
     /// 倍率状态与宽限期。
     pub multipliers: Arc<multiplier::Registry>,
+    /// Sub2API 站点级会话续期按站点互斥锁，避免轮换型 refresh_token 被并发消费。
+    pub sub2api_sessions: multiplier::sub2api_session::SiteLocks,
     /// 下游 Sub2API 分组倍率与模型价格快照。
     pub downstream: Arc<crate::downstream::Registry>,
     /// 分组级排队总容量。
@@ -331,6 +333,7 @@ impl Default for Runtime {
             sticky: Default::default(),
             snapshot_lock: tokio::sync::Mutex::new(()),
             multipliers: Default::default(),
+            sub2api_sessions: Default::default(),
             downstream: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),

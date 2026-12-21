@@ -45,12 +45,14 @@ const SCHEMA: &str = include_str!("schema.sql");
 ///
 /// v32：`upstream_accounts` 与 `account_models` 新增媒体端点能力声明列 `media_capabilities`。
 ///
-/// v33：`groups` 新增下游 Sub2API 分组绑定与价格门控列，`account_models` 新增上游基准价格快照列。
+/// v33：`groups` 新增下游定价门控列，`account_models` 新增上游完整价格报价列。
 ///
-/// v34：`groups` 新增 `call_price_limit` / `per_call_lowest_price_first`，`logical_models` 新增
+/// v34：新增 `sub2api_sites` 表，保存 Sub2API 站点级登录会话凭据以支持受保护模型广场自动续期拉取。
+///
+/// v35：`groups` 新增 `call_price_limit` / `per_call_lowest_price_first`，`logical_models` 新增
 /// `call_price_limit`，`account_models` 新增 `upstream_call_price_tiers` / `upstream_video_price` /
 /// `upstream_video_price_tiers`。
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -201,6 +203,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 34 {
                 migrate_v33_to_v34(pool).await?;
+            }
+            if version < 35 {
+                migrate_v34_to_v35(pool).await?;
             }
         }
         Some(_) => {}
@@ -745,12 +750,38 @@ async fn migrate_v32_to_v33(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// v33 → v34：新增分组/模型级按次单价上限、按次最低价严格优先开关，以及多档位按次价与视频按秒价列。
+/// v33 → v34：新增 `sub2api_sites` 表保存 Sub2API 站点级登录会话凭据。
 async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await.context("启动 v34 迁移事务失败")?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sub2api_sites (
+            base_url             TEXT PRIMARY KEY,
+            sealed_refresh_token BLOB NOT NULL,
+            sealed_access_token  BLOB,
+            access_expires_at    INTEGER,
+            generation           INTEGER NOT NULL DEFAULT 1,
+            last_refreshed_at    INTEGER,
+            last_error           TEXT,
+            updated_at           INTEGER NOT NULL
+        )",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("v34 迁移创建 sub2api_sites 表失败")?;
+
+    write_schema_version_of(&mut tx, 34).await?;
+    tx.commit().await.context("提交 v34 迁移失败")?;
+    tracing::info!("数据库结构已从 v33 升级到 v34");
+    Ok(())
+}
+
+/// v34 → v35：新增分组/模型级按次单价上限、按次最低价严格优先开关，以及多档位按次价与视频按秒价列。
+async fn migrate_v34_to_v35(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
-        .context("开始 v34 迁移事务失败")?;
+        .context("开始 v35 迁移事务失败")?;
 
     let group_cols: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('groups')")
@@ -766,7 +797,7 @@ async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
             sqlx::query(sqlx::AssertSqlSafe(stmt))
                 .execute(&mut *tx)
                 .await
-                .with_context(|| format!("v34 迁移新增 groups.{col} 失败"))?;
+                .with_context(|| format!("v35 迁移新增 groups.{col} 失败"))?;
         }
     }
 
@@ -779,7 +810,7 @@ async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
         sqlx::query("ALTER TABLE logical_models ADD COLUMN call_price_limit INTEGER")
             .execute(&mut *tx)
             .await
-            .context("v34 迁移新增 logical_models.call_price_limit 失败")?;
+            .context("v35 迁移新增 logical_models.call_price_limit 失败")?;
     }
 
     let model_cols: Vec<String> =
@@ -797,13 +828,13 @@ async fn migrate_v33_to_v34(pool: &SqlitePool) -> Result<()> {
             sqlx::query(sqlx::AssertSqlSafe(stmt))
                 .execute(&mut *tx)
                 .await
-                .with_context(|| format!("v34 迁移新增 account_models.{col} 失败"))?;
+                .with_context(|| format!("v35 迁移新增 account_models.{col} 失败"))?;
         }
     }
 
-    write_schema_version_of(&mut tx, 34).await?;
-    tx.commit().await.context("提交 v34 迁移失败")?;
-    tracing::info!("数据库结构已从 v33 升级到 v34");
+    write_schema_version_of(&mut tx, 35).await?;
+    tx.commit().await.context("提交 v35 迁移失败")?;
+    tracing::info!("数据库结构已从 v34 升级到 v35");
     Ok(())
 }
 
@@ -906,7 +937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrate_v33_to_v34_adds_columns_and_is_idempotent() {
+    async fn migrate_v33_to_v34_creates_sub2api_sites_table_idempotently() {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
@@ -919,6 +950,59 @@ mod tests {
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
             INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '33', 0);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v33_to_v34(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v33_to_v34(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "34");
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sub2api_sites')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "base_url",
+            "sealed_refresh_token",
+            "sealed_access_token",
+            "access_expires_at",
+            "generation",
+            "last_refreshed_at",
+            "last_error",
+            "updated_at",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "sub2api_sites 缺少列 {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_v34_to_v35_adds_columns_and_is_idempotent() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '34', 0);
             CREATE TABLE groups (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL
@@ -941,16 +1025,16 @@ mod tests {
         .await
         .unwrap();
 
-        migrate_v33_to_v34(&pool).await.unwrap();
+        migrate_v34_to_v35(&pool).await.unwrap();
         // 幂等重跑一次不应报错。
-        migrate_v33_to_v34(&pool).await.unwrap();
+        migrate_v34_to_v35(&pool).await.unwrap();
 
         let version: String =
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(version, "34");
+        assert_eq!(version, "35");
 
         let (call_limit, lowest_first): (Option<i64>, i64) = sqlx::query_as(
             "SELECT call_price_limit, per_call_lowest_price_first FROM groups WHERE id = 'grp_1'",

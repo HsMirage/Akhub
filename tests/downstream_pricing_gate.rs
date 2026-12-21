@@ -702,6 +702,12 @@ async fn downstream_origin_change_revision_conflict_and_backup_roundtrip() {
             .backup_new_api_sites(&hub.state.cipher)
             .await
             .unwrap(),
+        sub2api_sites: hub
+            .state
+            .store
+            .backup_sub2api_sites(&hub.state.cipher)
+            .await
+            .unwrap(),
         group_key_pepper: None,
     };
     assert_eq!(backup.groups[0]["enforce_downstream_price"], json!(0));

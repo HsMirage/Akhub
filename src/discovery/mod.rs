@@ -1284,6 +1284,37 @@ async fn fetch_sub2api_plaza_with_hints(
         account_name: Some(account.name.as_str()),
         account_models,
     };
+    match crate::multiplier::sub2api_session::fetch_plaza_with_site_session(
+        state,
+        account.management_url(),
+        &hint,
+        account.allow_private_network,
+    )
+    .await
+    {
+        Ok(Some(catalog)) => return Ok(catalog),
+        Ok(None) => {}
+        Err(session_err) => {
+            tracing::warn!(
+                account = %account.name,
+                error = %session_err,
+                "Sub2API 站点会话拉取模型广场失败，隔离回退至公开/API Key 探测路径"
+            );
+            // 仅走基线公开/API Key 路径，绝不将用户会话令牌传入回退请求。
+            if let Ok(catalog) = probe::sub2api_plaza_call_prices(
+                &state.upstream,
+                account.management_url(),
+                api_key,
+                &hint,
+                account.allow_private_network,
+            )
+            .await
+            {
+                return Ok(catalog);
+            }
+            return Err(session_err);
+        }
+    }
     probe::sub2api_plaza_call_prices(
         &state.upstream,
         account.management_url(),

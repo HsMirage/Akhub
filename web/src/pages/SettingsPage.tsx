@@ -12,6 +12,7 @@ import type {
   SettingsPatch,
   StorageMaintenanceAction,
   StorageStatsResponse,
+  Sub2ApiSite,
 } from "../lib/types";
 import { formatBytes, humanizeSeconds, validateMultiplier } from "../lib/format";
 import { MIN_PASSWORD_LENGTH, USERNAME_STORAGE_KEY } from "../lib/policy";
@@ -31,7 +32,7 @@ type SettingsTab = "runtime" | "downstream" | "sites" | "storage" | "security";
 const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
   { value: "runtime", label: "运行参数" },
   { value: "downstream", label: "下游定价门控" },
-  { value: "sites", label: "New API 站点" },
+  { value: "sites", label: "站点凭据" },
   { value: "storage", label: "存储与维护" },
   { value: "security", label: "安全、备份与关于" },
 ];
@@ -382,6 +383,29 @@ export function Settings({
     }
   };
 
+  // Sub2API 站点级登录会话凭据：用于开启「模型广场需登录」的上游自动续期拉取按次/Token 价格。
+  const [sub2Sites, setSub2Sites] = useState<Sub2ApiSite[]>([]);
+  const [sub2BaseUrl, setSub2BaseUrl] = useState("");
+  const [sub2RefreshToken, setSub2RefreshToken] = useState("");
+  const [sub2AccessToken, setSub2AccessToken] = useState("");
+  const [sub2Saving, setSub2Saving] = useState(false);
+  const [testingSub2Site, setTestingSub2Site] = useState<string | null>(null);
+  const [deletingSub2Site, setDeletingSub2Site] = useState<string | null>(null);
+  const [confirmSub2Site, setConfirmSub2Site] = useState<Sub2ApiSite | null>(null);
+  const sub2SitesSeqRef = useRef(0);
+
+  const loadSub2Sites = async () => {
+    const seq = ++sub2SitesSeqRef.current;
+    try {
+      const result = await api.sub2ApiSites();
+      if (seq !== sub2SitesSeqRef.current) return;
+      setSub2Sites(result.sites);
+    } catch (cause) {
+      if (seq !== sub2SitesSeqRef.current) return;
+      toast.error(cause instanceof Error ? cause.message : "读取 Sub2API 站点会话失败");
+    }
+  };
+
   // 下游 Sub2API 定价门控配置与快照状态。
   const [downstream, setDownstream] = useState<DownstreamPricing | null>(null);
   const [dsEnabled, setDsEnabled] = useState(false);
@@ -510,6 +534,7 @@ export function Settings({
 
   useEffect(() => {
     void loadSites();
+    void loadSub2Sites();
     // 只在进入设置页时拉一次。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -544,6 +569,59 @@ export function Settings({
       toast.error(cause instanceof Error ? cause.message : "删除站点凭据失败");
     } finally {
       setDeletingSite(null);
+    }
+  };
+
+  const saveSub2Site = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (sub2Saving) return;
+    const submittedUrl = sub2BaseUrl;
+    const submittedRt = sub2RefreshToken;
+    const submittedAt = sub2AccessToken;
+    setSub2Saving(true);
+    try {
+      await api.saveSub2ApiSite(
+        submittedUrl.trim(),
+        submittedRt.trim(),
+        submittedAt.trim() || undefined,
+      );
+      setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
+      setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
+      await loadSub2Sites();
+      toast.success("已保存 Sub2API 站点会话凭据，可点击「测试连接」验证模型广场拉取");
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "保存 Sub2API 站点会话失败");
+    } finally {
+      setSub2Saving(false);
+    }
+  };
+
+  const testSub2Site = async (baseUrl: string) => {
+    setTestingSub2Site(baseUrl);
+    try {
+      const result = await api.testSub2ApiSite(baseUrl);
+      await loadSub2Sites();
+      toast.success(
+        `连接正常：读取到 ${result.groups} 个分组、${result.models} 个模型（含 ${result.per_call_models} 个按次模型）`,
+      );
+    } catch (cause) {
+      await loadSub2Sites();
+      toast.error(cause instanceof Error ? cause.message : "测试 Sub2API 站点会话失败");
+    } finally {
+      setTestingSub2Site(null);
+    }
+  };
+
+  const removeSub2Site = async (baseUrl: string) => {
+    setDeletingSub2Site(baseUrl);
+    try {
+      await api.deleteSub2ApiSite(baseUrl);
+      await loadSub2Sites();
+      toast.success("Sub2API 站点会话凭据已删除");
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "删除 Sub2API 站点会话失败");
+    } finally {
+      setDeletingSub2Site(null);
     }
   };
 
@@ -588,6 +666,8 @@ export function Settings({
       setImportPassword("");
       setImportFile(null);
       if (fileInput.current) fileInput.current.value = "";
+      void loadSites();
+      void loadSub2Sites();
       refreshSoon();
       setConfirmImport(false);
     } catch (cause) {
@@ -1140,6 +1220,7 @@ export function Settings({
       )}
 
       {tab === "sites" && (
+      <>
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">New API 站点凭据</h2>
@@ -1252,6 +1333,168 @@ export function Settings({
           </form>
         </div>
       </section>
+
+      <section className="section">
+        <header className="section-head">
+          <h2 className="section-title">Sub2API 站点会话凭据</h2>
+          <span className="section-desc">
+            供开启「登录后才可查看模型广场」的 Sub2API 上游自动拉取按次/Token 价格，并通过{" "}
+            <code>/api/v1/auth/refresh</code> 自动续期。
+          </span>
+        </header>
+        <div className="section-body stack" style={{ gap: 14 }}>
+          <div className="callout">
+            <span>
+              获取方式：在浏览器<b>无痕窗口</b>登录上游 Sub2API → 打开开发者工具（F12）→ Application /
+              Local Storage → 复制 <code>refresh_token</code> 粘贴到下方，保存后<b>直接关闭无痕窗口（不要点退出登录）</b>，避免与日常浏览器互相轮换顶失效。新版站点若支持个人静态密钥{" "}
+              <code>uak_...</code> 也可直接填入。
+            </span>
+          </div>
+
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>管理地址</th>
+                  <th>状态</th>
+                  <th>访问令牌到期</th>
+                  <th>上次续期</th>
+                  <th style={{ width: 220 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {sub2Sites.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="text-faint">
+                      还没有配置 Sub2API 站点会话；公开模型广场无需配置，仅在上游强制登录时使用。
+                    </td>
+                  </tr>
+                ) : (
+                  sub2Sites.map((site) => {
+                    const fmtTs = (ts: number | null) =>
+                      ts ? new Date(ts * 1000).toLocaleString() : "—";
+                    return (
+                      <tr key={site.base_url}>
+                        <td className="mono cell-strong">{site.base_url}</td>
+                        <td>
+                          {site.last_error ? (
+                            <div className="stack" style={{ gap: 4 }}>
+                              <Badge tone="danger">续期/拉取失败</Badge>
+                              <span className="text-faint" style={{ fontSize: 12 }}>
+                                {site.last_error}
+                              </span>
+                            </div>
+                          ) : site.has_access_token || site.last_refreshed_at !== null ? (
+                            <Badge tone="success">已就绪</Badge>
+                          ) : (
+                            <Badge tone="neutral">待首次验证</Badge>
+                          )}
+                        </td>
+                        <td className="mono cell-dim">{fmtTs(site.access_expires_at)}</td>
+                        <td className="mono cell-dim">{fmtTs(site.last_refreshed_at)}</td>
+                        <td>
+                          <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={testingSub2Site === site.base_url}
+                              onClick={() => void testSub2Site(site.base_url)}
+                            >
+                              {testingSub2Site === site.base_url ? "测试中…" : "测试连接"}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={sub2Saving}
+                              onClick={() => {
+                                setSub2BaseUrl(site.base_url);
+                                setSub2RefreshToken("");
+                                setSub2AccessToken("");
+                              }}
+                            >
+                              更新
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={deletingSub2Site === site.base_url}
+                              onClick={() => setConfirmSub2Site(site)}
+                            >
+                              {deletingSub2Site === site.base_url ? "删除中…" : "删除"}
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <form className="form-grid" onSubmit={saveSub2Site}>
+            <div className="form-row-2">
+              <Field label="管理地址" hint="填写上游 Sub2API 站点地址（自动剥离末尾 /v1）">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    disabled={sub2Saving}
+                    value={sub2BaseUrl}
+                    onChange={(event) => setSub2BaseUrl(event.target.value)}
+                    placeholder="https://sub2api.example.com"
+                  />
+                )}
+              </Field>
+              <Field
+                label="Refresh Token（或 uak_ 密钥）"
+                hint="经主密钥加密保存；续期后新令牌自动轮换写回，不会明文回显。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="password"
+                    autoComplete="off"
+                    disabled={sub2Saving}
+                    value={sub2RefreshToken}
+                    onChange={(event) => setSub2RefreshToken(event.target.value)}
+                    placeholder="粘贴 localStorage 中的 refresh_token"
+                  />
+                )}
+              </Field>
+            </div>
+            <Field
+              label="当前 Access Token（可选）"
+              hint="可选：同时粘贴 auth_token（JWT），在到期前可直接复用；留空则在首次拉取时自动通过 refresh_token 换取。"
+            >
+              {(id) => (
+                <input
+                  id={id}
+                  className="input mono"
+                  type="password"
+                  autoComplete="off"
+                  disabled={sub2Saving}
+                  value={sub2AccessToken}
+                  onChange={(event) => setSub2AccessToken(event.target.value)}
+                  placeholder="可选：留空即自动刷新获取"
+                />
+              )}
+            </Field>
+            <div className="row" style={{ justifyContent: "flex-end" }}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={sub2Saving || !sub2BaseUrl.trim() || !sub2RefreshToken.trim()}
+              >
+                {sub2Saving && <span className="spinner" aria-hidden="true" />}
+                {sub2Saving ? "保存中…" : "保存 Sub2API 会话"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      </section>
+      </>
       )}
 
       {tab === "storage" && (
@@ -1614,6 +1857,22 @@ export function Settings({
         onClose={() => setConfirmSite(null)}
         onConfirm={() => {
           if (confirmSite) void removeSite(confirmSite.base_url);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmSub2Site !== null}
+        title="删除 Sub2API 站点会话"
+        danger
+        confirmLabel="删除"
+        message={
+          <>
+            删除「{confirmSub2Site?.base_url}」后，该站点下依赖登录态拉取模型广场的账号将回退为匿名拉取（若上游强制登录则会同步按次价格失败）。确定删除吗？
+          </>
+        }
+        onClose={() => setConfirmSub2Site(null)}
+        onConfirm={() => {
+          if (confirmSub2Site) void removeSub2Site(confirmSub2Site.base_url);
         }}
       />
 

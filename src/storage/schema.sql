@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS groups (
     downstream_group_id      INTEGER,
     downstream_group_name    TEXT,
     enforce_downstream_price INTEGER NOT NULL DEFAULT 1,
-    -- 独立按次单价上限与同层严格最低价优先开关（v34）。
+    -- 独立按次单价上限与同层严格最低价优先开关（v35）。
     call_price_limit            INTEGER,
     per_call_lowest_price_first INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL
@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS logical_models (
     group_id   TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     name       TEXT NOT NULL,
     enabled    INTEGER NOT NULL,
-    -- 模型级独立按次单价上限（v34）；非空时覆盖分组级 call_price_limit。
+    -- 模型级独立按次单价上限（v35）；非空时覆盖分组级 call_price_limit。
     call_price_limit INTEGER,
     created_at INTEGER NOT NULL,
     UNIQUE (group_id, name)
@@ -459,7 +459,7 @@ CREATE TABLE IF NOT EXISTS account_models (
     upstream_output_price      INTEGER,
     upstream_cache_read_price  INTEGER,
     upstream_cache_write_price INTEGER,
-    -- 多档位按次单价与视频按秒基准价快照（v34，JSON 对象：档位名 -> 10^6 定点字符串或整数）。
+    -- 多档位按次单价与视频按秒基准价快照（v35，JSON 对象：档位名 -> 10^6 定点字符串或整数）。
     upstream_call_price_tiers  TEXT,
     upstream_video_price       INTEGER,
     upstream_video_price_tiers TEXT,
@@ -503,6 +503,20 @@ CREATE TABLE IF NOT EXISTS new_api_sites (
     user_id     TEXT NOT NULL,
     sealed_token BLOB NOT NULL,
     updated_at  INTEGER NOT NULL
+);
+
+-- Sub2API 站点级登录会话凭据：供开启 `model_plaza_require_auth` 的 Sub2API 上游
+-- 拉取 `/api/v1/model-plaza`，并通过 `POST /api/v1/auth/refresh` 自动续期轮换。
+-- 同一管理地址只需配一次，该站点下的所有账号共享；令牌全部经主密钥密封落库。
+CREATE TABLE IF NOT EXISTS sub2api_sites (
+    base_url             TEXT PRIMARY KEY,
+    sealed_refresh_token BLOB NOT NULL,
+    sealed_access_token  BLOB,
+    access_expires_at    INTEGER,
+    generation           INTEGER NOT NULL DEFAULT 1,
+    last_refreshed_at    INTEGER,
+    last_error           TEXT,
+    updated_at           INTEGER NOT NULL
 );
 
 -- 网关托管的后台任务（计划 §29.1）。状态与执行者都落 SQLite：

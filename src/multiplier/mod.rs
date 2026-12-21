@@ -6,6 +6,7 @@
 
 pub mod probe;
 pub mod refresh;
+pub mod sub2api_session;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
