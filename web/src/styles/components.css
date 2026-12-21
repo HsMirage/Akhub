@@ -5588,3 +5588,112 @@ table.data tbody tr:focus-within {
   .overview-metrics .stat-icon { display: none; }
   .overview-metrics .stat-label { font-size: 11px; }
 }
+
+/* 媒体端点能力选择器（账号抽屉 / 模型编辑面板共用） */
+.media-caps-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.media-caps-compact {
+  gap: 6px;
+}
+
+.media-caps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.media-caps-mode {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface-2, var(--bg));
+}
+
+.media-caps-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.media-caps-mode-btn + .media-caps-mode-btn {
+  border-left: 1px solid var(--border);
+}
+
+.media-caps-mode-btn.is-active {
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 14%, transparent));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.media-caps-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.media-caps-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.media-caps-group-label {
+  flex: none;
+  width: 32px;
+  padding-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+.media-caps-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.media-cap-chip {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface, transparent);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.media-cap-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.media-cap-chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 14%, transparent));
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.media-cap-chip.is-inherited.is-selected {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.media-cap-chip:disabled,
+.media-caps-mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

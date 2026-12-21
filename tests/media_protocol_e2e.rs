@@ -1746,3 +1746,553 @@ async fn gemini_to_openai_images_and_imagen_e2e() {
     assert!(!text_resp.status().is_success());
     assert_eq!(up_seen.lock().unwrap().len(), calls_before_text);
 }
+
+/// 11. OpenAI `/v1/videos*` → MiniMax `/v1/video_generation` 完整生命周期与 504 计费防重。
+#[tokio::test]
+async fn openai_videos_adapt_to_minimax_create_poll_content_delete_and_no_504_failover() {
+    let (mm_url, mm_seen) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/video_generation") => (
+                StatusCode::OK,
+                axum::Json(json!({"task_id": "mm-adapted-1", "base_resp": {"status_code": 0}})),
+            )
+                .into_response(),
+            ("GET", "/v1/query/video_generation") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "task_id": "mm-adapted-1",
+                    "status": "Success",
+                    "file_id": "mm-file-1",
+                    "video_width": 1280,
+                    "video_height": 720,
+                    "base_resp": {"status_code": 0}
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1/files/retrieve") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "file": {
+                        "file_id": "mm-file-1",
+                        "download_url": "https://1.1.1.1/mm-adapted.mp4"
+                    },
+                    "base_resp": {"status_code": 0}
+                })),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "mm-primary",
+            &mm_url,
+            Protocol::OpenAiChat,
+            "hailuo-oai",
+            "MiniMax-Hailuo-02",
+            100,
+        )
+        .media_capabilities([MediaCapability::MinimaxVideo]),
+    )
+    .await;
+
+    // 11a. 创建（multipart 携带参考图 -> JSON first_frame_image data URI）
+    let boundary = "----mm-e2e";
+    let mut mp = Vec::new();
+    push_mp_field(&mut mp, boundary, "model", "hailuo-oai");
+    push_mp_field(&mut mp, boundary, "prompt", "rain on neon street");
+    push_mp_field(&mut mp, boundary, "seconds", "6");
+    push_mp_field(&mut mp, boundary, "size", "1280x720");
+    push_mp_file(
+        &mut mp,
+        boundary,
+        "input_reference",
+        "frame.png",
+        "image/png",
+        &tiny_png_bytes(),
+    );
+    finish_mp(&mut mp, boundary);
+    let create = client()
+        .post(format!("{}/v1/videos", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+    let created: Value = create.json().await.unwrap();
+    assert_eq!(created["id"], "mm-adapted-1");
+    assert_eq!(created["object"], "video");
+    assert_eq!(created["status"], "queued");
+    assert_eq!(created["seconds"], "6");
+    let up_create = mm_seen.lock().unwrap()[0].json();
+    assert_eq!(up_create["model"], "MiniMax-Hailuo-02");
+    assert_eq!(up_create["duration"], 6);
+    assert_eq!(up_create["resolution"], "720P");
+    assert!(
+        up_create["first_frame_image"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+
+    // 11b. 轮询 GET /v1/videos/{id} -> GET /v1/query/video_generation?task_id=...
+    let poll = client()
+        .get(format!("{}/v1/videos/mm-adapted-1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), StatusCode::OK);
+    let polled: Value = poll.json().await.unwrap();
+    assert_eq!(polled["status"], "completed");
+    assert_eq!(polled["progress"], 100);
+    assert_eq!(polled["size"], "1280x720");
+
+    // 11c. 内容下载 GET /v1/videos/{id}/content -> GET /v1/files/retrieve?file_id=... -> 302
+    let content = no_redirect_client()
+        .get(format!("{}/v1/videos/mm-adapted-1/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::FOUND);
+    assert_eq!(
+        content
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "https://1.1.1.1/mm-adapted.mp4"
+    );
+
+    // 11d. DELETE /v1/videos/{id} 清理本地定位表，后续轮询返回 404。
+    let deleted = client()
+        .delete(format!("{}/v1/videos/mm-adapted-1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(deleted.json::<Value>().await.unwrap()["deleted"], true);
+
+    let after_del = client()
+        .get(format!("{}/v1/videos/mm-adapted-1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+
+    // 11e. 非幂等创建 504 不得换号重发。
+    let (fail_url, _) = MockUpstream::spawn(|_| StatusCode::GATEWAY_TIMEOUT.into_response()).await;
+    let (backup_url, backup_seen) = MockUpstream::spawn(|_| {
+        axum::Json(json!({"task_id": "should-not-run", "base_resp": {"status_code": 0}}))
+            .into_response()
+    })
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "mm-timeout",
+            &fail_url,
+            Protocol::OpenAiChat,
+            "hailuo-guard",
+            "MiniMax-Hailuo-02",
+            100,
+        )
+        .media_capabilities([MediaCapability::MinimaxVideo]),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "mm-backup",
+            &backup_url,
+            Protocol::OpenAiChat,
+            "hailuo-guard",
+            "MiniMax-Hailuo-02",
+            50,
+        )
+        .media_capabilities([MediaCapability::MinimaxVideo]),
+    )
+    .await;
+    let guarded = client()
+        .post(format!("{}/v1/videos", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model": "hailuo-guard", "prompt": "no dup"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!guarded.status().is_success());
+    assert!(
+        backup_seen.lock().unwrap().is_empty(),
+        "504 后不得换号重发 MiniMax 计费创建请求"
+    );
+}
+
+/// 12. MiniMax `/v1/video_generation` → OpenAI `/v1/videos*` 完整生命周期。
+#[tokio::test]
+async fn minimax_video_adapts_to_openai_videos_create_query_and_file_retrieve() {
+    let (oai_url, oai_seen) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/videos") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "id": "vid_mm_src_1",
+                    "object": "video",
+                    "status": "queued",
+                    "progress": 0,
+                    "created_at": 1_700_000_000
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1/videos/vid_mm_src_1") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "id": "vid_mm_src_1",
+                    "object": "video",
+                    "status": "completed",
+                    "progress": 100,
+                    "size": "1280x768"
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1/videos/vid_mm_src_1/content") => (
+                StatusCode::FOUND,
+                [(header::LOCATION, "https://1.1.1.1/oai-for-mm.mp4")],
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "oai-vid-for-mm",
+            &oai_url,
+            Protocol::OpenAiChat,
+            "mm-via-oai",
+            "sora-2",
+            100,
+        )
+        .media_capabilities([MediaCapability::OpenAiVideos]),
+    )
+    .await;
+
+    let create = client()
+        .post(format!("{}/v1/video_generation", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "mm-via-oai",
+            "prompt": "paper lantern festival",
+            "duration": 5,
+            "resolution": "768P"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+    let created: Value = create.json().await.unwrap();
+    assert_eq!(created["task_id"], "vid_mm_src_1");
+    let up_create = oai_seen.lock().unwrap()[0].json();
+    assert_eq!(up_create["model"], "sora-2");
+    assert_eq!(up_create["size"], "1280x768");
+    assert_eq!(up_create["seconds"], "5");
+
+    let query = client()
+        .get(format!(
+            "{}/v1/query/video_generation?task_id=vid_mm_src_1",
+            hub.base_url
+        ))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query.status(), StatusCode::OK);
+    let queried: Value = query.json().await.unwrap();
+    assert_eq!(queried["status"], "Success");
+    assert_eq!(queried["file_id"], "vid_mm_src_1");
+    assert_eq!(queried["video_width"], 1280);
+    assert_eq!(queried["video_height"], 768);
+
+    let file = client()
+        .get(format!(
+            "{}/v1/files/retrieve?file_id=vid_mm_src_1",
+            hub.base_url
+        ))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(
+        file.json::<Value>().await.unwrap()["file"]["download_url"],
+        "https://1.1.1.1/oai-for-mm.mp4"
+    );
+
+    let content = no_redirect_client()
+        .get(format!("{}/v1/videos/vid_mm_src_1/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::FOUND);
+    assert_eq!(
+        content
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "https://1.1.1.1/oai-for-mm.mp4"
+    );
+}
+
+/// 13. OpenAI `/v1/videos*` → Gemini Veo `:predictLongRunning` 完整生命周期（含同源鉴权流下载）。
+#[tokio::test]
+async fn openai_videos_adapt_to_gemini_veo_create_poll_content_and_delete() {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_for_handler = Arc::clone(&base_holder);
+    let (veo_url, veo_seen) = MockUpstream::spawn(move |req| {
+        let own_base = base_for_handler.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1beta/models/veo-3-real:predictLongRunning") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "name": "models/veo-3-real/operations/op-adapt-9",
+                    "done": false
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1beta/models/veo-3-real/operations/op-adapt-9") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "name": "models/veo-3-real/operations/op-adapt-9",
+                    "done": true,
+                    "response": {
+                        "generateVideoResponse": {
+                            "generatedSamples": [
+                                {"video": {"uri": format!("{own_base}/v1beta/files/veo9:download")}}
+                            ]
+                        }
+                    }
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1beta/files/veo9:download") => {
+                assert!(
+                    req.headers.get("x-goog-api-key").is_some(),
+                    "同源 Gemini 视频下载必须携带 x-goog-api-key"
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "video/mp4")],
+                    b"FAKE-MP4-BYTES".to_vec(),
+                )
+                    .into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = veo_url.clone();
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "veo-up",
+            &veo_url,
+            Protocol::Gemini,
+            "veo-oai",
+            "veo-3-real",
+            100,
+        )
+        .media_capabilities([MediaCapability::GeminiVeo]),
+    )
+    .await;
+
+    let create = client()
+        .post(format!("{}/v1/videos", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "veo-oai",
+            "prompt": "alpine glacier sunrise",
+            "seconds": "8",
+            "size": "1280x720"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+    let created: Value = create.json().await.unwrap();
+    let vid = created["id"].as_str().unwrap().to_string();
+    assert!(vid.starts_with("veo_") && !vid.contains('/'));
+    assert_eq!(created["status"], "queued");
+    assert!(
+        veo_seen.lock().unwrap()[0]
+            .headers
+            .get("x-goog-api-key")
+            .is_some()
+    );
+    let up_body = veo_seen.lock().unwrap()[0].json();
+    assert_eq!(up_body["instances"][0]["prompt"], "alpine glacier sunrise");
+    assert_eq!(up_body["parameters"]["durationSeconds"], 8);
+    assert_eq!(up_body["parameters"]["aspectRatio"], "16:9");
+
+    let poll = client()
+        .get(format!("{}/v1/videos/{vid}", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), StatusCode::OK);
+    assert_eq!(poll.json::<Value>().await.unwrap()["status"], "completed");
+
+    let content = client()
+        .get(format!("{}/v1/videos/{vid}/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(content.bytes().await.unwrap().as_ref(), b"FAKE-MP4-BYTES");
+
+    let del = client()
+        .delete(format!("{}/v1/videos/{vid}", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(del.json::<Value>().await.unwrap()["deleted"], true);
+}
+
+/// 14. Gemini Veo `:predictLongRunning` → OpenAI `/v1/videos*` 完整生命周期。
+#[tokio::test]
+async fn gemini_veo_adapts_to_openai_videos_create_poll_and_content() {
+    let (oai_url, oai_seen) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/videos") => {
+                assert!(
+                    req.headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| s.starts_with("Bearer ")),
+                    "适配到 OpenAI /v1/videos 时必须使用 Bearer 鉴权"
+                );
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "vid_for_veo_1",
+                        "object": "video",
+                        "status": "queued",
+                        "progress": 0
+                    })),
+                )
+                    .into_response()
+            }
+            ("GET", "/v1/videos/vid_for_veo_1") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "id": "vid_for_veo_1",
+                    "object": "video",
+                    "status": "completed",
+                    "progress": 100
+                })),
+            )
+                .into_response(),
+            ("GET", "/v1/videos/vid_for_veo_1/content") => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "video/mp4")],
+                b"OPENAI-MP4".to_vec(),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "oai-for-veo",
+            &oai_url,
+            Protocol::OpenAiChat,
+            "veo-via-oai",
+            "sora-2",
+            100,
+        )
+        .media_capabilities([MediaCapability::OpenAiVideos]),
+    )
+    .await;
+
+    let create = client()
+        .post(format!(
+            "{}/v1beta/models/veo-via-oai:predictLongRunning",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "instances": [{"prompt": "desert dunes wind"}],
+            "parameters": {"durationSeconds": 6, "aspectRatio": "16:9", "resolution": "720p"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+    let created: Value = create.json().await.unwrap();
+    assert_eq!(
+        created["name"],
+        "models/veo-via-oai/operations/vid_for_veo_1"
+    );
+    assert_eq!(created["done"], false);
+    assert_eq!(oai_seen.lock().unwrap()[0].json()["model"], "sora-2");
+
+    // 同时支持 /v1beta/models/{model}/operations/{op} 与 /v1beta/operations/{op} 轮询。
+    let poll_scoped = client()
+        .get(format!(
+            "{}/v1beta/models/veo-via-oai/operations/vid_for_veo_1",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_scoped.status(), StatusCode::OK);
+    let scoped_body: Value = poll_scoped.json().await.unwrap();
+    assert_eq!(scoped_body["done"], true);
+    assert_eq!(
+        scoped_body["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"],
+        "/v1/videos/vid_for_veo_1/content"
+    );
+
+    let poll_plain = client()
+        .get(format!("{}/v1beta/operations/vid_for_veo_1", hub.base_url))
+        .header("x-goog-api-key", &hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_plain.status(), StatusCode::OK);
+    assert_eq!(poll_plain.json::<Value>().await.unwrap()["done"], true);
+
+    let stream = client()
+        .get(format!("{}/v1/videos/vid_for_veo_1/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert_eq!(stream.bytes().await.unwrap().as_ref(), b"OPENAI-MP4");
+}

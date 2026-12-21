@@ -73,7 +73,7 @@ impl std::fmt::Display for Protocol {
 
 /// 账号或调度目标显式声明的媒体端点能力。
 ///
-/// 区分原生生图、Chat 对话生图、Chat→生图适配以及 OpenAI / Ark / MiniMax 视频接口，
+/// 区分原生生图、Chat 对话生图、Chat→生图适配以及 OpenAI / Ark / MiniMax / Gemini Veo 视频接口，
 /// 让调度器在选路阶段精准过滤不可达目标并按需启用跨协议适配器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MediaCapability {
@@ -101,10 +101,13 @@ pub enum MediaCapability {
     /// 上游支持 MiniMax 视频接口（`/v1/video_generation` 等）。
     #[serde(rename = "minimax_video")]
     MinimaxVideo,
+    /// 上游支持 Gemini Veo 视频长任务接口（`/v1beta/models/{model}:predictLongRunning` 等）。
+    #[serde(rename = "gemini_veo")]
+    GeminiVeo,
 }
 
 impl MediaCapability {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::NativeImages,
         Self::ChatImages,
         Self::ChatToImages,
@@ -113,6 +116,7 @@ impl MediaCapability {
         Self::OpenAiVideos,
         Self::ArkVideoTasks,
         Self::MinimaxVideo,
+        Self::GeminiVeo,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -125,6 +129,7 @@ impl MediaCapability {
             Self::OpenAiVideos => "openai_videos",
             Self::ArkVideoTasks => "ark_video_tasks",
             Self::MinimaxVideo => "minimax_video",
+            Self::GeminiVeo => "gemini_veo",
         }
     }
 
@@ -138,6 +143,7 @@ impl MediaCapability {
             "openai_videos" => Some(Self::OpenAiVideos),
             "ark_video_tasks" => Some(Self::ArkVideoTasks),
             "minimax_video" => Some(Self::MinimaxVideo),
+            "gemini_veo" => Some(Self::GeminiVeo),
             _ => None,
         }
     }
@@ -204,6 +210,10 @@ impl MediaCapabilities {
 
     pub fn has_minimax_video(&self) -> bool {
         self.contains(MediaCapability::MinimaxVideo)
+    }
+
+    pub fn has_gemini_veo(&self) -> bool {
+        self.contains(MediaCapability::GeminiVeo)
     }
 
     pub fn to_json_string(&self) -> String {

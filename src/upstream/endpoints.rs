@@ -50,6 +50,14 @@ pub enum MediaAdapter {
     OpenAiVideosToArk,
     /// 下游 Ark `/api/v3/contents/generations/tasks` → 上游 OpenAI `/v1/videos`。
     ArkVideosToOpenAi,
+    /// 下游 OpenAI `/v1/videos`（含 `/v1/videos/generations`）→ 上游 MiniMax `/v1/video_generation`。
+    OpenAiVideosToMinimax,
+    /// 下游 MiniMax `/v1/video_generation` → 上游 OpenAI `/v1/videos`。
+    MinimaxToOpenAiVideos,
+    /// 下游 OpenAI `/v1/videos`（含 `/v1/videos/generations`）→ 上游 Gemini Veo `:predictLongRunning`。
+    OpenAiVideosToGeminiVeo,
+    /// 下游 Gemini Veo `:predictLongRunning` → 上游 OpenAI `/v1/videos`。
+    GeminiVeoToOpenAiVideos,
 }
 
 /// 一个可用端点及其保真度与可选媒体适配器。
@@ -280,6 +288,34 @@ pub fn choices_with_media(
         return Ok(out);
     }
 
+    // 下游 Gemini Veo `:predictLongRunning`：显式声明 `media_capabilities` 时，原生 `gemini_veo` 优先，
+    // 其次经 `GeminiVeoToOpenAiVideos` 适配到 OpenAI `/v1/videos`。
+    if downstream == Endpoint::GeminiPredictLongRunning
+        && let Some(caps) = media_caps
+    {
+        let mut out = Vec::new();
+        if caps.has_gemini_veo() && !rejected.contains(&Endpoint::GeminiPredictLongRunning) {
+            out.push(Choice::native(
+                Endpoint::GeminiPredictLongRunning,
+                Fidelity::Lossless,
+            ));
+        }
+        if caps.has_openai_videos() && !rejected.contains(&Endpoint::VideosCreate) {
+            out.push(Choice::adapted(
+                Endpoint::VideosCreate,
+                MediaAdapter::GeminiVeoToOpenAiVideos,
+            ));
+        }
+        if out.is_empty() {
+            return Err(Unsupported::new(format!(
+                "账号「{}」未声明 Gemini Veo 视频所需的能力（gemini_veo / openai_videos）",
+                account.name
+            )));
+        }
+        out.truncate(MAX_ENDPOINTS_PER_TARGET);
+        return Ok(out);
+    }
+
     // 媒体端点显式能力选路与跨协议适配：
     // 一旦账号或目标显式配置了 `media_capabilities`，严格按声明的能力集匹配原生或适配器端点，
     // 避免混池时把不支持的媒体请求错打 404。
@@ -465,9 +501,21 @@ fn media_choices(
                     MediaAdapter::OpenAiVideosToArk,
                 ));
             }
+            if caps.has_minimax_video() && !rejected.contains(&Endpoint::MinimaxVideoCreate) {
+                out.push(Choice::adapted(
+                    Endpoint::MinimaxVideoCreate,
+                    MediaAdapter::OpenAiVideosToMinimax,
+                ));
+            }
+            if caps.has_gemini_veo() && !rejected.contains(&Endpoint::GeminiPredictLongRunning) {
+                out.push(Choice::adapted(
+                    Endpoint::GeminiPredictLongRunning,
+                    MediaAdapter::OpenAiVideosToGeminiVeo,
+                ));
+            }
             if out.is_empty() {
                 return Err(Unsupported::new(format!(
-                    "账号「{}」未声明 /{} 所需的视频能力（openai_videos / ark_video_tasks）",
+                    "账号「{}」未声明 /{} 所需的视频能力（openai_videos / ark_video_tasks / minimax_video / gemini_veo）",
                     account.name,
                     downstream.path()
                 )));
@@ -522,9 +570,28 @@ fn media_choices(
                 )));
             }
         }
-        Endpoint::MinimaxVideoCreate
-        | Endpoint::MinimaxVideoQuery
-        | Endpoint::MinimaxFileRetrieve => {
+        Endpoint::MinimaxVideoCreate => {
+            if caps.has_minimax_video() && !rejected.contains(&Endpoint::MinimaxVideoCreate) {
+                out.push(Choice::native(
+                    Endpoint::MinimaxVideoCreate,
+                    Fidelity::Lossless,
+                ));
+            }
+            if caps.has_openai_videos() && !rejected.contains(&Endpoint::VideosCreate) {
+                out.push(Choice::adapted(
+                    Endpoint::VideosCreate,
+                    MediaAdapter::MinimaxToOpenAiVideos,
+                ));
+            }
+            if out.is_empty() {
+                return Err(Unsupported::new(format!(
+                    "账号「{}」未声明 /{} 所需的视频能力（minimax_video / openai_videos）",
+                    account.name,
+                    downstream.path()
+                )));
+            }
+        }
+        Endpoint::MinimaxVideoQuery | Endpoint::MinimaxFileRetrieve => {
             if caps.has_minimax_video() && !rejected.contains(&downstream) {
                 out.push(Choice::native(downstream, Fidelity::Lossless));
             } else {
@@ -1183,7 +1250,7 @@ mod tests {
             .is_err()
         );
 
-        // 5. openai_videos 账号：OpenAI Videos 原生、Ark 经适配可达。
+        // 5. openai_videos 账号：OpenAI Videos 原生、Ark / MiniMax / Gemini Veo 经适配可达。
         let mut oai_vid_acct = account(Protocol::OpenAiChat, true);
         oai_vid_acct.media_capabilities = Some(MediaCapabilities::from_iter([
             MediaCapability::OpenAiVideos,
@@ -1203,6 +1270,162 @@ mod tests {
                 Endpoint::VideosCreate,
                 MediaAdapter::ArkVideosToOpenAi
             )]
+        );
+        assert_eq!(
+            choices(
+                &oai_vid_acct,
+                Endpoint::MinimaxVideoCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::VideosCreate,
+                MediaAdapter::MinimaxToOpenAiVideos
+            )]
+        );
+        assert_eq!(
+            choices(
+                &oai_vid_acct,
+                Endpoint::GeminiPredictLongRunning,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::VideosCreate,
+                MediaAdapter::GeminiVeoToOpenAiVideos
+            )]
+        );
+
+        // 5b. minimax_video 账号：MiniMax 原生、OpenAI Videos 经适配可达、Ark 拒绝。
+        let mut mm_acct = account(Protocol::OpenAiChat, true);
+        mm_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::MinimaxVideo,
+        ]));
+        assert_eq!(
+            choices(
+                &mm_acct,
+                Endpoint::MinimaxVideoCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::native(
+                Endpoint::MinimaxVideoCreate,
+                Fidelity::Lossless
+            )]
+        );
+        assert_eq!(
+            choices(
+                &mm_acct,
+                Endpoint::VideosCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::MinimaxVideoCreate,
+                MediaAdapter::OpenAiVideosToMinimax
+            )]
+        );
+        assert!(
+            choices(
+                &mm_acct,
+                Endpoint::ArkVideoTasksCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 5c. gemini_veo 账号：Veo 原生、OpenAI Videos 经适配可达、Ark/MiniMax 拒绝；
+        //     与 openai_videos 同开时原生优先且受 MAX_ENDPOINTS_PER_TARGET 限制。
+        let mut veo_acct = account(Protocol::Gemini, false);
+        veo_acct.media_capabilities =
+            Some(MediaCapabilities::from_iter([MediaCapability::GeminiVeo]));
+        assert_eq!(
+            choices(
+                &veo_acct,
+                Endpoint::GeminiPredictLongRunning,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::native(
+                Endpoint::GeminiPredictLongRunning,
+                Fidelity::Lossless
+            )]
+        );
+        assert_eq!(
+            choices(
+                &veo_acct,
+                Endpoint::VideosCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![Choice::adapted(
+                Endpoint::GeminiPredictLongRunning,
+                MediaAdapter::OpenAiVideosToGeminiVeo
+            )]
+        );
+        assert!(
+            choices(
+                &veo_acct,
+                Endpoint::MinimaxVideoCreate,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .is_err()
+        );
+        let mut dual_veo_acct = account(Protocol::Gemini, false);
+        dual_veo_acct.media_capabilities = Some(MediaCapabilities::from_iter([
+            MediaCapability::GeminiVeo,
+            MediaCapability::OpenAiVideos,
+        ]));
+        assert_eq!(
+            choices(
+                &dual_veo_acct,
+                Endpoint::GeminiPredictLongRunning,
+                &translation,
+                &evidence,
+                true,
+                now,
+                &[],
+            )
+            .unwrap(),
+            vec![
+                Choice::native(Endpoint::GeminiPredictLongRunning, Fidelity::Lossless),
+                Choice::adapted(
+                    Endpoint::VideosCreate,
+                    MediaAdapter::GeminiVeoToOpenAiVideos
+                ),
+            ]
         );
 
         // 6. gemini_images 账号：OpenAI Images 经 ImagesToGemini 适配到 Gemini :generateContent；

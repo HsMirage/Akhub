@@ -55,7 +55,8 @@ pub struct ImageTaskMeta {
 /// 跨协议视频任务定位记录的附加元数据（写入 `upstream_resources.meta_json`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VideoResourceMeta {
-    /// `"openai_videos_to_ark"` 或 `"ark_videos_to_openai"`。
+    /// `"openai_videos_to_ark"`、`"ark_videos_to_openai"`、`"openai_videos_to_minimax"`、
+    /// `"minimax_videos_to_openai"`、`"openai_videos_to_gemini_veo"` 或 `"gemini_veo_to_openai_videos"`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,11 +71,24 @@ pub struct VideoResourceMeta {
     pub video_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame_url: Option<String>,
+    /// MiniMax 视频任务完成后的 `file_id` 缓存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    /// 上游 Gemini Veo LRO 资源名（如 `models/veo-3-real/operations/op-123`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_name: Option<String>,
+    /// 通过 `gemini_veo_to_openai_videos` 创建的上游 OpenAI 视频 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_video_id: Option<String>,
 }
 
 impl VideoResourceMeta {
     pub const ADAPTER_OPENAI_TO_ARK: &'static str = "openai_videos_to_ark";
     pub const ADAPTER_ARK_TO_OPENAI: &'static str = "ark_videos_to_openai";
+    pub const ADAPTER_OPENAI_TO_MINIMAX: &'static str = "openai_videos_to_minimax";
+    pub const ADAPTER_MINIMAX_TO_OPENAI: &'static str = "minimax_videos_to_openai";
+    pub const ADAPTER_OPENAI_TO_GEMINI_VEO: &'static str = "openai_videos_to_gemini_veo";
+    pub const ADAPTER_GEMINI_VEO_TO_OPENAI: &'static str = "gemini_veo_to_openai_videos";
 
     pub fn parse(raw: Option<&str>) -> Option<Self> {
         raw.and_then(|s| serde_json::from_str::<Self>(s).ok())
@@ -1215,6 +1229,12 @@ pub fn video_resolution_and_ratio_to_size(
         ("480p", "3:4") => "480x640",
         ("480p", "1:1") => "480x480",
         ("480p", "21:9") => "1120x480",
+        ("768p", "16:9") => "1280x768",
+        ("768p", "9:16") => "768x1280",
+        ("768p", "4:3") => "1024x768",
+        ("768p", "3:4") => "768x1024",
+        ("768p", "1:1") => "768x768",
+        ("768p", "21:9") => "1792x768",
         ("1080p", "16:9") => "1920x1080",
         ("1080p", "9:16") => "1080x1920",
         ("1080p", "4:3") => "1440x1080",
@@ -1426,6 +1446,9 @@ pub async fn build_ark_video_request_from_openai(
         ratio,
         video_url: None,
         last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
     };
     Ok((Value::Object(ark), meta))
 }
@@ -1670,6 +1693,9 @@ pub async fn build_openai_video_request_from_ark(
         ratio,
         video_url: None,
         last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
     };
 
     // 无参考文件时直接发送标准 OpenAI Videos JSON。
@@ -1937,6 +1963,952 @@ fn push_mp_file(
     );
     out.extend_from_slice(bytes);
     out.extend_from_slice(b"\r\n");
+}
+
+// =============================================================================
+// 4b. 视频跨协议双向适配（OpenAI /v1/videos* ↔ MiniMax /v1/video_generation）
+// =============================================================================
+
+/// 规范化 MiniMax 视频 `resolution` 字符串（如 `720p` / `768p` / `1080p` → `720P` / `768P` / `1080P`）。
+fn normalize_minimax_resolution(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "480p" => "480P".to_string(),
+        "512p" => "512P".to_string(),
+        "720p" => "720P".to_string(),
+        "768p" => "768P".to_string(),
+        "1080p" => "1080P".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 将下游 OpenAI `POST /v1/videos`（支持 JSON 与 `multipart/form-data`）转换为
+/// 上游 MiniMax `POST /v1/video_generation` JSON 请求体。
+pub async fn build_minimax_video_request_from_openai(
+    body: &Value,
+    raw: Option<&MultipartBody>,
+    upstream_model: &str,
+) -> Result<(Value, VideoResourceMeta), String> {
+    let mut prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut duration = parse_i64_or_string(body.get("seconds").or_else(|| body.get("duration")));
+    let mut size = body
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut resolution = body
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut ratio = body
+        .get("ratio")
+        .or_else(|| body.get("aspect_ratio"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut first_frame: Option<String> = None;
+    let mut last_frame: Option<String> = None;
+
+    let mut media_items: Vec<(&'static str, String, Option<&'static str>)> = Vec::new();
+    collect_openai_video_json_media(body, &mut media_items);
+    for (kind, url, role) in media_items {
+        if kind != "image_url" {
+            continue;
+        }
+        match role {
+            Some("last_frame") if last_frame.is_none() => last_frame = Some(url),
+            Some("first_frame") | None if first_frame.is_none() => first_frame = Some(url),
+            _ if first_frame.is_none() => first_frame = Some(url),
+            _ => {}
+        }
+    }
+
+    if let Some(mp) = raw {
+        let parts = mp
+            .extract_parts(MAX_MEDIA_FETCH_BYTES.saturating_mul(2))
+            .await
+            .map_err(|e| format!("解析 multipart 视频请求失败：{e}"))?;
+        for part in parts {
+            let field = part.name.trim_end_matches("[]");
+            if part.is_file() {
+                if part.data.is_empty() {
+                    continue;
+                }
+                let ct = part
+                    .content_type
+                    .as_deref()
+                    .filter(|s| !s.eq_ignore_ascii_case("application/octet-stream"))
+                    .unwrap_or_else(|| sniff_media_mime(&part.data, "image/png"));
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&part.data);
+                let data_uri = format!("data:{ct};base64,{b64}");
+                match field {
+                    "last_frame_image" | "end_frame" => last_frame = Some(data_uri),
+                    "first_frame_image" | "input_reference" | "image" | "images"
+                        if first_frame.is_none() =>
+                    {
+                        first_frame = Some(data_uri);
+                    }
+                    _ => {}
+                }
+            } else if let Ok(text) = std::str::from_utf8(&part.data) {
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                match field {
+                    "prompt" => prompt = text.to_string(),
+                    "seconds" | "duration" => duration = text.parse::<i64>().ok(),
+                    "size" => size = Some(text.to_string()),
+                    "resolution" => resolution = Some(text.to_string()),
+                    "ratio" | "aspect_ratio" => ratio = Some(text.to_string()),
+                    "first_frame_image" | "input_reference" | "image" | "image_url" => {
+                        if first_frame.is_none() {
+                            first_frame = Some(text.to_string());
+                        }
+                    }
+                    "last_frame_image" | "end_frame" => last_frame = Some(text.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if prompt.is_empty() && first_frame.is_none() {
+        return Err("视频生成请求缺少 prompt 或参考图".to_string());
+    }
+
+    let (inferred_res, inferred_rat) = size
+        .as_deref()
+        .map(video_size_to_resolution_and_ratio)
+        .unwrap_or((None, None));
+    if resolution.is_none() {
+        resolution = inferred_res.map(str::to_string);
+    }
+    if ratio.is_none() {
+        ratio = inferred_rat.map(str::to_string);
+    }
+    if size.is_none() {
+        size = video_resolution_and_ratio_to_size(resolution.as_deref(), ratio.as_deref());
+    }
+
+    let mut req = Map::new();
+    req.insert("model".into(), Value::String(upstream_model.to_string()));
+    if !prompt.is_empty() {
+        req.insert("prompt".into(), Value::String(prompt));
+    }
+    if let Some(d) = duration.filter(|d| *d > 0) {
+        req.insert("duration".into(), Value::Number(d.into()));
+    }
+    if let Some(res) = &resolution {
+        req.insert(
+            "resolution".into(),
+            Value::String(normalize_minimax_resolution(res)),
+        );
+    }
+    if let Some(ff) = first_frame {
+        req.insert("first_frame_image".into(), Value::String(ff));
+    }
+    if let Some(lf) = last_frame {
+        req.insert("last_frame_image".into(), Value::String(lf));
+    }
+
+    let meta = VideoResourceMeta {
+        upstream_adapter: Some(VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX.to_string()),
+        seconds: duration.filter(|d| *d > 0).map(|d| d.to_string()),
+        size,
+        resolution: resolution.map(|r| normalize_minimax_resolution(&r)),
+        ratio,
+        video_url: None,
+        last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
+    };
+    Ok((Value::Object(req), meta))
+}
+
+/// 从 MiniMax 视频查询响应中提取 `file_id`。
+pub fn extract_minimax_file_id(val: &Value) -> Option<String> {
+    val.get("file_id")
+        .or_else(|| val.pointer("/file/file_id"))
+        .and_then(|v| match v {
+            Value::String(s) => {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+}
+
+/// 从 MiniMax 文件检索响应中提取 `download_url`。
+pub fn extract_minimax_download_url(val: &Value) -> Option<String> {
+    val.pointer("/file/download_url")
+        .or_else(|| val.get("download_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 检查 MiniMax 响应中的业务错误（`base_resp.status_code != 0`）。
+pub fn check_minimax_base_resp_error(val: &Value) -> Option<String> {
+    let code = val
+        .pointer("/base_resp/status_code")
+        .and_then(Value::as_i64)?;
+    if code == 0 {
+        return None;
+    }
+    let msg = val
+        .pointer("/base_resp/status_msg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MiniMax 视频接口返回业务错误");
+    Some(format!("{msg}（status_code={code}）"))
+}
+
+/// 将上游 MiniMax 视频任务响应（创建或查询）转换为标准 OpenAI Video 对象。
+pub fn translate_minimax_task_to_openai_video(
+    minimax: &Value,
+    logical_model: &str,
+    existing_id: Option<&str>,
+    meta: Option<&VideoResourceMeta>,
+) -> Result<Value, String> {
+    let id = minimax
+        .get("task_id")
+        .and_then(|v| match v {
+            Value::String(s) => {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .or_else(|| {
+            existing_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| "MiniMax 视频响应缺少 task_id 字段".to_string())?;
+    let raw_status = minimax.get("status").and_then(Value::as_str).unwrap_or("");
+    let status = match raw_status.to_ascii_lowercase().as_str() {
+        "" | "queueing" | "preparing" | "pending" | "queued" => "queued",
+        "processing" | "running" | "in_progress" => "in_progress",
+        "success" | "succeeded" | "completed" => "completed",
+        "fail" | "failed" | "error" | "cancelled" | "canceled" => "failed",
+        _ => "queued",
+    };
+    let progress = match status {
+        "completed" => 100,
+        "in_progress" => 50,
+        _ => 0,
+    };
+    let created_at = minimax
+        .get("created_at")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(crate::storage::now_unix);
+
+    let mut obj = Map::new();
+    obj.insert("id".into(), Value::String(id));
+    obj.insert("object".into(), Value::String("video".to_string()));
+    obj.insert("model".into(), Value::String(logical_model.to_string()));
+    obj.insert("status".into(), Value::String(status.to_string()));
+    obj.insert("progress".into(), Value::Number(progress.into()));
+    obj.insert("created_at".into(), Value::Number(created_at.into()));
+
+    if status == "completed" {
+        obj.insert("completed_at".into(), Value::Number(created_at.into()));
+    }
+    if let Some(sec) = meta.and_then(|m| m.seconds.clone()) {
+        obj.insert("seconds".into(), Value::String(sec));
+    }
+    let width = minimax.get("video_width").and_then(Value::as_u64);
+    let height = minimax.get("video_height").and_then(Value::as_u64);
+    let size = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+        _ => meta.and_then(|m| m.size.clone()),
+    };
+    if let Some(sz) = size {
+        obj.insert("size".into(), Value::String(sz));
+    }
+    if status == "failed" {
+        let msg = check_minimax_base_resp_error(minimax)
+            .or_else(|| {
+                minimax
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "MiniMax 视频任务失败".to_string());
+        obj.insert("error".into(), json!({"message": msg}));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// 将下游 MiniMax `POST /v1/video_generation` JSON 请求转换为上游 OpenAI `POST /v1/videos` 请求。
+pub async fn build_openai_video_request_from_minimax(
+    state: &SharedState,
+    allow_private: bool,
+    minimax_body: &Value,
+    upstream_model: &str,
+) -> Result<(AdaptedUpstreamPayload, VideoResourceMeta), String> {
+    let prompt = minimax_body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let duration = parse_i64_or_string(minimax_body.get("duration"));
+    let resolution = minimax_body
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let size = video_resolution_and_ratio_to_size(resolution.as_deref(), None);
+
+    let first_frame = minimax_body
+        .get("first_frame_image")
+        .or_else(|| minimax_body.get("input_reference"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let last_frame = minimax_body
+        .get("last_frame_image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if prompt.is_empty() && first_frame.is_none() {
+        return Err("MiniMax 视频请求缺少 prompt 或 first_frame_image".to_string());
+    }
+
+    let meta = VideoResourceMeta {
+        upstream_adapter: Some(VideoResourceMeta::ADAPTER_MINIMAX_TO_OPENAI.to_string()),
+        seconds: duration.filter(|d| *d > 0).map(|d| d.to_string()),
+        size: size.clone(),
+        resolution,
+        ratio: None,
+        video_url: None,
+        last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
+    };
+
+    if first_frame.is_none() && last_frame.is_none() {
+        let mut obj = Map::new();
+        obj.insert("model".into(), Value::String(upstream_model.to_string()));
+        if !prompt.is_empty() {
+            obj.insert("prompt".into(), Value::String(prompt));
+        }
+        if let Some(d) = duration.filter(|d| *d > 0) {
+            obj.insert("seconds".into(), Value::String(d.to_string()));
+        }
+        if let Some(sz) = size {
+            obj.insert("size".into(), Value::String(sz));
+        }
+        return Ok((AdaptedUpstreamPayload::Json(Value::Object(obj)), meta));
+    }
+
+    let boundary = format!("----akhub-mm-{}", crate::storage::now_unix());
+    let mut mp = Vec::new();
+    push_mp_text(&mut mp, &boundary, "model", upstream_model);
+    if !prompt.is_empty() {
+        push_mp_text(&mut mp, &boundary, "prompt", &prompt);
+    }
+    if let Some(d) = duration.filter(|d| *d > 0) {
+        push_mp_text(&mut mp, &boundary, "seconds", &d.to_string());
+    }
+    if let Some(sz) = &size {
+        push_mp_text(&mut mp, &boundary, "size", sz);
+    }
+    if let Some(ff) = &first_frame {
+        let (bytes, mime) = resolve_media_bytes(state, ff, allow_private).await?;
+        let ext = ext_for_mime(&mime);
+        push_mp_file(
+            &mut mp,
+            &boundary,
+            "input_reference",
+            &format!("first_frame.{ext}"),
+            &mime,
+            &bytes,
+        );
+    }
+    if let Some(lf) = &last_frame {
+        let (bytes, mime) = resolve_media_bytes(state, lf, allow_private).await?;
+        let ext = ext_for_mime(&mime);
+        push_mp_file(
+            &mut mp,
+            &boundary,
+            "last_frame_image",
+            &format!("last_frame.{ext}"),
+            &mime,
+            &bytes,
+        );
+    }
+    mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((
+        AdaptedUpstreamPayload::Multipart {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            body: mp,
+        },
+        meta,
+    ))
+}
+
+/// 将上游 OpenAI Video 创建响应转换为 MiniMax `POST /v1/video_generation` 响应。
+pub fn translate_openai_video_to_minimax_create(openai: &Value) -> Result<Value, String> {
+    let id = openai
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OpenAI 视频创建响应缺少 id 字段".to_string())?;
+    Ok(json!({
+        "task_id": id,
+        "base_resp": {"status_code": 0, "status_msg": "success"}
+    }))
+}
+
+/// 将上游 OpenAI Video 状态响应转换为 MiniMax `GET /v1/query/video_generation` 响应。
+pub fn translate_openai_video_to_minimax_query(
+    openai: &Value,
+    file_id: Option<&str>,
+) -> Result<Value, String> {
+    let id = openai
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OpenAI 视频响应缺少 id 字段".to_string())?;
+    let raw_status = openai
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    let (status, base_code, base_msg) = match raw_status.to_ascii_lowercase().as_str() {
+        "queued" | "pending" => ("Queueing", 0, "success".to_string()),
+        "in_progress" | "processing" | "running" => ("Processing", 0, "success".to_string()),
+        "completed" | "succeeded" => ("Success", 0, "success".to_string()),
+        "failed" | "cancelled" | "canceled" | "expired" => {
+            let msg = openai
+                .pointer("/error/message")
+                .or_else(|| openai.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("视频生成失败")
+                .to_string();
+            ("Fail", 1, msg)
+        }
+        _ => ("Queueing", 0, "success".to_string()),
+    };
+    let mut obj = Map::new();
+    obj.insert("task_id".into(), Value::String(id.to_string()));
+    obj.insert("status".into(), Value::String(status.to_string()));
+    if status == "Success"
+        && let Some(fid) = file_id.filter(|s| !s.is_empty())
+    {
+        obj.insert("file_id".into(), Value::String(fid.to_string()));
+    }
+    if let Some(sz) = openai.get("size").and_then(Value::as_str)
+        && let Some((w, h)) = parse_wxh(sz)
+    {
+        obj.insert("video_width".into(), Value::Number(w.into()));
+        obj.insert("video_height".into(), Value::Number(h.into()));
+    }
+    obj.insert(
+        "base_resp".into(),
+        json!({"status_code": base_code, "status_msg": base_msg}),
+    );
+    Ok(Value::Object(obj))
+}
+
+// =============================================================================
+// 4c. 视频跨协议双向适配（OpenAI /v1/videos* ↔ Gemini Veo :predictLongRunning）
+// =============================================================================
+
+/// 将包含 `/` 的 Gemini LRO `name`（如 `models/veo-3/operations/op-1`）编码为
+/// 单路径段安全的 OpenAI 视频 ID，避免 Axum `/v1/videos/{video_id}` 路由 404。
+pub fn encode_veo_video_id(operation_name: &str) -> String {
+    format!(
+        "veo_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(operation_name.as_bytes())
+    )
+}
+
+/// 从 Gemini Veo LRO 响应中提取生成的视频 URI。
+pub fn extract_gemini_veo_video_uri(op: &Value) -> Option<String> {
+    op.pointer("/response/generateVideoResponse/generatedSamples/0/video/uri")
+        .or_else(|| op.pointer("/response/generatedVideos/0/video/uri"))
+        .or_else(|| op.pointer("/response/videos/0/uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 将下游 OpenAI `POST /v1/videos`（JSON 或 multipart）转换为上游 Gemini Veo
+/// `POST /v1beta/models/{model}:predictLongRunning` JSON 请求体。
+pub async fn build_gemini_veo_request_from_openai(
+    state: &SharedState,
+    allow_private: bool,
+    body: &Value,
+    raw: Option<&MultipartBody>,
+    _upstream_model: &str,
+) -> Result<(Value, VideoResourceMeta), String> {
+    let mut prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut duration = parse_i64_or_string(body.get("seconds").or_else(|| body.get("duration")));
+    let mut size = body
+        .get("size")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut resolution = body
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut ratio = body
+        .get("ratio")
+        .or_else(|| body.get("aspect_ratio"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut generate_audio =
+        parse_bool_or_string(body.get("generate_audio").or_else(|| body.get("audio")));
+
+    let mut first_image_raw: Option<String> = None;
+    let mut last_image_raw: Option<String> = None;
+    let mut first_image_bytes: Option<(Vec<u8>, String)> = None;
+    let mut last_image_bytes: Option<(Vec<u8>, String)> = None;
+
+    let mut media_items: Vec<(&'static str, String, Option<&'static str>)> = Vec::new();
+    collect_openai_video_json_media(body, &mut media_items);
+    for (kind, url, role) in media_items {
+        if kind != "image_url" {
+            continue;
+        }
+        match role {
+            Some("last_frame") if last_image_raw.is_none() => last_image_raw = Some(url),
+            Some("first_frame") | None if first_image_raw.is_none() => first_image_raw = Some(url),
+            _ if first_image_raw.is_none() => first_image_raw = Some(url),
+            _ => {}
+        }
+    }
+
+    if let Some(mp) = raw {
+        let parts = mp
+            .extract_parts(MAX_MEDIA_FETCH_BYTES.saturating_mul(2))
+            .await
+            .map_err(|e| format!("解析 multipart 视频请求失败：{e}"))?;
+        for part in parts {
+            let field = part.name.trim_end_matches("[]");
+            if part.is_file() {
+                if part.data.is_empty() {
+                    continue;
+                }
+                let ct = part
+                    .content_type
+                    .as_deref()
+                    .filter(|s| !s.eq_ignore_ascii_case("application/octet-stream"))
+                    .unwrap_or_else(|| sniff_media_mime(&part.data, "image/png"))
+                    .to_string();
+                match field {
+                    "last_frame_image" | "end_frame" => last_image_bytes = Some((part.data, ct)),
+                    "first_frame_image" | "input_reference" | "image" | "images"
+                        if first_image_bytes.is_none() =>
+                    {
+                        first_image_bytes = Some((part.data, ct));
+                    }
+                    _ => {}
+                }
+            } else if let Ok(text) = std::str::from_utf8(&part.data) {
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                match field {
+                    "prompt" => prompt = text.to_string(),
+                    "seconds" | "duration" => duration = text.parse::<i64>().ok(),
+                    "size" => size = Some(text.to_string()),
+                    "resolution" => resolution = Some(text.to_string()),
+                    "ratio" | "aspect_ratio" => ratio = Some(text.to_string()),
+                    "generate_audio" | "audio" => generate_audio = parse_str_bool(text),
+                    "first_frame_image" | "input_reference" | "image" | "image_url" => {
+                        if first_image_raw.is_none() {
+                            first_image_raw = Some(text.to_string());
+                        }
+                    }
+                    "last_frame_image" | "end_frame" => last_image_raw = Some(text.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if first_image_bytes.is_none()
+        && let Some(raw_img) = &first_image_raw
+    {
+        first_image_bytes = Some(resolve_media_bytes(state, raw_img, allow_private).await?);
+    }
+    if last_image_bytes.is_none()
+        && let Some(raw_img) = &last_image_raw
+    {
+        last_image_bytes = Some(resolve_media_bytes(state, raw_img, allow_private).await?);
+    }
+
+    if prompt.is_empty() && first_image_bytes.is_none() {
+        return Err("视频生成请求缺少 prompt 或参考图".to_string());
+    }
+
+    let (inferred_res, inferred_rat) = size
+        .as_deref()
+        .map(video_size_to_resolution_and_ratio)
+        .unwrap_or((None, None));
+    if resolution.is_none() {
+        resolution = inferred_res.map(str::to_string);
+    }
+    if ratio.is_none() {
+        ratio = inferred_rat.map(str::to_string);
+    }
+    if size.is_none() {
+        size = video_resolution_and_ratio_to_size(resolution.as_deref(), ratio.as_deref());
+    }
+
+    let mut instance = Map::new();
+    if !prompt.is_empty() {
+        instance.insert("prompt".into(), Value::String(prompt));
+    }
+    if let Some((bytes, mime)) = first_image_bytes {
+        instance.insert(
+            "image".into(),
+            json!({
+                "bytesBase64Encoded": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": mime
+            }),
+        );
+    }
+    if let Some((bytes, mime)) = last_image_bytes {
+        instance.insert(
+            "lastFrame".into(),
+            json!({
+                "bytesBase64Encoded": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": mime
+            }),
+        );
+    }
+
+    let mut params = Map::new();
+    if let Some(rat) = &ratio {
+        params.insert("aspectRatio".into(), Value::String(rat.clone()));
+    }
+    if let Some(d) = duration.filter(|d| *d > 0) {
+        params.insert("durationSeconds".into(), Value::Number(d.into()));
+    }
+    if let Some(res) = &resolution {
+        params.insert("resolution".into(), Value::String(res.to_ascii_lowercase()));
+    }
+    if let Some(audio) = generate_audio {
+        params.insert("generateAudio".into(), Value::Bool(audio));
+    }
+
+    let mut req = Map::new();
+    req.insert(
+        "instances".into(),
+        Value::Array(vec![Value::Object(instance)]),
+    );
+    if !params.is_empty() {
+        req.insert("parameters".into(), Value::Object(params));
+    }
+
+    let meta = VideoResourceMeta {
+        upstream_adapter: Some(VideoResourceMeta::ADAPTER_OPENAI_TO_GEMINI_VEO.to_string()),
+        seconds: duration.filter(|d| *d > 0).map(|d| d.to_string()),
+        size,
+        resolution,
+        ratio,
+        video_url: None,
+        last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
+    };
+    Ok((Value::Object(req), meta))
+}
+
+/// 将上游 Gemini Veo LRO 响应转换为标准 OpenAI Video 对象，同时返回原始 `operation_name`。
+pub fn translate_gemini_veo_op_to_openai_video(
+    op: &Value,
+    logical_model: &str,
+    existing_video_id: Option<&str>,
+    is_poll: bool,
+    meta: Option<&VideoResourceMeta>,
+) -> Result<(Value, String), String> {
+    let op_name = op
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| meta.and_then(|m| m.operation_name.clone()))
+        .ok_or_else(|| "Gemini Veo 响应缺少 operation name 字段".to_string())?;
+    let video_id = existing_video_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| encode_veo_video_id(&op_name));
+
+    let done = op.get("done").and_then(Value::as_bool).unwrap_or(false);
+    let err = op.get("error").filter(|v| !v.is_null());
+    let (status, progress) = if err.is_some() {
+        ("failed", 0)
+    } else if done {
+        ("completed", 100)
+    } else if is_poll {
+        ("in_progress", 50)
+    } else {
+        ("queued", 0)
+    };
+    let created_at = crate::storage::now_unix();
+    let mut obj = Map::new();
+    obj.insert("id".into(), Value::String(video_id));
+    obj.insert("object".into(), Value::String("video".to_string()));
+    obj.insert("model".into(), Value::String(logical_model.to_string()));
+    obj.insert("status".into(), Value::String(status.to_string()));
+    obj.insert("progress".into(), Value::Number(progress.into()));
+    obj.insert("created_at".into(), Value::Number(created_at.into()));
+    if status == "completed" {
+        obj.insert("completed_at".into(), Value::Number(created_at.into()));
+    }
+    if let Some(sec) = meta.and_then(|m| m.seconds.clone()) {
+        obj.insert("seconds".into(), Value::String(sec));
+    }
+    if let Some(sz) = meta.and_then(|m| m.size.clone()) {
+        obj.insert("size".into(), Value::String(sz));
+    }
+    if let Some(err_val) = err {
+        obj.insert("error".into(), err_val.clone());
+    }
+    Ok((Value::Object(obj), op_name))
+}
+
+/// 将下游 Gemini Veo `POST /v1beta/models/{model}:predictLongRunning` JSON 请求转换为
+/// 上游 OpenAI `POST /v1/videos` 请求。
+pub async fn build_openai_video_request_from_gemini_veo(
+    state: &SharedState,
+    allow_private: bool,
+    veo_body: &Value,
+    upstream_model: &str,
+) -> Result<(AdaptedUpstreamPayload, VideoResourceMeta), String> {
+    let instance = veo_body
+        .get("instances")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let prompt = instance
+        .and_then(|v| v.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let params = veo_body.get("parameters");
+    let duration = params.and_then(|p| {
+        parse_i64_or_string(
+            p.get("durationSeconds")
+                .or_else(|| p.get("duration_seconds")),
+        )
+    });
+    let resolution = params
+        .and_then(|p| p.get("resolution"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ratio = params
+        .and_then(|p| p.get("aspectRatio").or_else(|| p.get("aspect_ratio")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let size = video_resolution_and_ratio_to_size(resolution.as_deref(), ratio.as_deref());
+
+    let image_bytes = if let Some(img) = instance.and_then(|v| v.get("image")) {
+        if let Some(b64) = img
+            .get("bytesBase64Encoded")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|_| "Veo image.bytesBase64Encoded 解码失败".to_string())?;
+            if bytes.len() > MAX_MEDIA_FETCH_BYTES {
+                return Err(format!("参考图体积超过上限 {MAX_MEDIA_FETCH_BYTES} 字节"));
+            }
+            let mime = img
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| sniff_media_mime(&bytes, "image/png").to_string());
+            Some((bytes, mime))
+        } else if let Some(uri) = img
+            .get("uri")
+            .or_else(|| img.get("gcsUri"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(resolve_media_bytes(state, uri, allow_private).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if prompt.is_empty() && image_bytes.is_none() {
+        return Err("Gemini Veo 请求缺少 instances[0].prompt 或 image".to_string());
+    }
+
+    let meta = VideoResourceMeta {
+        upstream_adapter: Some(VideoResourceMeta::ADAPTER_GEMINI_VEO_TO_OPENAI.to_string()),
+        seconds: duration.filter(|d| *d > 0).map(|d| d.to_string()),
+        size: size.clone(),
+        resolution,
+        ratio,
+        video_url: None,
+        last_frame_url: None,
+        file_id: None,
+        operation_name: None,
+        upstream_video_id: None,
+    };
+
+    if image_bytes.is_none() {
+        let mut obj = Map::new();
+        obj.insert("model".into(), Value::String(upstream_model.to_string()));
+        if !prompt.is_empty() {
+            obj.insert("prompt".into(), Value::String(prompt));
+        }
+        if let Some(d) = duration.filter(|d| *d > 0) {
+            obj.insert("seconds".into(), Value::String(d.to_string()));
+        }
+        if let Some(sz) = size {
+            obj.insert("size".into(), Value::String(sz));
+        }
+        return Ok((AdaptedUpstreamPayload::Json(Value::Object(obj)), meta));
+    }
+
+    let (bytes, mime) = image_bytes.unwrap();
+    let ext = ext_for_mime(&mime);
+    let boundary = format!("----akhub-veo-{}", crate::storage::now_unix());
+    let mut mp = Vec::new();
+    push_mp_text(&mut mp, &boundary, "model", upstream_model);
+    if !prompt.is_empty() {
+        push_mp_text(&mut mp, &boundary, "prompt", &prompt);
+    }
+    if let Some(d) = duration.filter(|d| *d > 0) {
+        push_mp_text(&mut mp, &boundary, "seconds", &d.to_string());
+    }
+    if let Some(sz) = &size {
+        push_mp_text(&mut mp, &boundary, "size", sz);
+    }
+    push_mp_file(
+        &mut mp,
+        &boundary,
+        "input_reference",
+        &format!("reference.{ext}"),
+        &mime,
+        &bytes,
+    );
+    mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((
+        AdaptedUpstreamPayload::Multipart {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            body: mp,
+        },
+        meta,
+    ))
+}
+
+/// 将上游 OpenAI Video 状态响应转换为 Gemini Veo LRO 对象。
+pub fn translate_openai_video_to_gemini_veo_op(
+    openai: &Value,
+    operation_name: &str,
+    download_url: Option<&str>,
+) -> Result<Value, String> {
+    let raw_status = openai
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    match raw_status.to_ascii_lowercase().as_str() {
+        "completed" | "succeeded" => {
+            let mut sample = Map::new();
+            let mut video_obj = Map::new();
+            if let Some(url) = download_url.filter(|s| !s.is_empty()) {
+                video_obj.insert("uri".into(), Value::String(url.to_string()));
+            }
+            sample.insert("video".into(), Value::Object(video_obj));
+            Ok(json!({
+                "name": operation_name,
+                "done": true,
+                "response": {
+                    "@type": "type.googleapis.com/google.ai.generativelanguage.v1beta.PredictLongRunningResponse",
+                    "generateVideoResponse": {
+                        "generatedSamples": [Value::Object(sample)]
+                    }
+                }
+            }))
+        }
+        "failed" | "cancelled" | "canceled" | "expired" => {
+            let msg = openai
+                .pointer("/error/message")
+                .or_else(|| openai.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("视频生成失败");
+            Ok(json!({
+                "name": operation_name,
+                "done": true,
+                "error": {
+                    "code": 13,
+                    "message": msg
+                }
+            }))
+        }
+        _ => {
+            let progress = openai.get("progress").and_then(Value::as_i64).unwrap_or(0);
+            Ok(json!({
+                "name": operation_name,
+                "done": false,
+                "metadata": {
+                    "status": raw_status,
+                    "progress": progress
+                }
+            }))
+        }
+    }
 }
 
 // =============================================================================
@@ -3347,5 +4319,118 @@ mod tests {
         assert_eq!(oai_from_imagen["n"], 2);
         assert_eq!(oai_from_imagen["size"], "2560x1440");
         assert_eq!(oai_from_imagen["response_format"], "b64_json");
+    }
+
+    #[tokio::test]
+    async fn minimax_and_gemini_veo_video_adapters_roundtrip() {
+        // 1. OpenAI Videos -> MiniMax
+        let (mm_req, mm_meta) = build_minimax_video_request_from_openai(
+            &json!({
+                "prompt": "ocean waves at dusk",
+                "seconds": "6",
+                "size": "1280x720",
+                "first_frame_image": "https://cdn.example/frame.png"
+            }),
+            None,
+            "MiniMax-Hailuo-02",
+        )
+        .await
+        .unwrap();
+        assert_eq!(mm_req["model"], "MiniMax-Hailuo-02");
+        assert_eq!(mm_req["prompt"], "ocean waves at dusk");
+        assert_eq!(mm_req["duration"], 6);
+        assert_eq!(mm_req["resolution"], "720P");
+        assert_eq!(mm_req["first_frame_image"], "https://cdn.example/frame.png");
+        assert_eq!(
+            mm_meta.upstream_adapter.as_deref(),
+            Some(VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX)
+        );
+
+        let oai_from_mm = translate_minimax_task_to_openai_video(
+            &json!({
+                "task_id": "mm_123",
+                "status": "Success",
+                "file_id": "f_999",
+                "video_width": 1280,
+                "video_height": 720,
+                "base_resp": {"status_code": 0}
+            }),
+            "hailuo-video",
+            None,
+            Some(&mm_meta),
+        )
+        .unwrap();
+        assert_eq!(oai_from_mm["id"], "mm_123");
+        assert_eq!(oai_from_mm["status"], "completed");
+        assert_eq!(oai_from_mm["progress"], 100);
+        assert_eq!(oai_from_mm["size"], "1280x720");
+        assert_eq!(oai_from_mm["seconds"], "6");
+        assert_eq!(
+            check_minimax_base_resp_error(
+                &json!({"base_resp": {"status_code": 1004, "status_msg": "bad key"}})
+            ),
+            Some("bad key（status_code=1004）".to_string())
+        );
+
+        let mm_create =
+            translate_openai_video_to_minimax_create(&json!({"id": "vid_abc"})).unwrap();
+        assert_eq!(mm_create["task_id"], "vid_abc");
+        let mm_query = translate_openai_video_to_minimax_query(
+            &json!({"id": "vid_abc", "status": "completed", "size": "768x1280"}),
+            Some("vid_abc"),
+        )
+        .unwrap();
+        assert_eq!(mm_query["status"], "Success");
+        assert_eq!(mm_query["file_id"], "vid_abc");
+        assert_eq!(mm_query["video_width"], 768);
+        assert_eq!(mm_query["video_height"], 1280);
+
+        // 2. OpenAI Videos -> Gemini Veo LRO
+        let veo_id = encode_veo_video_id("models/veo-3/operations/op-1");
+        assert!(!veo_id.contains('/'));
+        assert!(veo_id.starts_with("veo_"));
+        let (oai_from_veo, op_name) = translate_gemini_veo_op_to_openai_video(
+            &json!({
+                "name": "models/veo-3/operations/op-1",
+                "done": true,
+                "response": {
+                    "generateVideoResponse": {
+                        "generatedSamples": [
+                            {"video": {"uri": "https://cdn.example/veo.mp4"}}
+                        ]
+                    }
+                }
+            }),
+            "veo-3",
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(op_name, "models/veo-3/operations/op-1");
+        assert_eq!(oai_from_veo["id"], veo_id);
+        assert_eq!(oai_from_veo["status"], "completed");
+        assert_eq!(
+            extract_gemini_veo_video_uri(&json!({
+                "response": {"generatedVideos": [{"video": {"uri": "https://cdn.example/v2.mp4"}}]}
+            })),
+            Some("https://cdn.example/v2.mp4".to_string())
+        );
+
+        let veo_from_oai = translate_openai_video_to_gemini_veo_op(
+            &json!({"id": "vid_veo", "status": "completed"}),
+            "models/veo-3/operations/vid_veo",
+            Some("https://cdn.example/out.mp4"),
+        )
+        .unwrap();
+        assert_eq!(veo_from_oai["done"], true);
+        assert_eq!(
+            veo_from_oai["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"],
+            "https://cdn.example/out.mp4"
+        );
+        assert_eq!(
+            video_resolution_and_ratio_to_size(Some("768P"), Some("16:9")),
+            Some("1280x768".to_string())
+        );
     }
 }

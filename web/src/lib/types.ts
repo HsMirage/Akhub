@@ -6,6 +6,93 @@ export type Protocol =
   | "anthropic_messages"
   | "gemini";
 
+export type MediaCapability =
+  | "native_images"
+  | "chat_images"
+  | "chat_to_images"
+  | "gemini_images"
+  | "gemini_imagen"
+  | "openai_videos"
+  | "ark_video_tasks"
+  | "minimax_video"
+  | "gemini_veo";
+
+export interface MediaCapabilityMeta {
+  value: MediaCapability;
+  group: "image" | "video";
+  label: string;
+  hint: string;
+}
+
+export const MEDIA_CAPABILITY_META: MediaCapabilityMeta[] = [
+  {
+    value: "native_images",
+    group: "image",
+    label: "原生 Images",
+    hint: "上游支持 OpenAI /v1/images/* 接口",
+  },
+  {
+    value: "chat_images",
+    group: "image",
+    label: "Chat 生图",
+    hint: "上游支持通过 /v1/chat/completions 返回图片",
+  },
+  {
+    value: "chat_to_images",
+    group: "image",
+    label: "Chat→生图",
+    hint: "显式将下游 Chat 请求适配到上游生图接口",
+  },
+  {
+    value: "gemini_images",
+    group: "image",
+    label: "Gemini 生图",
+    hint: "上游支持 Gemini :generateContent 原生多模态生图",
+  },
+  {
+    value: "gemini_imagen",
+    group: "image",
+    label: "Gemini Imagen",
+    hint: "上游支持 Gemini Imagen :predict 接口",
+  },
+  {
+    value: "openai_videos",
+    group: "video",
+    label: "OpenAI 视频",
+    hint: "上游支持 /v1/videos* 视频接口",
+  },
+  {
+    value: "ark_video_tasks",
+    group: "video",
+    label: "Ark 视频",
+    hint: "上游支持火山方舟 Ark / Seedance 视频任务接口",
+  },
+  {
+    value: "minimax_video",
+    group: "video",
+    label: "MiniMax 视频",
+    hint: "上游支持 /v1/video_generation 视频接口",
+  },
+  {
+    value: "gemini_veo",
+    group: "video",
+    label: "Gemini Veo",
+    hint: "上游支持 :predictLongRunning 视频长任务接口",
+  },
+];
+
+export const MEDIA_CAPABILITY_LABELS: Record<MediaCapability, string> = {
+  native_images: "原生 Images",
+  chat_images: "Chat 生图",
+  chat_to_images: "Chat→生图",
+  gemini_images: "Gemini 生图",
+  gemini_imagen: "Gemini Imagen",
+  openai_videos: "OpenAI 视频",
+  ark_video_tasks: "Ark 视频",
+  minimax_video: "MiniMax 视频",
+  gemini_veo: "Gemini Veo",
+};
+
 
 /** 倍率来源：手动，或由后台探针周期刷新的两种自动来源（§11.2）。 */
 export type MultiplierMode = "manual" | "sub2api" | "new_api";
@@ -161,6 +248,8 @@ export interface Account {
   management_url: string | null;
   preferred_protocol: Protocol;
   adaptive_protocol: boolean;
+  /** 账号级媒体端点能力声明（null 表示沿用传统协议族推测规则）。 */
+  media_capabilities?: MediaCapability[] | null;
   default_priority: number;
   calibration: string;
   multiplier_mode: MultiplierMode;
@@ -345,6 +434,8 @@ export interface AccountModel {
   effective_video_price?: string | null;
   /** 上游视频分辨率分档按秒基准单价（未乘倍率）。 */
   upstream_video_price_tiers?: Record<string, string>;
+  /** 模型级媒体端点能力覆盖（null 表示继承账号级配置）。 */
+  media_capabilities?: MediaCapability[] | null;
 }
 
 /** 同步账号模型按次价格的响应。 */
@@ -532,6 +623,10 @@ export interface DispatchTarget {
   price_block_reason?: string | null;
   /** 若静态放行但某些高档位（如 4K / 1080p）存在倒挂风险，返回提示文案。 */
   tier_risk_notice?: string | null;
+  /** 模型级媒体端点能力覆盖（null 表示继承账号级）。 */
+  media_capabilities?: MediaCapability[] | null;
+  /** 生效的媒体端点能力集合（模型级优先于账号级）。 */
+  effective_media_capabilities?: MediaCapability[] | null;
 }
 
 export interface RequestRecord {

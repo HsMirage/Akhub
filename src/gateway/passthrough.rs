@@ -3435,6 +3435,114 @@ impl Walk<'_> {
                         }
                     }
                 }
+                endpoints::MediaAdapter::OpenAiVideosToMinimax => {
+                    let (body, meta) = media::build_minimax_video_request_from_openai(
+                        &self.forward.body,
+                        self.forward.raw.as_ref(),
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: Some(meta),
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::MinimaxToOpenAiVideos => {
+                    let (payload, meta) = media::build_openai_video_request_from_minimax(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    match payload {
+                        media::AdaptedUpstreamPayload::Json(body) => Ok(Prepared {
+                            endpoint: choice.endpoint,
+                            body,
+                            multipart_model: None,
+                            adapted_multipart: None,
+                            media_adapter: Some(adapter),
+                            video_meta: Some(meta),
+                            degraded: Vec::new(),
+                        }),
+                        media::AdaptedUpstreamPayload::Multipart { content_type, body } => {
+                            let ct = HeaderValue::from_str(&content_type).map_err(|_| {
+                                terminal_err("构造 multipart Content-Type 失败".into())
+                            })?;
+                            Ok(Prepared {
+                                endpoint: choice.endpoint,
+                                body: serde_json::Value::Null,
+                                multipart_model: None,
+                                adapted_multipart: Some((ct, body)),
+                                media_adapter: Some(adapter),
+                                video_meta: Some(meta),
+                                degraded: Vec::new(),
+                            })
+                        }
+                    }
+                }
+                endpoints::MediaAdapter::OpenAiVideosToGeminiVeo => {
+                    let (body, meta) = media::build_gemini_veo_request_from_openai(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                        self.forward.raw.as_ref(),
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    Ok(Prepared {
+                        endpoint: choice.endpoint,
+                        body,
+                        multipart_model: None,
+                        adapted_multipart: None,
+                        media_adapter: Some(adapter),
+                        video_meta: Some(meta),
+                        degraded: Vec::new(),
+                    })
+                }
+                endpoints::MediaAdapter::GeminiVeoToOpenAiVideos => {
+                    let (payload, meta) = media::build_openai_video_request_from_gemini_veo(
+                        &self.forward.state,
+                        candidate.target.account.allow_private_network,
+                        &self.forward.body,
+                        upstream_model,
+                    )
+                    .await
+                    .map_err(terminal_err)?;
+                    match payload {
+                        media::AdaptedUpstreamPayload::Json(body) => Ok(Prepared {
+                            endpoint: choice.endpoint,
+                            body,
+                            multipart_model: None,
+                            adapted_multipart: None,
+                            media_adapter: Some(adapter),
+                            video_meta: Some(meta),
+                            degraded: Vec::new(),
+                        }),
+                        media::AdaptedUpstreamPayload::Multipart { content_type, body } => {
+                            let ct = HeaderValue::from_str(&content_type).map_err(|_| {
+                                terminal_err("构造 multipart Content-Type 失败".into())
+                            })?;
+                            Ok(Prepared {
+                                endpoint: choice.endpoint,
+                                body: serde_json::Value::Null,
+                                multipart_model: None,
+                                adapted_multipart: Some((ct, body)),
+                                media_adapter: Some(adapter),
+                                video_meta: Some(meta),
+                                degraded: Vec::new(),
+                            })
+                        }
+                    }
+                }
             };
         }
 
@@ -7511,6 +7619,212 @@ async fn commit_adapted_media_response(
                 upstream::ResourceKind::ArkVideoTask,
                 &out_json,
                 meta_json,
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&openai_json),
+                usage_tokens: stream::usage_tokens(&openai_json),
+                usage_parts: stream::usage_parts(&openai_json),
+                usage_detail: Some(stream::usage_breakdown(&openai_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::OpenAiVideosToMinimax => {
+            let mm_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("MiniMax 视频创建响应不是合法 JSON".into()))?;
+            if let Some(err_msg) = media::check_minimax_base_resp_error(&mm_json) {
+                return Err(accepted_err(err_msg));
+            }
+            if mm_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("MiniMax 视频接口返回了错误对象".into()));
+            }
+            let out_json = media::translate_minimax_task_to_openai_video(
+                &mm_json,
+                &forward.logical_model,
+                None,
+                prepared.video_meta.as_ref(),
+            )
+            .map_err(accepted_err)?;
+            let mut next_meta = prepared.video_meta.clone().unwrap_or_default();
+            if let Some(fid) = media::extract_minimax_file_id(&mm_json) {
+                next_meta.file_id = Some(fid);
+            }
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::Video,
+                &out_json,
+                next_meta.to_json_string(),
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&mm_json),
+                usage_tokens: stream::usage_tokens(&mm_json),
+                usage_parts: stream::usage_parts(&mm_json),
+                usage_detail: Some(stream::usage_breakdown(&mm_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::MinimaxToOpenAiVideos => {
+            let openai_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("OpenAI 视频创建响应不是合法 JSON".into()))?;
+            if openai_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("OpenAI 视频接口返回了错误对象".into()));
+            }
+            let out_json = media::translate_openai_video_to_minimax_create(&openai_json)
+                .map_err(accepted_err)?;
+            let meta_json = prepared
+                .video_meta
+                .as_ref()
+                .and_then(media::VideoResourceMeta::to_json_string);
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::MinimaxVideoTask,
+                &out_json,
+                meta_json,
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&openai_json),
+                usage_tokens: stream::usage_tokens(&openai_json),
+                usage_parts: stream::usage_parts(&openai_json),
+                usage_detail: Some(stream::usage_breakdown(&openai_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::OpenAiVideosToGeminiVeo => {
+            let veo_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("Gemini Veo 视频创建响应不是合法 JSON".into()))?;
+            if veo_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("Gemini Veo 接口返回了错误对象".into()));
+            }
+            let (out_json, op_name) = media::translate_gemini_veo_op_to_openai_video(
+                &veo_json,
+                &forward.logical_model,
+                None,
+                false,
+                prepared.video_meta.as_ref(),
+            )
+            .map_err(accepted_err)?;
+            let mut next_meta = prepared.video_meta.clone().unwrap_or_default();
+            next_meta.operation_name = Some(op_name);
+            if let Some(uri) = media::extract_gemini_veo_video_uri(&veo_json) {
+                next_meta.video_url = Some(uri);
+            }
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::Video,
+                &out_json,
+                next_meta.to_json_string(),
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            Ok(Success {
+                status: StatusCode::OK,
+                streamed: false,
+                raw_streamed: false,
+                response: build_response(
+                    forward,
+                    StatusCode::OK,
+                    &headers,
+                    prepared,
+                    Body::from(out_json.to_string()),
+                ),
+                first_token: Some(sent_at.elapsed()),
+                first_byte: None,
+                first_content: None,
+                output_tokens: stream::output_tokens(&veo_json),
+                usage_tokens: stream::usage_tokens(&veo_json),
+                usage_parts: stream::usage_parts(&veo_json),
+                usage_detail: Some(stream::usage_breakdown(&veo_json)),
+                stream_state: None,
+                upstream_activity: None,
+                degraded: None,
+            })
+        }
+        endpoints::MediaAdapter::GeminiVeoToOpenAiVideos => {
+            let openai_json: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| accepted_err("OpenAI 视频创建响应不是合法 JSON".into()))?;
+            if openai_json.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(accepted_err("OpenAI 视频接口返回了错误对象".into()));
+            }
+            let openai_id = openai_json
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| accepted_err("OpenAI 视频创建响应缺少 id 字段".into()))?
+                .to_string();
+            let op_name = format!("models/{}/operations/{openai_id}", forward.logical_model);
+            let out_json =
+                media::translate_openai_video_to_gemini_veo_op(&openai_json, &op_name, None)
+                    .map_err(accepted_err)?;
+            let mut next_meta = prepared.video_meta.clone().unwrap_or_default();
+            next_meta.upstream_video_id = Some(openai_id);
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::GeminiOperation,
+                &out_json,
+                next_meta.to_json_string(),
             )
             .await;
             let mut headers = HeaderMap::new();
