@@ -311,8 +311,9 @@ impl DirectResourceProxy {
         }
 
         // 6. 构造防穿越且带白名单查询参数的上游 URL（`?key=` 强制剥离）。
-        // 若资源由跨协议视频适配器创建，将轮询/删除路径动态映射到实际承接的上游协议路径。
-        let (effective_suffix, effective_segments, effective_query): (
+        // 若资源由跨协议视频适配器创建，将轮询/删除/取消路径与方法动态映射到实际承接的上游协议。
+        let (effective_method, effective_suffix, effective_segments, effective_query): (
+            Method,
             String,
             Vec<String>,
             Option<&str>,
@@ -321,6 +322,13 @@ impl DirectResourceProxy {
                 Endpoint::VideosRetrieve | Endpoint::VideosDelete,
                 Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK),
             ) => (
+                req.method.clone(),
+                "api/v3/contents/generations/tasks".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (Endpoint::VideosCancel, Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)) => (
+                Method::DELETE,
                 "api/v3/contents/generations/tasks".to_string(),
                 vec![row.resource_id.clone()],
                 None,
@@ -328,11 +336,21 @@ impl DirectResourceProxy {
             (
                 Endpoint::ArkVideoTasksGet | Endpoint::ArkVideoTasksDelete,
                 Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI),
-            ) => ("v1/videos".to_string(), vec![row.resource_id.clone()], None),
-            _ => (req.upstream_suffix, req.upstream_segments, req.raw_query),
+            ) => (
+                req.method.clone(),
+                "v1/videos".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            _ => (
+                req.method.clone(),
+                req.upstream_suffix,
+                req.upstream_segments,
+                req.raw_query,
+            ),
         };
         let allow_update_mask =
-            req.kind == ResourceKind::GeminiCachedContent && req.method == Method::PATCH;
+            req.kind == ResourceKind::GeminiCachedContent && effective_method == Method::PATCH;
         let url_result = build_resource_upstream_url(
             &target.account.base_url,
             req.prefer_row_path_under_v1beta,
@@ -407,7 +425,7 @@ impl DirectResourceProxy {
             .upstream
             .http_for(target.account.allow_private_network);
         let mut builder = client
-            .request(req.method.clone(), url.clone())
+            .request(effective_method.clone(), url.clone())
             .headers(upstream_headers);
         if let Some(body_bytes) = request_body_bytes
             && !body_bytes.is_empty()
@@ -421,7 +439,7 @@ impl DirectResourceProxy {
                 .map_err(|_| SendFail::Timeout)
                 .and_then(|res| res.map_err(SendFail::Reqwest))
         } else {
-            let timeout = if matches!(req.method, Method::POST | Method::PATCH) {
+            let timeout = if matches!(effective_method, Method::POST | Method::PATCH) {
                 state.settings.get().request_timeout
             } else {
                 POLL_TIMEOUT
@@ -496,7 +514,7 @@ impl DirectResourceProxy {
             credential: upstream_cred,
             endpoint: req.endpoint,
             kind: req.kind,
-            method: req.method,
+            method: effective_method,
             protocol,
             request_id,
             request_bytes,
@@ -1150,14 +1168,24 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             stream::UsageBreakdown::default(),
             false,
         );
-        if ctx.endpoint == Endpoint::VideosDelete
-            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        if matches!(
+            ctx.endpoint,
+            Endpoint::VideosDelete | Endpoint::VideosCancel
+        ) && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
         {
-            let deleted = json!({
-                "id": ctx.row.resource_id,
-                "object": "video.deleted",
-                "deleted": true,
-            });
+            let deleted = if ctx.endpoint == Endpoint::VideosCancel {
+                json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video",
+                    "status": "cancelled",
+                })
+            } else {
+                json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video.deleted",
+                    "deleted": true,
+                })
+            };
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -2578,6 +2606,87 @@ pub async fn videos_delete(
             lookup_ids: vec![video_id.clone()],
             upstream_suffix: "v1/videos".into(),
             upstream_segments: vec![video_id],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `POST /v1/videos/{video_id}/cancel`
+pub async fn videos_cancel(
+    State(state): State<SharedState>,
+    Path(video_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::VideosCancel,
+            kind: ResourceKind::Video,
+            method: Method::POST,
+            lookup_ids: vec![video_id.clone()],
+            upstream_suffix: "v1/videos".into(),
+            upstream_segments: vec![video_id, "cancel".into()],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `GET /v1/audio/tasks/{task_id}`
+pub async fn audio_tasks_get(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::AudioTasksGet,
+            kind: ResourceKind::AudioTask,
+            method: Method::GET,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/audio/tasks".into(),
+            upstream_segments: vec![task_id],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `POST /v1/audio/tasks/{task_id}/cancel`
+pub async fn audio_tasks_cancel(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::AudioTasksCancel,
+            kind: ResourceKind::AudioTask,
+            method: Method::POST,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/audio/tasks".into(),
+            upstream_segments: vec![task_id, "cancel".into()],
             prefer_row_path_under_v1beta: false,
             binary_stream: false,
             allow_query_key: false,

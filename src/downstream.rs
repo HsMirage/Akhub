@@ -370,8 +370,8 @@ impl RequestPricingHint {
             push_unique(&mut call_tiers, quality.to_string());
         }
 
-        // `size` 与 `resolution` 同时服务图片与视频档位匹配
-        for field in ["size", "resolution"] {
+        // `resolution` 优先于 `size`，避免显式分辨率（如 `1.5K` / `4K`）被比例型或默认 `size` 覆盖。
+        for field in ["resolution", "size"] {
             if let Some(raw) = body.get(field).and_then(serde_json::Value::as_str) {
                 push_unique(&mut call_tiers, raw.to_string());
                 if let Some(img_tier) = size_to_image_tier(raw) {
@@ -2562,6 +2562,27 @@ mod tests {
             reg.view()
                 .evaluate_target_detailed(&group, &vid_target, "vid-pro", m("1.0"), None, now + 120)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn resolution_takes_precedence_over_size_for_1_5k_and_2k_tiers() {
+        let hint = RequestPricingHint::from_request_body(&json!({
+            "size": "16:9",
+            "resolution": "1.5K"
+        }));
+        assert_eq!(
+            hint.call_tier_candidates.first().map(String::as_str),
+            Some("1.5k")
+        );
+
+        let vid_hint = RequestPricingHint::from_request_body(&json!({
+            "size": "1280x720",
+            "resolution": "2K"
+        }));
+        assert_eq!(
+            vid_hint.video_tier_candidates.first().map(String::as_str),
+            Some("2k")
         );
     }
 }

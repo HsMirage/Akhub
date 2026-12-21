@@ -376,20 +376,31 @@ async fn model_sync(
             }
         };
 
+        let priced_manual_accounts = match state.store.account_ids_with_upstream_prices().await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "读取已有上游报价的账号集合失败，本轮仅同步托管与自动倍率账号");
+                std::collections::HashSet::new()
+            }
+        };
+
         let now = Instant::now();
         let now_unix = crate::storage::now_unix();
         let sync_interval = state.settings.get().model_sync;
         let sync_secs = sync_interval.as_secs() as i64;
+        let should_sync = |a: &crate::domain::Account| {
+            a.enabled
+                && (a.auto_sync
+                    || a.multiplier_mode.is_automatic()
+                    || priced_manual_accounts.contains(&a.id))
+        };
         let due_accounts: Vec<_> = {
             let Ok(mut schedule) = handle.schedule.lock() else {
                 return;
             };
             schedule.clamp_if_shortened(sync_interval, now);
             let mut due_list = Vec::new();
-            for account in accounts
-                .iter()
-                .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
-            {
+            for account in accounts.iter().filter(|a| should_sync(a)) {
                 // 从关闭切到开启 `auto_sync` 时（即使此前因自动倍率已在表里），立即同步并清旧退避。
                 let switched_on_auto_sync =
                     account.auto_sync && schedule.was_auto_sync.get(&account.id) == Some(&false);
@@ -406,7 +417,7 @@ async fn model_sync(
                     .entry(account.id.clone())
                     .or_insert_with(|| {
                         if !account.auto_sync {
-                            // 非托管的自动来源账号：启动后错峰 45 秒再做首轮按次价格同步，
+                            // 非托管的自动来源/已有上游报价账号：启动后错峰 45 秒再做首轮价格同步，
                             // 避开启动瞬间与倍率探针争抢上游连接。
                             return now + jitter(Duration::from_secs(45));
                         }
@@ -427,10 +438,10 @@ async fn model_sync(
                     due_list.push(account.clone());
                 }
             }
-            // 已删除、已停用或既非托管又非自动来源的账号不再保留调度项。
+            // 已删除、已停用或无需同步的账号不再保留调度项。
             let active: std::collections::HashSet<_> = accounts
                 .iter()
-                .filter(|a| a.enabled && (a.auto_sync || a.multiplier_mode.is_automatic()))
+                .filter(|a| should_sync(a))
                 .map(|a| a.id.as_str())
                 .collect();
             schedule

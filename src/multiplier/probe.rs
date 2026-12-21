@@ -1021,11 +1021,13 @@ pub(crate) fn normalize_tier_label(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
         "price_1k" | "image_price_1k" | "1k" => "1k".to_string(),
+        "price_1.5k" | "image_price_1.5k" | "1.5k" => "1.5k".to_string(),
         "price_2k" | "image_price_2k" | "2k" => "2k".to_string(),
         "price_4k" | "image_price_4k" | "4k" => "4k".to_string(),
         "480" | "480p" => "480p".to_string(),
         "720" | "720p" => "720p".to_string(),
         "1080" | "1080p" => "1080p".to_string(),
+        "1440" | "1440p" => "2k".to_string(),
         "2160" | "2160p" => "4k".to_string(),
         "std" => "standard".to_string(),
         _ => trimmed,
@@ -1041,12 +1043,13 @@ fn parse_dimensions(raw: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// 将图片尺寸或标签映射为通用分辨率档位（`"1k"` / `"2k"` / `"4k"`）。
+/// 将图片尺寸或标签映射为通用分辨率档位（`"1k"` / `"1.5k"` / `"2k"` / `"4k"`）。
 pub(crate) fn size_to_image_tier(size: &str) -> Option<&'static str> {
     let lower = size.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "1k" | "2k" | "4k") {
+    if matches!(lower.as_str(), "1k" | "1.5k" | "2k" | "4k") {
         return match lower.as_str() {
             "1k" => Some("1k"),
+            "1.5k" => Some("1.5k"),
             "2k" => Some("2k"),
             _ => Some("4k"),
         };
@@ -1062,13 +1065,14 @@ pub(crate) fn size_to_image_tier(size: &str) -> Option<&'static str> {
     }
 }
 
-/// 将视频分辨率或 `WxH` 尺寸映射为通用档位（`"480p"` / `"720p"` / `"1080p"` / `"4k"`）。
+/// 将视频分辨率或 `WxH` 尺寸映射为通用档位（`"480p"` / `"720p"` / `"1080p"` / `"2k"` / `"4k"`）。
 pub(crate) fn size_to_video_tier(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "480" | "480p" => return Some("480p"),
         "720" | "720p" => return Some("720p"),
         "1080" | "1080p" => return Some("1080p"),
+        "1440" | "1440p" | "2k" => return Some("2k"),
         "2160" | "2160p" | "4k" => return Some("4k"),
         _ => {}
     }
@@ -1080,6 +1084,8 @@ pub(crate) fn size_to_video_tier(raw: &str) -> Option<&'static str> {
         Some("720p")
     } else if short_side <= 1200 {
         Some("1080p")
+    } else if short_side <= 1600 {
+        Some("2k")
     } else {
         Some("4k")
     }
@@ -2398,7 +2404,7 @@ pub(crate) fn choose_preferred_tier(
         return None;
     }
     const PREFERRED: &[&str] = &[
-        "default", "std", "standard", "request", "1k", "normal", "base",
+        "default", "std", "standard", "request", "1k", "normal", "base", "medium", "720p", "480p",
     ];
     for wanted in PREFERRED {
         if let Some((_, price)) = candidates
@@ -3145,6 +3151,316 @@ fn is_request_billing_unit(unit: &str) -> bool {
     )
 }
 
+// ------------------------------------------------------------ 极序工作台定价
+
+/// 极序积分换算：1 积分 = ¥0.01（定点 `SCALE = 10^6` 下即 `credits × 10_000`，向上取整）。
+fn credits_to_price(raw: &serde_json::Value) -> Option<Multiplier> {
+    let raw_credits = to_multiplier(raw).ok()?;
+    let max_credits =
+        i128::from(MAX_CALL_PRICE_UNITS) * 100 * i128::from(crate::domain::fixed::SCALE);
+    let credits_i128 = i128::from(raw_credits.raw());
+    if credits_i128 <= 0 || credits_i128 > max_credits {
+        return None;
+    }
+    let converted = (credits_i128 + 99) / 100;
+    let max_price = i128::from(MAX_CALL_PRICE_UNITS) * i128::from(crate::domain::fixed::SCALE);
+    if converted <= 0 || converted > max_price {
+        return None;
+    }
+    Some(Multiplier::from_raw(converted as i64))
+}
+
+fn insert_max_tier(
+    tiers: &mut std::collections::BTreeMap<String, Multiplier>,
+    raw_label: &str,
+    price: Multiplier,
+) {
+    let key = normalize_tier_label(raw_label);
+    if key.is_empty() {
+        return;
+    }
+    tiers
+        .entry(key)
+        .and_modify(|existing| {
+            if price > *existing {
+                *existing = price;
+            }
+        })
+        .or_insert(price);
+}
+
+fn pick_jixu_default_price(
+    tiers: &std::collections::BTreeMap<String, Multiplier>,
+    default_res: Option<&str>,
+    fallback_values: &[Option<&serde_json::Value>],
+) -> Option<Multiplier> {
+    if let Some(res) = default_res
+        && let Some(price) = tiers.get(res)
+    {
+        return Some(*price);
+    }
+    let candidates: Vec<(Option<&str>, Multiplier)> =
+        tiers.iter().map(|(k, v)| (Some(k.as_str()), *v)).collect();
+    if let Some(price) = choose_preferred_tier(&candidates) {
+        return Some(price);
+    }
+    for val in fallback_values.iter().flatten() {
+        if let Some(price) = credits_to_price(val) {
+            return Some(price);
+        }
+    }
+    None
+}
+
+/// 从极序工作台（`/api/v1/ai/model/listOpenApiModels` 或 `/v1/models`）单条模型记录提取定价快照。
+///
+/// 仅当 `entry.pricing` 为 JSON 对象且包含 `"creditCost"` 或 `"creditUnit"` 时触发，
+/// 避免与 Sub2API / New API 定价格式混淆。
+pub(crate) fn extract_jixu_model_pricing(
+    entry: &serde_json::Value,
+) -> Option<(Option<Multiplier>, ModelPriceQuote)> {
+    let pricing = entry.get("pricing")?.as_object()?;
+    if !pricing.contains_key("creditCost") && !pricing.contains_key("creditUnit") {
+        return None;
+    }
+
+    let default_res = entry
+        .pointer("/parameters/defaultResolution")
+        .and_then(serde_json::Value::as_str)
+        .map(normalize_tier_label)
+        .filter(|s| !s.is_empty());
+    let has_image_cap = entry
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter().any(|c| {
+                c.as_str()
+                    .is_some_and(|s| matches!(s.trim(), "text-to-image" | "image-to-image"))
+            })
+        });
+    let credit_unit = pricing
+        .get("creditUnit")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let credit_cost_val = pricing.get("creditCost");
+
+    // 1. 视频模型（pricing.video 为对象）
+    if let Some(video) = pricing.get("video").and_then(serde_json::Value::as_object) {
+        let mut tiers = std::collections::BTreeMap::new();
+        if let Some(mode_prices) = video
+            .get("modePrices")
+            .and_then(serde_json::Value::as_object)
+        {
+            for mode_map in mode_prices.values() {
+                if let Some(res_map) = mode_map.as_object() {
+                    for (res, raw_credits) in res_map {
+                        if let Some(price) = credits_to_price(raw_credits) {
+                            insert_max_tier(&mut tiers, res, price);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tier_prices) = video
+            .get("tierPrices")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (tier, raw_credits) in tier_prices {
+                if let Some(price) = credits_to_price(raw_credits) {
+                    insert_max_tier(&mut tiers, tier, price);
+                }
+            }
+        }
+        let unit = video
+            .get("billingUnit")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| credit_unit.clone())
+            .unwrap_or_else(|| "generation".to_string());
+        let default_price = pick_jixu_default_price(
+            &tiers,
+            default_res.as_deref(),
+            &[video.get("baseCredits"), credit_cost_val],
+        );
+        if unit == "second" {
+            let quote = ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_per_sec: default_price,
+                video_price_tiers: tiers,
+                ..Default::default()
+            };
+            return (!quote.is_empty()).then_some((None, quote));
+        }
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: default_price,
+            call_price_tiers: tiers,
+            ..Default::default()
+        };
+        return (!quote.is_empty()).then_some((default_price, quote));
+    }
+
+    // 2. 音频模型（pricing.audio 为对象）
+    if let Some(audio) = pricing.get("audio").and_then(serde_json::Value::as_object) {
+        let base = audio
+            .get("baseCredits")
+            .and_then(credits_to_price)
+            .or_else(|| credit_cost_val.and_then(credits_to_price));
+        let mut tiers = std::collections::BTreeMap::new();
+        if let Some(p) = base {
+            insert_max_tier(&mut tiers, "audio_generation", p);
+        }
+        if let Some(p) = audio
+            .get("dubbingCreditsPerMinute")
+            .and_then(credits_to_price)
+        {
+            insert_max_tier(&mut tiers, "video_dubbing", p);
+        }
+        if let Some(p) = audio
+            .get("translationCreditsPerMinute")
+            .and_then(credits_to_price)
+        {
+            insert_max_tier(&mut tiers, "video_translation_dubbing", p);
+        }
+        if let Some(p) = audio
+            .get("separationCreditsPerMinute")
+            .and_then(credits_to_price)
+        {
+            insert_max_tier(&mut tiers, "audio_separation", p);
+        }
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: base,
+            call_price_tiers: tiers,
+            ..Default::default()
+        };
+        return (!quote.is_empty()).then_some((base, quote));
+    }
+
+    // 3. 图片模型（pricing.image 存在或 capabilities 包含生图能力）
+    if pricing.contains_key("image") || has_image_cap {
+        let mut tiers = std::collections::BTreeMap::new();
+        if let Some(image) = pricing.get("image").and_then(serde_json::Value::as_object) {
+            if let Some(res_prices) = image
+                .get("resolutionPrices")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (res, raw_credits) in res_prices {
+                    if let Some(price) = credits_to_price(raw_credits) {
+                        insert_max_tier(&mut tiers, res, price);
+                    }
+                }
+            }
+            if let Some(quality_prices) = image
+                .get("qualityPrices")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (quality, raw_credits) in quality_prices {
+                    if let Some(price) = credits_to_price(raw_credits) {
+                        insert_max_tier(&mut tiers, quality, price);
+                    }
+                }
+            }
+        }
+        let call_price = credit_cost_val
+            .and_then(credits_to_price)
+            .or_else(|| pick_jixu_default_price(&tiers, default_res.as_deref(), &[]));
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::Image,
+            call_price,
+            call_price_tiers: tiers,
+            ..Default::default()
+        };
+        return (!quote.is_empty()).then_some((call_price, quote));
+    }
+
+    // 4. 通用兜底
+    let fallback_price = credit_cost_val.and_then(credits_to_price)?;
+    if credit_unit.as_deref() == Some("second") {
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::Video,
+            video_per_sec: Some(fallback_price),
+            ..Default::default()
+        };
+        Some((None, quote))
+    } else {
+        let quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: Some(fallback_price),
+            ..Default::default()
+        };
+        Some((Some(fallback_price), quote))
+    }
+}
+
+/// 判断模型列表条目是否具有极序工作台特征签名（用于按需补查公开定价目录，避免误探官方站点）。
+pub(crate) fn looks_like_jixu_model_entry(entry: &serde_json::Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let has_caps = obj
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(serde_json::Value::is_string));
+    let has_family_or_line = obj.get("family").is_some_and(serde_json::Value::is_string)
+        || obj.get("line").is_some_and(serde_json::Value::is_string);
+    has_caps && has_family_or_line
+}
+
+/// 拉取极序工作台公开模型定价目录（`GET /api/v1/ai/model/listOpenApiModels`，无需鉴权）。
+pub async fn jixu_openapi_pricing(
+    client: &UpstreamClient,
+    base_url: &str,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
+    let url = probe_url(base_url, "api/v1/ai/model/listOpenApiModels")?;
+    url_guard::assert_resolvable(&url, allow_private).await?;
+    let endpoint = url.to_string();
+
+    let response = client
+        .http_for(allow_private)
+        .get(url)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        .context("极序模型目录请求失败")?;
+    let body = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await?;
+    parse_jixu_openapi_pricing(&body)
+}
+
+fn parse_jixu_openapi_pricing(body: &[u8]) -> Result<PricingCatalog> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        anyhow::Error::new(error)
+            .context(NotThisApi)
+            .context("极序模型目录响应不是合法 JSON")
+    })?;
+    let code_ok = value.get("code").and_then(serde_json::Value::as_i64) == Some(0);
+    let items = value
+        .pointer("/data/data")
+        .and_then(serde_json::Value::as_array);
+    if !code_ok || items.is_none() {
+        return Err(anyhow::Error::new(NotThisApi).context("极序模型目录响应结构不符合预期"));
+    }
+    let mut catalog = PricingCatalog::default();
+    for item in items.unwrap_or(&Vec::new()) {
+        let Some(id) = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Some((call_price, quote)) = extract_jixu_model_pricing(item) {
+            catalog.insert_rule_with_quote(id, call_price, Some(quote));
+        }
+    }
+    if catalog.is_empty() {
+        bail!("极序模型目录未包含任何可用模型定价");
+    }
+    Ok(catalog)
+}
+
 // ---------------------------------------------------------------- 公共辅助
 
 /// 把 JSON 数值或字符串解析为合理范围内的按次单价（`0..=1_000_000`）。
@@ -3222,13 +3538,14 @@ pub(crate) fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
 
 /// 去掉末尾版本段后的站点前缀：形如 `` 或 `/api`，**不带结尾斜杠**。
 ///
-/// 末尾为 `/v1` 或 `/v1beta` 时视作推理版本段剥掉：`/v1`、`/v1beta` 剥完就是
-/// 站点根（空串）；`/api/v1`、`/proxy/v1beta` 剥掉后还剩挂载前缀 `/api`、`/proxy`；
+/// 末尾为 `/v1`、`/v1beta` 或 `/api/v3` 时视作推理版本段剥掉：`/v1`、`/v1beta`、`/api/v3`
+/// 剥完就是站点根（空串）；`/api/v1`、`/proxy/v1beta` 剥掉后还剩挂载前缀 `/api`、`/proxy`；
 /// 其余路径原样保留。少了最后那次 trim，`/api/v1` 会留下 `/api/`，拼出来就是
 /// `/api//api/user/self/groups` 这种上游肯定不认的地址。
 fn api_root_path(url: &reqwest::Url) -> String {
     let path = url.path().trim_end_matches('/');
     path.strip_suffix("/v1beta")
+        .or_else(|| path.strip_suffix("/api/v3"))
         .or_else(|| path.strip_suffix("/v1"))
         .unwrap_or(path)
         .trim_end_matches('/')
@@ -4185,5 +4502,252 @@ mod tests {
         assert_eq!(apex_hits.load(Ordering::SeqCst), 1);
         assert!(!apex_saw_auth.load(Ordering::SeqCst));
         assert_eq!(cat.token_quote_count(), 1);
+    }
+
+    #[test]
+    fn jixu_tier_and_credit_conversion_cover_all_pricing_shapes() {
+        assert_eq!(normalize_tier_label("1.5K"), "1.5k");
+        assert_eq!(normalize_tier_label("image_price_1.5k"), "1.5k");
+        assert_eq!(normalize_tier_label("1440p"), "2k");
+        assert_eq!(size_to_image_tier("1.5K"), Some("1.5k"));
+        assert_eq!(size_to_video_tier("2K"), Some("2k"));
+        assert_eq!(size_to_video_tier("1440p"), Some("2k"));
+        assert_eq!(size_to_video_tier("2560x1440"), Some("2k"));
+
+        // 1 积分 = ¥0.01，向上取整防低估成本。
+        assert_eq!(credits_to_price(&json!(182)), Some(multiplier("1.82")));
+        assert_eq!(credits_to_price(&json!(13)), Some(multiplier("0.13")));
+        assert_eq!(credits_to_price(&json!(0)), None);
+
+        // 1) 按次视频（多分辨率 modePrices）
+        let (call_price, quote) = extract_jixu_model_pricing(&json!({
+            "id": "atria-seedance-2.6-full",
+            "capabilities": ["text-to-video", "reference-to-video"],
+            "parameters": { "defaultResolution": "720p" },
+            "pricing": {
+                "creditCost": 0,
+                "creditUnit": "generation",
+                "video": {
+                    "billingUnit": "generation",
+                    "modePrices": {
+                        "text-to-video": { "720p": 650, "1080p": 910, "2k": 1079, "4k": 1430 },
+                        "reference-to-video": { "720p": 650, "1080p": 920, "2k": 1079, "4k": 1430 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(call_price, Some(multiplier("6.5")));
+        assert_eq!(quote.billing_mode, PriceBillingMode::PerRequest);
+        assert_eq!(quote.call_price, Some(multiplier("6.5")));
+        assert_eq!(quote.call_price_tiers.get("720p"), Some(&multiplier("6.5")));
+        // 同分辨率跨模式取最大值（保守不低估）
+        assert_eq!(
+            quote.call_price_tiers.get("1080p"),
+            Some(&multiplier("9.2"))
+        );
+        assert_eq!(quote.call_price_tiers.get("2k"), Some(&multiplier("10.79")));
+        assert_eq!(quote.call_price_tiers.get("4k"), Some(&multiplier("14.3")));
+
+        // 2) 单档按次视频
+        let (cygnus_call, cygnus_quote) = extract_jixu_model_pricing(&json!({
+            "id": "cygnus-happywan-720p",
+            "pricing": {
+                "creditCost": 0,
+                "creditUnit": "generation",
+                "video": {
+                    "billingUnit": "generation",
+                    "modePrices": { "text-to-video": { "720p": 182 } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(cygnus_call, Some(multiplier("1.82")));
+        assert_eq!(cygnus_quote.billing_mode, PriceBillingMode::PerRequest);
+
+        // 3) 按秒视频
+        let (sec_call, sec_quote) = extract_jixu_model_pricing(&json!({
+            "id": "antares-happywan",
+            "pricing": {
+                "creditCost": 0,
+                "creditUnit": "second",
+                "video": {
+                    "billingUnit": "second",
+                    "modePrices": {
+                        "text-to-video": { "480p": 30, "720p": 54, "1080p": 104 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(sec_call, None);
+        assert_eq!(sec_quote.billing_mode, PriceBillingMode::Video);
+        assert_eq!(sec_quote.video_per_sec, Some(multiplier("0.54")));
+        assert_eq!(
+            sec_quote.video_price_tiers.get("480p"),
+            Some(&multiplier("0.3"))
+        );
+        assert_eq!(
+            sec_quote.video_price_tiers.get("720p"),
+            Some(&multiplier("0.54"))
+        );
+        assert_eq!(
+            sec_quote.video_price_tiers.get("1080p"),
+            Some(&multiplier("1.04"))
+        );
+
+        // 4) 分档生图（含 1.5K）
+        let (img_call, img_quote) = extract_jixu_model_pricing(&json!({
+            "id": "denebola-seedream-5-5",
+            "capabilities": ["text-to-image", "image-to-image"],
+            "pricing": {
+                "creditCost": 7,
+                "creditUnit": "generation",
+                "image": {
+                    "isConfigured": true,
+                    "resolutionPrices": { "1K": 4, "1.5K": 4, "2K": 7 }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(img_call, Some(multiplier("0.07")));
+        assert_eq!(img_quote.billing_mode, PriceBillingMode::Image);
+        assert_eq!(
+            img_quote.call_price_tiers.get("1.5k"),
+            Some(&multiplier("0.04"))
+        );
+        assert_eq!(
+            img_quote.call_price_tiers.get("2k"),
+            Some(&multiplier("0.07"))
+        );
+
+        // 5) 画质分档生图
+        let (q_call, q_quote) = extract_jixu_model_pricing(&json!({
+            "id": "denebola-gpt-image-2.6-sunburst",
+            "capabilities": ["text-to-image"],
+            "pricing": {
+                "creditCost": 0,
+                "creditUnit": "generation",
+                "image": {
+                    "isConfigured": true,
+                    "qualityPrices": { "low": 2, "medium": 3, "high": 6, "xhigh": 8, "max": 13 }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(q_call, Some(multiplier("0.03")));
+        assert_eq!(
+            q_quote.call_price_tiers.get("low"),
+            Some(&multiplier("0.02"))
+        );
+        assert_eq!(
+            q_quote.call_price_tiers.get("max"),
+            Some(&multiplier("0.13"))
+        );
+
+        // 6) 纯 creditCost 生图
+        let (mj_call, mj_quote) = extract_jixu_model_pricing(&json!({
+            "id": "castor-midjourney-v7",
+            "capabilities": ["text-to-image", "image-to-image"],
+            "pricing": {
+                "creditCost": 13,
+                "creditUnit": "generation",
+                "image": null
+            }
+        }))
+        .unwrap();
+        assert_eq!(mj_call, Some(multiplier("0.13")));
+        assert_eq!(mj_quote.billing_mode, PriceBillingMode::Image);
+
+        // 7) 音频四模式
+        let (aud_call, aud_quote) = extract_jixu_model_pricing(&json!({
+            "id": "echo-seed-audio-1.5",
+            "capabilities": ["text-to-audio", "reference-to-audio"],
+            "pricing": {
+                "creditCost": 4,
+                "creditUnit": "generation",
+                "audio": {
+                    "baseCredits": 4,
+                    "dubbingCreditsPerMinute": 13,
+                    "translationCreditsPerMinute": 20,
+                    "separationCreditsPerMinute": 8
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(aud_call, Some(multiplier("0.04")));
+        assert_eq!(aud_quote.billing_mode, PriceBillingMode::PerRequest);
+        assert_eq!(
+            aud_quote.call_price_tiers.get("video_dubbing"),
+            Some(&multiplier("0.13"))
+        );
+        assert_eq!(
+            aud_quote.call_price_tiers.get("video_translation_dubbing"),
+            Some(&multiplier("0.2"))
+        );
+        assert_eq!(
+            aud_quote.call_price_tiers.get("audio_separation"),
+            Some(&multiplier("0.08"))
+        );
+    }
+
+    #[tokio::test]
+    async fn jixu_openapi_pricing_fetches_public_catalog_and_strips_api_v3() {
+        use axum::{Router, routing::get};
+
+        let app = Router::new().route(
+            "/api/v1/ai/model/listOpenApiModels",
+            get(|| async {
+                axum::Json(json!({
+                    "code": 0,
+                    "msg": "success",
+                    "data": {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "cygnus-happywan-720p",
+                                "pricing": {
+                                    "creditCost": 0,
+                                    "creditUnit": "generation",
+                                    "video": {
+                                        "billingUnit": "generation",
+                                        "modePrices": { "text-to-video": { "720p": 182 } }
+                                    }
+                                }
+                            },
+                            {
+                                "id": "antares-happywan",
+                                "pricing": {
+                                    "creditCost": 0,
+                                    "creditUnit": "second",
+                                    "video": {
+                                        "billingUnit": "second",
+                                        "modePrices": { "text-to-video": { "720p": 54 } }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new().unwrap();
+        // 同时验证 /api/v3 后缀剥离
+        let catalog = jixu_openapi_pricing(&client, &format!("http://{addr}/api/v3"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.lookup("cygnus-happywan-720p"),
+            Some(Some(multiplier("1.82")))
+        );
+        let vid = catalog.lookup_quote("antares-happywan").unwrap();
+        assert_eq!(vid.billing_mode, PriceBillingMode::Video);
+        assert_eq!(vid.video_per_sec, Some(multiplier("0.54")));
     }
 }

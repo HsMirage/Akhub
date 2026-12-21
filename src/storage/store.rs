@@ -2236,6 +2236,24 @@ impl Store {
         Ok(())
     }
 
+    /// 列出至少有一个模型带有上游按次或结构化报价的账号 ID 集合。
+    pub async fn account_ids_with_upstream_prices(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT account_id FROM account_models
+              WHERE upstream_call_price IS NOT NULL
+                 OR upstream_billing_mode IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            out.insert(row.try_get::<String, _>("account_id")?);
+        }
+        Ok(out)
+    }
+
     /// 读取尚未过期的粘性绑定。
     pub async fn load_sticky_bindings(&self, not_before: i64) -> Result<Vec<StickyBindingRow>> {
         let rows = sqlx::query("SELECT * FROM sticky_bindings WHERE last_used_at >= ?")

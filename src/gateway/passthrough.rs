@@ -6970,19 +6970,47 @@ fn neutral_score() -> score::Score {
     }
 }
 
-/// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 关联原账号）构造单候选。
+/// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 或 `POST /v1/audio/tasks`
+/// 通过 `mediaId` 关联原账号）构造单候选。
 fn resolve_pinned_resource_candidate(
     forward: &Forward,
     context: &routing::Context<'_>,
     pin: &responses::PinnedResource,
 ) -> Result<routing::Candidate, (ErrorCode, String)> {
-    let Some(target_ref) = forward
-        .group
-        .resolve_resource_target(&pin.target_id, &pin.account_id)
-    else {
+    let target_ref = if !forward.chain.meta.model_less && !forward.logical_model.is_empty() {
+        let model = forward
+            .group
+            .find_model(&forward.logical_model)
+            .ok_or_else(|| {
+                (
+                    ErrorCode::ModelNotFound,
+                    format!("分组中不存在模型 {}", forward.logical_model),
+                )
+            })?;
+        model
+            .targets
+            .iter()
+            .filter(|t| t.account.enabled && t.account.id == pin.account_id)
+            .find(|t| !pin.target_id.is_empty() && t.target.id == pin.target_id)
+            .or_else(|| {
+                model
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        t.account.enabled && t.target.enabled && t.account.id == pin.account_id
+                    })
+                    .max_by_key(|t| t.priority)
+            })
+            .map(Arc::as_ref)
+    } else {
+        forward
+            .group
+            .resolve_resource_target(&pin.target_id, &pin.account_id)
+    };
+    let Some(target_ref) = target_ref else {
         return Err((
             ErrorCode::ResourceNotFound,
-            "关联资源不存在或所属账号已不可用".to_string(),
+            "关联资源不存在或所属账号未绑定当前模型".to_string(),
         ));
     };
     let target = Arc::new(target_ref.clone());
@@ -7191,6 +7219,14 @@ fn extract_resource_id(kind: upstream::ResourceKind, body: &serde_json::Value) -
         upstream::ResourceKind::MinimaxFile => {
             pick(body.get("file_id")).or_else(|| pick(body.get("id")))
         }
+        upstream::ResourceKind::AudioTask => pick(body.get("id"))
+            .or_else(|| pick(body.get("task_id")))
+            .or_else(|| pick(body.get("taskId")))
+            .or_else(|| pick(body.pointer("/data/id"))),
+        upstream::ResourceKind::MediaAsset => pick(body.get("id"))
+            .or_else(|| pick(body.get("mediaId")))
+            .or_else(|| pick(body.get("media_id")))
+            .or_else(|| pick(body.pointer("/data/id"))),
         upstream::ResourceKind::ImageTask
         | upstream::ResourceKind::Video
         | upstream::ResourceKind::ArkVideoTask

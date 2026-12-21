@@ -112,6 +112,10 @@ pub fn router() -> Router<SharedState> {
             get(resources::videos_retrieve).delete(resources::videos_delete),
         )
         .route(
+            "/v1/videos/{video_id}/cancel",
+            post(resources::videos_cancel),
+        )
+        .route(
             "/v1/videos/{video_id}/content",
             get(resources::videos_content),
         )
@@ -132,8 +136,16 @@ pub fn router() -> Router<SharedState> {
         .route("/v1/files/retrieve", get(resources::minimax_file_retrieve))
         // --------------------------------------------------- 音频、嵌入与标准 OpenAI 端点
         .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/audio/tasks", post(audio_tasks_create))
+        .route("/v1/audio/tasks/{task_id}", get(resources::audio_tasks_get))
+        .route(
+            "/v1/audio/tasks/{task_id}/cancel",
+            post(resources::audio_tasks_cancel),
+        )
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/audio/translations", post(audio_translations))
+        .route("/v1/media", post(media_upload))
+        .route("/v1/media/import", post(media_import))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/v1/moderations", post(moderations))
@@ -484,6 +496,33 @@ async fn audio_speech(
     body: Body,
 ) -> Response {
     handle(state, headers, uri, body, Endpoint::AudioSpeech).await
+}
+
+async fn audio_tasks_create(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::AudioTasksCreate).await
+}
+
+async fn media_upload(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::MediaUpload).await
+}
+
+async fn media_import(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::MediaImport).await
 }
 
 async fn audio_transcriptions(
@@ -900,6 +939,67 @@ async fn handle_with_meta(
         }
     }
 
+    // `POST /v1/audio/tasks` 引用的本地/导入 mediaId 绑定上游单把 API Key：
+    // 必须强钉回同一 `(account_id, key_digest)`；跨账号/跨凭据混用立即拒绝。
+    if endpoint == Endpoint::AudioTasksCreate && chain.meta.resource_pin.is_none() {
+        let media_ids = collect_audio_task_media_ids(&body);
+        if !media_ids.is_empty() {
+            let mut resolved_pin: Option<responses::PinnedResource> = None;
+            for media_id in media_ids {
+                match state
+                    .store
+                    .lookup_upstream_resource(
+                        &group.group.id,
+                        ResourceKind::MediaAsset.as_str(),
+                        &media_id,
+                        started_unix,
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => {
+                        let key_digest = (!row.key_digest.is_empty()).then_some(row.key_digest);
+                        if let Some(existing) = &resolved_pin {
+                            if existing.account_id != row.account_id
+                                || existing.key_digest != key_digest
+                            {
+                                return GatewayError::new(
+                                    ErrorCode::UnsupportedParameter,
+                                    "引用的媒体素材必须来自同一上游账号与同一把 API Key",
+                                )
+                                .with_protocol(protocol)
+                                .with_request_id(request_id)
+                                .into_response();
+                            }
+                        } else {
+                            resolved_pin = Some(responses::PinnedResource {
+                                account_id: row.account_id,
+                                target_id: row.target_id,
+                                key_digest,
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        return GatewayError::new(
+                            ErrorCode::ResourceNotFound,
+                            format!("媒体素材 {media_id} 不存在或已过期"),
+                        )
+                        .with_protocol(protocol)
+                        .with_request_id(request_id)
+                        .into_response();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, request_id, media_id, "查询媒体素材归属失败");
+                        return GatewayError::new(ErrorCode::InternalError, "读取资源定位失败")
+                            .with_protocol(protocol)
+                            .with_request_id(request_id)
+                            .into_response();
+                    }
+                }
+            }
+            chain.meta.resource_pin = resolved_pin;
+        }
+    }
+
     if protocol == Protocol::OpenAiResponses
         && let Err(error) =
             responses::resolve_request(&state, &mut chain, &mut body, protocol).await
@@ -1016,4 +1116,47 @@ fn resolve_requested_model(
             Ok((clean_model(&model), false))
         }
     }
+}
+
+/// 从 `POST /v1/audio/tasks` 请求体中提取引用的非远程 URL 媒体素材 ID（按出现顺序去重）。
+fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return;
+        }
+        if !ids.iter().any(|existing| existing == trimmed) {
+            ids.push(trimmed.to_string());
+        }
+    };
+    let mut visit_item = |item: &serde_json::Value| {
+        if let Some(s) = item.as_str() {
+            push(s);
+        } else if let Some(obj) = item.as_object() {
+            for key in ["id", "mediaId", "media_id"] {
+                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+                    push(s);
+                    break;
+                }
+            }
+        }
+    };
+    for pointer in ["/inputs/videos", "/inputs/audios"] {
+        if let Some(arr) = body.pointer(pointer).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                visit_item(item);
+            }
+        }
+    }
+    for key in ["mediaId", "media_id"] {
+        if let Some(s) = body.get(key).and_then(serde_json::Value::as_str) {
+            push(s);
+        }
+    }
+    ids
 }
