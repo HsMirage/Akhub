@@ -134,13 +134,30 @@ pub struct Sub2ApiSiteSummary {
     pub updated_at: i64,
 }
 
+/// 跨删除/重建/备份恢复保持单调递增的 Sub2API 站点代次序列键（永不随备份回退）。
+pub const SUB2API_SITE_GEN_SEQ_KEY: &str = "sub2api_site_gen_seq";
+
 /// 站点级凭据的匹配键：去掉首尾空白与结尾斜杠，大小写不敏感。
 fn normalize_site(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Sub2API 站点会话的匹配键：在 `normalize_site` 基础上剥离 query/fragment 与末尾 `/v1`、`/v1beta`，
-/// 确保账号填 `https://host/v1`、站点凭据填 `https://host` 时能够自然匹配。
+/// 已规范化 Sub2API 站点键的轻量规范化：仅规范化 scheme/host、去除 query/fragment 与尾部斜杠，
+/// **保留路径大小写，且不再剥离末尾 `/v1` 或 `/v1beta`**（避免 `/proxy/v1/v1` 等路径被重复剥离）。
+pub fn canonical_sub2api_site_key(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if let Ok(mut url) = reqwest::Url::parse(trimmed) {
+        url.set_query(None);
+        url.set_fragment(None);
+        let path = url.path().trim_end_matches('/').to_string();
+        url.set_path(&path);
+        return url.as_str().trim_end_matches('/').to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 原始外部地址 → Sub2API 站点键（仅在原始输入入口调用**一次**）：
+/// 规范化 scheme/host、去除 query/fragment、保留路径大小写，并最多剥离一次末尾 `/v1beta` 或 `/v1`。
 pub fn normalize_sub2api_site(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Ok(mut url) = reqwest::Url::parse(trimmed) {
@@ -153,9 +170,35 @@ pub fn normalize_sub2api_site(base_url: &str) -> String {
             .unwrap_or(&path)
             .trim_end_matches('/');
         url.set_path(stripped);
-        return url.as_str().trim_end_matches('/').to_ascii_lowercase();
+        return url.as_str().trim_end_matches('/').to_string();
     }
-    normalize_site(base_url)
+    trimmed.to_string()
+}
+
+/// 在事务内为新建/覆盖/重建的 `sub2api_sites` 记录分配跨删除单调递增的 `generation`。
+pub(super) async fn next_sub2api_site_generation(conn: &mut SqliteConnection) -> Result<i64> {
+    let seq_raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(SUB2API_SITE_GEN_SEQ_KEY)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let seq = seq_raw.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let max_existing: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(generation), 0) FROM sub2api_sites")
+            .fetch_one(&mut *conn)
+            .await?;
+    let next = seq.max(max_existing).saturating_add(1);
+    sqlx::query(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                        updated_at = excluded.updated_at",
+    )
+    .bind(SUB2API_SITE_GEN_SEQ_KEY)
+    .bind(next.to_string())
+    .bind(now_unix())
+    .execute(&mut *conn)
+    .await?;
+    Ok(next)
 }
 
 // ------------------------------------------------------------------ 共享读
@@ -336,7 +379,7 @@ async fn read_sub2api_site<'e>(
     e: impl SqliteExecutor<'e>,
     base_url: &str,
 ) -> Result<Option<Sub2ApiSiteRecord>> {
-    let key = normalize_sub2api_site(base_url);
+    let key = canonical_sub2api_site_key(base_url);
     let row = sqlx::query(
         "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
                 generation, last_refreshed_at, last_error, updated_at
@@ -518,7 +561,7 @@ impl Store {
         .bind(access_expires_at)
         .bind(refreshed_at)
         .bind(refreshed_at)
-        .bind(normalize_sub2api_site(base_url))
+        .bind(canonical_sub2api_site_key(base_url))
         .bind(expected_generation)
         .execute(self.pool())
         .await?
@@ -541,7 +584,7 @@ impl Store {
         )
         .bind(error_text)
         .bind(now_unix())
-        .bind(normalize_sub2api_site(base_url))
+        .bind(canonical_sub2api_site_key(base_url))
         .bind(expected_generation)
         .execute(self.pool())
         .await?
@@ -565,7 +608,7 @@ impl Store {
         )
         .bind(verified_at)
         .bind(verified_at)
-        .bind(normalize_sub2api_site(base_url))
+        .bind(canonical_sub2api_site_key(base_url))
         .bind(expected_generation)
         .execute(self.pool())
         .await?
@@ -1327,7 +1370,8 @@ impl ConfigTx {
         Ok(affected > 0)
     }
 
-    /// 写入或覆盖 Sub2API 站点级会话凭据，并递增 `generation` 使在途旧刷新失效。
+    /// 写入或覆盖 Sub2API 站点级会话凭据，并分配跨删除单调递增的 `generation` 使在途旧刷新失效。
+    /// 调用方传入的 `base_url` 应为已通过 `normalize_sub2api_site` 规范化一次的站点键。
     pub async fn upsert_sub2api_site(
         &mut self,
         base_url: &str,
@@ -1335,19 +1379,20 @@ impl ConfigTx {
         sealed_access_token: Option<&[u8]>,
         access_expires_at: Option<i64>,
     ) -> Result<Sub2ApiSiteSummary> {
-        let key = normalize_sub2api_site(base_url);
+        let key = canonical_sub2api_site_key(base_url);
         let now = now_unix();
+        let next_gen = next_sub2api_site_generation(self.conn()).await?;
         sqlx::query(
             "INSERT INTO sub2api_sites (
                 base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
                 generation, last_refreshed_at, last_error, updated_at
              )
-             VALUES (?, ?, ?, ?, 1, NULL, NULL, ?)
+             VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)
              ON CONFLICT(base_url) DO UPDATE SET
                 sealed_refresh_token = excluded.sealed_refresh_token,
                 sealed_access_token  = excluded.sealed_access_token,
                 access_expires_at    = excluded.access_expires_at,
-                generation           = sub2api_sites.generation + 1,
+                generation           = excluded.generation,
                 last_refreshed_at    = NULL,
                 last_error           = NULL,
                 updated_at           = excluded.updated_at",
@@ -1356,6 +1401,7 @@ impl ConfigTx {
         .bind(sealed_refresh_token)
         .bind(sealed_access_token)
         .bind(access_expires_at)
+        .bind(next_gen)
         .bind(now)
         .execute(self.conn())
         .await?;
@@ -1372,7 +1418,7 @@ impl ConfigTx {
 
     pub async fn delete_sub2api_site(&mut self, base_url: &str) -> Result<bool> {
         let affected = sqlx::query("DELETE FROM sub2api_sites WHERE base_url = ?")
-            .bind(normalize_sub2api_site(base_url))
+            .bind(canonical_sub2api_site_key(base_url))
             .execute(self.conn())
             .await?
             .rows_affected();
@@ -1533,4 +1579,67 @@ fn row_to_target(row: &sqlx::sqlite::SqliteRow) -> Result<DispatchTarget> {
         enabled: row.try_get("enabled")?,
         created_at: to_time(row.try_get("created_at")?),
     })
+}
+
+#[cfg(test)]
+mod sub2api_site_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_preserves_path_case_and_canonical_does_not_double_strip_v1() {
+        assert_eq!(
+            normalize_sub2api_site("HTTPS://Example.COM:443/Proxy/v1/"),
+            "https://example.com/Proxy"
+        );
+        assert_eq!(
+            normalize_sub2api_site("https://Example.COM/proxy/v1/v1"),
+            "https://example.com/proxy/v1"
+        );
+        assert_eq!(
+            canonical_sub2api_site_key("https://Example.COM/proxy/v1/"),
+            "https://example.com/proxy/v1"
+        );
+        assert_eq!(
+            canonical_sub2api_site_key("https://Example.COM/Proxy"),
+            "https://example.com/Proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn sub2api_site_generation_is_monotonic_across_delete_and_recreate() {
+        let pool = crate::storage::open_in_memory().await.unwrap();
+        let store = Store::new(pool);
+
+        let mut tx = store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt1", None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let g1 = store
+            .sub2api_site("https://example.com/Proxy")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let mut tx = store.begin_config().await.unwrap();
+        tx.delete_sub2api_site("https://example.com/Proxy")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt2", None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let g2 = store
+            .sub2api_site("https://example.com/Proxy")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        assert!(g2 > g1, "重建后代次必须严格递增（g1={g1}, g2={g2}）");
+    }
 }

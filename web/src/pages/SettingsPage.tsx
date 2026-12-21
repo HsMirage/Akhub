@@ -388,12 +388,16 @@ export function Settings({
   const [testingSub2Site, setTestingSub2Site] = useState<string | null>(null);
   const [deletingSub2Site, setDeletingSub2Site] = useState<string | null>(null);
   const [confirmSub2Site, setConfirmSub2Site] = useState<Sub2ApiSite | null>(null);
+  const sub2SitesSeqRef = useRef(0);
 
   const loadSub2Sites = async () => {
+    const seq = ++sub2SitesSeqRef.current;
     try {
       const result = await api.sub2ApiSites();
+      if (seq !== sub2SitesSeqRef.current) return;
       setSub2Sites(result.sites);
     } catch (cause) {
+      if (seq !== sub2SitesSeqRef.current) return;
       toast.error(cause instanceof Error ? cause.message : "读取 Sub2API 站点会话失败");
     }
   };
@@ -561,15 +565,18 @@ export function Settings({
   const saveSub2Site = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (sub2Saving) return;
+    const submittedUrl = sub2BaseUrl;
+    const submittedRt = sub2RefreshToken;
+    const submittedAt = sub2AccessToken;
     setSub2Saving(true);
     try {
       await api.saveSub2ApiSite(
-        sub2BaseUrl.trim(),
-        sub2RefreshToken.trim(),
-        sub2AccessToken.trim() || undefined,
+        submittedUrl.trim(),
+        submittedRt.trim(),
+        submittedAt.trim() || undefined,
       );
-      setSub2RefreshToken("");
-      setSub2AccessToken("");
+      setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
+      setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
       await loadSub2Sites();
       toast.success("已保存 Sub2API 站点会话凭据，可点击「测试连接」验证模型广场拉取");
     } catch (cause) {
@@ -649,6 +656,8 @@ export function Settings({
       setImportPassword("");
       setImportFile(null);
       if (fileInput.current) fileInput.current.value = "";
+      void loadSites();
+      void loadSub2Sites();
       refreshSoon();
       setConfirmImport(false);
     } catch (cause) {
@@ -1242,6 +1251,7 @@ export function Settings({
                             <Button
                               variant="ghost"
                               size="sm"
+                              disabled={sub2Saving}
                               onClick={() => {
                                 setSub2BaseUrl(site.base_url);
                                 setSub2RefreshToken("");
@@ -1275,6 +1285,7 @@ export function Settings({
                   <input
                     id={id}
                     className="input mono"
+                    disabled={sub2Saving}
                     value={sub2BaseUrl}
                     onChange={(event) => setSub2BaseUrl(event.target.value)}
                     placeholder="https://sub2api.example.com"
@@ -1291,6 +1302,7 @@ export function Settings({
                     className="input mono"
                     type="password"
                     autoComplete="off"
+                    disabled={sub2Saving}
                     value={sub2RefreshToken}
                     onChange={(event) => setSub2RefreshToken(event.target.value)}
                     placeholder="粘贴 localStorage 中的 refresh_token"
@@ -1308,6 +1320,7 @@ export function Settings({
                   className="input mono"
                   type="password"
                   autoComplete="off"
+                  disabled={sub2Saving}
                   value={sub2AccessToken}
                   onChange={(event) => setSub2AccessToken(event.target.value)}
                   placeholder="可选：留空即自动刷新获取"

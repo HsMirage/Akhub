@@ -196,10 +196,25 @@ pub fn validate_restorable(data: &BackupData) -> Result<()> {
             .get("base_url")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Err(error) = validate_base_url(raw)
-            && !matches!(error, UrlGuardError::BlockedAddress(_))
-        {
-            bail!("备份里的 Sub2API 站点 {raw} 不可用：{error}");
+        match validate_base_url(raw) {
+            Ok(parsed) => {
+                crate::multiplier::sub2api_session::validate_site_transport(&parsed, None)
+                    .map_err(|error| {
+                        anyhow::anyhow!("备份里的 Sub2API 站点 {raw} 不可用：{error}")
+                    })?;
+            }
+            Err(UrlGuardError::BlockedAddress(_)) => {
+                let parsed = reqwest::Url::parse(raw.trim()).map_err(|error| {
+                    anyhow::anyhow!("备份里的 Sub2API 站点 {raw} 不可用：{error}")
+                })?;
+                crate::multiplier::sub2api_session::validate_site_transport(&parsed, None)
+                    .map_err(|error| {
+                        anyhow::anyhow!("备份里的 Sub2API 站点 {raw} 不可用：{error}")
+                    })?;
+            }
+            Err(error) => {
+                bail!("备份里的 Sub2API 站点 {raw} 不可用：{error}");
+            }
         }
     }
     Ok(())

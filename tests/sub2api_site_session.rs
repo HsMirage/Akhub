@@ -597,3 +597,108 @@ async fn sub2api_site_session_supports_static_uak_personal_key_without_refresh()
         "uak_ 静态个人密钥不应调用 /api/v1/auth/refresh"
     );
 }
+
+#[tokio::test]
+async fn sub2api_site_rejects_public_http_and_keeps_generation_monotonic_on_restore() {
+    let (akhub, client) = spawn_admin().await;
+    let upstream_state = ProtectedSub2ApiState::new("rt_mono_1", 0.05);
+    let upstream_url = spawn_protected_sub2api(upstream_state).await;
+
+    // 1. 公网 HTTP 管理地址必须被拒绝。
+    let bad_http = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": "http://sub2api.example.com",
+            "refresh_token": "rt_should_reject"
+        }),
+    )
+    .await;
+    assert_eq!(bad_http.status(), 400);
+
+    // 2. 保存、导出、删除、重建、再恢复后 generation 必须持续递增（不回退到 1）。
+    let save1 = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": upstream_url,
+            "refresh_token": "rt_mono_1"
+        }),
+    )
+    .await;
+    assert_eq!(save1.status(), 200);
+    let g1 = akhub
+        .state
+        .store
+        .sub2api_site(&upstream_url)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+
+    let export_res = admin_post(
+        &client,
+        format!("{}/admin/api/backup/export", akhub.base_url),
+        json!({"password": "mono-backup-password"}),
+    )
+    .await;
+    assert_eq!(export_res.status(), 200);
+    let backup_bytes = export_res.bytes().await.unwrap();
+
+    let del_url = reqwest::Url::parse_with_params(
+        &format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        &[("base_url", upstream_url.as_str())],
+    )
+    .unwrap();
+    let del_res = client
+        .delete(del_url)
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 204);
+
+    let save2 = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": upstream_url,
+            "refresh_token": "rt_mono_2"
+        }),
+    )
+    .await;
+    assert_eq!(save2.status(), 200);
+    let g2 = akhub
+        .state
+        .store
+        .sub2api_site(&upstream_url)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    assert!(g2 > g1, "删除后重建 generation 必须递增：g1={g1}, g2={g2}");
+
+    let import_res = admin_post(
+        &client,
+        format!("{}/admin/api/backup/import", akhub.base_url),
+        json!({
+            "password": "mono-backup-password",
+            "content": String::from_utf8(backup_bytes.to_vec()).unwrap()
+        }),
+    )
+    .await;
+    assert_eq!(import_res.status(), 200);
+    let g3 = akhub
+        .state
+        .store
+        .sub2api_site(&upstream_url)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    assert!(
+        g3 > g2,
+        "备份恢复后 generation 必须严格递增：g2={g2}, g3={g3}"
+    );
+}

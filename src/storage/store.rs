@@ -1666,7 +1666,7 @@ impl Store {
     /// 机器上解不开。pepper 以明文单独进备份（`group_key_pepper`）。
     pub async fn backup_app_settings(&self) -> Result<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT * FROM app_settings WHERE key NOT IN ('schema_version', 'config_revision')",
+            "SELECT * FROM app_settings WHERE key NOT IN ('schema_version', 'config_revision', 'sub2api_site_gen_seq')",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1757,6 +1757,20 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM groups").execute(&mut *tx).await?;
+        // 在删除现有 sub2api_sites 之前读取代次水位，确保恢复后的站点代次严格单调递增，
+        // 不会让恢复前仍在上游执行的旧刷新通过 CAS 覆盖刚恢复的凭据。
+        let prev_gen_seq: i64 = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|v: String| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let prev_max_gen: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(generation), 0) FROM sub2api_sites")
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut next_site_gen = prev_gen_seq.max(prev_max_gen);
+
         sqlx::query("DELETE FROM new_api_sites")
             .execute(&mut *tx)
             .await?;
@@ -1962,6 +1976,7 @@ impl Store {
             if key.is_empty()
                 || key == "schema_version"
                 || key == "config_revision"
+                || key == crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY
                 || crate::security::keyring::MACHINE_BOUND_SETTINGS.contains(&key.as_str())
             {
                 continue;
@@ -2036,17 +2051,31 @@ impl Store {
                 })
                 .transpose()?;
             let access_expires_at = site.get("access_expires_at").and_then(Value::as_i64);
+            next_site_gen = next_site_gen.saturating_add(1);
             sqlx::query(
                 "INSERT INTO sub2api_sites (
                     base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
                     generation, last_refreshed_at, last_error, updated_at
                  )
-                 VALUES (?, ?, ?, ?, 1, NULL, NULL, ?)",
+                 VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
             )
             .bind(&base_url)
             .bind(&sealed_rt)
             .bind(sealed_at.as_deref())
             .bind(access_expires_at)
+            .bind(next_site_gen)
+            .bind(crate::storage::now_unix())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if next_site_gen > prev_gen_seq {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                updated_at = excluded.updated_at",
+            )
+            .bind(crate::storage::config::SUB2API_SITE_GEN_SEQ_KEY)
+            .bind(next_site_gen.to_string())
             .bind(crate::storage::now_unix())
             .execute(&mut *tx)
             .await?;

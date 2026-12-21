@@ -3124,14 +3124,18 @@ pub async fn save_sub2api_site(
     if raw_url.is_empty() {
         return Err(AdminError::bad_request("管理地址不能为空"));
     }
-    if let Err(error) = crate::security::url_guard::validate_base_url(raw_url)
-        && !matches!(
-            error,
-            crate::security::url_guard::UrlGuardError::BlockedAddress(_)
-        )
-    {
-        return Err(AdminError::bad_request(format!("管理地址不可用：{error}")));
-    }
+    let parsed = match crate::security::url_guard::validate_base_url(raw_url) {
+        Ok(url) => url,
+        Err(crate::security::url_guard::UrlGuardError::BlockedAddress(_)) => {
+            reqwest::Url::parse(raw_url)
+                .map_err(|error| AdminError::bad_request(format!("管理地址不可用：{error}")))?
+        }
+        Err(error) => {
+            return Err(AdminError::bad_request(format!("管理地址不可用：{error}")));
+        }
+    };
+    crate::multiplier::sub2api_session::validate_site_transport(&parsed, None)
+        .map_err(|error| AdminError::bad_request(format!("{error}")))?;
     let base_url = crate::storage::config::normalize_sub2api_site(raw_url);
 
     let refresh_token = payload
@@ -3170,8 +3174,27 @@ pub async fn save_sub2api_site(
             .map_err(AdminError::internal)
         })
         .await?;
+    state.runtime.sub2api_sessions.clear_pending(&base_url);
     audit(&state, &admin, "save_sub2api_site", &base_url).await;
     Ok(Json(json!(summary)))
+}
+
+/// 定位已保存的 Sub2API 站点键：优先按精确规范键匹配（避免 `/proxy/v1/v1` 二次剥离），未命中时再按原始地址归一化。
+async fn resolve_existing_sub2api_site_key(
+    state: &SharedState,
+    raw_url: &str,
+) -> AdminResult<String> {
+    let canonical = crate::storage::config::canonical_sub2api_site_key(raw_url);
+    if state
+        .store
+        .sub2api_site(&canonical)
+        .await
+        .map_err(AdminError::internal)?
+        .is_some()
+    {
+        return Ok(canonical);
+    }
+    Ok(crate::storage::config::normalize_sub2api_site(raw_url))
 }
 
 /// 测试已保存的 Sub2API 站点会话凭据（必要时自动调用 `/api/v1/auth/refresh` 续期并试拉 `/api/v1/model-plaza`）。
@@ -3184,7 +3207,7 @@ pub async fn test_sub2api_site(
     if raw_url.is_empty() {
         return Err(AdminError::bad_request("管理地址不能为空"));
     }
-    let base_url = crate::storage::config::normalize_sub2api_site(raw_url);
+    let base_url = resolve_existing_sub2api_site_key(&state, raw_url).await?;
     let allow_private = match payload.allow_private_network {
         Some(flag) => flag,
         None => {
@@ -3230,7 +3253,7 @@ pub async fn delete_sub2api_site(
     admin: Admin,
     Query(query): Query<Sub2ApiSiteQuery>,
 ) -> AdminResult<StatusCode> {
-    let base_url = crate::storage::config::normalize_sub2api_site(&query.base_url);
+    let base_url = resolve_existing_sub2api_site_key(&state, &query.base_url).await?;
     state
         .write_config(admin.revision, async |tx| -> AdminResult<bool> {
             tx.delete_sub2api_site(&base_url)
@@ -3238,6 +3261,7 @@ pub async fn delete_sub2api_site(
                 .map_err(AdminError::internal)
         })
         .await?;
+    state.runtime.sub2api_sessions.clear_pending(&base_url);
     state.runtime.sub2api_sessions.remove(&base_url);
     audit(&state, &admin, "delete_sub2api_site", &base_url).await;
     Ok(StatusCode::NO_CONTENT)
@@ -6789,6 +6813,7 @@ pub async fn import_backup(
     // 了一批。不清的话成本页还会按恢复前的账号显示当日用量与倍率样本——管理员
     // 看到的会是「恢复成功、数字对不上」。
     state.runtime.live.clear();
+    state.runtime.sub2api_sessions.clear_all_pending();
     // 恢复自己开事务写库；这里只推进修订号并切换快照。写入已成事实，不能再因
     // 版本冲突报失败。
     state

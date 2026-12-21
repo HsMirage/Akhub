@@ -16,14 +16,17 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use zeroize::Zeroizing;
 
 use crate::app::SharedState;
 use crate::multiplier::probe::{
     self, MAX_BODY, PROBE_TIMEOUT, PricingCatalog, Sub2ApiPlazaHint, Sub2ApiPlazaProbeStats,
-    is_auth_error, probe_url, read_json_body_capped,
+    is_auth_error, read_json_body_capped, site_endpoint_url,
 };
 use crate::security::url_guard;
-use crate::storage::config::{Sub2ApiSiteRecord, Sub2ApiSiteSummary, normalize_sub2api_site};
+use crate::storage::config::{
+    Sub2ApiSiteRecord, Sub2ApiSiteSummary, canonical_sub2api_site_key, normalize_sub2api_site,
+};
 use crate::storage::now_unix;
 use crate::upstream::UpstreamClient;
 
@@ -31,16 +34,29 @@ use crate::upstream::UpstreamClient;
 const EXPIRY_SKEW_SECS: i64 = 60;
 /// 存入 `last_error` 的最大长度，避免异常响应体撑大数据库。
 const MAX_ERROR_LEN: usize = 300;
+/// 轮换后持久化首次失败时的短暂重试等待（毫秒）。
+const PERSIST_RETRY_DELAY_MS: u64 = 50;
 
-/// 按站点归一化 URL 分片的异步互斥锁，序列化同一站点的 `/api/v1/auth/refresh` 调用。
+/// 上游已轮换但尚未成功落库的令牌暂存条目（内存清零保护）。
+#[derive(Clone)]
+struct PendingRotation {
+    generation: i64,
+    refresh_token: Zeroizing<String>,
+    access_token: Zeroizing<String>,
+    expires_at: Option<i64>,
+    refreshed_at: i64,
+}
+
+/// 按站点规范化键分片的异步互斥锁与待提交轮换缓存，序列化同一站点的 `/api/v1/auth/refresh` 调用。
 #[derive(Default)]
 pub struct SiteLocks {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pending: Mutex<HashMap<String, PendingRotation>>,
 }
 
 impl SiteLocks {
-    pub fn lock_for(&self, base_url: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = normalize_sub2api_site(base_url);
+    pub fn lock_for(&self, site_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = canonical_sub2api_site_key(site_key);
         let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             guard
@@ -49,10 +65,62 @@ impl SiteLocks {
         )
     }
 
-    pub fn remove(&self, base_url: &str) {
-        let key = normalize_sub2api_site(base_url);
+    /// 仅当没有其他在途或排队请求持有该锁 `Arc` 时才移除条目，避免重新保存后产生双锁并发。
+    pub fn remove(&self, site_key: &str) {
+        let key = canonical_sub2api_site_key(site_key);
         let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = guard.get(&key)
+            && Arc::strong_count(lock) == 1
+        {
+            guard.remove(&key);
+        }
+    }
+
+    fn set_pending(&self, site_key: &str, pending: PendingRotation) {
+        let key = canonical_sub2api_site_key(site_key);
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, pending);
+    }
+
+    fn get_pending(&self, site_key: &str) -> Option<PendingRotation> {
+        let key = canonical_sub2api_site_key(site_key);
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).cloned()
+    }
+
+    pub fn clear_pending(&self, site_key: &str) {
+        let key = canonical_sub2api_site_key(site_key);
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&key);
+    }
+
+    pub fn clear_all_pending(&self) {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+/// 校验 Sub2API 站点会话凭据传输安全性：
+/// - `https://` 始终允许；
+/// - `http://` 仅允许 `localhost` 或回环/私有/链路本地字面量 IP，且发送阶段要求显式开启 `allow_private`；
+/// - 公网 `http://` 一律拒绝，防止明文传输 `refresh_token` / `access_token` / `uak_`。
+pub fn validate_site_transport(url: &reqwest::Url, allow_private: Option<bool>) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if !crate::downstream::is_loopback_or_private_host(url) {
+                bail!(
+                    "拒绝通过公网 HTTP 传输 Sub2API 站点登录凭据，请改用 HTTPS（仅回环/私有内网地址允许 HTTP）"
+                );
+            }
+            if allow_private == Some(false) {
+                bail!(
+                    "HTTP 内网 Sub2API 站点会话必须显式开启「允许内网访问」（allow_private_network）"
+                );
+            }
+            Ok(())
+        }
+        other => bail!("Sub2API 站点地址协议不受支持：{other}（仅允许 https 或内网 http）"),
     }
 }
 
@@ -100,6 +168,7 @@ pub fn decode_jwt_exp(token: &str) -> Option<i64> {
 
 #[derive(Debug, Clone)]
 struct ResolvedBearer {
+    site_base_url: String,
     token: String,
     generation: i64,
     can_refresh: bool,
@@ -112,14 +181,15 @@ pub(crate) struct RefreshedSession {
     pub expires_at: Option<i64>,
 }
 
-/// 调用 `POST {base_url}/api/v1/auth/refresh` 换取新的 `access_token`（及轮换后的 `refresh_token`）。
+/// 调用 `POST {site_base_url}/api/v1/auth/refresh` 换取新的 `access_token`（及轮换后的 `refresh_token`）。
 pub(crate) async fn refresh_session_token(
     client: &UpstreamClient,
-    base_url: &str,
+    site_base_url: &str,
     refresh_token: &str,
     allow_private: bool,
 ) -> Result<RefreshedSession> {
-    let url = probe_url(base_url, "api/v1/auth/refresh")?;
+    let url = site_endpoint_url(site_base_url, "api/v1/auth/refresh")?;
+    validate_site_transport(&url, Some(allow_private))?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
 
@@ -236,32 +306,99 @@ fn truncate_error(err: &anyhow::Error, secrets: &[&str]) -> String {
     }
 }
 
-async fn mark_session_ok(state: &SharedState, base_url: &str, bearer: &ResolvedBearer) {
+async fn mark_session_ok(state: &SharedState, bearer: &ResolvedBearer) {
     if bearer.can_refresh {
         let _ = state
             .store
-            .record_sub2api_site_error_cas(base_url, bearer.generation, None)
+            .record_sub2api_site_error_cas(&bearer.site_base_url, bearer.generation, None)
             .await;
     } else {
         let _ = state
             .store
-            .record_sub2api_site_verified_cas(base_url, bearer.generation, now_unix())
+            .record_sub2api_site_verified_cas(&bearer.site_base_url, bearer.generation, now_unix())
             .await;
     }
 }
 
-/// 为指定 Sub2API 管理地址解析一个当前可用的 Bearer 令牌。
+/// 尝试将待提交轮换加密并按 `generation` CAS 落库（失败短暂重试一次）。
+/// - `Ok(true)`：落库成功，已清除 `pending`；
+/// - `Ok(false)`：CAS 命中 0 行（管理员期间已覆盖/删除/恢复），已清除 `pending`；
+/// - `Err(err)`：加密或数据库写入失败，**保留 `pending`** 以防后续复用已消费旧令牌。
+async fn persist_pending_rotation(
+    state: &SharedState,
+    site_base_url: &str,
+    pending: &PendingRotation,
+) -> Result<bool> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(PERSIST_RETRY_DELAY_MS)).await;
+        }
+        let sealed_rt = match state
+            .cipher
+            .seal(pending.refresh_token.as_bytes())
+            .context("加密轮换后的 refresh_token 失败")
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let sealed_at = match state
+            .cipher
+            .seal(pending.access_token.as_bytes())
+            .context("加密刷新后的 access_token 失败")
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match state
+            .store
+            .update_sub2api_site_tokens_cas(
+                site_base_url,
+                pending.generation,
+                &sealed_rt,
+                &sealed_at,
+                pending.expires_at,
+                pending.refreshed_at,
+            )
+            .await
+        {
+            Ok(updated) => {
+                state.runtime.sub2api_sessions.clear_pending(site_base_url);
+                return Ok(updated);
+            }
+            Err(db_err) => {
+                last_err = Some(db_err.context("保存续期后的 Sub2API 站点会话令牌失败"));
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| anyhow::anyhow!("保存续期后的 Sub2API 站点会话令牌失败"));
+    tracing::error!(
+        base_url = %site_base_url,
+        generation = pending.generation,
+        error = %err,
+        "持久化轮换后的 Sub2API 站点会话令牌失败，已保留待提交结果避免重复消费旧令牌"
+    );
+    Err(err)
+}
+
+/// 为指定**已规范化**的 Sub2API 站点键解析一个当前可用的 Bearer 令牌。
 ///
 /// - 未配置该站点凭据时返回 `Ok(None)`；
 /// - `failed_token` 非空表示该令牌刚遭遇 401，要求绕过同一缓存令牌执行续期；
 /// - 多协程并发续期同一站点时会串行进入站内锁并在锁内复检，避免重复消费轮换型 `refresh_token`。
 async fn resolve_plaza_bearer(
     state: &SharedState,
-    base_url: &str,
+    site_key: &str,
     allow_private: bool,
     failed_token: Option<&str>,
 ) -> Result<Option<ResolvedBearer>> {
-    let Some(record) = state.store.sub2api_site(base_url).await? else {
+    let Some(record) = state.store.sub2api_site(site_key).await? else {
         return Ok(None);
     };
     let rt_plain = state
@@ -274,15 +411,26 @@ async fn resolve_plaza_bearer(
     }
     if is_static_personal_key(&rt) {
         return Ok(Some(ResolvedBearer {
+            site_base_url: record.base_url,
             token: rt,
             generation: record.generation,
             can_refresh: false,
         }));
     }
 
+    // 若存在同代待提交轮换结果，先进入站内锁完成落库重试，严禁绕过待提交结果直接使用旧缓存。
+    let has_same_gen_pending = state
+        .runtime
+        .sub2api_sessions
+        .get_pending(&record.base_url)
+        .is_some_and(|p| p.generation == record.generation);
+
     let now = now_unix();
-    if let Some(cached) = open_cached_access_token(state, &record, now, failed_token) {
+    if !has_same_gen_pending
+        && let Some(cached) = open_cached_access_token(state, &record, now, failed_token)
+    {
         return Ok(Some(ResolvedBearer {
+            site_base_url: record.base_url,
             token: cached,
             generation: record.generation,
             can_refresh: true,
@@ -293,8 +441,12 @@ async fn resolve_plaza_bearer(
     let site_lock = state.runtime.sub2api_sessions.lock_for(&record.base_url);
     let _guard = site_lock.lock().await;
 
-    // 拿锁后二次核对：如果前一个持锁协程已经刷新成功，直接复用最新 access_token。
+    // 拿锁后二次核对：如果前一个持锁协程已经刷新成功或管理员已变更配置，按最新记录决定。
     let Some(latest) = state.store.sub2api_site(&record.base_url).await? else {
+        state
+            .runtime
+            .sub2api_sessions
+            .clear_pending(&record.base_url);
         return Ok(None);
     };
     let latest_rt_plain = state
@@ -306,64 +458,96 @@ async fn resolve_plaza_bearer(
         return Ok(None);
     }
     if is_static_personal_key(&latest_rt) {
+        state
+            .runtime
+            .sub2api_sessions
+            .clear_pending(&latest.base_url);
         return Ok(Some(ResolvedBearer {
+            site_base_url: latest.base_url,
             token: latest_rt,
             generation: latest.generation,
             can_refresh: false,
         }));
     }
 
+    let mut refresh_rt = Zeroizing::new(latest_rt);
+    if let Some(pending) = state.runtime.sub2api_sessions.get_pending(&latest.base_url) {
+        if pending.generation != latest.generation {
+            state
+                .runtime
+                .sub2api_sessions
+                .clear_pending(&latest.base_url);
+        } else {
+            let committed = persist_pending_rotation(state, &latest.base_url, &pending).await?;
+            if !committed {
+                bail!("Sub2API 站点凭据已在续期期间被修改或删除，请重试");
+            }
+            let now = now_unix();
+            let not_expired = pending
+                .expires_at
+                .is_none_or(|exp| exp > now.saturating_add(EXPIRY_SKEW_SECS));
+            let not_failed = failed_token.is_none_or(|f| f != pending.access_token.as_str());
+            if !pending.access_token.is_empty() && not_expired && not_failed {
+                return Ok(Some(ResolvedBearer {
+                    site_base_url: latest.base_url,
+                    token: pending.access_token.to_string(),
+                    generation: latest.generation,
+                    can_refresh: true,
+                }));
+            }
+            // 若待提交的 access_token 已过期或同样返回 401，使用其较新的 refresh_token 继续续期。
+            refresh_rt = pending.refresh_token;
+        }
+    }
+
     let now = now_unix();
     if let Some(cached) = open_cached_access_token(state, &latest, now, failed_token) {
         return Ok(Some(ResolvedBearer {
+            site_base_url: latest.base_url,
             token: cached,
             generation: latest.generation,
             can_refresh: true,
         }));
     }
 
-    match refresh_session_token(&state.upstream, &latest.base_url, &latest_rt, allow_private).await
+    match refresh_session_token(
+        &state.upstream,
+        &latest.base_url,
+        &refresh_rt,
+        allow_private,
+    )
+    .await
     {
         Ok(refreshed) => {
-            let next_rt = refreshed.refresh_token.as_deref().unwrap_or(&latest_rt);
-            let sealed_rt = state
-                .cipher
-                .seal(next_rt.as_bytes())
-                .context("加密轮换后的 refresh_token 失败")?;
-            let sealed_at = state
-                .cipher
-                .seal(refreshed.access_token.as_bytes())
-                .context("加密刷新后的 access_token 失败")?;
-            let refreshed_at = now_unix();
-            // 立即落库，哪怕后续模型广场请求失败也不会丢失轮换后的新 refresh_token。
-            // 若数据库写入本身报错，绝不能静默丢弃轮换出的新令牌；CAS 命中 0 行则表示管理员期间手工更新/删除了凭据。
-            if let Err(db_err) = state
-                .store
-                .update_sub2api_site_tokens_cas(
-                    &latest.base_url,
-                    latest.generation,
-                    &sealed_rt,
-                    &sealed_at,
-                    refreshed.expires_at,
-                    refreshed_at,
-                )
-                .await
-            {
-                tracing::error!(
-                    base_url = %latest.base_url,
-                    error = %db_err,
-                    "持久化轮换后的 Sub2API 站点会话令牌失败"
-                );
-                return Err(db_err).context("保存续期后的 Sub2API 站点会话令牌失败");
+            let next_rt = refreshed
+                .refresh_token
+                .as_deref()
+                .unwrap_or(refresh_rt.as_str());
+            let pending = PendingRotation {
+                generation: latest.generation,
+                refresh_token: Zeroizing::new(next_rt.to_string()),
+                access_token: Zeroizing::new(refreshed.access_token.clone()),
+                expires_at: refreshed.expires_at,
+                refreshed_at: now_unix(),
+            };
+            // 先暂存轮换结果再尝试密封落库，保证即使加密或写库失败也不丢失新令牌。
+            state
+                .runtime
+                .sub2api_sessions
+                .set_pending(&latest.base_url, pending.clone());
+            let committed = persist_pending_rotation(state, &latest.base_url, &pending).await?;
+            if !committed {
+                bail!("Sub2API 站点凭据已在续期期间被修改或删除，已丢弃过期续期结果");
             }
             Ok(Some(ResolvedBearer {
+                site_base_url: latest.base_url,
                 token: refreshed.access_token,
                 generation: latest.generation,
                 can_refresh: true,
             }))
         }
         Err(err) => {
-            let summary = truncate_error(&err, &[&latest_rt]);
+            let summary = truncate_error(&err, &[refresh_rt.as_str()]);
             let _ = state
                 .store
                 .record_sub2api_site_error_cas(&latest.base_url, latest.generation, Some(&summary))
@@ -380,17 +564,18 @@ async fn resolve_plaza_bearer(
 /// 返回 `Ok(None)` 表示站点未配置会话凭据，调用方应走原有的公开/API Key 探测路径。
 pub async fn fetch_plaza_with_site_session(
     state: &SharedState,
-    base_url: &str,
+    raw_base_url: &str,
     hint: &Sub2ApiPlazaHint<'_>,
     allow_private: bool,
 ) -> Result<Option<PricingCatalog>> {
-    let Some(first) = resolve_plaza_bearer(state, base_url, allow_private, None).await? else {
+    let site_key = normalize_sub2api_site(raw_base_url);
+    let Some(first) = resolve_plaza_bearer(state, &site_key, allow_private, None).await? else {
         return Ok(None);
     };
 
     match probe::sub2api_plaza_call_prices_with_bearer(
         &state.upstream,
-        base_url,
+        &first.site_base_url,
         &first.token,
         hint,
         allow_private,
@@ -398,18 +583,23 @@ pub async fn fetch_plaza_with_site_session(
     .await
     {
         Ok(catalog) => {
-            mark_session_ok(state, base_url, &first).await;
+            mark_session_ok(state, &first).await;
             Ok(Some(catalog))
         }
         Err(err) if is_auth_error(&err) && first.can_refresh => {
-            let Some(refreshed) =
-                resolve_plaza_bearer(state, base_url, allow_private, Some(&first.token)).await?
+            let Some(refreshed) = resolve_plaza_bearer(
+                state,
+                &first.site_base_url,
+                allow_private,
+                Some(&first.token),
+            )
+            .await?
             else {
                 return Err(err);
             };
             match probe::sub2api_plaza_call_prices_with_bearer(
                 &state.upstream,
-                base_url,
+                &refreshed.site_base_url,
                 &refreshed.token,
                 hint,
                 allow_private,
@@ -417,7 +607,7 @@ pub async fn fetch_plaza_with_site_session(
             .await
             {
                 Ok(catalog) => {
-                    mark_session_ok(state, base_url, &refreshed).await;
+                    mark_session_ok(state, &refreshed).await;
                     Ok(Some(catalog))
                 }
                 Err(retry_err) => {
@@ -425,7 +615,7 @@ pub async fn fetch_plaza_with_site_session(
                     let _ = state
                         .store
                         .record_sub2api_site_error_cas(
-                            base_url,
+                            &refreshed.site_base_url,
                             refreshed.generation,
                             Some(&summary),
                         )
@@ -439,7 +629,11 @@ pub async fn fetch_plaza_with_site_session(
                 let summary = truncate_error(&err, &[&first.token]);
                 let _ = state
                     .store
-                    .record_sub2api_site_error_cas(base_url, first.generation, Some(&summary))
+                    .record_sub2api_site_error_cas(
+                        &first.site_base_url,
+                        first.generation,
+                        Some(&summary),
+                    )
                     .await;
             }
             Err(err)
@@ -448,51 +642,58 @@ pub async fn fetch_plaza_with_site_session(
 }
 
 /// 管理台「测试连接」：验证已保存的 Sub2API 站点会话凭据（必要时立即续期）并试拉一次模型广场。
+/// 调用方传入的 `site_key` 应为已定位的 `sub2api_sites.base_url` 规范键（避免对 `/proxy/v1/v1` 等二次剥离）。
 pub async fn test_site_session(
     state: &SharedState,
-    base_url: &str,
+    site_key: &str,
     allow_private: bool,
 ) -> Result<(Sub2ApiSiteSummary, Sub2ApiPlazaProbeStats)> {
-    let Some(first) = resolve_plaza_bearer(state, base_url, allow_private, None).await? else {
+    let key = canonical_sub2api_site_key(site_key);
+    let Some(first) = resolve_plaza_bearer(state, &key, allow_private, None).await? else {
         bail!("未找到该站点的 Sub2API 会话凭据，请先保存后再测试");
     };
 
-    let stats = match probe::sub2api_plaza_stats_with_bearer(
+    let (verified, stats) = match probe::sub2api_plaza_stats_with_bearer(
         &state.upstream,
-        base_url,
+        &first.site_base_url,
         &first.token,
         allow_private,
     )
     .await
     {
         Ok(stats) => {
-            mark_session_ok(state, base_url, &first).await;
-            stats
+            mark_session_ok(state, &first).await;
+            (first, stats)
         }
         Err(err) if is_auth_error(&err) && first.can_refresh => {
-            let Some(refreshed) =
-                resolve_plaza_bearer(state, base_url, allow_private, Some(&first.token)).await?
+            let Some(refreshed) = resolve_plaza_bearer(
+                state,
+                &first.site_base_url,
+                allow_private,
+                Some(&first.token),
+            )
+            .await?
             else {
                 return Err(err);
             };
             match probe::sub2api_plaza_stats_with_bearer(
                 &state.upstream,
-                base_url,
+                &refreshed.site_base_url,
                 &refreshed.token,
                 allow_private,
             )
             .await
             {
                 Ok(stats) => {
-                    mark_session_ok(state, base_url, &refreshed).await;
-                    stats
+                    mark_session_ok(state, &refreshed).await;
+                    (refreshed, stats)
                 }
                 Err(retry_err) => {
                     let summary = truncate_error(&retry_err, &[&refreshed.token]);
                     let _ = state
                         .store
                         .record_sub2api_site_error_cas(
-                            base_url,
+                            &refreshed.site_base_url,
                             refreshed.generation,
                             Some(&summary),
                         )
@@ -505,29 +706,36 @@ pub async fn test_site_session(
             let summary = truncate_error(&err, &[&first.token]);
             let _ = state
                 .store
-                .record_sub2api_site_error_cas(base_url, first.generation, Some(&summary))
+                .record_sub2api_site_error_cas(
+                    &first.site_base_url,
+                    first.generation,
+                    Some(&summary),
+                )
                 .await;
             return Err(err);
         }
     };
 
-    let summary = state
+    let rec = state
         .store
-        .sub2api_site(base_url)
+        .sub2api_site(&verified.site_base_url)
         .await?
-        .map(|rec| Sub2ApiSiteSummary {
-            base_url: rec.base_url,
-            has_refresh_token: !rec.sealed_refresh_token.is_empty(),
-            has_access_token: rec
-                .sealed_access_token
-                .as_deref()
-                .is_some_and(|b| !b.is_empty()),
-            access_expires_at: rec.access_expires_at,
-            last_refreshed_at: rec.last_refreshed_at,
-            last_error: rec.last_error,
-            updated_at: rec.updated_at,
-        })
         .ok_or_else(|| anyhow::anyhow!("该站点会话凭据已被删除"))?;
+    if rec.generation != verified.generation {
+        bail!("测试期间站点凭据已被修改，请重新测试");
+    }
+    let summary = Sub2ApiSiteSummary {
+        base_url: rec.base_url,
+        has_refresh_token: !rec.sealed_refresh_token.is_empty(),
+        has_access_token: rec
+            .sealed_access_token
+            .as_deref()
+            .is_some_and(|b| !b.is_empty()),
+        access_expires_at: rec.access_expires_at,
+        last_refreshed_at: rec.last_refreshed_at,
+        last_error: rec.last_error,
+        updated_at: rec.updated_at,
+    };
 
     Ok((summary, stats))
 }
@@ -573,5 +781,86 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("refresh token has already been used"), "{err}");
+    }
+
+    #[test]
+    fn validate_site_transport_blocks_public_http_and_allows_https_or_private_http() {
+        let https_pub = reqwest::Url::parse("https://sub2api.example.com").unwrap();
+        assert!(validate_site_transport(&https_pub, None).is_ok());
+        assert!(validate_site_transport(&https_pub, Some(false)).is_ok());
+
+        let http_pub = reqwest::Url::parse("http://sub2api.example.com").unwrap();
+        assert!(validate_site_transport(&http_pub, None).is_err());
+        assert!(validate_site_transport(&http_pub, Some(true)).is_err());
+
+        let http_local = reqwest::Url::parse("http://127.0.0.1:8080").unwrap();
+        assert!(validate_site_transport(&http_local, None).is_ok());
+        assert!(validate_site_transport(&http_local, Some(true)).is_ok());
+        assert!(validate_site_transport(&http_local, Some(false)).is_err());
+    }
+
+    #[test]
+    fn site_locks_remove_keeps_lock_while_referenced() {
+        let locks = SiteLocks::default();
+        let first = locks.lock_for("https://example.com/Proxy");
+        // 有活跃引用时 remove 不应移除映射，保证重新获取仍是同一把锁。
+        locks.remove("https://example.com/Proxy");
+        let second = locks.lock_for("https://example.com/Proxy");
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        drop(second);
+        // 所有引用释放后允许清理。
+        locks.remove("https://example.com/Proxy");
+        assert!(locks.locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_rotation_is_committed_before_reusing_old_refresh_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::app::Settings::default();
+        let state = crate::app::AppState::bootstrap(dir.path(), settings)
+            .await
+            .unwrap();
+
+        let site = "https://sub2api.example.com/Proxy";
+        let sealed_old = state.cipher.seal(b"rt_old_consumed").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(site, &sealed_old, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let generation = state
+            .store
+            .sub2api_site(site)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        // 模拟：上游已返回轮换后的 rt_new / at_new，先暂存于 pending。
+        let now = now_unix();
+        state.runtime.sub2api_sessions.set_pending(
+            site,
+            PendingRotation {
+                generation,
+                refresh_token: Zeroizing::new("rt_new_rotated".to_string()),
+                access_token: Zeroizing::new("at_new_valid".to_string()),
+                expires_at: Some(now + 3600),
+                refreshed_at: now,
+            },
+        );
+
+        // 下一次解析必须优先落库 pending 并直接返回 at_new_valid，不得触碰上游 /auth/refresh。
+        let bearer = resolve_plaza_bearer(&state, site, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bearer.token, "at_new_valid");
+        assert_eq!(bearer.site_base_url, site);
+        assert!(state.runtime.sub2api_sessions.get_pending(site).is_none());
+
+        let persisted = state.store.sub2api_site(site).await.unwrap().unwrap();
+        let persisted_rt = state.cipher.open(&persisted.sealed_refresh_token).unwrap();
+        assert_eq!(persisted_rt.as_slice(), b"rt_new_rotated");
     }
 }

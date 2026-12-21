@@ -1584,11 +1584,12 @@ pub async fn sub2api_plaza_stats_with_bearer(
 
 async fn fetch_sub2api_plaza_body_with_bearer(
     client: &UpstreamClient,
-    base_url: &str,
+    site_base_url: &str,
     bearer_token: &str,
     allow_private: bool,
 ) -> Result<Vec<u8>> {
-    let url = probe_url(base_url, "api/v1/model-plaza")?;
+    let url = site_endpoint_url(site_base_url, "api/v1/model-plaza")?;
+    crate::multiplier::sub2api_session::validate_site_transport(&url, Some(allow_private))?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
     let response = client
@@ -2832,6 +2833,18 @@ fn normalize_decimal(text: &str) -> Result<String> {
 /// 规则只有一条：末段正好是 `v1` 才剥掉，其余路径原样当作前缀。所以
 /// `https://host/proxy` 与 `https://host/api/v1` 都会保留前缀（后者留下 `/api`），
 /// 这两种填法本来就少见，而错误文本里带着实际请求的完整地址，猜错一次就能看清。
+/// 基于**已规范化**的 Sub2API 站点地址直接拼接路径，保留大小写与已有挂载前缀（不再二次剥离 `/v1`）。
+pub(crate) fn site_endpoint_url(site_base_url: &str, path: &str) -> Result<reqwest::Url> {
+    let trimmed = site_base_url.trim().trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed).context("Sub2API 站点地址非法")?;
+    url.set_query(None);
+    url.set_fragment(None);
+    let prefix = url.path().trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    url.set_path(&format!("{prefix}/{suffix}"));
+    Ok(url)
+}
+
 pub(crate) fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let mut url = reqwest::Url::parse(trimmed).context("账号 Base URL 非法")?;
