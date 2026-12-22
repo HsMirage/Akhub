@@ -2974,6 +2974,27 @@ impl Walk<'_> {
                         self.now_unix,
                     );
                 }
+                // 首字前的业务拒绝（安全策略、内容审核、会话不可路由）以 Neutral 结算、
+                // 不会冷却目标；若保留强粘性/项目粘性，候选耗尽后下次请求仍会先落回
+                // 同一个拒绝渠道。这里按目标条件解绑，后续候选成功时仍会正常重绑。
+                if matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::SessionUnroutable
+                ) {
+                    for key in sticky_key
+                        .iter()
+                        .map(|(key, _)| key)
+                        .chain(self.project_key.iter())
+                    {
+                        self.forward
+                            .state
+                            .runtime
+                            .sticky
+                            .clear_if_target(key, &candidate.target.target.id);
+                    }
+                }
                 tracing::warn!(
                     request_id = self.forward.request_id,
                     target = candidate.target.target.id,
@@ -4284,6 +4305,20 @@ fn classify_outcome(
         Some(status) if status.is_success() && code == ErrorCode::UpstreamTimeout => {
             health::Outcome::Timeout
         }
+        // 上游已返回 2xx 但流内因安全策略、内容审核、上下文超长或会话不可路由拒绝：
+        // 这不是账号故障，按 Neutral 处理避免把健康渠道冷却掉。
+        Some(status)
+            if status.is_success()
+                && matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::ContextLengthExceeded
+                        | ErrorCode::SessionUnroutable
+                ) =>
+        {
+            health::Outcome::Neutral
+        }
         // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
         None => match code {
@@ -5149,21 +5184,26 @@ async fn commit_stream(
                             let quota_exhausted = error_data
                                 .is_some_and(is_quota_or_balance_exhausted_body)
                                 || is_quota_or_balance_exhausted_text(&message);
+                            let code = if quota_exhausted {
+                                ErrorCode::UpstreamExhausted
+                            } else {
+                                let payload = error_data.and_then(|raw| {
+                                    serde_json::from_slice::<serde_json::Value>(raw).ok()
+                                });
+                                crate::gateway::error::classify_stream_error(
+                                    payload.as_ref(),
+                                    &message,
+                                )
+                            };
                             return Err(AttemptFailure::Switchable {
-                                code: if quota_exhausted {
-                                    ErrorCode::UpstreamExhausted
-                                } else {
-                                    ErrorCode::UpstreamProtocolError
-                                },
+                                code,
                                 message: format!(
                                     "账号「{}」的流式响应报错：{message}",
                                     target.account.name
                                 ),
                                 upstream_status: Some(status),
                                 retry_after: None,
-                                upstream_body: quota_exhausted
-                                    .then(|| error_data.map(<[u8]>::to_vec))
-                                    .flatten(),
+                                upstream_body: error_data.map(<[u8]>::to_vec),
                                 structural: false,
                                 key_invalid: false,
                                 quota_exhausted,
@@ -5375,18 +5415,19 @@ async fn commit_stream(
                 let error_data = sniffer.last_error_data();
                 let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
                     || is_quota_or_balance_exhausted_text(&message);
+                let code = if quota_exhausted {
+                    ErrorCode::UpstreamExhausted
+                } else {
+                    let payload = error_data
+                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                    crate::gateway::error::classify_stream_error(payload.as_ref(), &message)
+                };
                 return Err(AttemptFailure::Switchable {
-                    code: if quota_exhausted {
-                        ErrorCode::UpstreamExhausted
-                    } else {
-                        ErrorCode::UpstreamProtocolError
-                    },
+                    code,
                     message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
                     upstream_status: Some(status),
                     retry_after: None,
-                    upstream_body: quota_exhausted
-                        .then(|| error_data.map(<[u8]>::to_vec))
-                        .flatten(),
+                    upstream_body: error_data.map(<[u8]>::to_vec),
                     structural: false,
                     key_invalid: false,
                     quota_exhausted,
@@ -5440,10 +5481,14 @@ async fn responses_ready(
                         ));
                     }
                     stream::Verdict::Error(message) => {
-                        return Err(failed(
-                            ErrorCode::UpstreamProtocolError,
-                            &format!("上游流式响应报错：{message}"),
-                        ));
+                        let payload = sniffer
+                            .last_error_data()
+                            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                        let code = crate::gateway::error::classify_stream_error(
+                            payload.as_ref(),
+                            &message,
+                        );
+                        return Err(failed(code, &format!("上游流式响应报错：{message}")));
                     }
                 }
             }

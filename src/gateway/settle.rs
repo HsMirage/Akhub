@@ -746,12 +746,17 @@ async fn pump_upstream(pump: UpstreamPump) {
     // 客户端断开必须排在"写完"之前：这次回答在上游那边确实写完了，但驱动它的
     // 那个客户端已经走了，记录页要如实说这是一次 client_gone（§18.1），
     // 而不是绿色成功——否则「断开后 drain 回来的用量」会被误读成正常完成。
+    let stream_code = guard
+        .accounting
+        .error_code()
+        .unwrap_or(crate::gateway::error::ErrorCode::UpstreamProtocolError)
+        .as_str();
     let ending = if saw_error_frame {
-        Ending::Failed("upstream_protocol_error")
+        Ending::Failed(stream_code)
     } else if gone_at.is_some() {
         Ending::Aborted
     } else if guard.accounting.error().is_some() || guard.accounting.is_empty_completion() {
-        Ending::Failed("upstream_protocol_error")
+        Ending::Failed(stream_code)
     } else if guard.accounting.answer_completed() {
         Ending::Completed
     } else {
@@ -980,10 +985,15 @@ impl SettlementGuard {
         };
         self.accounting.finish();
         let empty_completion = self.accounting.is_empty_completion();
+        let stream_code = self
+            .accounting
+            .error_code()
+            .unwrap_or(crate::gateway::error::ErrorCode::UpstreamProtocolError)
+            .as_str();
         // 上游把错误写进流里时，生成器是"正常结束"的；语义上必须算失败。
         let ending = match ending {
             Ending::Completed if self.accounting.error().is_some() || empty_completion => {
-                Ending::Failed("upstream_protocol_error")
+                Ending::Failed(stream_code)
             }
             // 客户端在收到伪 200 空完结帧后断开：不得升级为成功，统一按协议异常结算。
             Ending::Aborted if empty_completion && !self.unfinished_at_disconnect => {
@@ -1044,6 +1054,16 @@ fn settle_one(
     let (outcome, diag_code) = match ending {
         Ending::Completed => (health::Outcome::Success, None),
         Ending::Failed("upstream_timeout") => (health::Outcome::Timeout, Some("upstream_timeout")),
+        Ending::Failed("rate_limited") => (
+            health::Outcome::RateLimited { retry_after: None },
+            Some("rate_limited"),
+        ),
+        Ending::Failed(
+            code @ ("cyber_policy"
+            | "content_filtered"
+            | "context_length_exceeded"
+            | "session_unroutable"),
+        ) => (health::Outcome::Neutral, Some(code)),
         Ending::Failed(code) => (health::Outcome::Fault, Some(code)),
         Ending::Aborted => (health::Outcome::Neutral, None),
     };
@@ -1052,7 +1072,8 @@ fn settle_one(
     }
     // 流中途失败时解绑对话级粘性（仅当仍指向本目标），让客户立即重试时能够切到其他健康目标；
     // 若同时关联项目级软亲和键且仍指向该故障目标，也一并解除，避免 60 秒防抖窗口阻挡健康目标接管。
-    if matches!(ending, Ending::Failed(_)) {
+    // `context_length_exceeded` 属于输入自身超长，换目标不会解决，保留粘性。
+    if matches!(ending, Ending::Failed(_)) && ending != Ending::Failed("context_length_exceeded") {
         if let Some(key) = &settlement.sticky_key
             && settlement
                 .state
@@ -1085,6 +1106,9 @@ fn settle_one(
             score::SampleKind::TimingOnly
         }
         Ending::Aborted => score::SampleKind::Excluded,
+        Ending::Failed(
+            "cyber_policy" | "content_filtered" | "context_length_exceeded" | "session_unroutable",
+        ) => score::SampleKind::Excluded,
         Ending::Completed | Ending::Failed(_) => score::SampleKind::Rated,
     };
     settlement.state.runtime.perf.observe(

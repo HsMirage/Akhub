@@ -1060,6 +1060,7 @@ pub struct StreamAccounting {
     protocol: Protocol,
     reader: crate::protocol::sse::FrameReader,
     error: Option<String>,
+    error_code: Option<crate::gateway::error::ErrorCode>,
     usage: UsageBreakdown,
     gemini_raw: GeminiRawUsage,
     total_tokens: Option<u64>,
@@ -1225,6 +1226,7 @@ impl StreamAccounting {
             protocol,
             reader: crate::protocol::sse::FrameReader::with_max_frame_bytes(max_frame_bytes),
             error: None,
+            error_code: None,
             usage: UsageBreakdown::default(),
             gemini_raw: GeminiRawUsage::default(),
             total_tokens: None,
@@ -1257,6 +1259,9 @@ impl StreamAccounting {
             && self.error.is_none()
         {
             self.error = Some(format!("下游流出现超限帧，用量统计已中断：{reason}"));
+            if self.error_code.is_none() {
+                self.error_code = Some(crate::gateway::error::ErrorCode::UpstreamProtocolError);
+            }
         }
     }
 
@@ -1270,6 +1275,11 @@ impl StreamAccounting {
     /// 流内错误事件：这条流在语义上已经失败，即使 HTTP 头早就发出去了。
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// 流内错误事件经统一分类器映射后的稳定错误码。
+    pub fn error_code(&self) -> Option<crate::gateway::error::ErrorCode> {
+        self.error_code
     }
 
     /// TPM 结算用的完整用量；上游没有给足字段时返回 `None`，绝不估算。
@@ -1347,6 +1357,8 @@ impl StreamAccounting {
         }) || has(raw, b"usage")
             || has(raw, b"usageMetadata")
             || has(raw, b"\"error\"")
+            || has(raw, b"\"type\":\"error\"")
+            || has(raw, b"\"type\": \"error\"")
             || has(raw, b"finish_reason")
             || has(raw, b"finishReason")
             || has(raw, b"promptFeedback")
@@ -1390,6 +1402,12 @@ impl StreamAccounting {
                 .or_else(|| value.get("message"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("上游返回了错误事件");
+            let code = crate::gateway::error::classify_stream_error(Some(&value), message);
+            if self.error_code.is_none()
+                || self.error_code == Some(crate::gateway::error::ErrorCode::UpstreamProtocolError)
+            {
+                self.error_code = Some(code);
+            }
             self.error = Some(message.chars().take(200).collect());
         }
         // Responses 的失败收尾（§9.3 修订）：`response.failed` 是一次失败，不是
@@ -1401,6 +1419,12 @@ impl StreamAccounting {
             responses_failure(kind, Some(&value))
         };
         if let Some(message) = failure.as_ref() {
+            let code = crate::gateway::error::classify_stream_error(Some(&value), message);
+            if self.error_code.is_none()
+                || self.error_code == Some(crate::gateway::error::ErrorCode::UpstreamProtocolError)
+            {
+                self.error_code = Some(code);
+            }
             self.error = Some(message.clone());
         }
         let failed = is_top_level_error || failure.is_some();
@@ -2975,5 +2999,55 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn stream_accounting_classifies_error_codes() {
+        use crate::gateway::error::ErrorCode;
+
+        let cases = [
+            (
+                Protocol::OpenAiResponses,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"blocked\"}}}\n\n",
+                ErrorCode::CyberPolicy,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"This content was flagged for possible cybersecurity risk.\"}}}\n\n",
+                ErrorCode::CyberPolicy,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"Your input exceeds the context window of this model. Please adjust your input and try again.\"}}}\n\n",
+                ErrorCode::ContextLengthExceeded,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"Encrypted function output content could not be decrypted or decoded.\"}}}\n\n",
+                ErrorCode::SessionUnroutable,
+            ),
+            (
+                Protocol::OpenAiChat,
+                "data: {\"error\":{\"code\":\"content_filter\",\"message\":\"blocked by policy\"}}\n\n",
+                ErrorCode::ContentFiltered,
+            ),
+            (
+                Protocol::OpenAiChat,
+                "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Upstream rate limit exceeded\"}}\n\n",
+                ErrorCode::RateLimited,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"vendor_unknown\",\"message\":\"something broke\"}}}\n\n",
+                ErrorCode::UpstreamProtocolError,
+            ),
+        ];
+
+        for (protocol, sse, expected) in cases {
+            let mut accounting = StreamAccounting::new(protocol);
+            accounting.push(sse.as_bytes());
+            accounting.finish();
+            assert_eq!(accounting.error_code(), Some(expected), "{sse}");
+        }
     }
 }
