@@ -3153,7 +3153,8 @@ fn is_request_billing_unit(unit: &str) -> bool {
 
 // ------------------------------------------------------------ 极序工作台定价
 
-/// 极序积分换算：1 积分 = ¥0.01（定点 `SCALE = 10^6` 下即 `credits × 10_000`，精确十进制向上取整）。
+/// 极序积分换算：1 积分 = ¥0.01（定点 `SCALE = 10^6` 下即 `credits × 10_000`，向上取整）。
+/// 字符串输入保留完整十进制原文；JSON number 受 `serde_json` 默认 `f64` 精度限制（约 17 位有效数字）。
 fn credits_to_price(raw: &serde_json::Value) -> Option<Multiplier> {
     let text = match raw {
         serde_json::Value::String(s) => s.trim().to_string(),
@@ -3474,7 +3475,7 @@ pub async fn jixu_openapi_pricing(
     base_url: &str,
     allow_private: bool,
 ) -> Result<PricingCatalog> {
-    let url = probe_url(base_url, "api/v1/ai/model/listOpenApiModels")?;
+    let url = jixu_probe_url(base_url, "api/v1/ai/model/listOpenApiModels")?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
 
@@ -3597,16 +3598,33 @@ pub(crate) fn probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// 极序无鉴权公开目录专用的根地址拼接：在保留鉴权探针基线 `/api/v3` 语义的前提下，
+/// 额外剥离尾部 `/api/v3` 以拼出 `.../api/v1/ai/model/listOpenApiModels`。
+fn jixu_probe_url(base_url: &str, path: &str) -> Result<reqwest::Url> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed).context("账号 Base URL 非法")?;
+    url.set_query(None);
+    url.set_fragment(None);
+    let raw_path = url.path().trim_end_matches('/');
+    let root = raw_path
+        .strip_suffix("/v1beta")
+        .or_else(|| raw_path.strip_suffix("/api/v3"))
+        .or_else(|| raw_path.strip_suffix("/v1"))
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    url.set_path(&format!("{root}/{path}"));
+    Ok(url)
+}
+
 /// 去掉末尾版本段后的站点前缀：形如 `` 或 `/api`，**不带结尾斜杠**。
 ///
-/// 末尾为 `/v1`、`/v1beta` 或 `/api/v3` 时视作推理版本段剥掉：`/v1`、`/v1beta`、`/api/v3`
-/// 剥完就是站点根（空串）；`/api/v1`、`/proxy/v1beta` 剥掉后还剩挂载前缀 `/api`、`/proxy`；
-/// 其余路径原样保留。少了最后那次 trim，`/api/v1` 会留下 `/api/`，拼出来就是
-/// `/api//api/user/self/groups` 这种上游肯定不认的地址。
+/// 末尾为 `/v1` 或 `/v1beta` 时视作推理版本段剥掉：`/v1`、`/v1beta` 剥完就是站点根（空串）；
+/// `/api/v1`、`/proxy/v1beta` 剥掉后还剩挂载前缀 `/api`、`/proxy`；其余路径原样保留。
+/// 少了最后那次 trim，`/api/v1` 会留下 `/api/`，拼出来就是 `/api//api/user/self/groups`
+/// 这种上游肯定不认的地址。
 fn api_root_path(url: &reqwest::Url) -> String {
     let path = url.path().trim_end_matches('/');
     path.strip_suffix("/v1beta")
-        .or_else(|| path.strip_suffix("/api/v3"))
         .or_else(|| path.strip_suffix("/v1"))
         .unwrap_or(path)
         .trim_end_matches('/')

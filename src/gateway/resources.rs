@@ -470,6 +470,7 @@ impl DirectResourceProxy {
                 }
             };
             let probe_status = probe_response.status();
+            let probe_headers = probe_response.headers().clone();
             let probe_bytes = match passthrough::read_upstream_body(
                 probe_response,
                 passthrough::MAX_UPSTREAM_BODY_BYTES,
@@ -544,6 +545,10 @@ impl DirectResourceProxy {
                 );
                 resp.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Some(value) = probe_headers.get(header::RETRY_AFTER) {
+                    resp.headers_mut()
+                        .insert(header::RETRY_AFTER, value.clone());
+                }
                 return resp;
             }
             let current_status = serde_json::from_slice::<Value>(&probe_bytes)

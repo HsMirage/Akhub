@@ -1122,26 +1122,28 @@ fn resolve_requested_model(
 fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
     let mut ids = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push = |raw: &str| {
+    let mut push = |raw: &str| -> bool {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            return;
+            return false;
         }
         if seen.insert(trimmed.to_string()) {
             ids.push(trimmed.to_string());
         }
+        true
     };
     let mut visit_item = |item: &serde_json::Value| {
         if let Some(s) = item.as_str() {
             push(s);
         } else if let Some(obj) = item.as_object() {
             for key in ["id", "mediaId", "media_id"] {
-                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
-                    push(s);
+                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str)
+                    && push(s)
+                {
                     break;
                 }
             }
