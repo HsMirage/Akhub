@@ -485,17 +485,27 @@ pub fn check_eligibility_for_model(
         return Err(Ineligible::Disabled);
     }
 
-    let effective = context.multipliers.effective(
-        &target.account,
-        group.group.multiplier_limit,
-        context.now_unix,
-    );
+    let resolved_model_name = logical_model.or(context.logical_model);
+    let effective_limit = match (context.downstream, resolved_model_name) {
+        (Some(downstream), Some(model_name)) => downstream.effective_multiplier_limit_for_target(
+            &group.group,
+            target,
+            model_name,
+            context.now_unix,
+        ),
+        _ => group.group.multiplier_limit,
+    };
+
+    let effective =
+        context
+            .multipliers
+            .effective(&target.account, effective_limit, context.now_unix);
     // 宽限期已过的未知倍率是硬停：不知道要花多少钱就不能花（§11.4）。
     if !effective.status.is_usable() {
         return Err(Ineligible::MultiplierUnknown);
     }
     // 倍率门必须在定点域内比较：等于上限允许调用，高于则拒绝（§11.1）。
-    if effective.value > group.group.multiplier_limit {
+    if effective.value > effective_limit {
         return Err(Ineligible::MultiplierExceeded);
     }
     // 独立按次单价上限红线（模型级覆盖分组级；不依赖下游 Sub2API）。

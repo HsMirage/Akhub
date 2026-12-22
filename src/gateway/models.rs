@@ -197,7 +197,12 @@ pub fn is_target_listable_for_model(
     credentials: &CredentialPool,
     now_unix: i64,
 ) -> bool {
-    let multiplier_limit = group.multiplier_limit;
+    let multiplier_limit = downstream.effective_multiplier_limit_for_target(
+        group,
+        target,
+        logical_model_name,
+        now_unix,
+    );
     if !target.account.enabled || !target.target.enabled {
         return false;
     }

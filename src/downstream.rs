@@ -14,7 +14,7 @@
 //!
 //!   任一条件越线立即返回拒绝原因，由路由层跳过该上游目标或停止调用。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +45,32 @@ pub const TOKEN_KEY: &str = "downstream_pricing_token";
 const MAX_DOWNSTREAM_BODY: usize = 8 * 1024 * 1024;
 /// 拉取超时（秒）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// 判断给定上游地址是否为已知官方直连域名（不提供中转站专用定价接口）。
+pub(crate) fn is_official_api_host(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "api.openai.com"
+            | "api.anthropic.com"
+            | "generativelanguage.googleapis.com"
+            | "api.deepseek.com"
+            | "api.x.ai"
+            | "api.minimaxi.com"
+            | "api.minimax.chat"
+            | "open.bigmodel.cn"
+            | "dashscope.aliyuncs.com"
+            | "api.moonshot.cn"
+    ) || host.ends_with(".openai.azure.com")
+        || ((host.starts_with("bedrock-runtime.") || host.starts_with("bedrock."))
+            && host.ends_with(".amazonaws.com"))
+}
+
 /// 默认 CNY / USD 汇率。
 pub const DEFAULT_CNY_PER_USD_RAW: i64 = 7_200_000;
 /// Sub2API 分组高峰时段默认时区偏移（UTC+8，Asia/Shanghai）。
@@ -537,6 +563,10 @@ impl Snapshot {
         }
     }
 
+    pub fn has_peak_groups(&self) -> bool {
+        self.groups.iter().any(|g| g.peak.is_some())
+    }
+
     /// 将 Akhub 分组匹配到下游 Sub2API 分组：
     /// 1. 若配置了显式 `downstream_group_id`，仅按 ID 精确匹配（未命中不回退同名分组）；
     /// 2. 否则若配置了显式 `downstream_group_name`，仅按该名称匹配（忽略大小写）；
@@ -559,6 +589,16 @@ impl Snapshot {
     }
 }
 
+/// 下游 Sub2API 某模型当前生效的售价摘要（已乘下游对应计费模式倍率并向下取整）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownstreamSellSummary {
+    pub billing_mode: PriceBillingMode,
+    pub call_price: Option<Multiplier>,
+    pub call_price_tiers: BTreeMap<String, Multiplier>,
+    pub video_per_sec: Option<Multiplier>,
+    pub video_price_tiers: BTreeMap<String, Multiplier>,
+}
+
 /// 热路径只读视图。
 #[derive(Clone)]
 pub struct View {
@@ -574,6 +614,48 @@ impl View {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// 计算指定目标在指定逻辑模型上的有效倍率硬门限。
+    ///
+    /// 当下游 Sub2API 分组启用独立图片或视频倍率（如普通倍率 0.20，图片独立倍率 1.0）
+    /// 且当前模型属于对应的独立图片或视频计费时，取 `group.multiplier_limit` 与下游独立
+    /// 倍率的较大值，避免同步普通倍率后把仍盈利的独立媒体模型提前拦在倍率硬门之外；
+    /// 其实际成本合法性仍由后续按次/视频绝对单价门控严格把关。
+    pub fn effective_multiplier_limit_for_target(
+        &self,
+        group: &Group,
+        target: &TargetView,
+        logical_model_name: &str,
+        now_unix: i64,
+    ) -> Multiplier {
+        let snap = &self.snapshot;
+        if !snap.enabled || !group.enforce_downstream_price || snap.groups.is_empty() {
+            return group.multiplier_limit;
+        }
+        let Some(dg) = snap.match_group(group) else {
+            return group.multiplier_limit;
+        };
+        let dm = dg
+            .find_model(logical_model_name)
+            .or_else(|| dg.find_model(&target.target.upstream_model));
+        let mode = dm
+            .map(|m| m.quote.billing_mode)
+            .unwrap_or(target.upstream_price.billing_mode);
+        let tz = snap.peak_tz_offset_secs;
+        let media_mult = match mode {
+            PriceBillingMode::Image if dg.image_rate_independent => {
+                Some(dg.effective_multiplier_for(PriceBillingMode::Image, now_unix, tz))
+            }
+            PriceBillingMode::Video if dg.video_rate_independent => {
+                Some(dg.effective_multiplier_for(PriceBillingMode::Video, now_unix, tz))
+            }
+            _ => None,
+        };
+        match media_mult {
+            Some(m) if m >= Multiplier::ZERO => group.multiplier_limit.max(m),
+            _ => group.multiplier_limit,
+        }
     }
 
     /// 评估单个上游目标在给定逻辑模型上是否应被下游门控拦截（便捷封装，返回可读原因）。
@@ -683,6 +765,55 @@ impl View {
         Some(mul_floor(down_base, down_mult))
     }
 
+    /// 查询下游 Sub2API 在当前模型下的有效售价与分档售价摘要（已乘对应倍率并向下取整）。
+    pub fn effective_sell_quote(
+        &self,
+        group: &Group,
+        logical_model_name: &str,
+        upstream_model: &str,
+        now_unix: i64,
+    ) -> Option<DownstreamSellSummary> {
+        let snap = &self.snapshot;
+        if !snap.enabled || !group.enforce_downstream_price || snap.groups.is_empty() {
+            return None;
+        }
+        let dg = snap.match_group(group)?;
+        let dm = dg
+            .find_model(logical_model_name)
+            .or_else(|| dg.find_model(upstream_model))?;
+        let down_mult =
+            dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, snap.peak_tz_offset_secs);
+        let call_price = conservative_default_call_price(&dm.quote)
+            .filter(|&p| p >= Multiplier::ZERO)
+            .map(|p| mul_floor(p, down_mult));
+        let call_price_tiers = dm
+            .quote
+            .call_price_tiers
+            .iter()
+            .filter(|(_, p)| **p >= Multiplier::ZERO)
+            .map(|(k, &p)| (k.clone(), mul_floor(p, down_mult)))
+            .collect();
+        let video_per_sec = dm
+            .quote
+            .video_per_sec
+            .filter(|&p| p >= Multiplier::ZERO)
+            .map(|p| mul_floor(p, down_mult));
+        let video_price_tiers = dm
+            .quote
+            .video_price_tiers
+            .iter()
+            .filter(|(_, p)| **p >= Multiplier::ZERO)
+            .map(|(k, &p)| (k.clone(), mul_floor(p, down_mult)))
+            .collect();
+        Some(DownstreamSellSummary {
+            billing_mode: dm.quote.billing_mode,
+            call_price,
+            call_price_tiers,
+            video_per_sec,
+            video_price_tiers,
+        })
+    }
+
     /// 检查静态未封杀但某些共同档位（如 4K / 1080p）存在倒挂风险的提示文案（供管理台提示）。
     pub fn evaluate_tier_risks(
         &self,
@@ -701,27 +832,36 @@ impl View {
             .find_model(logical_model_name)
             .or_else(|| dg.find_model(&target.target.upstream_model))?;
         let tz = snap.peak_tz_offset_secs;
+        let upstream_call_base = target.base_call_price().map(|(p, _)| p);
         let mut risks = Vec::new();
         if dm.quote.billing_mode.is_per_call() {
             let down_mult = dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, tz);
-            if target.manual_call_price.is_none() {
-                for (tier, &down_base) in &dm.quote.call_price_tiers {
-                    if let Some(&up_base) = target.upstream_price.call_price_tiers.get(tier)
-                        && up_base > Multiplier::ZERO
-                        && down_base >= Multiplier::ZERO
-                    {
-                        let cost = up_base.mul_ceil(upstream_effective_mult);
-                        let sell = mul_floor(down_base, down_mult);
-                        if cost > sell {
-                            risks.push(format!("{tier} 档成本 {cost} > 售价 {sell}"));
-                        }
+            for (tier, &down_base) in &dm.quote.call_price_tiers {
+                let up_base_opt = target
+                    .manual_call_price
+                    .or_else(|| target.upstream_price.call_price_tiers.get(tier).copied())
+                    .or(upstream_call_base);
+                if let Some(up_base) = up_base_opt
+                    && up_base > Multiplier::ZERO
+                    && down_base >= Multiplier::ZERO
+                {
+                    let cost = up_base.mul_ceil(upstream_effective_mult);
+                    let sell = mul_floor(down_base, down_mult);
+                    if cost > sell {
+                        risks.push(format!("{tier} 档成本 {cost} > 售价 {sell}"));
                     }
                 }
             }
         } else if dm.quote.billing_mode == PriceBillingMode::Video {
             let down_mult = dg.effective_multiplier_for(PriceBillingMode::Video, now_unix, tz);
             for (tier, &down_base) in &dm.quote.video_price_tiers {
-                if let Some(&up_base) = target.upstream_price.video_price_tiers.get(tier)
+                let up_base_opt = target
+                    .upstream_price
+                    .video_price_tiers
+                    .get(tier)
+                    .copied()
+                    .or(target.upstream_price.video_per_sec);
+                if let Some(up_base) = up_base_opt
                     && up_base > Multiplier::ZERO
                     && down_base >= Multiplier::ZERO
                 {
@@ -838,7 +978,18 @@ fn evaluate_snapshot(
         }
     }
 
-    let dm = dm?;
+    let Some(dm) = dm else {
+        if (is_per_call_model || is_video_model) && fail_closed_on_missing_price {
+            return Some(BlockDecision {
+                kind: BlockKind::MissingPrice,
+                reason: format!(
+                    "下游分组「{}」缺少模型 {logical_model_name} 的按次/视频售价，严格模式已停调",
+                    dg.name
+                ),
+            });
+        }
+        return None;
+    };
     let tz = snap.peak_tz_offset_secs;
     let down_model_mult = dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, tz);
 
@@ -859,22 +1010,61 @@ fn evaluate_snapshot(
             return None;
         }
 
-        let up_cands = hint
-            .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
-            .unwrap_or(&[]);
-        let down_cands = hint
-            .map(|h| h.call_candidates_for(dm.quote.billing_mode))
-            .unwrap_or(&[]);
-        if !up_cands.is_empty() || !down_cands.is_empty() {
-            if let (Some((up_tier, cost)), Some((_, down_base))) = (
-                target.effective_call_price_for_candidates(upstream_effective_mult, up_cands),
-                dm.quote.call_price_for_candidates(down_cands),
-            ) && cost > Multiplier::ZERO
+        let all_call_tiers_inverted = || -> Option<BlockDecision> {
+            let mut compared = 0usize;
+            let mut inverted = 0usize;
+            let mut first_reason = None;
+            for (tier, &down_base) in &dm.quote.call_price_tiers {
+                let up_base_opt = target
+                    .manual_call_price
+                    .or_else(|| upstream_quote.call_price_tiers.get(tier).copied())
+                    .or(upstream_call_base);
+                if let Some(up_base) = up_base_opt
+                    && up_base > Multiplier::ZERO
+                    && down_base >= Multiplier::ZERO
+                {
+                    compared += 1;
+                    let cost = up_base.mul_ceil(upstream_effective_mult);
+                    let sell = mul_floor(down_base, down_model_mult);
+                    if cost > sell {
+                        inverted += 1;
+                        if first_reason.is_none() {
+                            first_reason = Some(format!(
+                                "账号「{}」模型 {logical_model_name}（{tier} 档）按次价 {cost} 高于下游「{}」售价 {sell}",
+                                target.account.name, dg.name
+                            ));
+                        }
+                    }
+                }
+            }
+            (compared > 0 && inverted == compared).then(|| BlockDecision {
+                kind: BlockKind::PriceExceeded,
+                reason: first_reason.unwrap_or_default(),
+            })
+        };
+
+        if let Some(req_hint) = hint {
+            let up_cands = req_hint.call_candidates_for(target.upstream_price.billing_mode);
+            let down_cands = req_hint.call_candidates_for(dm.quote.billing_mode);
+            let up_resolved =
+                target.effective_call_price_for_candidates(upstream_effective_mult, up_cands);
+            // 若候选命中明确下游档位（如 4K）使用该档售价；未命中任何档位（无尺寸或如 "quality":"auto"）
+            // 一律回退到保守默认售价，避免默认档倒挂被放行。
+            let down_resolved = match dm.quote.call_price_for_candidates(down_cands) {
+                Some((Some(tier), base)) => Some((Some(tier), base)),
+                _ => conservative_default_call_price(&dm.quote).map(|base| (None, base)),
+            };
+            if let (Some((up_tier, cost)), Some((_, down_base))) =
+                (up_resolved.as_ref(), down_resolved)
+                && *cost > Multiplier::ZERO
                 && down_base >= Multiplier::ZERO
             {
                 let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    let tier_label = up_tier.map(|t| format!("（{t} 档）")).unwrap_or_default();
+                if *cost > sell {
+                    let tier_label = up_tier
+                        .as_deref()
+                        .map(|t| format!("（{t} 档）"))
+                        .unwrap_or_default();
                     return Some(BlockDecision {
                         kind: BlockKind::PriceExceeded,
                         reason: format!(
@@ -883,9 +1073,13 @@ fn evaluate_snapshot(
                         ),
                     });
                 }
+            } else if up_resolved.is_none()
+                && let Some(decision) = all_call_tiers_inverted()
+            {
+                return Some(decision);
             }
         } else {
-            // 静态检查：优先对比默认/代表单价
+            // 静态检查：先对比默认单价（已剔除高于全部档位的残留虚高值），再检查全部可比档位是否整体倒挂。
             if let (Some(up_base), Some(down_base)) = (upstream_call_base, dm.quote.call_price)
                 && up_base > Multiplier::ZERO
                 && down_base >= Multiplier::ZERO
@@ -902,36 +1096,8 @@ fn evaluate_snapshot(
                     });
                 }
             }
-            // 若上下游有共同分档且所有共同分档全部倒挂，静态直接拦截（部分档位倒挂留待请求级核价）
-            if target.manual_call_price.is_none() {
-                let mut compared = 0usize;
-                let mut inverted = 0usize;
-                let mut first_reason = None;
-                for (tier, &down_base) in &dm.quote.call_price_tiers {
-                    if let Some(&up_base) = upstream_quote.call_price_tiers.get(tier)
-                        && up_base > Multiplier::ZERO
-                        && down_base >= Multiplier::ZERO
-                    {
-                        compared += 1;
-                        let cost = up_base.mul_ceil(upstream_effective_mult);
-                        let sell = mul_floor(down_base, down_model_mult);
-                        if cost > sell {
-                            inverted += 1;
-                            if first_reason.is_none() {
-                                first_reason = Some(format!(
-                                    "账号「{}」模型 {logical_model_name}（{tier} 档）按次价 {cost} 高于下游「{}」售价 {sell}",
-                                    target.account.name, dg.name
-                                ));
-                            }
-                        }
-                    }
-                }
-                if compared > 0 && inverted == compared {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: first_reason.unwrap_or_default(),
-                    });
-                }
+            if let Some(decision) = all_call_tiers_inverted() {
+                return Some(decision);
             }
         }
         return None;
@@ -973,7 +1139,7 @@ fn evaluate_snapshot(
                     });
                 }
             }
-        } else {
+        } else if hint.is_some() && dm.quote.video_per_sec.is_some() {
             if let (Some(up_base), Some(down_base)) =
                 (upstream_quote.video_per_sec, dm.quote.video_per_sec)
                 && up_base > Multiplier::ZERO
@@ -991,11 +1157,17 @@ fn evaluate_snapshot(
                     });
                 }
             }
+        } else {
             let mut compared = 0usize;
             let mut inverted = 0usize;
             let mut first_reason = None;
             for (tier, &down_base) in &dm.quote.video_price_tiers {
-                if let Some(&up_base) = upstream_quote.video_price_tiers.get(tier)
+                let up_base_opt = upstream_quote
+                    .video_price_tiers
+                    .get(tier)
+                    .copied()
+                    .or(upstream_quote.video_per_sec);
+                if let Some(up_base) = up_base_opt
                     && up_base > Multiplier::ZERO
                     && down_base >= Multiplier::ZERO
                 {
@@ -1013,11 +1185,29 @@ fn evaluate_snapshot(
                     }
                 }
             }
-            if compared > 0 && inverted == compared {
-                return Some(BlockDecision {
-                    kind: BlockKind::PriceExceeded,
-                    reason: first_reason.unwrap_or_default(),
-                });
+            if compared > 0 {
+                if inverted == compared {
+                    return Some(BlockDecision {
+                        kind: BlockKind::PriceExceeded,
+                        reason: first_reason.unwrap_or_default(),
+                    });
+                }
+            } else if let (Some(up_base), Some(down_base)) =
+                (upstream_quote.video_per_sec, dm.quote.video_per_sec)
+                && up_base > Multiplier::ZERO
+                && down_base >= Multiplier::ZERO
+            {
+                let cost = up_base.mul_ceil(upstream_effective_mult);
+                let sell = mul_floor(down_base, down_model_mult);
+                if cost > sell {
+                    return Some(BlockDecision {
+                        kind: BlockKind::PriceExceeded,
+                        reason: format!(
+                            "账号「{}」模型 {logical_model_name} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
+                            target.account.name, dg.name
+                        ),
+                    });
+                }
             }
         }
         return None;
@@ -1472,6 +1662,95 @@ pub async fn refresh_once(
     }
 }
 
+/// 将开启下游门控且命中 Sub2API 分组的 Akhub 分组 `multiplier_limit` 自动同步为下游生效倍率。
+///
+/// 写事务内会重新读取最新的下游定价快照并校验全局启用状态与时效，防止全局关闭或换源后被旧快照覆盖。
+pub async fn sync_group_multipliers_from_downstream(state: &crate::app::AppState) -> usize {
+    let view = state.runtime.downstream.view();
+    let snap = view.snapshot();
+    let now_unix = crate::storage::now_unix();
+    if !snap.enabled || snap.groups.is_empty() || snap.is_stale(now_unix) {
+        return 0;
+    }
+    let current = state.config.current();
+    let has_diff = current.groups.iter().any(|gv| {
+        if !gv.group.enforce_downstream_price {
+            return false;
+        }
+        let Some(dg) = snap.match_group(&gv.group) else {
+            return false;
+        };
+        let target_limit = dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
+        target_limit >= Multiplier::ZERO && target_limit != gv.group.multiplier_limit
+    });
+    drop(current);
+    if !has_diff {
+        return 0;
+    }
+    let res = state
+        .write_config(
+            crate::config::Revision::Background,
+            async |tx| -> Result<Vec<(String, Multiplier, Multiplier, String)>> {
+                let latest_view = state.runtime.downstream.view();
+                let latest_snap = latest_view.snapshot();
+                let commit_now = crate::storage::now_unix();
+                let persisted_cfg = match tx.get_app_setting(SETTINGS_KEY).await? {
+                    Some(raw) => serde_json::from_str::<Config>(&raw).unwrap_or_default(),
+                    None => Config::default(),
+                };
+                if !persisted_cfg.enabled
+                    || origin_key(&persisted_cfg.base_url) != latest_snap.source_origin
+                {
+                    return Ok(Vec::new());
+                }
+                if !latest_snap.enabled
+                    || latest_snap.groups.is_empty()
+                    || latest_snap.is_stale(commit_now)
+                {
+                    return Ok(Vec::new());
+                }
+                let groups = tx.list_groups().await?;
+                let mut changed = Vec::new();
+                for mut group in groups {
+                    if !group.enforce_downstream_price {
+                        continue;
+                    }
+                    let Some(dg) = latest_snap.match_group(&group) else {
+                        continue;
+                    };
+                    let target_limit =
+                        dg.effective_rate_multiplier(commit_now, latest_snap.peak_tz_offset_secs);
+                    if target_limit >= Multiplier::ZERO && target_limit != group.multiplier_limit {
+                        let old_limit = group.multiplier_limit;
+                        group.multiplier_limit = target_limit;
+                        tx.update_group(&group).await?;
+                        changed.push((group.name, old_limit, target_limit, dg.name.clone()));
+                    }
+                }
+                Ok(changed)
+            },
+        )
+        .await;
+    match res {
+        Ok(changed) => {
+            for (group_name, old_limit, new_limit, downstream_name) in &changed {
+                tracing::info!(
+                    group = %group_name,
+                    downstream_group = %downstream_name,
+                    old_limit = %old_limit,
+                    new_limit = %new_limit,
+                    "已按 Sub2API 下游分组自动同步分组倍率上限"
+                );
+            }
+            changed.len()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "按 Sub2API 下游分组自动同步分组倍率上限失败");
+            0
+        }
+    }
+}
+
 /// 手动刷新下游 Sub2API 分组定价：即使门控尚未开启（`!cfg.enabled`），只要填写了地址，
 /// 仍拉取并写入预览快照（此时 `snap.enabled == false`，绝不拦截线上流量，仅供上线前影响预览）。
 pub async fn refresh_for_preview_or_live(
@@ -1687,6 +1966,15 @@ pub fn parse_sub2api_downstream_plaza(body: &[u8]) -> Result<Vec<DownstreamGroup
                         quote.call_price = group_img_1k.or(group_img_2k).or(group_img_4k);
                     }
                 }
+                // 下游售价静态默认价不得高于所有分档最高价（剔除历史残留虚高默认价，同时保留存在盈利高档位时的模型发现）。
+                if quote.billing_mode.is_per_call() && !quote.call_price_tiers.is_empty() {
+                    let tier_max = quote.call_price_tiers.values().copied().max();
+                    if let (Some(direct), Some(max_tier)) = (quote.call_price, tier_max)
+                        && direct > max_tier
+                    {
+                        quote.call_price = Some(max_tier);
+                    }
+                }
                 models.insert(
                     mname.to_ascii_lowercase(),
                     DownstreamModel {
@@ -1722,6 +2010,24 @@ pub fn parse_sub2api_downstream_plaza(body: &[u8]) -> Result<Vec<DownstreamGroup
         });
     }
     Ok(out)
+}
+
+/// 保守默认按次售价：存在分档时取 `call_price` 与分档优选默认价（如 1K）的较小值，
+/// 用于无尺寸真实请求核价与调度视图展示，避免默认档倒挂亏本。
+fn conservative_default_call_price(quote: &ModelPriceQuote) -> Option<Multiplier> {
+    if quote.call_price_tiers.is_empty() {
+        return quote.call_price;
+    }
+    let cands: Vec<(Option<&str>, Multiplier)> = quote
+        .call_price_tiers
+        .iter()
+        .map(|(k, v)| (Some(k.as_str()), *v))
+        .collect();
+    let tier_preferred = choose_preferred_tier(&cands);
+    match (quote.call_price, tier_preferred) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// 定点乘法向下取整（用于下游售价保守估计，避免把售价高估 1 micro）。
@@ -2019,6 +2325,18 @@ mod tests {
             "图片独立倍率组不得被普通 rate_multiplier=0.20 误拦截"
         );
 
+        // 即使分组普通倍率被自动同步为 0.20，独立图片倍率 1.0 仍允许 1.0x 图片账号通过硬门限。
+        let synced_group = test_group("Image-Cheap", "0.20");
+        assert_eq!(
+            reg.view().effective_multiplier_limit_for_target(
+                &synced_group,
+                &ok_img,
+                "gpt-image-2",
+                now
+            ),
+            m("1.0")
+        );
+
         let pricey_img = test_target(
             "img-expensive",
             "gpt-image-2",
@@ -2032,7 +2350,7 @@ mod tests {
         let reason = reg
             .view()
             .evaluate_target(&group, &pricey_img, "gpt-image-2", m("1.0"), now)
-            .expect("图片单价 0.03 > 下游 0.02 必须停调");
+            .expect("图片单价 0.03 > 下游默认 1K=0.02 必须停调");
         assert!(reason.contains("按次价"));
     }
 
@@ -2727,5 +3045,290 @@ mod tests {
                 "mode={mode}"
             );
         }
+    }
+
+    #[test]
+    fn plaza_clamps_stale_per_request_price_to_preferred_tier_and_blocks_flat_upstream() {
+        let body = serde_json::to_vec(&json!({
+            "data": {
+                "groups": [{
+                    "id": 46,
+                    "name": "openai超分生图",
+                    "platform": "openai",
+                    "rate_multiplier": 1.0,
+                    "image_rate_independent": true,
+                    "image_rate_multiplier": 1.0,
+                    "image_price_1k": 0.01,
+                    "image_price_2k": 0.01,
+                    "image_price_4k": 0.02,
+                    "models": [{
+                        "name": "gpt-image-2.6",
+                        "pricing": {
+                            "billing_mode": "image",
+                            "per_request_price": 0.06,
+                            "intervals": [
+                                { "tier_label": "1K", "per_request_price": 0.01 },
+                                { "tier_label": "2K", "per_request_price": 0.01 },
+                                { "tier_label": "4K", "per_request_price": 0.02 }
+                            ]
+                        }
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        let groups = parse_sub2api_downstream_plaza(&body).unwrap();
+        assert_eq!(
+            groups[0]
+                .find_model("gpt-image-2.6")
+                .unwrap()
+                .quote
+                .call_price,
+            Some(m("0.02")),
+            "顶层残留 0.06 高于全部分档，静态默认价应收紧为最高档位 0.02"
+        );
+
+        let now = 1_797_724_800;
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            ..Config::default()
+        };
+        let reg = Registry::new();
+        reg.replace_success(&cfg, groups, now);
+        let group = test_group("openai超分生图", "1.0");
+
+        let flat_upstream = test_target(
+            "jixu",
+            "gpt-image-2.6",
+            Some("0.03"),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.03")),
+                ..Default::default()
+            },
+        );
+        let decision = reg
+            .view()
+            .evaluate_target_detailed(&group, &flat_upstream, "gpt-image-2.6", m("1.0"), None, now)
+            .expect("上游一口价 0.03 应被下游 0.01 拦截");
+        assert_eq!(decision.kind, BlockKind::PriceExceeded);
+
+        // 手动一口价 0.03 也必须静态拦截
+        let mut manual_upstream = flat_upstream.clone();
+        manual_upstream.upstream_call_price = None;
+        manual_upstream.manual_call_price = Some(m("0.03"));
+        let manual_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &manual_upstream,
+                "gpt-image-2.6",
+                m("1.0"),
+                None,
+                now,
+            )
+            .expect("手动一口价 0.03 应被下游全部分档拦截");
+        assert_eq!(manual_decision.kind, BlockKind::PriceExceeded);
+
+        // 上游一口价 0.015 对下游 1K/2K=0.01, 4K=0.02：
+        // 1) 静态检查因 4K 档盈利不封杀整模型，让管理台展示部分档位风险提示；
+        // 2) 真实无尺寸请求与 1K 请求按默认/1K 售价 0.01 拦截，4K 请求放行。
+        let mid_upstream = test_target(
+            "mid",
+            "gpt-image-2.6",
+            Some("0.015"),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.015")),
+                ..Default::default()
+            },
+        );
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(
+                    &group,
+                    &mid_upstream,
+                    "gpt-image-2.6",
+                    m("1.0"),
+                    None,
+                    now
+                )
+                .is_none(),
+            "存在盈利档位（4k=0.02）时静态检查不应整模型封禁"
+        );
+        let no_size_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &mid_upstream,
+                "gpt-image-2.6",
+                m("1.0"),
+                Some(&RequestPricingHint::default()),
+                now,
+            )
+            .expect("无尺寸真实请求应按收紧后的默认价 0.01 拦截 0.015");
+        assert_eq!(no_size_decision.kind, BlockKind::PriceExceeded);
+
+        // 携带未命中下游分档的候选（如 quality: "auto"）同样必须回退保守默认价 0.01 拦截。
+        let auto_quality_hint =
+            RequestPricingHint::from_request_body(&json!({ "quality": "auto" }));
+        let auto_quality_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &mid_upstream,
+                "gpt-image-2.6",
+                m("1.0"),
+                Some(&auto_quality_hint),
+                now,
+            )
+            .expect("未命中分档的 quality=auto 请求应按保守默认价 0.01 拦截 0.015");
+        assert_eq!(auto_quality_decision.kind, BlockKind::PriceExceeded);
+
+        // 上游仅有分档报价（无 upstream_call_price / manual_call_price）且全档倒挂时，无尺寸请求也必须拦截。
+        let tiered_only_over = test_target(
+            "tiered-only-over",
+            "gpt-image-2.6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: None,
+                call_price_tiers: std::collections::BTreeMap::from([
+                    ("1k".into(), m("0.03")),
+                    ("2k".into(), m("0.04")),
+                    ("4k".into(), m("0.05")),
+                ]),
+                ..Default::default()
+            },
+        );
+        let tiered_no_size_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &tiered_only_over,
+                "gpt-image-2.6",
+                m("1.0"),
+                Some(&RequestPricingHint::default()),
+                now,
+            )
+            .expect("上游仅有分档报价且全档倒挂时，无尺寸请求必须拦截");
+        assert_eq!(tiered_no_size_decision.kind, BlockKind::PriceExceeded);
+        let hint_4k = RequestPricingHint::from_request_body(&json!({ "size": "4096x4096" }));
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(
+                    &group,
+                    &mid_upstream,
+                    "gpt-image-2.6",
+                    m("1.0"),
+                    Some(&hint_4k),
+                    now
+                )
+                .is_none(),
+            "显式 4K 请求（0.015 <= 0.02）应放行"
+        );
+        let risk = reg
+            .view()
+            .evaluate_tier_risks(&group, &mid_upstream, "gpt-image-2.6", m("1.0"), now)
+            .expect("应报告 1k/2k 档位倒挂风险");
+        assert!(risk.contains("1k 档成本 0.015 > 售价 0.01"), "{risk}");
+    }
+
+    #[test]
+    fn missing_downstream_per_call_model_blocks_in_strict_mode_while_token_uses_group_rate() {
+        let now = 1_797_724_800;
+        let reg = Registry::new();
+        let cfg_strict = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            fail_closed_on_missing_price: true,
+            ..Config::default()
+        };
+        reg.replace_success(&cfg_strict, sample_plaza(), now);
+        let group = test_group("Image-Cheap", "1.0");
+
+        let unmapped_img = test_target(
+            "jixu",
+            "rigel-gpt-image-2.6-flare",
+            Some("0.03"),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.03")),
+                ..Default::default()
+            },
+        );
+        let decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &unmapped_img,
+                "image-2.6-flare",
+                m("1.0"),
+                None,
+                now,
+            )
+            .expect("下游缺少按次模型售价时严格模式应拦截");
+        assert_eq!(decision.kind, BlockKind::MissingPrice);
+
+        let mut cfg_loose = cfg_strict.clone();
+        cfg_loose.fail_closed_on_missing_price = false;
+        reg.replace_success(&cfg_loose, sample_plaza(), now);
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(
+                    &group,
+                    &unmapped_img,
+                    "image-2.6-flare",
+                    m("1.0"),
+                    None,
+                    now,
+                )
+                .is_none()
+        );
+
+        // Token 模型缺少 dm 时仍按分组倍率评估（Image-Cheap rate_multiplier = 0.20）。
+        let tok_target = test_target("tok", "gpt-unknown", None, ModelPriceQuote::default());
+        let tok_ok = reg.view().evaluate_target_detailed(
+            &group,
+            &tok_target,
+            "gpt-unknown",
+            m("0.15"),
+            None,
+            now,
+        );
+        assert!(tok_ok.is_none());
+        let tok_over = reg.view().evaluate_target_detailed(
+            &group,
+            &tok_target,
+            "gpt-unknown",
+            m("0.30"),
+            None,
+            now,
+        );
+        assert_eq!(tok_over.unwrap().kind, BlockKind::PriceExceeded);
+    }
+
+    #[test]
+    fn is_official_api_host_matches_known_providers() {
+        assert!(is_official_api_host("https://api.openai.com/v1"));
+        assert!(is_official_api_host("https://api.anthropic.com"));
+        assert!(is_official_api_host(
+            "https://generativelanguage.googleapis.com"
+        ));
+        assert!(is_official_api_host(
+            "https://my-res.openai.azure.com/openai"
+        ));
+        assert!(is_official_api_host(
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        ));
+        assert!(is_official_api_host(
+            "https://bedrock.us-west-2.amazonaws.com"
+        ));
+        assert!(!is_official_api_host(
+            "https://relay.execute-api.us-east-1.amazonaws.com/prod"
+        ));
+        assert!(!is_official_api_host("https://jixu.coolhs.com"));
+        assert!(!is_official_api_host("https://api.78ai.me"));
     }
 }

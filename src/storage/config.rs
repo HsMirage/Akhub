@@ -794,6 +794,15 @@ impl ConfigTx {
             .await
     }
 
+    pub async fn get_app_setting(&mut self, key: &str) -> Result<Option<String>> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(self.conn())
+                .await?;
+        Ok(value)
+    }
+
     pub async fn set_app_setting(&mut self, key: &str, value: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)

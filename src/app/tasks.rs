@@ -47,6 +47,12 @@ const PERSISTENT_MODEL_SYNC_BACKOFF: [Duration; 5] = [
     Duration::from_secs(3600),
     Duration::from_secs(7200),
 ];
+/// 手动倍率 + 非托管账号遇到上游未提供自动定价接口时的超长退避阶梯（1h → 6h → 24h）。
+const UNSUPPORTED_PRICING_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(3600),
+    Duration::from_secs(21_600),
+    Duration::from_secs(86_400),
+];
 
 /// 手动刷新 / 编辑保存后唤醒倍率刷新任务的句柄（§11.3）。
 #[derive(Clone, Default)]
@@ -335,6 +341,15 @@ fn is_persistent_sync_error(error: &anyhow::Error) -> bool {
         || text.contains("环回、内网或云元数据网段")
 }
 
+fn is_unsupported_pricing_error(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("未能从上游自动获取按次价格")
+}
+
+fn unsupported_pricing_backoff(streak: u32) -> Duration {
+    let idx = streak.saturating_sub(1) as usize;
+    UNSUPPORTED_PRICING_BACKOFF[idx.min(UNSUPPORTED_PRICING_BACKOFF.len() - 1)]
+}
+
 fn model_sync_backoff(streak: u32, persistent: bool, interval: Duration) -> Duration {
     let idx = streak.saturating_sub(1) as usize;
     if persistent {
@@ -376,10 +391,10 @@ async fn model_sync(
             }
         };
 
-        let priced_manual_accounts = match state.store.account_ids_with_upstream_prices().await {
+        let accounts_with_models = match state.store.account_ids_with_models().await {
             Ok(ids) => ids,
             Err(error) => {
-                tracing::warn!(%error, "读取已有上游报价的账号集合失败，本轮仅同步托管与自动倍率账号");
+                tracing::warn!(%error, "读取已有模型目录的账号集合失败，本轮仅同步托管与自动倍率账号");
                 std::collections::HashSet::new()
             }
         };
@@ -392,7 +407,7 @@ async fn model_sync(
             a.enabled
                 && (a.auto_sync
                     || a.multiplier_mode.is_automatic()
-                    || priced_manual_accounts.contains(&a.id))
+                    || accounts_with_models.contains(&a.id))
         };
         let due_accounts: Vec<_> = {
             let Ok(mut schedule) = handle.schedule.lock() else {
@@ -489,12 +504,25 @@ async fn model_sync(
                         Err(err) => Err(err),
                     }
                 };
-                (account, result)
+                let had_any_price = if result.as_ref().is_err_and(|error| {
+                    !account.auto_sync
+                        && account.multiplier_mode == crate::domain::MultiplierMode::Manual
+                        && is_unsupported_pricing_error(error)
+                }) {
+                    state
+                        .store
+                        .account_ids_with_upstream_prices()
+                        .await
+                        .is_ok_and(|ids| ids.contains(&account.id))
+                } else {
+                    false
+                };
+                (account, result, had_any_price)
             }
         }))
         .buffer_unordered(window);
 
-        while let Some((account, result)) = results_stream.next().await {
+        while let Some((account, result, had_any_price)) = results_stream.next().await {
             let done = Instant::now();
             let interval = state.settings.get().model_sync;
             let Ok(mut schedule) = handle.schedule.lock() else {
@@ -533,34 +561,65 @@ async fn model_sync(
                     interval
                 }
                 Err(error) => {
-                    let persistent = is_persistent_sync_error(&error);
-                    let streak = schedule
-                        .fail_streaks
-                        .entry(account.id.clone())
-                        .and_modify(|n| *n = n.saturating_add(1))
-                        .or_insert(1);
-                    let backoff = model_sync_backoff(*streak, persistent, interval);
-                    if *streak == 1 {
-                        tracing::warn!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            persistent,
-                            next_retry_secs = backoff.as_secs(),
-                            error = %format!("{error:#}"),
-                            "模型自动同步失败"
-                        );
+                    let unsupported_manual = !account.auto_sync
+                        && account.multiplier_mode == crate::domain::MultiplierMode::Manual
+                        && is_unsupported_pricing_error(&error);
+                    if unsupported_manual {
+                        let streak = schedule
+                            .fail_streaks
+                            .entry(account.id.clone())
+                            .and_modify(|n| *n = n.saturating_add(1))
+                            .or_insert(1);
+                        let backoff = unsupported_pricing_backoff(*streak);
+                        if *streak == 1 && had_any_price {
+                            tracing::warn!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "上游价格自动同步失败（暂未探测到自动定价接口）"
+                            );
+                        } else {
+                            tracing::debug!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                streak = *streak,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "手动倍率账号未提供自动定价接口，按长周期退避"
+                            );
+                        }
+                        backoff
                     } else {
-                        tracing::debug!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            streak = *streak,
-                            persistent,
-                            next_retry_secs = backoff.as_secs(),
-                            error = %format!("{error:#}"),
-                            "模型自动同步持续失败，继续退避"
-                        );
+                        let persistent = is_persistent_sync_error(&error);
+                        let streak = schedule
+                            .fail_streaks
+                            .entry(account.id.clone())
+                            .and_modify(|n| *n = n.saturating_add(1))
+                            .or_insert(1);
+                        let backoff = model_sync_backoff(*streak, persistent, interval);
+                        if *streak == 1 {
+                            tracing::warn!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                persistent,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "模型自动同步失败"
+                            );
+                        } else {
+                            tracing::debug!(
+                                account = %account.name,
+                                account_id = %account.id,
+                                streak = *streak,
+                                persistent,
+                                next_retry_secs = backoff.as_secs(),
+                                error = %format!("{error:#}"),
+                                "模型自动同步持续失败，继续退避"
+                            );
+                        }
+                        backoff
                     }
-                    backoff
                 }
             };
             schedule
@@ -630,13 +689,22 @@ async fn downstream_pricing_refresh(
         .await
         {
             Ok(groups) => {
-                tracing::debug!(groups, "下游 Sub2API 定价快照刷新完成");
+                let synced =
+                    crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                tracing::debug!(groups, synced, "下游 Sub2API 定价快照刷新完成");
             }
             Err(error) => {
-                tracing::warn!(%error, "刷新下游 Sub2API 定价快照失败，继续保留上一份快照");
+                // 即使本次网络拉取失败，只要内存中保留的快照尚未过期，也应重算当前峰谷时段倍率。
+                let synced =
+                    crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                tracing::warn!(%error, synced, "刷新下游 Sub2API 定价快照失败，继续保留上一份快照");
             }
         }
-        next_run = Instant::now() + Duration::from_secs(cfg.refresh_secs.clamp(30, 3600));
+        let mut next_secs = cfg.refresh_secs.clamp(30, 3600);
+        if state.runtime.downstream.view().snapshot().has_peak_groups() {
+            next_secs = next_secs.min(60);
+        }
+        next_run = Instant::now() + Duration::from_secs(next_secs);
     }
 }
 
