@@ -528,10 +528,10 @@ export function ModelSelectionDialog({
       rawManualPrice === "" ? null : (computeEffectiveCallPrice(rawManualPrice, "1") ?? rawManualPrice);
     const mult = account.effective_multiplier ?? "1";
     const originalRow = rows.find((item) => item.upstream_model === editing);
-    const mediaChanged = !mediaCapabilitiesEqual(
-      originalRow?.media_capabilities ?? null,
-      editMediaCaps,
-    );
+    const pendingMedia = pending.current.get(editing)?.media_capabilities;
+    const baselineMedia =
+      pendingMedia !== undefined ? pendingMedia : (originalRow?.media_capabilities ?? null);
+    const mediaChanged = !mediaCapabilitiesEqual(baselineMedia, editMediaCaps);
     setRows((current) =>
       current.map((row) => {
         if (row.upstream_model !== editing) return row;

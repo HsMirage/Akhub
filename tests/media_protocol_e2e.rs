@@ -2296,3 +2296,169 @@ async fn gemini_veo_adapts_to_openai_videos_create_poll_and_content() {
     assert_eq!(stream.status(), StatusCode::OK);
     assert_eq!(stream.bytes().await.unwrap().as_ref(), b"OPENAI-MP4");
 }
+
+#[tokio::test]
+async fn veo_to_openai_rejects_last_frame_and_falls_back_to_local_content_uri() {
+    let (oai_url, oai_seen) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/videos") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "vid_fb_1", "status": "completed"})),
+            )
+                .into_response(),
+            ("GET", "/v1/videos/vid_fb_1") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "vid_fb_1", "status": "completed"})),
+            )
+                .into_response(),
+            // 模拟下载地址探测失败（502），确保仍返回可用本地代理 URI。
+            ("GET", "/v1/videos/vid_fb_1/content") => {
+                if req.headers.get("x-test-dl").is_some() {
+                    (StatusCode::OK, "FALLBACK-MP4").into_response()
+                } else {
+                    StatusCode::BAD_GATEWAY.into_response()
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "oai-fb",
+            &oai_url,
+            Protocol::OpenAiChat,
+            "veo-fb",
+            "sora-2",
+            100,
+        )
+        .media_capabilities([MediaCapability::OpenAiVideos]),
+    )
+    .await;
+
+    // 1. 携带 lastFrame 必须在下单前被明确拒绝，不发上游请求。
+    let tiny_b64 = base64::engine::general_purpose::STANDARD.encode(tiny_png_bytes());
+    let rejected = client()
+        .post(format!(
+            "{}/v1beta/models/veo-fb:predictLongRunning",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "instances": [{
+                "prompt": "frame interpolation",
+                "image": {"bytesBase64Encoded": tiny_b64, "mimeType": "image/png"},
+                "lastFrame": {"bytesBase64Encoded": tiny_b64, "mimeType": "image/png"}
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert!(oai_seen.lock().unwrap().is_empty());
+
+    // 2. 创建响应即 completed 且轮询探测失败时，都必须给出本地回落 URI `/v1/videos/vid_fb_1/content`。
+    let create = client()
+        .post(format!(
+            "{}/v1beta/models/veo-fb:predictLongRunning",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .json(&json!({
+            "instances": [{"prompt": "fast video"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+    let created: Value = create.json().await.unwrap();
+    assert_eq!(created["done"], true);
+    assert_eq!(
+        created["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"],
+        "/v1/videos/vid_fb_1/content"
+    );
+
+    let poll = client()
+        .get(format!(
+            "{}/v1beta/models/veo-fb/operations/vid_fb_1",
+            hub.base_url
+        ))
+        .header("x-goog-api-key", &hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), StatusCode::OK);
+    let polled: Value = poll.json().await.unwrap();
+    assert_eq!(polled["done"], true);
+    assert_eq!(
+        polled["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"],
+        "/v1/videos/vid_fb_1/content"
+    );
+}
+
+#[tokio::test]
+async fn minimax_base_resp_error_is_redacted_before_returning() {
+    let (mm_url, _mm_seen) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/video_generation") => (
+                StatusCode::OK,
+                axum::Json(json!({"task_id": "mm_err_1", "base_resp": {"status_code": 0}})),
+            )
+                .into_response(),
+            ("GET", "/v1/query/video_generation") => (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "task_id": "mm_err_1",
+                    "status": "Fail",
+                    "base_resp": {
+                        "status_code": 1004,
+                        "status_msg": "bad secret key-mm-redact-acct leaked"
+                    }
+                })),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "mm-redact-acct",
+            &mm_url,
+            Protocol::OpenAiChat,
+            "hailuo-err",
+            "MiniMax-Hailuo-02",
+            100,
+        )
+        .media_capabilities([MediaCapability::MinimaxVideo]),
+    )
+    .await;
+
+    let create = client()
+        .post(format!("{}/v1/videos", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model": "hailuo-err", "prompt": "trigger err"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+
+    let poll = client()
+        .get(format!("{}/v1/videos/mm_err_1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), StatusCode::OK);
+    let body: Value = poll.json().await.unwrap();
+    assert_eq!(body["status"], "failed");
+    let msg = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        !msg.contains("key-mm-redact-acct"),
+        "upstream secret leaked in MiniMax error message: {msg}"
+    );
+}

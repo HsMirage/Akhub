@@ -2974,6 +2974,27 @@ impl Walk<'_> {
                         self.now_unix,
                     );
                 }
+                // 首字前的业务拒绝（安全策略、内容审核、会话不可路由）以 Neutral 结算、
+                // 不会冷却目标；若保留强粘性/项目粘性，候选耗尽后下次请求仍会先落回
+                // 同一个拒绝渠道。这里按目标条件解绑，后续候选成功时仍会正常重绑。
+                if matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::SessionUnroutable
+                ) {
+                    for key in sticky_key
+                        .iter()
+                        .map(|(key, _)| key)
+                        .chain(self.project_key.iter())
+                    {
+                        self.forward
+                            .state
+                            .runtime
+                            .sticky
+                            .clear_if_target(key, &candidate.target.target.id);
+                    }
+                }
                 tracing::warn!(
                     request_id = self.forward.request_id,
                     target = candidate.target.target.id,
@@ -3010,7 +3031,35 @@ impl Walk<'_> {
             let Some(choice) = plan.first().cloned() else {
                 break;
             };
-            let mut prepared = self.prepare(candidate, &choice).await?;
+            let prep_budget = self.deadline.saturating_duration_since(Instant::now());
+            if prep_budget.is_zero() {
+                return Err(AttemptFailure::Switchable {
+                    code: ErrorCode::UpstreamTimeout,
+                    message: "请求总超时预算已耗尽（准备请求阶段）".into(),
+                    upstream_status: None,
+                    retry_after: None,
+                    upstream_body: None,
+                    structural: false,
+                    key_invalid: false,
+                    quota_exhausted: false,
+                });
+            }
+            let mut prepared =
+                match tokio::time::timeout(prep_budget, self.prepare(candidate, &choice)).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(AttemptFailure::Switchable {
+                            code: ErrorCode::UpstreamTimeout,
+                            message: "准备请求及拉取参考素材超时".into(),
+                            upstream_status: None,
+                            retry_after: None,
+                            upstream_body: None,
+                            structural: false,
+                            key_invalid: false,
+                            quota_exhausted: false,
+                        });
+                    }
+                };
             let mut effort_retries = MAX_EFFORT_RETRIES;
             // 本轮已经发出去过的形状。只比「和上一次不同」挡不住 A→B→A 的往复
             // （2026-10-15 现场：high → xhigh → max → xhigh，第三次重发回到一个
@@ -4392,6 +4441,20 @@ fn classify_outcome(
         Some(status) if status.is_success() && code == ErrorCode::UpstreamTimeout => {
             health::Outcome::Timeout
         }
+        // 上游已返回 2xx 但流内因安全策略、内容审核、上下文超长或会话不可路由拒绝：
+        // 这不是账号故障，按 Neutral 处理避免把健康渠道冷却掉。
+        Some(status)
+            if status.is_success()
+                && matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::ContextLengthExceeded
+                        | ErrorCode::SessionUnroutable
+                ) =>
+        {
+            health::Outcome::Neutral
+        }
         // 上游 408 / 504 是它自己承认的超时，按故障计。
         Some(_) => health::Outcome::Fault,
         None => match code {
@@ -5257,21 +5320,26 @@ async fn commit_stream(
                             let quota_exhausted = error_data
                                 .is_some_and(is_quota_or_balance_exhausted_body)
                                 || is_quota_or_balance_exhausted_text(&message);
+                            let code = if quota_exhausted {
+                                ErrorCode::UpstreamExhausted
+                            } else {
+                                let payload = error_data.and_then(|raw| {
+                                    serde_json::from_slice::<serde_json::Value>(raw).ok()
+                                });
+                                crate::gateway::error::classify_stream_error(
+                                    payload.as_ref(),
+                                    &message,
+                                )
+                            };
                             return Err(AttemptFailure::Switchable {
-                                code: if quota_exhausted {
-                                    ErrorCode::UpstreamExhausted
-                                } else {
-                                    ErrorCode::UpstreamProtocolError
-                                },
+                                code,
                                 message: format!(
                                     "账号「{}」的流式响应报错：{message}",
                                     target.account.name
                                 ),
                                 upstream_status: Some(status),
                                 retry_after: None,
-                                upstream_body: quota_exhausted
-                                    .then(|| error_data.map(<[u8]>::to_vec))
-                                    .flatten(),
+                                upstream_body: error_data.map(<[u8]>::to_vec),
                                 structural: false,
                                 key_invalid: false,
                                 quota_exhausted,
@@ -5483,18 +5551,19 @@ async fn commit_stream(
                 let error_data = sniffer.last_error_data();
                 let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
                     || is_quota_or_balance_exhausted_text(&message);
+                let code = if quota_exhausted {
+                    ErrorCode::UpstreamExhausted
+                } else {
+                    let payload = error_data
+                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                    crate::gateway::error::classify_stream_error(payload.as_ref(), &message)
+                };
                 return Err(AttemptFailure::Switchable {
-                    code: if quota_exhausted {
-                        ErrorCode::UpstreamExhausted
-                    } else {
-                        ErrorCode::UpstreamProtocolError
-                    },
+                    code,
                     message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
                     upstream_status: Some(status),
                     retry_after: None,
-                    upstream_body: quota_exhausted
-                        .then(|| error_data.map(<[u8]>::to_vec))
-                        .flatten(),
+                    upstream_body: error_data.map(<[u8]>::to_vec),
                     structural: false,
                     key_invalid: false,
                     quota_exhausted,
@@ -5548,10 +5617,14 @@ async fn responses_ready(
                         ));
                     }
                     stream::Verdict::Error(message) => {
-                        return Err(failed(
-                            ErrorCode::UpstreamProtocolError,
-                            &format!("上游流式响应报错：{message}"),
-                        ));
+                        let payload = sniffer
+                            .last_error_data()
+                            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                        let code = crate::gateway::error::classify_stream_error(
+                            payload.as_ref(),
+                            &message,
+                        );
+                        return Err(failed(code, &format!("上游流式响应报错：{message}")));
                     }
                 }
             }
@@ -7078,19 +7151,47 @@ fn neutral_score() -> score::Score {
     }
 }
 
-/// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 关联原账号）构造单候选。
+/// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 或 `POST /v1/audio/tasks`
+/// 通过 `mediaId` 关联原账号）构造单候选。
 fn resolve_pinned_resource_candidate(
     forward: &Forward,
     context: &routing::Context<'_>,
     pin: &responses::PinnedResource,
 ) -> Result<routing::Candidate, (ErrorCode, String)> {
-    let Some(target_ref) = forward
-        .group
-        .resolve_resource_target(&pin.target_id, &pin.account_id)
-    else {
+    let target_ref = if !forward.chain.meta.model_less && !forward.logical_model.is_empty() {
+        let model = forward
+            .group
+            .find_model(&forward.logical_model)
+            .ok_or_else(|| {
+                (
+                    ErrorCode::ModelNotFound,
+                    format!("分组中不存在模型 {}", forward.logical_model),
+                )
+            })?;
+        model
+            .targets
+            .iter()
+            .filter(|t| t.account.enabled && t.target.enabled && t.account.id == pin.account_id)
+            .find(|t| !pin.target_id.is_empty() && t.target.id == pin.target_id)
+            .or_else(|| {
+                model
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        t.account.enabled && t.target.enabled && t.account.id == pin.account_id
+                    })
+                    .max_by_key(|t| t.priority)
+            })
+            .map(Arc::as_ref)
+    } else {
+        forward
+            .group
+            .resolve_resource_target(&pin.target_id, &pin.account_id)
+    };
+    let Some(target_ref) = target_ref else {
         return Err((
             ErrorCode::ResourceNotFound,
-            "关联资源不存在或所属账号已不可用".to_string(),
+            "关联资源不存在或所属账号未绑定当前模型".to_string(),
         ));
     };
     let target = Arc::new(target_ref.clone());
@@ -7299,6 +7400,14 @@ fn extract_resource_id(kind: upstream::ResourceKind, body: &serde_json::Value) -
         upstream::ResourceKind::MinimaxFile => {
             pick(body.get("file_id")).or_else(|| pick(body.get("id")))
         }
+        upstream::ResourceKind::AudioTask => pick(body.get("id"))
+            .or_else(|| pick(body.get("task_id")))
+            .or_else(|| pick(body.get("taskId")))
+            .or_else(|| pick(body.pointer("/data/id"))),
+        upstream::ResourceKind::MediaAsset => pick(body.get("id"))
+            .or_else(|| pick(body.get("mediaId")))
+            .or_else(|| pick(body.get("media_id")))
+            .or_else(|| pick(body.pointer("/data/id"))),
         upstream::ResourceKind::ImageTask
         | upstream::ResourceKind::Video
         | upstream::ResourceKind::ArkVideoTask
@@ -7813,9 +7922,17 @@ async fn commit_adapted_media_response(
                 .ok_or_else(|| accepted_err("OpenAI 视频创建响应缺少 id 字段".into()))?
                 .to_string();
             let op_name = format!("models/{}/operations/{openai_id}", forward.logical_model);
-            let out_json =
-                media::translate_openai_video_to_gemini_veo_op(&openai_json, &op_name, None)
-                    .map_err(accepted_err)?;
+            let completed = openai_json
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| matches!(s, "completed" | "succeeded"));
+            let fallback_url = completed.then(|| format!("/v1/videos/{openai_id}/content"));
+            let out_json = media::translate_openai_video_to_gemini_veo_op(
+                &openai_json,
+                &op_name,
+                fallback_url.as_deref(),
+            )
+            .map_err(accepted_err)?;
             let mut next_meta = prepared.video_meta.clone().unwrap_or_default();
             next_meta.upstream_video_id = Some(openai_id);
             remember_upstream_resource_with_meta(
@@ -7825,6 +7942,16 @@ async fn commit_adapted_media_response(
                 upstream::ResourceKind::GeminiOperation,
                 &out_json,
                 next_meta.to_json_string(),
+            )
+            .await;
+            // 同步登记 ResourceKind::Video，确保回落下载 URI `/v1/videos/{id}/content` 可命中原账号下载。
+            remember_upstream_resource_with_meta(
+                forward,
+                target,
+                key_digest,
+                upstream::ResourceKind::Video,
+                &openai_json,
+                None,
             )
             .await;
             let mut headers = HeaderMap::new();

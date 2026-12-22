@@ -678,6 +678,32 @@ impl Store {
         row.map(Self::upstream_resource_row).transpose()
     }
 
+    /// 仅更新已存在资源定位记录的 `meta_json`（不插入新行，防止并发 DELETE 后旧轮询结果复活定位）。
+    pub async fn update_upstream_resource_meta(
+        &self,
+        group_id: &str,
+        kind: &str,
+        resource_id: &str,
+        account_id: &str,
+        meta_json: Option<&str>,
+    ) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE upstream_resources
+                SET meta_json = ?
+              WHERE group_id = ? AND kind = ? AND resource_id = ? AND account_id = ?",
+        )
+        .bind(meta_json)
+        .bind(group_id)
+        .bind(kind)
+        .bind(resource_id)
+        .bind(account_id)
+        .execute(&self.pool)
+        .await
+        .context("更新上游资源元数据失败")?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// 删除指定分组与账号下的资源定位记录（附带 `account_id` 避免旧 DELETE 误删同键新定位）。
     pub async fn delete_upstream_resource(
         &self,
@@ -2234,6 +2260,24 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// 列出至少有一个模型带有上游按次或结构化报价的账号 ID 集合。
+    pub async fn account_ids_with_upstream_prices(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT account_id FROM account_models
+              WHERE upstream_call_price IS NOT NULL
+                 OR upstream_billing_mode IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            out.insert(row.try_get::<String, _>("account_id")?);
+        }
+        Ok(out)
     }
 
     /// 读取尚未过期的粘性绑定。
@@ -3965,5 +4009,71 @@ mod tests {
         assert_eq!(rows[0].http_status, 503);
         assert_eq!(rows[0].attempts_detail.len(), 1);
         assert_eq!(rows[0].attempts_detail[0].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn update_upstream_resource_meta_does_not_resurrect_deleted_row() {
+        let store = Store::new(crate::storage::open_in_memory().await.unwrap());
+        let row = UpstreamResourceRow {
+            group_id: "grp_1".into(),
+            kind: "video".into(),
+            resource_id: "vid_1".into(),
+            account_id: "acc_1".into(),
+            target_id: "tgt_1".into(),
+            key_digest: "kd_1".into(),
+            logical_model: "m".into(),
+            upstream_model: "u".into(),
+            protocol: "openai_chat".into(),
+            endpoint: "videos_create".into(),
+            meta_json: Some("{\"a\":1}".into()),
+            created_at: 100,
+            expires_at: 9_999_999_999,
+        };
+        store.upsert_upstream_resource(&row).await.unwrap();
+        assert!(
+            store
+                .update_upstream_resource_meta(
+                    "grp_1",
+                    "video",
+                    "vid_1",
+                    "acc_1",
+                    Some("{\"a\":2}")
+                )
+                .await
+                .unwrap()
+        );
+        let loaded = store
+            .lookup_upstream_resource("grp_1", "video", "vid_1", 200)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.meta_json.as_deref(), Some("{\"a\":2}"));
+
+        assert!(
+            store
+                .delete_upstream_resource("grp_1", "video", "vid_1", "acc_1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_upstream_resource_meta(
+                    "grp_1",
+                    "video",
+                    "vid_1",
+                    "acc_1",
+                    Some("{\"a\":3}")
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .lookup_upstream_resource("grp_1", "video", "vid_1", 200)
+                .await
+                .unwrap()
+                .is_none(),
+            "已删除的资源定位不得被旧轮询元数据回写复活"
+        );
     }
 }

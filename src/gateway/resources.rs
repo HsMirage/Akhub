@@ -354,13 +354,39 @@ impl DirectResourceProxy {
                 )
                 .await
             {
-                tracing::warn!(
+                tracing::error!(
                     %error,
                     request_id,
                     kind = req.kind.as_str(),
                     resource_id = row.resource_id,
                     "删除本地跨协议视频资源映射失败"
                 );
+                admission.settle(health::Outcome::Fault, None);
+                record_resource_call(
+                    &state,
+                    &group.group.id,
+                    req.endpoint,
+                    protocol,
+                    logical_model.as_deref(),
+                    Some(&target),
+                    Some(&upstream_cred),
+                    &request_id,
+                    request_bytes,
+                    started_unix,
+                    started,
+                    None,
+                    ErrorCode::InternalError.status(),
+                    Some(ErrorCode::InternalError),
+                    stream::UsageBreakdown::default(),
+                    false,
+                );
+                return GatewayError::new(
+                    ErrorCode::InternalError,
+                    "删除本地视频资源映射失败，请稍后重试",
+                )
+                .with_protocol(protocol)
+                .with_request_id(request_id)
+                .into_response();
             }
             admission.settle(health::Outcome::Success, None);
             record_resource_call(
@@ -472,136 +498,149 @@ impl DirectResourceProxy {
         }
 
         // 6. 构造防穿越且带白名单查询参数的上游 URL（`?key=` 强制剥离）。
-        // 若资源由跨协议视频适配器创建，将轮询/删除/下载路径及鉴权端点动态映射到实际承接的上游协议。
+        // 若资源由跨协议视频适配器创建，将轮询/删除/取消/下载路径、方法及鉴权端点动态映射到实际承接的上游协议。
         let encoded_mm_query = (req.endpoint == Endpoint::VideosRetrieve
             && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX))
         .then(|| encode_query_pair("task_id", &row.resource_id));
         let (
+            effective_method,
             effective_upstream_endpoint,
             effective_prefer_v1beta,
             effective_row_id,
             effective_suffix,
             effective_segments,
             effective_query,
-        ): (Endpoint, bool, &str, String, Vec<String>, Option<&str>) =
-            match (req.endpoint, video_adapter) {
-                (
-                    Endpoint::VideosRetrieve | Endpoint::VideosDelete,
-                    Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK),
-                ) => (
-                    Endpoint::ArkVideoTasksGet,
-                    false,
-                    &row.resource_id,
-                    "api/v3/contents/generations/tasks".to_string(),
-                    vec![row.resource_id.clone()],
-                    None,
-                ),
-                (
-                    Endpoint::ArkVideoTasksGet | Endpoint::ArkVideoTasksDelete,
-                    Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI),
-                ) => (
-                    Endpoint::VideosRetrieve,
-                    false,
-                    &row.resource_id,
-                    "v1/videos".to_string(),
-                    vec![row.resource_id.clone()],
-                    None,
-                ),
-                (Endpoint::VideosRetrieve, Some(VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX)) => (
-                    Endpoint::MinimaxVideoQuery,
-                    false,
-                    &row.resource_id,
-                    "v1/query/video_generation".to_string(),
-                    Vec::new(),
-                    encoded_mm_query.as_deref(),
-                ),
-                (
-                    Endpoint::MinimaxVideoQuery,
-                    Some(VideoResourceMeta::ADAPTER_MINIMAX_TO_OPENAI),
-                ) => (
-                    Endpoint::VideosRetrieve,
-                    false,
-                    &row.resource_id,
-                    "v1/videos".to_string(),
-                    vec![row.resource_id.clone()],
-                    None,
-                ),
-                (
-                    Endpoint::VideosRetrieve,
-                    Some(VideoResourceMeta::ADAPTER_OPENAI_TO_GEMINI_VEO),
-                ) => {
-                    let Some(op_name) = video_meta
-                        .as_ref()
-                        .and_then(|m| m.operation_name.as_deref())
-                        .filter(|s| !s.is_empty())
-                    else {
-                        admission.settle(health::Outcome::Fault, None);
-                        return GatewayError::new(
-                            ErrorCode::UpstreamProtocolError,
-                            "Gemini Veo 视频定位记录缺少原始 operation name",
-                        )
-                        .with_protocol(protocol)
-                        .with_request_id(request_id)
-                        .into_response();
-                    };
-                    (
-                        Endpoint::GeminiOperations,
-                        true,
-                        op_name,
-                        "v1beta/operations".to_string(),
-                        Vec::new(),
-                        None,
+        ): (
+            Method,
+            Endpoint,
+            bool,
+            &str,
+            String,
+            Vec<String>,
+            Option<&str>,
+        ) = match (req.endpoint, video_adapter) {
+            (
+                Endpoint::VideosRetrieve | Endpoint::VideosDelete,
+                Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK),
+            ) => (
+                req.method.clone(),
+                Endpoint::ArkVideoTasksGet,
+                false,
+                &row.resource_id,
+                "api/v3/contents/generations/tasks".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (Endpoint::VideosCancel, Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)) => (
+                Method::DELETE,
+                Endpoint::ArkVideoTasksDelete,
+                false,
+                &row.resource_id,
+                "api/v3/contents/generations/tasks".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (
+                Endpoint::ArkVideoTasksGet | Endpoint::ArkVideoTasksDelete,
+                Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI),
+            ) => (
+                req.method.clone(),
+                Endpoint::VideosRetrieve,
+                false,
+                &row.resource_id,
+                "v1/videos".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (Endpoint::VideosRetrieve, Some(VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX)) => (
+                req.method.clone(),
+                Endpoint::MinimaxVideoQuery,
+                false,
+                &row.resource_id,
+                "v1/query/video_generation".to_string(),
+                Vec::new(),
+                encoded_mm_query.as_deref(),
+            ),
+            (Endpoint::MinimaxVideoQuery, Some(VideoResourceMeta::ADAPTER_MINIMAX_TO_OPENAI)) => (
+                req.method.clone(),
+                Endpoint::VideosRetrieve,
+                false,
+                &row.resource_id,
+                "v1/videos".to_string(),
+                vec![row.resource_id.clone()],
+                None,
+            ),
+            (Endpoint::VideosRetrieve, Some(VideoResourceMeta::ADAPTER_OPENAI_TO_GEMINI_VEO)) => {
+                let Some(op_name) = video_meta
+                    .as_ref()
+                    .and_then(|m| m.operation_name.as_deref())
+                    .filter(|s| !s.is_empty())
+                else {
+                    admission.settle(health::Outcome::Fault, None);
+                    return GatewayError::new(
+                        ErrorCode::UpstreamProtocolError,
+                        "Gemini Veo 视频定位记录缺少原始 operation name",
                     )
-                }
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                };
                 (
+                    req.method.clone(),
                     Endpoint::GeminiOperations,
-                    Some(VideoResourceMeta::ADAPTER_GEMINI_VEO_TO_OPENAI),
-                ) => {
-                    let upstream_vid = video_meta
-                        .as_ref()
-                        .and_then(|m| m.upstream_video_id.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&row.resource_id)
-                        .to_string();
-                    (
-                        Endpoint::VideosRetrieve,
-                        false,
-                        &row.resource_id,
-                        "v1/videos".to_string(),
-                        vec![upstream_vid],
-                        None,
-                    )
-                }
+                    true,
+                    op_name,
+                    "v1beta/operations".to_string(),
+                    Vec::new(),
+                    None,
+                )
+            }
+            (Endpoint::GeminiOperations, Some(VideoResourceMeta::ADAPTER_GEMINI_VEO_TO_OPENAI)) => {
+                let upstream_vid = video_meta
+                    .as_ref()
+                    .and_then(|m| m.upstream_video_id.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&row.resource_id)
+                    .to_string();
                 (
-                    Endpoint::VideosContent,
-                    Some(VideoResourceMeta::ADAPTER_GEMINI_VEO_TO_OPENAI),
-                ) => {
-                    let upstream_vid = video_meta
-                        .as_ref()
-                        .and_then(|m| m.upstream_video_id.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&row.resource_id)
-                        .to_string();
-                    (
-                        Endpoint::VideosContent,
-                        false,
-                        &row.resource_id,
-                        "v1/videos".to_string(),
-                        vec![upstream_vid, "content".to_string()],
-                        req.raw_query,
-                    )
-                }
-                _ => (
-                    req.endpoint,
-                    req.prefer_row_path_under_v1beta,
+                    req.method.clone(),
+                    Endpoint::VideosRetrieve,
+                    false,
                     &row.resource_id,
-                    req.upstream_suffix,
-                    req.upstream_segments,
+                    "v1/videos".to_string(),
+                    vec![upstream_vid],
+                    None,
+                )
+            }
+            (Endpoint::VideosContent, Some(VideoResourceMeta::ADAPTER_GEMINI_VEO_TO_OPENAI)) => {
+                let upstream_vid = video_meta
+                    .as_ref()
+                    .and_then(|m| m.upstream_video_id.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&row.resource_id)
+                    .to_string();
+                (
+                    req.method.clone(),
+                    Endpoint::VideosContent,
+                    false,
+                    &row.resource_id,
+                    "v1/videos".to_string(),
+                    vec![upstream_vid, "content".to_string()],
                     req.raw_query,
-                ),
-            };
+                )
+            }
+            _ => (
+                req.method.clone(),
+                req.endpoint,
+                req.prefer_row_path_under_v1beta,
+                &row.resource_id,
+                req.upstream_suffix,
+                req.upstream_segments,
+                req.raw_query,
+            ),
+        };
         let allow_update_mask =
-            req.kind == ResourceKind::GeminiCachedContent && req.method == Method::PATCH;
+            req.kind == ResourceKind::GeminiCachedContent && effective_method == Method::PATCH;
         let url_result = build_resource_upstream_url(
             &target.account.base_url,
             effective_prefer_v1beta,
@@ -670,11 +709,177 @@ impl DirectResourceProxy {
         }
 
         // 8. 发送上游请求（二进制流用响应头超时，JSON 用 POLL_TIMEOUT 或 request_timeout）。
+        // Ark 仅允许取消排队中的任务；对终态任务发 DELETE 会直接删掉记录，因此先 GET 校验状态。
         let client = state
             .upstream
             .http_for(target.account.allow_private_network);
+        if req.endpoint == Endpoint::VideosCancel
+            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        {
+            let mut probe_headers = upstream_headers.clone();
+            probe_headers.remove(header::CONTENT_TYPE);
+            let probe_res = client
+                .get(url.clone())
+                .headers(probe_headers)
+                .timeout(POLL_TIMEOUT)
+                .send()
+                .await
+                .map_err(SendFail::Reqwest);
+            let probe_response = match probe_res {
+                Ok(resp) => resp,
+                Err(fail) => {
+                    admission.settle(health::Outcome::Fault, None);
+                    let code = fail.error_code();
+                    record_resource_call(
+                        &state,
+                        &group.group.id,
+                        req.endpoint,
+                        protocol,
+                        logical_model.as_deref(),
+                        Some(&target),
+                        Some(&upstream_cred),
+                        &request_id,
+                        request_bytes,
+                        started_unix,
+                        started,
+                        None,
+                        code.status(),
+                        Some(code),
+                        stream::UsageBreakdown::default(),
+                        false,
+                    );
+                    return GatewayError::new(
+                        code,
+                        format!("账号「{}」的取消前状态查询失败", target.account.name),
+                    )
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                }
+            };
+            let probe_status = probe_response.status();
+            let probe_bytes = match passthrough::read_upstream_body(
+                probe_response,
+                passthrough::MAX_UPSTREAM_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    admission.settle(health::Outcome::Fault, None);
+                    record_resource_call(
+                        &state,
+                        &group.group.id,
+                        req.endpoint,
+                        protocol,
+                        logical_model.as_deref(),
+                        Some(&target),
+                        Some(&upstream_cred),
+                        &request_id,
+                        request_bytes,
+                        started_unix,
+                        started,
+                        Some(probe_status.as_u16()),
+                        ErrorCode::UpstreamProtocolError.status(),
+                        Some(ErrorCode::UpstreamProtocolError),
+                        stream::UsageBreakdown::default(),
+                        false,
+                    );
+                    return GatewayError::new(
+                        ErrorCode::UpstreamProtocolError,
+                        "读取 Ark 任务状态响应失败",
+                    )
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                }
+            };
+            if !probe_status.is_success() {
+                let outcome = if probe_status.is_server_error() {
+                    health::Outcome::Fault
+                } else {
+                    health::Outcome::Success
+                };
+                admission.settle(outcome, None);
+                record_resource_call(
+                    &state,
+                    &group.group.id,
+                    req.endpoint,
+                    protocol,
+                    logical_model.as_deref(),
+                    Some(&target),
+                    Some(&upstream_cred),
+                    &request_id,
+                    request_bytes,
+                    started_unix,
+                    started,
+                    Some(probe_status.as_u16()),
+                    probe_status,
+                    None,
+                    stream::UsageBreakdown::default(),
+                    false,
+                );
+                let redactor = ErrorRedactor::new(
+                    &target.account.name,
+                    &target.account.base_url,
+                    upstream_cred.secret.as_ref(),
+                );
+                let mut resp = crate::gateway::error::upstream_response(
+                    probe_status,
+                    protocol,
+                    &request_id,
+                    redactor.payload(&serde_json::from_slice(&probe_bytes).unwrap_or(Value::Null)),
+                );
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return resp;
+            }
+            let current_status = serde_json::from_slice::<Value>(&probe_bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                });
+            if !matches!(current_status.as_deref(), Some("queued" | "pending")) {
+                let state_label = current_status.as_deref().unwrap_or("unknown");
+                admission.settle(health::Outcome::Success, None);
+                record_resource_call(
+                    &state,
+                    &group.group.id,
+                    req.endpoint,
+                    protocol,
+                    logical_model.as_deref(),
+                    Some(&target),
+                    Some(&upstream_cred),
+                    &request_id,
+                    request_bytes,
+                    started_unix,
+                    started,
+                    Some(probe_status.as_u16()),
+                    StatusCode::CONFLICT,
+                    None,
+                    stream::UsageBreakdown::default(),
+                    false,
+                );
+                let err_body = json!({
+                    "error": {
+                        "message": format!("仅排队中的 Ark 视频任务允许取消，当前状态：{state_label}"),
+                        "type": "invalid_request_error",
+                        "code": "video_not_cancellable",
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-akhub-request-id", &request_id)
+                    .body(Body::from(err_body.to_string()))
+                    .unwrap_or_else(|_| StatusCode::CONFLICT.into_response());
+            }
+        }
         let mut builder = client
-            .request(req.method.clone(), url.clone())
+            .request(effective_method.clone(), url.clone())
             .headers(upstream_headers);
         if let Some(body_bytes) = request_body_bytes
             && !body_bytes.is_empty()
@@ -688,7 +893,7 @@ impl DirectResourceProxy {
                 .map_err(|_| SendFail::Timeout)
                 .and_then(|res| res.map_err(SendFail::Reqwest))
         } else {
-            let timeout = if matches!(req.method, Method::POST | Method::PATCH) {
+            let timeout = if matches!(effective_method, Method::POST | Method::PATCH) {
                 state.settings.get().request_timeout
             } else {
                 POLL_TIMEOUT
@@ -763,7 +968,7 @@ impl DirectResourceProxy {
             credential: upstream_cred,
             endpoint: req.endpoint,
             kind: req.kind,
-            method: req.method,
+            method: effective_method,
             protocol,
             request_id,
             request_bytes,
@@ -1325,11 +1530,13 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
     };
     ctx.admission.settle(outcome, None);
 
-    // DELETE 收到 2xx，或使用原建单凭据收到 404 时清理本地资源映射；
+    // 真正的 DELETE 收到 2xx，或使用原建单凭据收到 404 时清理本地资源映射；
+    // VideosCancel（即便底层映射到 Ark DELETE）只是将任务置为 cancelled，保留定位以便后续查询。
     // 若原凭据停用后改用替代凭据收到 404，保留原定位避免误删（按凭据隔离的上游）。
     let used_original_credential =
         ctx.row.key_digest.is_empty() || ctx.credential.credential_digest == ctx.row.key_digest;
     if ctx.method == Method::DELETE
+        && ctx.endpoint != Endpoint::VideosCancel
         && (upstream_status.is_success()
             || (upstream_status == StatusCode::NOT_FOUND && used_original_credential))
         && let Err(error) = ctx
@@ -1417,14 +1624,24 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             stream::UsageBreakdown::default(),
             false,
         );
-        if ctx.endpoint == Endpoint::VideosDelete
-            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        if matches!(
+            ctx.endpoint,
+            Endpoint::VideosDelete | Endpoint::VideosCancel
+        ) && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
         {
-            let deleted = json!({
-                "id": ctx.row.resource_id,
-                "object": "video.deleted",
-                "deleted": true,
-            });
+            let deleted = if ctx.endpoint == Endpoint::VideosCancel {
+                json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video",
+                    "status": "cancelled",
+                })
+            } else {
+                json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video.deleted",
+                    "deleted": true,
+                })
+            };
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1459,7 +1676,17 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             .await;
 
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
-            if ctx.endpoint == Endpoint::VideosRetrieve
+            if ctx.endpoint == Endpoint::VideosCancel
+                && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+                && value.as_object().is_some_and(serde_json::Map::is_empty)
+            {
+                value = json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video",
+                    "status": "cancelled",
+                });
+                modified = true;
+            } else if ctx.endpoint == Endpoint::VideosRetrieve
                 && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
             {
                 let (video_url, last_frame_url) = media::extract_ark_media_urls(&value);
@@ -1478,9 +1705,18 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                     meta_changed = true;
                 }
                 if meta_changed {
-                    let mut updated_row = ctx.row.clone();
-                    updated_row.meta_json = next_meta.to_json_string();
-                    let _ = ctx.state.store.upsert_upstream_resource(&updated_row).await;
+                    let meta_json = next_meta.to_json_string();
+                    let _ = ctx
+                        .state
+                        .store
+                        .update_upstream_resource_meta(
+                            &ctx.group_id,
+                            ctx.kind.as_str(),
+                            &ctx.row.resource_id,
+                            &ctx.row.account_id,
+                            meta_json.as_deref(),
+                        )
+                        .await;
                 }
                 if let Ok(translated) = media::translate_ark_task_to_openai_video(
                     &value,
@@ -1524,11 +1760,21 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                     && next_meta.file_id.as_deref() != Some(fid.as_str())
                 {
                     next_meta.file_id = Some(fid);
-                    let mut updated_row = ctx.row.clone();
-                    updated_row.meta_json = next_meta.to_json_string();
-                    let _ = ctx.state.store.upsert_upstream_resource(&updated_row).await;
+                    let meta_json = next_meta.to_json_string();
+                    let _ = ctx
+                        .state
+                        .store
+                        .update_upstream_resource_meta(
+                            &ctx.group_id,
+                            ctx.kind.as_str(),
+                            &ctx.row.resource_id,
+                            &ctx.row.account_id,
+                            meta_json.as_deref(),
+                        )
+                        .await;
                 }
                 if let Some(err_msg) = media::check_minimax_base_resp_error(&value) {
+                    let safe_err_msg = redactor.message(&err_msg);
                     value = json!({
                         "id": ctx.row.resource_id,
                         "object": "video",
@@ -1536,7 +1782,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         "status": "failed",
                         "progress": 0,
                         "created_at": crate::storage::now_unix(),
-                        "error": {"message": err_msg},
+                        "error": {"message": safe_err_msg.as_str()},
                     });
                     modified = true;
                 } else if let Ok(translated) = media::translate_minimax_task_to_openai_video(
@@ -1559,7 +1805,39 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                 if completed {
                     let mut file_row = ctx.row.clone();
                     file_row.kind = ResourceKind::MinimaxFile.as_str().to_string();
-                    let _ = ctx.state.store.upsert_upstream_resource(&file_row).await;
+                    if let Err(error) = ctx.state.store.upsert_upstream_resource(&file_row).await {
+                        tracing::error!(
+                            %error,
+                            request_id = ctx.request_id,
+                            resource_id = file_row.resource_id,
+                            "登记 MiniMax 视频文件定位失败"
+                        );
+                        record_resource_call(
+                            &ctx.state,
+                            &ctx.group_id,
+                            ctx.endpoint,
+                            ctx.protocol,
+                            logical_model.as_deref(),
+                            Some(&ctx.target),
+                            Some(&ctx.credential),
+                            &ctx.request_id,
+                            ctx.request_bytes,
+                            ctx.started_unix,
+                            ctx.started,
+                            Some(upstream_status.as_u16()),
+                            ErrorCode::InternalError.status(),
+                            Some(ErrorCode::InternalError),
+                            usage,
+                            false,
+                        );
+                        return GatewayError::new(
+                            ErrorCode::InternalError,
+                            "保存视频文件定位失败，请稍后重试轮询",
+                        )
+                        .with_protocol(ctx.protocol)
+                        .with_request_id(ctx.request_id)
+                        .into_response();
+                    }
                 }
                 if let Ok(translated) =
                     media::translate_openai_video_to_minimax_query(&value, file_id)
@@ -1575,9 +1853,18 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                     && next_meta.video_url.as_deref() != Some(uri.as_str())
                 {
                     next_meta.video_url = Some(uri);
-                    let mut updated_row = ctx.row.clone();
-                    updated_row.meta_json = next_meta.to_json_string();
-                    let _ = ctx.state.store.upsert_upstream_resource(&updated_row).await;
+                    let meta_json = next_meta.to_json_string();
+                    let _ = ctx
+                        .state
+                        .store
+                        .update_upstream_resource_meta(
+                            &ctx.group_id,
+                            ctx.kind.as_str(),
+                            &ctx.row.resource_id,
+                            &ctx.row.account_id,
+                            meta_json.as_deref(),
+                        )
+                        .await;
                 }
                 if let Ok((translated, _)) = media::translate_gemini_veo_op_to_openai_video(
                     &value,
@@ -1609,6 +1896,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         upstream_vid,
                     )
                     .await
+                    .or_else(|| Some(format!("/v1/videos/{upstream_vid}/content")))
                 } else {
                     None
                 };
@@ -1979,9 +2267,18 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
             _ => {}
         }
         if meta_changed {
-            let mut updated = ctx.row.clone();
-            updated.meta_json = meta.to_json_string();
-            let _ = ctx.state.store.upsert_upstream_resource(&updated).await;
+            let meta_json = meta.to_json_string();
+            let _ = ctx
+                .state
+                .store
+                .update_upstream_resource_meta(
+                    &ctx.group_id,
+                    ctx.row.kind.as_str(),
+                    &ctx.row.resource_id,
+                    &ctx.row.account_id,
+                    meta_json.as_deref(),
+                )
+                .await;
         }
     }
 
@@ -3193,6 +3490,87 @@ pub async fn videos_delete(
             lookup_ids: vec![video_id.clone()],
             upstream_suffix: "v1/videos".into(),
             upstream_segments: vec![video_id],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `POST /v1/videos/{video_id}/cancel`
+pub async fn videos_cancel(
+    State(state): State<SharedState>,
+    Path(video_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::VideosCancel,
+            kind: ResourceKind::Video,
+            method: Method::POST,
+            lookup_ids: vec![video_id.clone()],
+            upstream_suffix: "v1/videos".into(),
+            upstream_segments: vec![video_id, "cancel".into()],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `GET /v1/audio/tasks/{task_id}`
+pub async fn audio_tasks_get(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::AudioTasksGet,
+            kind: ResourceKind::AudioTask,
+            method: Method::GET,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/audio/tasks".into(),
+            upstream_segments: vec![task_id],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `POST /v1/audio/tasks/{task_id}/cancel`
+pub async fn audio_tasks_cancel(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::AudioTasksCancel,
+            kind: ResourceKind::AudioTask,
+            method: Method::POST,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/audio/tasks".into(),
+            upstream_segments: vec![task_id, "cancel".into()],
             prefer_row_path_under_v1beta: false,
             binary_stream: false,
             allow_query_key: false,

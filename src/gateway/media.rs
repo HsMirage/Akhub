@@ -193,7 +193,7 @@ pub fn normalize_image_request(body: &mut Value) {
 fn is_resolution_tier(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "1k" | "2k" | "4k" | "480p" | "720p" | "1080p"
+        "1k" | "1.5k" | "2k" | "4k" | "480p" | "720p" | "1080p"
     )
 }
 
@@ -222,6 +222,14 @@ pub fn image_size_from_aspect_and_resolution(
         ("2k", "3:2") => "2496x1664",
         ("2k", "2:3") => "1664x2496",
         ("2k", "21:9") => "3072x1280",
+        ("1.5k", "1:1") => "1536x1536",
+        ("1.5k", "16:9") => "1600x900",
+        ("1.5k", "9:16") => "900x1600",
+        ("1.5k", "4:3") => "1600x1200",
+        ("1.5k", "3:4") => "1200x1600",
+        ("1.5k", "3:2") => "1536x1024",
+        ("1.5k", "2:3") => "1024x1536",
+        ("1.5k", "21:9") => "1680x720",
         ("1080p", "16:9") => "1920x1080",
         ("1080p", "9:16") => "1080x1920",
         ("1080p", "1:1") => "1080x1080",
@@ -2325,7 +2333,7 @@ pub async fn build_openai_video_request_from_minimax(
         return Ok((AdaptedUpstreamPayload::Json(Value::Object(obj)), meta));
     }
 
-    let boundary = format!("----akhub-mm-{}", crate::storage::now_unix());
+    let boundary = format!("akhub-mm-{}", ulid::Ulid::generate());
     let mut mp = Vec::new();
     push_mp_text(&mut mp, &boundary, "model", upstream_model);
     if !prompt.is_empty() {
@@ -2789,6 +2797,23 @@ pub async fn build_openai_video_request_from_gemini_veo(
         None
     };
 
+    if let Some(last_frame) =
+        instance.and_then(|v| v.get("lastFrame").or_else(|| v.get("last_frame")))
+    {
+        let non_empty = match last_frame {
+            Value::Null => false,
+            Value::Object(map) => !map.is_empty(),
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if non_empty {
+            return Err(
+                "当前上游 OpenAI /v1/videos 不支持 Gemini Veo lastFrame 尾帧控制，已拒绝请求以避免静默丢失参数"
+                    .to_string(),
+            );
+        }
+    }
+
     if prompt.is_empty() && image_bytes.is_none() {
         return Err("Gemini Veo 请求缺少 instances[0].prompt 或 image".to_string());
     }
@@ -2823,7 +2848,7 @@ pub async fn build_openai_video_request_from_gemini_veo(
 
     let (bytes, mime) = image_bytes.unwrap();
     let ext = ext_for_mime(&mime);
-    let boundary = format!("----akhub-veo-{}", crate::storage::now_unix());
+    let boundary = format!("akhub-veo-{}", ulid::Ulid::generate());
     let mut mp = Vec::new();
     push_mp_text(&mut mp, &boundary, "model", upstream_model);
     if !prompt.is_empty() {
@@ -4432,5 +4457,24 @@ mod tests {
             video_resolution_and_ratio_to_size(Some("768P"), Some("16:9")),
             Some("1280x768".to_string())
         );
+    }
+
+    #[test]
+    fn normalize_image_request_preserves_1_5k_resolution_tier() {
+        let mut square = json!({
+            "prompt": "test",
+            "resolution": "1.5K"
+        });
+        normalize_image_request(&mut square);
+        assert_eq!(square["size"], "1536x1536");
+
+        let mut wide = json!({
+            "prompt": "test",
+            "resolution": "1.5K",
+            "aspect_ratio": "16:9",
+            "size": "1.5K"
+        });
+        normalize_image_request(&mut wide);
+        assert_eq!(wide["size"], "1600x900");
     }
 }

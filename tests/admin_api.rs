@@ -1943,7 +1943,7 @@ async fn admin_api_media_capabilities_accepts_gemini_veo() {
     );
 
     // 清空账号级能力后，通过模型目录单独设置 gemini_veo 覆盖。
-    let cleared: Value = write(
+    let clear_resp = write(
         &client,
         reqwest::Method::PATCH,
         format!("{base}/admin/api/accounts/{account_id}"),
@@ -1951,11 +1951,10 @@ async fn admin_api_media_capabilities_accepts_gemini_veo() {
     .json(&json!({"media_capabilities": null}))
     .send()
     .await
-    .unwrap()
-    .json()
-    .await
     .unwrap();
-    assert!(cleared["media_capabilities"].is_null());
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::OK);
+    let cleared: Value = clear_resp.json().await.unwrap();
+    assert_eq!(cleared.get("media_capabilities"), Some(&Value::Null));
 
     bind_model(&base, &client, account_id, "veo-3-real", "veo-3").await;
     let applied: Value = write(

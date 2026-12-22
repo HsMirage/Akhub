@@ -78,6 +78,21 @@ const CODES: Record<string, ErrorCodeInfo> = {
     hint: "同一请求内所有候选目标都尝试失败。到「请求记录」展开本次尝试明细查看每个目标的原因。",
     retryable: true,
   },
+  cyber_policy: {
+    label: "安全策略拦截",
+    hint: "请求内容触发了上游模型的安全/网络安全策略拦截（如 OpenAI Daybreak / cyber_policy 风控，不是协议或网关故障）。请调整表述或排查触发风控的上下文后重试。",
+    retryable: false,
+  },
+  context_length_exceeded: {
+    label: "上下文超长",
+    hint: "请求输入（含系统提示与历史消息）超过了该模型的上下文窗口上限。请精简历史消息或开启新会话后重试。",
+    retryable: false,
+  },
+  session_unroutable: {
+    label: "会话不可路由",
+    hint: "会话携带了原渠道加密状态（如思考签名或加密推理内容），当前上游无法解密或路由回原渠道。建议新开会话后重试。",
+    retryable: false,
+  },
   content_filtered: {
     label: "内容审核拒绝",
     hint:

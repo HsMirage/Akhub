@@ -527,6 +527,7 @@ fn media_choices(
         | Endpoint::VideosList
         | Endpoint::VideosRetrieve
         | Endpoint::VideosDelete
+        | Endpoint::VideosCancel
         | Endpoint::VideosContent => {
             if caps.has_openai_videos() && !rejected.contains(&downstream) {
                 out.push(Choice::native(downstream, Fidelity::Lossless));

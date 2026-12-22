@@ -114,9 +114,9 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         }
         let mut frames = reader.push(&chunk).into_iter();
         while let Some(frame) = frames.next() {
-            if let Some(message) = protocol::frame_error(&frame) {
+            if let Some((code, message)) = frame_error_classified(&frame) {
                 return Err(Failure::new(
-                    ErrorCode::UpstreamProtocolError,
+                    code,
                     format!("账号「{account}」的流式响应报错：{message}"),
                 ));
             }
@@ -224,6 +224,40 @@ pub fn degradation_sink() -> DegradationSink {
     std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
 }
 
+/// 从跨协议转换帧里识别错误（含通用 error 事件与 Responses `response.failed` /
+/// `response.error` / `response.status == "failed"`），并按完整 JSON payload 分类错误码。
+fn frame_error_classified(frame: &sse::Frame) -> Option<(ErrorCode, String)> {
+    let payload = serde_json::from_str::<serde_json::Value>(&frame.data).ok();
+    let message = protocol::frame_error(frame).or_else(|| {
+        let is_responses_failure = matches!(
+            frame.event.as_deref(),
+            Some("response.failed" | "response.error")
+        ) || payload.as_ref().is_some_and(|v| {
+            matches!(
+                v.get("type").and_then(serde_json::Value::as_str),
+                Some("response.failed" | "response.error")
+            ) || v
+                .pointer("/response/status")
+                .and_then(serde_json::Value::as_str)
+                == Some("failed")
+        });
+        if !is_responses_failure {
+            return None;
+        }
+        let text = payload
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/response/error/message")
+                    .or_else(|| v.get("message"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("上游返回了失败响应");
+        Some(text.chars().take(200).collect())
+    })?;
+    let code = crate::gateway::error::classify_stream_error(payload.as_ref(), &message);
+    Some((code, message))
+}
+
 /// 把解析器刚记下的降级搬进共享收集器。
 fn drain_degraded(parser: &mut protocol::StreamParser, sink: &DegradationSink) {
     let taken = parser.take_degraded();
@@ -261,9 +295,9 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
             yield Ok::<Bytes, std::io::Error>(bytes);
         }
         for frame in pending {
-            if let Some(message) = protocol::frame_error(&frame) {
+            if let Some((code, message)) = frame_error_classified(&frame) {
                 yield Ok(emitter.error_public(
-                    ErrorCode::UpstreamProtocolError,
+                    code,
                     &redactor.message(&message),
                     Some(&request_id),
                 ));
@@ -288,10 +322,10 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
                 }
             };
             for frame in reader.push(&chunk) {
-                if let Some(message) = protocol::frame_error(&frame) {
+                if let Some((code, message)) = frame_error_classified(&frame) {
                     // 已经提交，只能在流内报错（§18.2）；绝不伪造正常完成。
                     yield Ok(emitter.error_public(
-                        ErrorCode::UpstreamProtocolError,
+                        code,
                         &redactor.message(&message),
                         Some(&request_id),
                     ));
@@ -459,9 +493,14 @@ pub fn passthrough_stream_with_keepalive(
             }
             // 前缀里就是一个错误事件：如实转达，不必再等心跳。
             stream::Verdict::Error(message) => {
+                let payload = sniffer
+                    .last_error_data()
+                    .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                let code =
+                    crate::gateway::error::classify_stream_error(payload.as_ref(), &message);
                 yield Ok(protocol::stream_error(
                     downstream,
-                    ErrorCode::UpstreamProtocolError,
+                    code,
                     &format!("上游流式响应报错：{message}"),
                     Some(&request_id),
                 ));
@@ -536,9 +575,18 @@ pub fn passthrough_stream_with_keepalive(
                             committed = true;
                         }
                         stream::Verdict::Error(message) => {
+                            let payload = sniffer
+                                .last_error_data()
+                                .and_then(|raw| {
+                                    serde_json::from_slice::<serde_json::Value>(raw).ok()
+                                });
+                            let code = crate::gateway::error::classify_stream_error(
+                                payload.as_ref(),
+                                &message,
+                            );
                             yield Ok(protocol::stream_error(
                                 downstream,
-                                ErrorCode::UpstreamProtocolError,
+                                code,
                                 &format!("上游流式响应报错：{message}"),
                                 Some(&request_id),
                             ));
