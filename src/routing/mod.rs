@@ -456,7 +456,7 @@ pub fn check_call_price_limit(
 ) -> Option<String> {
     let limit = model.effective_call_price_limit(group)?;
     let candidates = hint
-        .map(|h| h.call_tier_candidates.as_slice())
+        .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
         .unwrap_or(&[]);
     let (tier, price) = target.effective_call_price_for_candidates(effective_mult, candidates)?;
     if price > limit {
@@ -988,10 +988,6 @@ fn build_pool_layers(
         return (Vec::new(), PoolPriceBounds::default());
     }
 
-    let call_tier_cands = context
-        .pricing_hint
-        .map(|h| h.call_tier_candidates.as_slice())
-        .unwrap_or(&[]);
     let model_call_limit = model.effective_call_price_limit(&group.group);
     let downstream_call_limit = context.downstream.and_then(|ds| {
         entries.iter().find_map(|(target, ..)| {
@@ -1019,7 +1015,13 @@ fn build_pool_layers(
             target_id: target.target.id.clone(),
             multiplier: *multiplier,
             call_price: target
-                .effective_call_price_for_candidates(*multiplier, call_tier_cands)
+                .effective_call_price_for_candidates(
+                    *multiplier,
+                    context
+                        .pricing_hint
+                        .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
+                        .unwrap_or(&[]),
+                )
                 .map(|(_, price)| price),
             multiplier_stale: context
                 .multipliers
@@ -1108,7 +1110,13 @@ fn build_pool_layers(
             )| {
                 let catalog_discouraged = catalog_discouraged(&target, requested);
                 let call_price = target
-                    .effective_call_price_for_candidates(multiplier, call_tier_cands)
+                    .effective_call_price_for_candidates(
+                        multiplier,
+                        context
+                            .pricing_hint
+                            .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
+                            .unwrap_or(&[]),
+                    )
                     .map(|(_, price)| price);
                 (
                     Candidate {

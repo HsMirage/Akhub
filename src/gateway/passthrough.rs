@@ -2228,7 +2228,8 @@ impl Walk<'_> {
                         .target
                         .effective_call_price_for_candidates(
                             effective,
-                            &self.pricing_hint.call_tier_candidates,
+                            self.pricing_hint
+                                .call_candidates_for(candidate.target.upstream_price.billing_mode),
                         )
                         .map(|(_, price)| price),
                     ..candidate.clone()
@@ -7219,7 +7220,7 @@ fn resolve_pinned_resource_candidate(
     })?;
     let call_price = context
         .pricing_hint
-        .map(|h| h.call_tier_candidates.as_slice())
+        .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
         .and_then(|cands| {
             target
                 .effective_call_price_for_candidates(multiplier, cands)
