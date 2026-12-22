@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::app::SharedState;
 use crate::multiplier::probe::{
     self, MAX_BODY, PROBE_TIMEOUT, PricingCatalog, Sub2ApiPlazaHint, Sub2ApiPlazaProbeStats,
-    is_auth_error, read_json_body_capped, site_endpoint_url,
+    is_auth_error, is_not_found_error, read_json_body_capped, site_endpoint_url,
 };
 use crate::security::url_guard;
 use crate::storage::config::{
@@ -409,6 +409,42 @@ async fn persist_pending_rotation(
     Err(err)
 }
 
+/// 按优先级匹配账号对应的 Sub2API 站点会话：
+///
+/// 1. 精确匹配 `sub2api_sites.base_url`；
+/// 2. 子域回退匹配已保存的主域站点（如 `https://api.example.com` → `https://example.com`）；
+/// 3. 别名匹配：扫描已保存站点的 `alias_urls`（如 `https://edge.example.top` → `https://panel.example.cc`）。
+///
+/// 安全边界：无论通过哪种方式命中，会话令牌只发送到管理员显式配置的 `record.base_url`。
+async fn find_matching_sub2api_site(
+    state: &SharedState,
+    site_key: &str,
+) -> Result<Option<Sub2ApiSiteRecord>> {
+    if let Some(exact) = state.store.sub2api_site(site_key).await? {
+        return Ok(Some(exact));
+    }
+    let apex_key = probe::derive_apex_origin(site_key).map(|o| normalize_sub2api_site(&o));
+    if let Some(ref apex) = apex_key
+        && let Some(by_apex) = state.store.sub2api_site(apex).await?
+    {
+        return Ok(Some(by_apex));
+    }
+    let normalized_target = normalize_sub2api_site(site_key);
+    let records = state.store.list_sub2api_site_records().await?;
+    for rec in records {
+        let matched = rec.alias_urls.iter().any(|alias| {
+            alias.eq_ignore_ascii_case(&normalized_target)
+                || apex_key
+                    .as_deref()
+                    .is_some_and(|apex| alias.eq_ignore_ascii_case(apex))
+        });
+        if matched {
+            return Ok(Some(rec));
+        }
+    }
+    Ok(None)
+}
+
 /// 为指定**已规范化**的 Sub2API 站点键解析一个当前可用的 Bearer 令牌。
 ///
 /// - 未配置该站点凭据时返回 `Ok(None)`；
@@ -420,7 +456,7 @@ async fn resolve_plaza_bearer(
     allow_private: bool,
     failed_token: Option<&str>,
 ) -> Result<Option<ResolvedBearer>> {
-    let Some(record) = state.store.sub2api_site(site_key).await? else {
+    let Some(record) = find_matching_sub2api_site(state, site_key).await? else {
         return Ok(None);
     };
     let rt_plain = state
@@ -581,7 +617,9 @@ async fn resolve_plaza_bearer(
     }
 }
 
-/// 若该站点配置了 Sub2API 会话凭据，使用会话 JWT（含 401 自动续期重试）拉取 `/api/v1/model-plaza`。
+/// 若该站点配置了 Sub2API 会话凭据，使用会话 JWT（含 401 自动续期重试）拉取 `/api/v1/model-plaza`；
+/// 若站方关闭了模型广场（返回 404/405），自动回退拉取 `/api/v1/usage`
+/// 从已结算账单流水反推各模型四维基础单价。
 ///
 /// 返回 `Ok(None)` 表示站点未配置会话凭据，调用方应走原有的公开/API Key 探测路径。
 pub async fn fetch_plaza_with_site_session(
@@ -595,15 +633,38 @@ pub async fn fetch_plaza_with_site_session(
         return Ok(None);
     };
 
-    match probe::sub2api_plaza_call_prices_with_bearer(
-        &state.upstream,
-        &first.site_base_url,
-        &first.token,
-        hint,
-        allow_private,
-    )
-    .await
-    {
+    async fn fetch_plaza_or_usage(
+        state: &SharedState,
+        bearer: &ResolvedBearer,
+        hint: &Sub2ApiPlazaHint<'_>,
+        allow_private: bool,
+    ) -> Result<PricingCatalog> {
+        match probe::sub2api_plaza_call_prices_with_bearer(
+            &state.upstream,
+            &bearer.site_base_url,
+            &bearer.token,
+            hint,
+            allow_private,
+        )
+        .await
+        {
+            Ok(catalog) => Ok(catalog),
+            Err(err) if is_not_found_error(&err) => {
+                let (catalog, _) = probe::sub2api_usage_prices_with_bearer(
+                    &state.upstream,
+                    &bearer.site_base_url,
+                    &bearer.token,
+                    hint,
+                    allow_private,
+                )
+                .await?;
+                Ok(catalog)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    match fetch_plaza_or_usage(state, &first, hint, allow_private).await {
         Ok(catalog) => {
             mark_session_ok(state, &first).await;
             Ok(Some(catalog))
@@ -619,15 +680,7 @@ pub async fn fetch_plaza_with_site_session(
             else {
                 return Err(err);
             };
-            match probe::sub2api_plaza_call_prices_with_bearer(
-                &state.upstream,
-                &refreshed.site_base_url,
-                &refreshed.token,
-                hint,
-                allow_private,
-            )
-            .await
-            {
+            match fetch_plaza_or_usage(state, &refreshed, hint, allow_private).await {
                 Ok(catalog) => {
                     mark_session_ok(state, &refreshed).await;
                     Ok(Some(catalog))
@@ -663,7 +716,8 @@ pub async fn fetch_plaza_with_site_session(
     }
 }
 
-/// 管理台「测试连接」：验证已保存的 Sub2API 站点会话凭据（必要时立即续期）并试拉一次模型广场。
+/// 管理台「测试连接」：验证已保存的 Sub2API 站点会话凭据（必要时立即续期）并试拉一次模型广场；
+/// 若站方未开启模型广场（HTTP 404/405），自动回退验证 `/api/v1/usage` 账单反推，并自动发现 `custom_endpoints` 别名域名。
 /// 调用方传入的 `site_key` 应为已定位的 `sub2api_sites.base_url` 规范键（避免对 `/proxy/v1/v1` 等二次剥离）。
 pub async fn test_site_session(
     state: &SharedState,
@@ -675,14 +729,48 @@ pub async fn test_site_session(
         bail!("未找到该站点的 Sub2API 会话凭据，请先保存后再测试");
     };
 
-    let (verified, stats) = match probe::sub2api_plaza_stats_with_bearer(
-        &state.upstream,
-        &first.site_base_url,
-        &first.token,
-        allow_private,
-    )
-    .await
-    {
+    async fn probe_stats_or_usage(
+        state: &SharedState,
+        bearer: &ResolvedBearer,
+        allow_private: bool,
+    ) -> Result<Sub2ApiPlazaProbeStats> {
+        match probe::sub2api_plaza_stats_with_bearer(
+            &state.upstream,
+            &bearer.site_base_url,
+            &bearer.token,
+            allow_private,
+        )
+        .await
+        {
+            Ok(stats) => Ok(stats),
+            Err(err) if is_not_found_error(&err) => {
+                let empty_hint = Sub2ApiPlazaHint {
+                    rate_hint: None,
+                    group_id: None,
+                    group_name: None,
+                    account_name: None,
+                    account_models: &[],
+                };
+                let (_catalog, model_count) = probe::sub2api_usage_prices_with_bearer(
+                    &state.upstream,
+                    &bearer.site_base_url,
+                    &bearer.token,
+                    &empty_hint,
+                    allow_private,
+                )
+                .await?;
+                Ok(Sub2ApiPlazaProbeStats {
+                    groups: 0,
+                    models: model_count,
+                    per_call_models: 0,
+                    source: "usage_fallback",
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    let (verified, stats) = match probe_stats_or_usage(state, &first, allow_private).await {
         Ok(stats) => {
             mark_session_ok(state, &first).await;
             (first, stats)
@@ -698,14 +786,7 @@ pub async fn test_site_session(
             else {
                 return Err(err);
             };
-            match probe::sub2api_plaza_stats_with_bearer(
-                &state.upstream,
-                &refreshed.site_base_url,
-                &refreshed.token,
-                allow_private,
-            )
-            .await
-            {
+            match probe_stats_or_usage(state, &refreshed, allow_private).await {
                 Ok(stats) => {
                     mark_session_ok(state, &refreshed).await;
                     (refreshed, stats)
@@ -738,6 +819,24 @@ pub async fn test_site_session(
         }
     };
 
+    // 尽力自动发现站点的 `custom_endpoints` / `api_base_url` 别名（例如面板域 -> 独立推理域）。
+    let discovered_aliases = probe::fetch_sub2api_public_aliases(
+        &state.upstream,
+        &verified.site_base_url,
+        allow_private,
+    )
+    .await;
+    if !discovered_aliases.is_empty() {
+        let _ = state
+            .store
+            .merge_sub2api_site_aliases_cas(
+                &verified.site_base_url,
+                verified.generation,
+                &discovered_aliases,
+            )
+            .await;
+    }
+
     let rec = state
         .store
         .sub2api_site(&verified.site_base_url)
@@ -756,6 +855,7 @@ pub async fn test_site_session(
         access_expires_at: rec.access_expires_at,
         last_refreshed_at: rec.last_refreshed_at,
         last_error: rec.last_error,
+        alias_urls: rec.alias_urls,
         updated_at: rec.updated_at,
     };
 
@@ -847,7 +947,7 @@ mod tests {
         let site = "https://sub2api.example.com/Proxy";
         let sealed_old = state.cipher.seal(b"rt_old_consumed").unwrap();
         let mut tx = state.store.begin_config().await.unwrap();
-        tx.upsert_sub2api_site(site, &sealed_old, None, None)
+        tx.upsert_sub2api_site(site, &sealed_old, None, None, None)
             .await
             .unwrap();
         tx.commit().await.unwrap();

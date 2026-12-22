@@ -319,3 +319,79 @@ async fn per_call_pricing_fields_round_trip_and_legacy_backups_default_safely() 
     assert_eq!(lam.upstream_price.video_per_sec, None);
     assert!(lam.upstream_price.video_price_tiers.is_empty());
 }
+
+#[tokio::test]
+async fn sub2api_site_alias_urls_roundtrip_legacy_default_and_reject_invalid() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = AppState::bootstrap(src_dir.path(), Settings::default())
+        .await
+        .unwrap();
+    add_group(&src, "主力").await;
+    let sealed_rt = src.cipher.seal(b"rt_alias_test").unwrap();
+    let aliases = vec![
+        "HTTPS://API-Edge.Example.NET/v1/".to_string(),
+        "https://panel.example.com".to_string(), // 与主站点相同，归一化时自动去重移除
+        "https://proxy.example.org/".to_string(),
+    ];
+    let mut tx = src.store.begin_config().await.unwrap();
+    tx.upsert_sub2api_site(
+        "https://panel.example.com",
+        &sealed_rt,
+        None,
+        None,
+        Some(&aliases),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let exported = akhub::security::backup::export_backup(&src.store, &src.cipher, "pw-alias")
+        .await
+        .unwrap();
+    let data = akhub::security::backup::decrypt_backup(&exported, "pw-alias").unwrap();
+    akhub::security::backup::validate_restorable(&data).unwrap();
+
+    let dst_dir = tempfile::tempdir().unwrap();
+    let dst = AppState::bootstrap(dst_dir.path(), Settings::default())
+        .await
+        .unwrap();
+    dst.store.import_backup(&data, &dst.cipher).await.unwrap();
+    let restored = dst
+        .store
+        .sub2api_site("https://panel.example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored.alias_urls,
+        vec![
+            "https://api-edge.example.net".to_string(),
+            "https://proxy.example.org".to_string(),
+        ]
+    );
+
+    // 旧版备份缺少 alias_urls 字段时应安全默认为空列表。
+    let mut legacy = data.clone();
+    for s in &mut legacy.sub2api_sites {
+        if let Some(obj) = s.as_object_mut() {
+            obj.remove("alias_urls");
+        }
+    }
+    akhub::security::backup::validate_restorable(&legacy).unwrap();
+    dst.store.import_backup(&legacy, &dst.cipher).await.unwrap();
+    let restored_legacy = dst
+        .store
+        .sub2api_site("https://panel.example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restored_legacy.alias_urls.is_empty());
+
+    // 非法协议的关联域名必须在恢复前被拦截。
+    let mut tampered = data;
+    tampered.sub2api_sites[0]["alias_urls"] = serde_json::json!(["ftp://bad.example.com"]);
+    let err = akhub::security::backup::validate_restorable(&tampered)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("关联域名"), "unexpected error: {err}");
+}

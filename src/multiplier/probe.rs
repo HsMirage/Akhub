@@ -1392,6 +1392,45 @@ async fn fetch_new_api_pricing_endpoint(
     api_key: Option<&str>,
     allow_private: bool,
 ) -> Result<PricingCatalog> {
+    let primary_res =
+        fetch_new_api_pricing_single_url(client, base_url, credentials, api_key, allow_private)
+            .await;
+    match primary_res {
+        Ok(catalog) => Ok(catalog),
+        Err(primary_err) => {
+            // 安全边界：当推理子域（如 api.example.top）的 /api/pricing 返回 404/405/非 JSON 时，
+            // 仅以匿名方式尝试主域公开定价（如 example.top/api/pricing），绝不向派生主域发送任何令牌或 Key。
+            let fallbackable = is_not_found_error(&primary_err)
+                || primary_err.chain().any(|c| c.is::<NotThisApi>());
+            if fallbackable && let Some(apex_origin) = derive_apex_origin(base_url) {
+                let primary_url = probe_url(base_url, "api/pricing").ok();
+                let apex_url = probe_url(&apex_origin, "api/pricing").ok();
+                if let (Some(p_url), Some(a_url)) = (primary_url, apex_url)
+                    && !a_url.as_str().eq_ignore_ascii_case(p_url.as_str())
+                    && let Ok(catalog) = fetch_new_api_pricing_single_url(
+                        client,
+                        &apex_origin,
+                        None,
+                        None,
+                        allow_private,
+                    )
+                    .await
+                {
+                    return Ok(catalog);
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+async fn fetch_new_api_pricing_single_url(
+    client: &UpstreamClient,
+    base_url: &str,
+    credentials: Option<(&str, &str)>,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
     let url = probe_url(base_url, "api/pricing")?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
@@ -1424,6 +1463,14 @@ async fn fetch_new_api_pricing_endpoint(
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("New API 定价接口请求失败")))
+}
+
+pub(crate) fn is_not_found_error(error: &anyhow::Error) -> bool {
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+        .map(|s| s.0);
+    matches!(status, Some(404 | 405))
 }
 
 async fn fetch_new_api_ratio_config(
@@ -1666,10 +1713,10 @@ pub struct Sub2ApiPlazaHint<'a> {
     pub account_models: &'a [String],
 }
 
-/// 由子域 `base_url` 推导主域公开模型广场 URL（例如 `https://vip.example.com` → `https://example.com/api/v1/model-plaza`）。
+/// 由子域 `base_url` 推导主域 origin（例如 `https://vip.example.com` → `https://example.com`）。
 ///
 /// 跳过 IP 字面量、少于 3 段标签的域名、`nip.io` / `sslip.io` 与常见多级公共后缀的根域。
-pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
+pub(crate) fn derive_apex_origin(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(trimmed).ok()?;
     let scheme = url.scheme();
@@ -1717,15 +1764,462 @@ pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
         tail2
     };
     let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    reqwest::Url::parse(&format!("{scheme}://{apex}{port_part}/api/v1/model-plaza")).ok()
+    Some(format!("{scheme}://{apex}{port_part}"))
 }
 
-/// Sub2API 模型广场测试探测统计（供管理台「测试连接」反馈分组/模型/按次模型数量）。
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+/// 由子域 `base_url` 推导主域公开模型广场 URL（例如 `https://vip.example.com` → `https://example.com/api/v1/model-plaza`）。
+pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
+    let origin = derive_apex_origin(base_url)?;
+    reqwest::Url::parse(&format!("{origin}/api/v1/model-plaza")).ok()
+}
+
+/// Sub2API 模型广场/账单测试探测统计（供管理台「测试连接」反馈分组/模型/按次模型数量及数据来源）。
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Sub2ApiPlazaProbeStats {
     pub groups: usize,
     pub models: usize,
     pub per_call_models: usize,
+    /// 数据来源：`"model_plaza"` 或 `"usage_fallback"`（站点关闭模型广场时从账单流水反推）。
+    pub source: &'static str,
+}
+
+impl Default for Sub2ApiPlazaProbeStats {
+    fn default() -> Self {
+        Self {
+            groups: 0,
+            models: 0,
+            per_call_models: 0,
+            source: "model_plaza",
+        }
+    }
+}
+
+/// 从 Sub2API `/api/v1/settings/public` 自动发现关联推理域名（`api_base_url` + `custom_endpoints[].endpoint`）。
+///
+/// 匿名、尽力而为、受 SSRF 校验保护；失败时静默返回空列表，不阻塞站点保存或测试。
+pub async fn fetch_sub2api_public_aliases(
+    client: &UpstreamClient,
+    site_base_url: &str,
+    allow_private: bool,
+) -> Vec<String> {
+    let Ok(url) = site_endpoint_url(site_base_url, "api/v1/settings/public") else {
+        return Vec::new();
+    };
+    if url_guard::assert_resolvable(&url, allow_private)
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let endpoint = url.to_string();
+    let Ok(response) = client
+        .http_for(allow_private)
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(body) = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await else {
+        return Vec::new();
+    };
+    parse_sub2api_public_aliases(&body, site_base_url)
+}
+
+pub(crate) fn parse_sub2api_public_aliases(body: &[u8], site_base_url: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let data = value.get("data").unwrap_or(&value);
+    let mut raw_urls = Vec::new();
+    if let Some(api_base) = data.get("api_base_url").and_then(serde_json::Value::as_str) {
+        raw_urls.push(api_base.to_string());
+    }
+    if let Some(endpoints) = data
+        .get("custom_endpoints")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in endpoints {
+            if let Some(ep) = item
+                .get("endpoint")
+                .or_else(|| item.get("url"))
+                .and_then(serde_json::Value::as_str)
+            {
+                raw_urls.push(ep.to_string());
+            }
+        }
+    }
+    let valid: Vec<String> = raw_urls
+        .into_iter()
+        .filter(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty()
+                && reqwest::Url::parse(trimmed).ok().is_some_and(|u| {
+                    matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+                })
+        })
+        .collect();
+    crate::storage::config::normalize_sub2api_aliases(site_base_url, &valid)
+}
+
+/// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）从 Sub2API `GET /api/v1/usage` 反推已结算 Token 模型的真实基础单价。
+///
+/// 用于关闭了 `/api/v1/model-plaza`（返回 404）的 Sub2API 站点。
+/// 最多拉取 3 页（每页 100 条），命中全部目标模型或无更多页时提前结束。
+pub async fn sub2api_usage_prices_with_bearer(
+    client: &UpstreamClient,
+    site_base_url: &str,
+    bearer_token: &str,
+    hint: &Sub2ApiPlazaHint<'_>,
+    allow_private: bool,
+) -> Result<(PricingCatalog, usize)> {
+    const MAX_PAGES: usize = 3;
+    const PAGE_SIZE: usize = 100;
+
+    let wanted: std::collections::HashSet<String> = hint
+        .account_models
+        .iter()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let mut all_items: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let mut url = site_endpoint_url(site_base_url, "api/v1/usage")?;
+        url.query_pairs_mut()
+            .append_pair("page", &page.to_string())
+            .append_pair("page_size", &PAGE_SIZE.to_string());
+        crate::multiplier::sub2api_session::validate_site_transport(&url, Some(allow_private))?;
+        url_guard::assert_resolvable(&url, allow_private).await?;
+        let endpoint = url.to_string();
+        let response = client
+            .http_for(allow_private)
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .bearer_auth(bearer_token.trim())
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
+            })
+            .context("Sub2API 账单流水接口请求失败")?;
+        let body = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).context("Sub2API /api/v1/usage 响应不是合法 JSON")?;
+        if let Some(code) = value.get("code") {
+            let ok = code.as_i64() == Some(0) || code.as_str() == Some("0");
+            if !ok {
+                let msg = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("上游拒绝访问账单流水");
+                bail!("Sub2API /api/v1/usage 返回业务错误：{msg}");
+            }
+        }
+        let data = value.get("data").unwrap_or(&value);
+        let items = data
+            .get("items")
+            .or_else(|| data.get("logs"))
+            .or_else(|| data.get("records"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("Sub2API /api/v1/usage 缺少 items 数组"))?;
+        let fetched = items.len();
+        all_items.extend(items.iter().cloned());
+        let total = data
+            .get("total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        if fetched < PAGE_SIZE || (total > 0 && page * PAGE_SIZE >= total) {
+            break;
+        }
+        if !wanted.is_empty() {
+            let preview = parse_sub2api_usage_items(&all_items, hint);
+            let covered = wanted.iter().all(|m| preview.lookup_quote(m).is_some());
+            if covered {
+                break;
+            }
+        }
+    }
+
+    let catalog = parse_sub2api_usage_items(&all_items, hint);
+    let model_count = catalog.exact.len();
+    Ok((catalog, model_count))
+}
+
+/// 从 Sub2API `/api/v1/usage` 流水条目反推每个模型的四维 Token 基础单价（USD/MTok，未乘倍率）。
+pub(crate) fn parse_sub2api_usage_items(
+    items: &[serde_json::Value],
+    hint: &Sub2ApiPlazaHint<'_>,
+) -> PricingCatalog {
+    #[derive(Clone, Copy)]
+    struct DimObs {
+        group_matched: bool,
+        tokens: u64,
+        price_per_mtok: f64,
+    }
+    #[derive(Default)]
+    struct ModelObs {
+        original_name: String,
+        input: Option<DimObs>,
+        output: Option<DimObs>,
+        cache_read: Option<DimObs>,
+        cache_write: Option<DimObs>,
+    }
+
+    fn record_dim(slot: &mut Option<DimObs>, cand: DimObs) {
+        let replace = match slot {
+            None => true,
+            Some(prev) => {
+                (cand.group_matched && !prev.group_matched)
+                    || (cand.group_matched == prev.group_matched && cand.tokens > prev.tokens)
+            }
+        };
+        if replace {
+            *slot = Some(cand);
+        }
+    }
+
+    fn snap_mtok_price(per_mtok: f64) -> Option<Multiplier> {
+        if !per_mtok.is_finite() || per_mtok <= 0.0 || per_mtok > 10_000.0 {
+            return None;
+        }
+        // 若接近 4 位小数（如 2.9999998 -> 3.0，0.1250001 -> 0.125，3.7499999 -> 3.75），吸附到干净价；
+        // 否则按微单位向上取整，保守不低估成本。
+        let rounded_4 = (per_mtok * 10_000.0).round() / 10_000.0;
+        let chosen = if rounded_4 > 0.0 && ((per_mtok - rounded_4).abs() / rounded_4) <= 1e-3 {
+            rounded_4
+        } else {
+            (per_mtok * (crate::domain::fixed::SCALE as f64)).ceil()
+                / (crate::domain::fixed::SCALE as f64)
+        };
+        let raw = (chosen * (crate::domain::fixed::SCALE as f64)).round() as i64;
+        (raw > 0).then(|| Multiplier::from_raw(raw))
+    }
+
+    let mut by_model: std::collections::HashMap<String, ModelObs> =
+        std::collections::HashMap::new();
+    for item in items {
+        // 跳过在途、长上下文溢价、自定义缓存 TTL、非默认档位与图片/按次计费记录。
+        if item
+            .get("inflight")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("long_context_billing_applied")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            || item
+                .get("cache_ttl_overridden")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(bm) = item.get("billing_mode").and_then(serde_json::Value::as_str) {
+            let b = bm.trim().to_ascii_lowercase();
+            if !b.is_empty() && b != "token" {
+                continue;
+            }
+        }
+        if item
+            .get("image_count")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            > 0
+            || item
+                .get("image_input_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                > 0
+            || item
+                .get("image_output_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                > 0
+        {
+            continue;
+        }
+        if let Some(tier) = item.get("service_tier").and_then(serde_json::Value::as_str) {
+            let t = tier.trim().to_ascii_lowercase();
+            if !t.is_empty() && t != "standard" && t != "default" {
+                continue;
+            }
+        }
+        if let Some(stm) = item
+            .get("service_tier_multiplier")
+            .and_then(serde_json::Value::as_f64)
+            && (stm - 1.0).abs() > 1e-6
+        {
+            continue;
+        }
+
+        let Some(model_name) = item
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let in_tok = item
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let out_tok = item
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cr_tok = item
+            .get("cache_read_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cc_tok = item
+            .get("cache_creation_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cc1h_tok = item
+            .get("cache_creation_1h_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let in_cost = item
+            .get("input_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let out_cost = item
+            .get("output_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let cr_cost = item
+            .get("cache_read_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let cc_cost = item
+            .get("cache_creation_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let total_cost = item
+            .get("total_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let actual_cost = item
+            .get("actual_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let rate_mult = item
+            .get("rate_multiplier")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+
+        let sum_dims = in_cost + out_cost + cr_cost + cc_cost;
+        if sum_dims <= 0.0 {
+            continue;
+        }
+        // 标准 Sub2API 中四维费用之和等于未乘倍率的 total_cost；兼容少数魔改把折后价写入分项的情况。
+        let scale =
+            if total_cost > 0.0 && (sum_dims - total_cost).abs() <= (total_cost * 0.02).max(1e-6) {
+                1.0
+            } else if actual_cost > 0.0
+                && rate_mult > 0.0
+                && (sum_dims - actual_cost).abs() <= (actual_cost * 0.02).max(1e-6)
+            {
+                1.0 / rate_mult
+            } else if total_cost == 0.0 && actual_cost == 0.0 {
+                1.0
+            } else {
+                continue;
+            };
+
+        let group_matched = match (
+            hint.group_id,
+            item.get("group_id").and_then(serde_json::Value::as_i64),
+        ) {
+            (Some(want), Some(got)) => want == got,
+            _ => false,
+        };
+
+        let key = model_name.to_ascii_lowercase();
+        let entry = by_model.entry(key).or_insert_with(|| ModelObs {
+            original_name: model_name.to_string(),
+            ..Default::default()
+        });
+        if in_tok >= 10 && in_cost > 0.0 {
+            record_dim(
+                &mut entry.input,
+                DimObs {
+                    group_matched,
+                    tokens: in_tok,
+                    price_per_mtok: (in_cost * scale / (in_tok as f64)) * 1_000_000.0,
+                },
+            );
+        }
+        if out_tok >= 10 && out_cost > 0.0 {
+            record_dim(
+                &mut entry.output,
+                DimObs {
+                    group_matched,
+                    tokens: out_tok,
+                    price_per_mtok: (out_cost * scale / (out_tok as f64)) * 1_000_000.0,
+                },
+            );
+        }
+        if cr_tok >= 10 && cr_cost > 0.0 {
+            record_dim(
+                &mut entry.cache_read,
+                DimObs {
+                    group_matched,
+                    tokens: cr_tok,
+                    price_per_mtok: (cr_cost * scale / (cr_tok as f64)) * 1_000_000.0,
+                },
+            );
+        }
+        // 仅当未混合 1h 缓存写入时才反推标准 5m 缓存写单价。
+        if cc_tok >= 10 && cc1h_tok == 0 && cc_cost > 0.0 {
+            record_dim(
+                &mut entry.cache_write,
+                DimObs {
+                    group_matched,
+                    tokens: cc_tok,
+                    price_per_mtok: (cc_cost * scale / (cc_tok as f64)) * 1_000_000.0,
+                },
+            );
+        }
+    }
+
+    let mut catalog = PricingCatalog::default();
+    for obs in by_model.into_values() {
+        let input = obs.input.and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let output = obs.output.and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let cache_read = obs
+            .cache_read
+            .and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let cache_write = obs
+            .cache_write
+            .and_then(|d| snap_mtok_price(d.price_per_mtok));
+        if input.is_none() && output.is_none() {
+            continue;
+        }
+        catalog.insert_rule_with_quote(
+            &obs.original_name,
+            None,
+            Some(ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                call_price: None,
+                input_per_mtok: input,
+                output_per_mtok: output,
+                cache_read_per_mtok: cache_read,
+                cache_write_per_mtok: cache_write,
+                ..Default::default()
+            }),
+        );
+    }
+
+    catalog
 }
 
 /// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）请求 Sub2API `/api/v1/model-plaza`。
@@ -1792,6 +2286,7 @@ pub async fn sub2api_plaza_stats_with_bearer(
         groups: valid_groups,
         models: unique_models.len(),
         per_call_models: unique_per_call.len(),
+        source: "model_plaza",
     })
 }
 
@@ -2906,7 +3401,12 @@ pub(crate) fn extract_new_api_item_quote(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("tiered_expr"));
     if is_tiered_expr {
-        return None;
+        let expr = item
+            .get("billing_expr")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return parse_token_billing_expr_at(expr, crate::storage::now_unix());
     }
     let two = Multiplier::from_raw(2 * crate::domain::fixed::SCALE);
     let model_ratio = item
@@ -3173,6 +3673,225 @@ pub(crate) fn parse_fixed_billing_expr(expr: &str) -> Option<Multiplier> {
         .map(|(label, p)| (label.as_deref(), *p))
         .collect();
     choose_preferred_tier(&borrowed)
+}
+
+/// 解析 New API `tiered_expr` 中的 Token 计费表达式。
+///
+/// 支持：
+/// - 单档基础表达式：`tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 4 + cc1h * 8)`
+/// - 上下文长度分档：`((len <= 272000)) ? (tier("0_272k", ...)) : (tier("272k", ...))`
+/// - 工作日峰谷时段分档：`weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", ...) : tier("off_peak", ...)`
+///
+/// 遇 `fixed(...)` 等按次计费调用返回 `None`（由 `parse_fixed_billing_expr` 负责）。
+pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<ModelPriceQuote> {
+    let tokens = tokenize_billing_expr(expr)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.iter().any(|tok| {
+        matches!(
+            tok,
+            ExprTok::Ident(ident) if ident.eq_ignore_ascii_case("fixed")
+        )
+    }) {
+        return None;
+    }
+
+    let parse_num = |num: &str| -> Option<Multiplier> {
+        let normalized = normalize_decimal(num).ok()?;
+        let m = Multiplier::parse(&normalized).ok()?;
+        (m >= Multiplier::ZERO && m.raw() <= 10_000 * crate::domain::fixed::SCALE).then_some(m)
+    };
+
+    fn parse_linear_token_terms(
+        slice: &[ExprTok],
+        parse_num: &dyn Fn(&str) -> Option<Multiplier>,
+    ) -> Option<ModelPriceQuote> {
+        let mut input: Option<Multiplier> = None;
+        let mut output: Option<Multiplier> = None;
+        let mut cache_read: Option<Multiplier> = None;
+        let mut cache_write: Option<Multiplier> = None;
+        let mut cache_write_1h: Option<Multiplier> = None;
+
+        let mut i = 0usize;
+        while i < slice.len() {
+            // 识别 `<ident> * <num>` 或 `<num> * <ident>`
+            let pair = if let (
+                Some(ExprTok::Ident(var)),
+                Some(ExprTok::Punct('*')),
+                Some(ExprTok::Num(num)),
+            ) = (slice.get(i), slice.get(i + 1), slice.get(i + 2))
+            {
+                Some((var.as_str(), num.as_str()))
+            } else if let (
+                Some(ExprTok::Num(num)),
+                Some(ExprTok::Punct('*')),
+                Some(ExprTok::Ident(var)),
+            ) = (slice.get(i), slice.get(i + 1), slice.get(i + 2))
+            {
+                Some((var.as_str(), num.as_str()))
+            } else {
+                None
+            };
+            if let Some((var, num)) = pair {
+                let price = parse_num(num)?;
+                match var.to_ascii_lowercase().as_str() {
+                    "p" | "prompt" | "input" => input = Some(price),
+                    "c" | "completion" | "output" => output = Some(price),
+                    "cr" | "cache_read" => cache_read = Some(price),
+                    "cc" | "cc5m" | "cache_creation" | "cache_write" => cache_write = Some(price),
+                    "cc1h" | "cache_creation_1h" => cache_write_1h = Some(price),
+                    _ => {}
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        Some(ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: Some("USD".into()),
+            call_price: None,
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cache_read,
+            cache_write_per_mtok: cache_write.or(cache_write_1h),
+            ..Default::default()
+        })
+    }
+
+    // 提取所有 `tier("label", <expr>)` 档位
+    let mut tiers: Vec<(String, ModelPriceQuote)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let ExprTok::Ident(ident) = &tokens[i]
+            && ident.eq_ignore_ascii_case("tier")
+            && matches!(tokens.get(i + 1), Some(ExprTok::Punct('(')))
+            && let Some(ExprTok::Str(label)) = tokens.get(i + 2)
+            && matches!(tokens.get(i + 3), Some(ExprTok::Punct(',')))
+        {
+            let body_start = i + 4;
+            let mut depth = 1usize;
+            let mut j = body_start;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j] {
+                    ExprTok::Punct('(') => depth += 1,
+                    ExprTok::Punct(')') => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                if let Some(quote) = parse_linear_token_terms(&tokens[body_start..j], &parse_num) {
+                    tiers.push((label.clone(), quote));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if tiers.is_empty() {
+        return parse_linear_token_terms(&tokens, &parse_num);
+    }
+    if tiers.len() == 1 {
+        return Some(tiers.remove(0).1);
+    }
+
+    // 1. 若同时存在 peak 与 off_peak 档位，按 Asia/Shanghai 工作日/小时条件选择当前生效档；
+    //    无法确认时段条件时保守取 peak 档，避免低估成本。
+    let peak_idx = tiers
+        .iter()
+        .position(|(label, _)| label.trim().eq_ignore_ascii_case("peak"));
+    let off_peak_idx = tiers.iter().position(|(label, _)| {
+        let l = label.trim().to_ascii_lowercase();
+        l == "off_peak" || l == "offpeak" || l == "off-peak"
+    });
+    if let (Some(p_i), Some(o_i)) = (peak_idx, off_peak_idx) {
+        let lower_expr = expr.to_ascii_lowercase();
+        let is_peak_now = if lower_expr.contains("asia/shanghai") {
+            eval_shanghai_peak_predicate(&lower_expr, now_unix).unwrap_or(true)
+        } else {
+            true
+        };
+        return Some(tiers.swap_remove(if is_peak_now { p_i } else { o_i }).1);
+    }
+
+    // 2. 上下文长度分档（如 0_272k / standard / base vs 272k / long_context）：优先选短上下文标准档。
+    if let Some((_, quote)) = tiers.iter().find(|(label, _)| {
+        let l = label.trim().to_ascii_lowercase();
+        l.starts_with("0_") || l == "standard" || l == "std" || l == "normal"
+    }) {
+        return Some(quote.clone());
+    }
+    // 表达式首个分支（如 `((len <= 272000)) ? tier("base", ...) : tier("base", ...)`）对应标准短上下文档。
+    Some(tiers.remove(0).1)
+}
+
+/// 评估常见的 `Asia/Shanghai` 工作日与小时范围高峰谓词；遇不认识的结构返回 `None` 交由调用方保守回退。
+fn eval_shanghai_peak_predicate(lower_expr: &str, now_unix: i64) -> Option<bool> {
+    let shanghai_secs = now_unix.saturating_add(8 * 3600);
+    let dt = time::OffsetDateTime::from_unix_timestamp(shanghai_secs).ok()?;
+    let weekday = dt.weekday().number_from_monday() as i64; // 1=Mon..7=Sun
+    let hour = dt.hour() as i64;
+
+    // 检查是否限定工作日 Mon..Fri（`weekday(...) >= 1 && weekday(...) <= 5` 或 `isWeekday(...)`）
+    if lower_expr.contains("weekday") {
+        let is_mon_fri_rule = lower_expr.contains("isweekday(")
+            || (lower_expr.contains(">= 1") && lower_expr.contains("<= 5"));
+        if !is_mon_fri_rule {
+            return None;
+        }
+        if !(1..=5).contains(&weekday) {
+            return Some(false);
+        }
+    }
+
+    // 解析所有 `hour("asia/shanghai") >= A && hour("asia/shanghai") < B` 区间
+    let mut intervals: Vec<(i64, i64)> = Vec::new();
+    let mut rest = lower_expr;
+    while let Some(pos) = rest.find("hour(") {
+        let after = &rest[pos + 5..];
+        let Some(ge_pos) = after.find(">=") else {
+            break;
+        };
+        let after_ge = after[ge_pos + 2..].trim_start();
+        let start_digits: String = after_ge
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Some(lt_pos) = after_ge.find('<') else {
+            break;
+        };
+        let is_le = after_ge[lt_pos..].starts_with("<=");
+        let after_lt = after_ge[lt_pos + if is_le { 2 } else { 1 }..].trim_start();
+        let end_digits: String = after_lt
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let (Ok(start_h), Ok(end_h)) = (start_digits.parse::<i64>(), end_digits.parse::<i64>()) {
+            let exclusive_end = if is_le { end_h + 1 } else { end_h };
+            intervals.push((start_h, exclusive_end));
+            rest = after_lt;
+        } else {
+            break;
+        }
+    }
+    if intervals.is_empty() {
+        return None;
+    }
+    Some(
+        intervals
+            .into_iter()
+            .any(|(start_h, end_h)| hour >= start_h && hour < end_h),
+    )
 }
 
 fn is_non_call_usage_ident(raw: &str) -> bool {
@@ -4932,5 +5651,266 @@ mod tests {
             }
         });
         assert!(parse_jixu_openapi_pricing(empty_catalog.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_token_billing_expr_handles_tiered_context_peak_and_fixed() {
+        // 1. 简单单档 base 表达式
+        let simple = parse_token_billing_expr_at(
+            r#"tier("base", p * 2.5 + c * 15 + cr * 0.25)"#,
+            1_766_300_400,
+        )
+        .expect("simple tier");
+        assert_eq!(simple.billing_mode, PriceBillingMode::Token);
+        assert_eq!(simple.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(simple.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(simple.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(simple.cache_write_per_mtok, None);
+
+        // 2. 上下文分档（0_272k vs 272k）+ cc1h/cc12h 回退到 cache_write
+        let ctx_expr = r#"tier("0_272k", p <= 272000, p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125 + cc12h * 5) ?? tier("272k", p > 272000, p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25)"#;
+        let ctx_q = parse_token_billing_expr_at(ctx_expr, 1_766_300_400).expect("ctx tier");
+        assert_eq!(ctx_q.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(ctx_q.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(ctx_q.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(ctx_q.cache_write_per_mtok, Some(multiplier("3.125")));
+
+        // 3. Asia/Shanghai 工作日峰值/非峰值分档（匹配常见双高峰段三元写法）
+        let peak_expr = r#"weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", p * 1.2 + c * 4.8 + cr * 0.24 + cc * 1.5) : tier("off_peak", p * 0.6 + c * 2.4 + cr * 0.12 + cc * 0.75)"#;
+        // 2026-12-21T07:00:00Z = 周一 15:00 CST（峰值）
+        let mon_peak = time::OffsetDateTime::parse(
+            "2026-12-21T07:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp();
+        let q_peak = parse_token_billing_expr_at(peak_expr, mon_peak).expect("peak tier");
+        assert_eq!(q_peak.input_per_mtok, Some(multiplier("1.2")));
+        assert_eq!(q_peak.output_per_mtok, Some(multiplier("4.8")));
+        assert_eq!(q_peak.cache_write_per_mtok, Some(multiplier("1.5")));
+
+        // 2026-12-21T15:00:00Z = 周一 23:00 CST（非峰值）
+        let mon_off = time::OffsetDateTime::parse(
+            "2026-12-21T15:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp();
+        let q_off = parse_token_billing_expr_at(peak_expr, mon_off).expect("off-peak tier");
+        assert_eq!(q_off.input_per_mtok, Some(multiplier("0.6")));
+        assert_eq!(q_off.output_per_mtok, Some(multiplier("2.4")));
+
+        // 2026-12-20T07:00:00Z = 周日 15:00 CST（非工作日 -> 非峰值）
+        let sun_off = time::OffsetDateTime::parse(
+            "2026-12-20T07:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp();
+        let q_sun = parse_token_billing_expr_at(peak_expr, sun_off).expect("sunday off-peak");
+        assert_eq!(q_sun.input_per_mtok, Some(multiplier("0.6")));
+
+        // 未知时区/条件保守回退取 peak，避免低估上游成本
+        let unknown_tz_expr = r#"hour("America/New_York") >= 9 ? tier("peak", p * 2 + c * 8) : tier("off_peak", p * 1 + c * 4)"#;
+        let q_unknown =
+            parse_token_billing_expr_at(unknown_tz_expr, mon_off).expect("unknown tz conservative");
+        assert_eq!(q_unknown.input_per_mtok, Some(multiplier("2")));
+
+        // 4. 固定按次表达式不应误识别为 Token 单价
+        assert!(parse_token_billing_expr_at("fixed(0.05)", mon_peak).is_none());
+
+        // 5. 完整 New API /api/pricing 中 tiered_expr 优先于占位 model_ratio: 37.5
+        let pricing_body = json!({
+            "success": true,
+            "data": [
+                {
+                    "model_name": "gpt-5.4",
+                    "quota_type": 0,
+                    "model_ratio": 37.5,
+                    "completion_ratio": 1,
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": ctx_expr
+                }
+            ]
+        });
+        let catalog = parse_new_api_pricing_body(pricing_body.to_string().as_bytes()).unwrap();
+        let quote = catalog.lookup_quote("gpt-5.4").expect("gpt-5.4 quote");
+        assert_eq!(quote.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(quote.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(quote.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(quote.cache_write_per_mtok, Some(multiplier("3.125")));
+    }
+
+    #[test]
+    fn parse_sub2api_usage_items_extracts_base_prices_and_filters_outliers() {
+        let items = vec![
+            // 标准 Sub2API 预乘前日志（group_id=12 命中 hint），精确反推 3 / 15 / 0.3 / 3.75
+            json!({
+                "model": "claude-sonnet-4-6",
+                "group_id": 12,
+                "billing_mode": "token",
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_read_tokens": 50_000,
+                "cache_creation_tokens": 4_000,
+                "cache_creation_5m_tokens": 4_000,
+                "cache_creation_1h_tokens": 0,
+                "input_cost": 0.029999998,
+                "output_cost": 0.03,
+                "cache_read_cost": 0.015,
+                "cache_creation_cost": 0.015,
+                "total_cost": 0.089999998,
+                "actual_cost": 0.044999999,
+                "rate_multiplier": 0.5,
+                "service_tier_multiplier": 1.0,
+                "inflight": false,
+                "long_context_billing_applied": false,
+                "cache_ttl_overridden": false,
+                "image_count": 0
+            }),
+            // 不同 group_id 的更大数据量记录，不应覆盖同 group_id 的样本
+            json!({
+                "model": "claude-sonnet-4-6",
+                "group_id": 99,
+                "billing_mode": "token",
+                "input_tokens": 500_000,
+                "output_tokens": 100_000,
+                "input_cost": 5.0,
+                "output_cost": 2.5,
+                "total_cost": 7.5,
+                "actual_cost": 7.5,
+                "rate_multiplier": 1.0
+            }),
+            // 含 1h 缓存写入的记录：允许采集 input/output，但不应污染 5m cache_write
+            json!({
+                "model": "claude-opus-4-6",
+                "group_id": 12,
+                "input_tokens": 20_000,
+                "output_tokens": 5_000,
+                "cache_creation_tokens": 10_000,
+                "cache_creation_1h_tokens": 10_000,
+                "input_cost": 0.1,
+                "output_cost": 0.125,
+                "cache_creation_cost": 0.1,
+                "total_cost": 0.325,
+                "actual_cost": 0.325,
+                "rate_multiplier": 1.0
+            }),
+            // 各类异常记录必须跳过：inflight / long_context / image / service_tier!=1 / per_request
+            json!({
+                "model": "should-skip-inflight",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "inflight": true
+            }),
+            json!({
+                "model": "should-skip-long-ctx",
+                "input_tokens": 300_000,
+                "input_cost": 3.0,
+                "total_cost": 3.0,
+                "actual_cost": 3.0,
+                "rate_multiplier": 1.0,
+                "long_context_billing_applied": true
+            }),
+            json!({
+                "model": "should-skip-image",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "image_count": 1
+            }),
+            json!({
+                "model": "should-skip-priority",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "service_tier_multiplier": 2.0
+            }),
+            // 二开站点（分项成本已是乘后 actual_cost）：按 rate_multiplier=0.5 还原基础单价 2 / 8
+            json!({
+                "model": "deepseek-v3.2",
+                "group_id": 12,
+                "input_tokens": 100_000,
+                "output_tokens": 50_000,
+                "input_cost": 0.1,
+                "output_cost": 0.2,
+                "total_cost": 0.6,
+                "actual_cost": 0.3,
+                "rate_multiplier": 0.5
+            }),
+        ];
+
+        let hint = Sub2ApiPlazaHint {
+            group_id: Some(12),
+            ..Default::default()
+        };
+        let catalog = parse_sub2api_usage_items(&items, &hint);
+
+        let sonnet = catalog
+            .lookup_quote("claude-sonnet-4-6")
+            .expect("sonnet quote");
+        assert_eq!(sonnet.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(sonnet.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(sonnet.cache_read_per_mtok, Some(multiplier("0.3")));
+        assert_eq!(sonnet.cache_write_per_mtok, Some(multiplier("3.75")));
+
+        let opus = catalog.lookup_quote("claude-opus-4-6").expect("opus quote");
+        assert_eq!(opus.input_per_mtok, Some(multiplier("5")));
+        assert_eq!(opus.output_per_mtok, Some(multiplier("25")));
+        assert_eq!(opus.cache_write_per_mtok, None);
+
+        let ds = catalog.lookup_quote("deepseek-v3.2").expect("ds quote");
+        assert_eq!(ds.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(ds.output_per_mtok, Some(multiplier("8")));
+
+        assert!(catalog.lookup_quote("should-skip-inflight").is_none());
+        assert!(catalog.lookup_quote("should-skip-long-ctx").is_none());
+        assert!(catalog.lookup_quote("should-skip-image").is_none());
+        assert!(catalog.lookup_quote("should-skip-priority").is_none());
+    }
+
+    #[test]
+    fn parse_sub2api_public_aliases_and_apex_origin() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "api_base_url": "https://panel.example.com/",
+                "custom_endpoints": [
+                    {"name": "推理主域", "endpoint": "https://edge.example.top/"},
+                    {"name": "重复项", "endpoint": "HTTPS://EDGE.EXAMPLE.TOP/v1"},
+                    {"name": "子域", "endpoint": "https://api.panel.example.com"}
+                ]
+            }
+        });
+        let aliases =
+            parse_sub2api_public_aliases(body.to_string().as_bytes(), "https://panel.example.com");
+        assert_eq!(
+            aliases,
+            vec![
+                "https://api.panel.example.com".to_string(),
+                "https://edge.example.top".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            derive_apex_origin("https://api.example.top/v1"),
+            Some("https://example.top".to_string())
+        );
+        assert_eq!(
+            derive_apex_origin("https://api.example.com"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(derive_apex_origin("https://example.top"), None);
+        assert_eq!(derive_apex_origin("http://127.0.0.1:8080"), None);
+        assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(404))));
+        assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(405))));
+        assert!(!is_not_found_error(&anyhow::Error::new(HttpStatus(401))));
     }
 }

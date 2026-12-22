@@ -1755,7 +1755,7 @@ impl Store {
         cipher: &crate::security::Cipher,
     ) -> Result<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at
+            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at, alias_urls
              FROM sub2api_sites
              ORDER BY base_url",
         )
@@ -1763,6 +1763,7 @@ impl Store {
         .await?;
         rows.iter()
             .map(|row| {
+                let base_url: String = row.try_get("base_url")?;
                 let sealed_rt: Vec<u8> = row.try_get("sealed_refresh_token")?;
                 let refresh_token = String::from_utf8_lossy(&cipher.open(&sealed_rt)?).into_owned();
                 let sealed_at: Option<Vec<u8>> = row.try_get("sealed_access_token")?;
@@ -1772,11 +1773,17 @@ impl Store {
                     }
                     _ => None,
                 };
+                let alias_urls: Vec<String> = row
+                    .try_get::<Option<String>, _>("alias_urls")?
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .map(|list| crate::storage::config::normalize_sub2api_aliases(&base_url, &list))
+                    .unwrap_or_default();
                 Ok(serde_json::json!({
-                    "base_url": row.try_get::<String, _>("base_url")?,
+                    "base_url": base_url,
                     "refresh_token": refresh_token,
                     "access_token": access_token,
                     "access_expires_at": row.try_get::<Option<i64>, _>("access_expires_at")?,
+                    "alias_urls": alias_urls,
                 }))
             })
             .collect()
@@ -2143,19 +2150,37 @@ impl Store {
                 })
                 .transpose()?;
             let access_expires_at = site.get("access_expires_at").and_then(Value::as_i64);
+            let alias_urls_raw: Vec<String> = site
+                .get("alias_urls")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let normalized_aliases =
+                crate::storage::config::normalize_sub2api_aliases(&base_url, &alias_urls_raw);
+            let encoded_aliases = if normalized_aliases.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&normalized_aliases).ok()
+            };
             next_site_gen = next_site_gen.saturating_add(1);
             sqlx::query(
                 "INSERT INTO sub2api_sites (
                     base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
-                    generation, last_refreshed_at, last_error, updated_at
+                    generation, last_refreshed_at, last_error, alias_urls, updated_at
                  )
-                 VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
+                 VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
             )
             .bind(&base_url)
             .bind(&sealed_rt)
             .bind(sealed_at.as_deref())
             .bind(access_expires_at)
             .bind(next_site_gen)
+            .bind(encoded_aliases)
             .bind(crate::storage::now_unix())
             .execute(&mut *tx)
             .await?;
