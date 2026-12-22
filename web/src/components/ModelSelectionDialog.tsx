@@ -179,6 +179,8 @@ export function ModelSelectionDialog({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
+  /** 目录读取/刷新时账号对应的有效倍率，用于判断非 USD 服务端折算价是否已过期。 */
+  const [loadedMultiplier, setLoadedMultiplier] = useState<string | null>(null);
   /** 本地草稿：上游模型名 → 待保存的改动。只有点「保存」时才提交。 */
   const pending = useRef<Map<string, PendingChange>>(new Map());
   const onChangedRef = useRef(onChanged);
@@ -201,6 +203,7 @@ export function ModelSelectionDialog({
     try {
       const list = await api.accountModels(accountId);
       setRows(list);
+      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "读取模型目录失败");
     } finally {
@@ -254,7 +257,10 @@ export function ModelSelectionDialog({
       setSaving(true);
       try {
         const list = await api.applyAccountModels(requestedFor, changes, force);
-        if (accountIdRef.current === requestedFor) setRows(list);
+        if (accountIdRef.current === requestedFor) {
+          setRows(list);
+          setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
+        }
         if (confirmWarningsRef.current !== null) setConfirmWarnings(null);
         setRemovedRows([]);
         toast.success(`已保存 ${changes.length} 项模型改动`);
@@ -619,7 +625,10 @@ export function ModelSelectionDialog({
           if (upstreamVal != null && upstreamIsUsd) {
             return computeEffectiveCallPrice(upstreamVal, mult);
           }
-          if (prevManual == null) {
+          if (
+            prevManual == null &&
+            (loadedMultiplier === null || loadedMultiplier === mult)
+          ) {
             return prevEffective ?? null;
           }
           return null;
@@ -902,6 +911,7 @@ export function ModelSelectionDialog({
       if (!(await commitDraft())) return;
       const list = await api.refreshAccountModels(account.id);
       setRows(list);
+      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
       const created = list.filter((row) => row.is_new).length;
       const missing = list.filter((row) => row.missing).length;
       const priced = list.filter((row) => row.effective_call_price != null).length;
@@ -927,6 +937,7 @@ export function ModelSelectionDialog({
       if (!(await commitDraft())) return;
       const res = await api.refreshAccountCallPrices(account.id);
       setRows(res.models);
+      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
       setNotice(res.notice);
       toast.success(res.notice);
       await onChanged();
@@ -1484,6 +1495,7 @@ export function ModelSelectionDialog({
                           key={row.upstream_model}
                           row={row}
                           accountMultiplier={accountMultiplier}
+                          loadedMultiplier={loadedMultiplier}
                           accountMediaCapabilities={account?.media_capabilities ?? null}
                           renamed={hasDownstreamName(row)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
@@ -1581,6 +1593,7 @@ export function ModelSelectionDialog({
 const ModelRow = memo(function ModelRow({
   row,
   accountMultiplier,
+  loadedMultiplier,
   accountMediaCapabilities,
   renamed,
   hiddenWithoutName,
@@ -1610,6 +1623,7 @@ const ModelRow = memo(function ModelRow({
 }: {
   row: AccountModel;
   accountMultiplier: string;
+  loadedMultiplier: string | null;
   accountMediaCapabilities: MediaCapability[] | null;
   renamed: boolean;
   hiddenWithoutName: boolean;
@@ -1775,10 +1789,16 @@ const ModelRow = memo(function ModelRow({
             </div>
           ) : row.effective_input_price != null ||
             row.effective_output_price != null ||
+            row.effective_cache_read_price != null ||
+            row.effective_cache_write_price != null ||
             row.upstream_input_price != null ||
             row.upstream_output_price != null ||
+            row.upstream_cache_read_price != null ||
+            row.upstream_cache_write_price != null ||
             row.manual_input_price != null ||
-            row.manual_output_price != null ? (
+            row.manual_output_price != null ||
+            row.manual_cache_read_price != null ||
+            row.manual_cache_write_price != null ? (
             <div className="stack" style={{ gap: 2 }}>
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 <span className="mono cell-strong" style={{ fontSize: 12 }}>
@@ -1807,10 +1827,25 @@ const ModelRow = memo(function ModelRow({
                 基准 {row.manual_input_price ?? row.upstream_input_price ?? "—"}/
                 {row.manual_output_price ?? row.upstream_output_price ?? "—"} × {accountMultiplier}
               </span>
-              {(row.downstream_input_price != null || row.downstream_output_price != null) && (
+              {(row.downstream_input_price != null ||
+                row.downstream_output_price != null ||
+                row.downstream_cache_read_price != null ||
+                row.downstream_cache_write_price != null) && (
                 <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                  下游 入 ${row.downstream_input_price ?? "—"} / 出 $
-                  {row.downstream_output_price ?? "—"}
+                  下游{" "}
+                  {[
+                    row.downstream_input_price != null || row.downstream_output_price != null
+                      ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
+                      : null,
+                    row.downstream_cache_read_price != null
+                      ? `缓读 $${row.downstream_cache_read_price}`
+                      : null,
+                    row.downstream_cache_write_price != null
+                      ? `缓写 $${row.downstream_cache_write_price}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </span>
               )}
             </div>
@@ -1821,11 +1856,25 @@ const ModelRow = memo(function ModelRow({
               </span>
               {(row.downstream_input_price != null ||
                 row.downstream_output_price != null ||
+                row.downstream_cache_read_price != null ||
+                row.downstream_cache_write_price != null ||
                 row.downstream_call_price != null) && (
                 <span className="text-faint mono" style={{ fontSize: 10.5 }}>
                   {row.downstream_call_price != null
                     ? `下游 ${row.downstream_call_price}/次`
-                    : `下游 入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`}
+                    : `下游 ${[
+                        row.downstream_input_price != null || row.downstream_output_price != null
+                          ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
+                          : null,
+                        row.downstream_cache_read_price != null
+                          ? `缓读 $${row.downstream_cache_read_price}`
+                          : null,
+                        row.downstream_cache_write_price != null
+                          ? `缓写 $${row.downstream_cache_write_price}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}`}
                 </span>
               )}
             </div>
@@ -2098,6 +2147,8 @@ const ModelRow = memo(function ModelRow({
                 {(() => {
                   const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
                   const upstreamIsUsd = upCur === "" || upCur === "USD";
+                  const multChanged =
+                    loadedMultiplier !== null && loadedMultiplier !== accountMultiplier;
                   const previewDim = (
                     draftRaw: string,
                     prevManual: string | null | undefined,
@@ -2111,7 +2162,7 @@ const ModelRow = memo(function ModelRow({
                     if (upstreamVal != null && upstreamIsUsd) {
                       return computeEffectiveCallPrice(upstreamVal, accountMultiplier);
                     }
-                    if (prevManual == null) {
+                    if (prevManual == null && !multChanged) {
                       return serverEffective ?? null;
                     }
                     return null;
@@ -2128,18 +2179,63 @@ const ModelRow = memo(function ModelRow({
                     row.upstream_output_price,
                     row.effective_output_price,
                   );
+                  const effCr = previewDim(
+                    editTokenPrices.cacheRead,
+                    row.manual_cache_read_price,
+                    row.upstream_cache_read_price,
+                    row.effective_cache_read_price,
+                  );
+                  const effCw = previewDim(
+                    editTokenPrices.cacheWrite,
+                    row.manual_cache_write_price,
+                    row.upstream_cache_write_price,
+                    row.effective_cache_write_price,
+                  );
                   const parts: string[] = [];
-                  if (effIn != null || effOut != null) {
+                  if (effIn != null || effOut != null || effCr != null || effCw != null) {
+                    const effBits = [
+                      effIn != null || effOut != null
+                        ? `入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}`
+                        : null,
+                      effCr != null ? `缓读 $${effCr}` : null,
+                      effCw != null ? `缓写 $${effCw}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    parts.push(`折后实付（× ${accountMultiplier}）：${effBits}/MTok`);
+                  } else if (
+                    !upstreamIsUsd &&
+                    (row.upstream_input_price != null ||
+                      row.upstream_output_price != null ||
+                      row.upstream_cache_read_price != null ||
+                      row.upstream_cache_write_price != null)
+                  ) {
                     parts.push(
-                      `折后实付（× ${accountMultiplier}）：入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}/MTok`,
+                      multChanged
+                        ? `倍率已变更，保存后将按上游 ${upCur} 报价与下游汇率重新折算`
+                        : `清空后将按上游 ${upCur} 报价与下游汇率在保存时重新折算`,
                     );
-                  } else if (!upstreamIsUsd && (row.upstream_input_price != null || row.upstream_output_price != null)) {
-                    parts.push(`清空后将按上游 ${upCur} 报价与下游汇率在保存时重新折算`);
                   }
-                  if (row.downstream_input_price != null || row.downstream_output_price != null) {
-                    parts.push(
-                      `下游售价：入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}/MTok`,
-                    );
+                  if (
+                    row.downstream_input_price != null ||
+                    row.downstream_output_price != null ||
+                    row.downstream_cache_read_price != null ||
+                    row.downstream_cache_write_price != null
+                  ) {
+                    const downBits = [
+                      row.downstream_input_price != null || row.downstream_output_price != null
+                        ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
+                        : null,
+                      row.downstream_cache_read_price != null
+                        ? `缓读 $${row.downstream_cache_read_price}`
+                        : null,
+                      row.downstream_cache_write_price != null
+                        ? `缓写 $${row.downstream_cache_write_price}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    parts.push(`下游售价：${downBits}/MTok`);
                   }
                   return parts.length > 0
                     ? parts.join(" · ")

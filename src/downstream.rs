@@ -1171,12 +1171,32 @@ fn evaluate_snapshot(
         let video_cands = hint
             .map(|h| h.video_tier_candidates.as_slice())
             .unwrap_or(&[]);
+        // 当报价包含显式分辨率分档时，生产解析器会把默认档（如 720p）同时写入 `video_per_sec`；
+        // 因此显式请求某一分辨率档位时，只能在非空分档表里精确命中，绝不能回退到其他档位推导出的 `video_per_sec`；
+        // 仅当分档表为空（纯按秒一口价）时才使用 `video_per_sec`。
+        fn resolve_video_tier<'a>(
+            quote: &'a ModelPriceQuote,
+            video_cands: &[String],
+        ) -> Option<(Option<&'a str>, Multiplier)> {
+            if !quote.video_price_tiers.is_empty() {
+                for cand in video_cands {
+                    let key = cand.trim().to_ascii_lowercase();
+                    if let Some((tier, price)) = quote.video_price_tiers.get_key_value(&key) {
+                        return Some((Some(tier.as_str()), *price));
+                    }
+                }
+                None
+            } else {
+                quote.video_per_sec.map(|price| (None, price))
+            }
+        }
         let mut video_compared = false;
         if !video_cands.is_empty() {
-            if let (Some((up_tier, cost)), Some((_, down_base))) = (
-                target.effective_video_price_for_candidates(upstream_effective_mult, video_cands),
-                dm.quote.video_price_for_candidates(video_cands),
+            if let (Some((up_tier, up_base)), Some((_, down_base))) = (
+                resolve_video_tier(upstream_quote, video_cands),
+                resolve_video_tier(&dm.quote, video_cands),
             ) {
+                let cost = up_base.mul_ceil(upstream_effective_mult);
                 video_compared = true;
                 if cost > Multiplier::ZERO && down_base >= Multiplier::ZERO {
                     let sell = mul_floor(down_base, down_model_mult);
@@ -3985,15 +4005,16 @@ mod tests {
         };
 
         let group = test_group("Video-Tiered", "0.50");
-        // 上游仅报了 720p（$0.10/s），未报 1080p 且无默认 video_per_sec。
-        // 720p 档在 1.0x 倍率下（$0.10 <= 下游 0.40*0.50=$0.20）可以放行，但 1080p 档缺少成对报价不得放行。
+        // 上游仅报了 720p（$0.10/s），且模拟生产解析器行为：同时把 720p 价写入默认 `video_per_sec`。
+        // 720p 档在 1.0x 倍率下（$0.10 <= 下游 0.40*0.50=$0.20）可以放行，
+        // 但 1080p 档缺少成对报价，绝不能拿 720p 推导出的 `video_per_sec` 冒充 1080p 成对报价放行。
         let up_720_only = test_target(
             "video-720-only",
             "sora-2",
             None,
             ModelPriceQuote {
                 billing_mode: PriceBillingMode::Video,
-                video_per_sec: None,
+                video_per_sec: Some(m("0.10")),
                 video_price_tiers: std::collections::BTreeMap::from([("720p".into(), m("0.10"))]),
                 ..Default::default()
             },
