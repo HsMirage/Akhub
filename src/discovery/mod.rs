@@ -359,13 +359,24 @@ async fn enrich_catalog_call_prices(
         .filter(|cat| !cat.is_empty()),
         MultiplierMode::Manual => {
             // 手动倍率账号若站点已在设置页或账号页配过 New API 凭据，顺带拉取 `/api/pricing`；
-            // 纯手动站点不额外盲打 `/api/pricing`，避免向官方 OpenAI/Anthropic 制造 404 噪音。
+            // 若响应带有极序工作台特征签名且缺内嵌定价，则补查公开 `/api/v1/ai/model/listOpenApiModels`；
+            // 纯手动站点不额外盲打旁路接口，避免向官方 OpenAI/Anthropic 制造 404 噪音。
             if let Some((token, user_id)) = new_api_creds.as_ref() {
                 return probe::new_api_pricing(
                     &state.upstream,
                     account.management_url(),
                     Some((token.as_str(), user_id.as_str())),
                     working_key,
+                    account.allow_private_network,
+                )
+                .await
+                .ok()
+                .filter(|cat| !cat.is_empty());
+            }
+            if !catalog.has_pricing_metadata && catalog.is_jixu_like {
+                return probe::jixu_openapi_pricing(
+                    &state.upstream,
+                    account.management_url(),
                     account.allow_private_network,
                 )
                 .await
@@ -477,6 +488,7 @@ async fn fetch_gemini_model_catalog_tracked(
     let mut seen_tokens = HashSet::new();
     let mut entries: Vec<UpstreamModelEntry> = Vec::new();
     let mut has_pricing_metadata = false;
+    let mut is_jixu_like = false;
     let mut page_token: Option<String> = None;
 
     for page in 0..MAX_GEMINI_MODEL_PAGES {
@@ -507,6 +519,7 @@ async fn fetch_gemini_model_catalog_tracked(
         let (page_cat, next_token) =
             parse_gemini_model_catalog_page(&bytes).map_err(|err| (err, is_first_page))?;
         has_pricing_metadata |= page_cat.has_pricing_metadata;
+        is_jixu_like |= page_cat.is_jixu_like;
         for entry in page_cat.entries {
             if let Some(&idx) = index_by_id.get(&entry.id) {
                 if entries[idx].call_price.is_none() && entry.call_price.is_some() {
@@ -525,6 +538,7 @@ async fn fetch_gemini_model_catalog_tracked(
                 return Ok(UpstreamModelCatalog {
                     entries,
                     has_pricing_metadata,
+                    is_jixu_like,
                 });
             }
             Some(token) => {
@@ -551,6 +565,7 @@ async fn fetch_gemini_model_catalog_tracked(
     Ok(UpstreamModelCatalog {
         entries,
         has_pricing_metadata,
+        is_jixu_like,
     })
 }
 
@@ -1003,7 +1018,10 @@ async fn apply_call_price_resolution(
                         }
                     }
                 };
-                if next_upstream.is_some() {
+                if next_upstream.is_some()
+                    || next_quote.has_any_call_price()
+                    || next_quote.has_any_video_price()
+                {
                     priced_models += 1;
                 }
                 if next_upstream != row.upstream_call_price || next_quote != row.upstream_price {
@@ -1167,6 +1185,11 @@ async fn fetch_call_price_resolution(
                 && cat.has_pricing_metadata
             {
                 let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                let models_has_video = cat.entries.iter().any(|e| {
+                    e.price_quote
+                        .as_ref()
+                        .is_some_and(|q| q.has_any_video_price())
+                });
                 let models_has_token = cat.entries.iter().any(|e| {
                     e.price_quote.as_ref().is_some_and(|q| {
                         q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
@@ -1177,10 +1200,10 @@ async fn fetch_call_price_resolution(
                     .into_iter()
                     .map(|e| (e.id, (e.call_price, e.price_quote)))
                     .collect();
-                if models_has_call && models_has_token {
+                if (models_has_call || models_has_video) && models_has_token {
                     return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
                 }
-                if models_has_call || models_has_token {
+                if models_has_call || models_has_video || models_has_token {
                     models_map = Some(map);
                 }
             }
@@ -1232,11 +1255,27 @@ async fn fetch_call_price_resolution(
                     None => Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza")),
                 };
             }
+            if let Ok(jixu) = probe::jixu_openapi_pricing(
+                &state.upstream,
+                account.management_url(),
+                account.allow_private_network,
+            )
+            .await
+                && !jixu.is_empty()
+            {
+                return match models_map {
+                    Some(models) => Ok((
+                        PricingResolution::Combined { models, site: jixu },
+                        "sub2api_models+jixu_openapi_models",
+                    )),
+                    None => Ok((PricingResolution::SiteCatalog(jixu), "jixu_openapi_models")),
+                };
+            }
             if let Some(models) = models_map {
                 return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
             }
             bail!(
-                "未能从上游自动获取按次价格（已尝试 /v1/models 定价字段、New API /api/pricing 与 Sub2API 模型广场）；可在模型列表中直接手动填写单次价格"
+                "未能从上游自动获取按次价格（已尝试 /v1/models 定价字段、New API /api/pricing、Sub2API 模型广场与极序模型目录）；可在模型列表中直接手动填写单次价格"
             )
         }
     }

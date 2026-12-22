@@ -240,6 +240,8 @@ pub enum ResourceKind {
     GeminiFile,
     GeminiCachedContent,
     GeminiInteraction,
+    AudioTask,
+    MediaAsset,
 }
 
 impl ResourceKind {
@@ -258,6 +260,8 @@ impl ResourceKind {
             Self::GeminiFile => "gemini_file",
             Self::GeminiCachedContent => "gemini_cached_content",
             Self::GeminiInteraction => "gemini_interaction",
+            Self::AudioTask => "audio_task",
+            Self::MediaAsset => "media_asset",
         }
     }
 
@@ -275,11 +279,13 @@ impl ResourceKind {
             "gemini_file" => Some(Self::GeminiFile),
             "gemini_cached_content" => Some(Self::GeminiCachedContent),
             "gemini_interaction" => Some(Self::GeminiInteraction),
+            "audio_task" => Some(Self::AudioTask),
+            "media_asset" => Some(Self::MediaAsset),
             _ => None,
         }
     }
 
-    /// 默认定位记录有效期（秒）：异步生图任务 24 小时，视频/文件/批处理/操作 7 天。
+    /// 默认定位记录有效期（秒）：异步生图任务 24 小时，视频/文件/批处理/操作/音频/媒体 7 天。
     pub fn default_ttl_secs(self) -> i64 {
         match self {
             Self::ImageTask => 24 * 60 * 60,
@@ -293,7 +299,9 @@ impl ResourceKind {
             | Self::GeminiOperation
             | Self::GeminiFile
             | Self::GeminiCachedContent
-            | Self::GeminiInteraction => 7 * 24 * 60 * 60,
+            | Self::GeminiInteraction
+            | Self::AudioTask
+            | Self::MediaAsset => 7 * 24 * 60 * 60,
         }
     }
 }
@@ -377,6 +385,7 @@ pub enum Endpoint {
     VideosList,
     VideosRetrieve,
     VideosDelete,
+    VideosCancel,
     VideosContent,
     VideosRemix,
     VideosGenerations,
@@ -390,8 +399,13 @@ pub enum Endpoint {
     MinimaxFileRetrieve,
     // --------------------------------------------------- 音频与标准 OpenAI 端点
     AudioSpeech,
+    AudioTasksCreate,
+    AudioTasksGet,
+    AudioTasksCancel,
     AudioTranscriptions,
     AudioTranslations,
+    MediaUpload,
+    MediaImport,
     Embeddings,
     Rerank,
     Moderations,
@@ -584,11 +598,13 @@ impl Endpoint {
                 is_video: true,
                 ..base(Protocol::OpenAiChat)
             },
-            Self::VideosList | Self::VideosRetrieve | Self::VideosDelete => EndpointSpec {
-                model_source: ModelSource::None,
-                is_video: true,
-                ..base(Protocol::OpenAiChat)
-            },
+            Self::VideosList | Self::VideosRetrieve | Self::VideosDelete | Self::VideosCancel => {
+                EndpointSpec {
+                    model_source: ModelSource::None,
+                    is_video: true,
+                    ..base(Protocol::OpenAiChat)
+                }
+            }
             Self::VideosContent => EndpointSpec {
                 model_source: ModelSource::None,
                 response_mode: ResponseMode::BinaryStream,
@@ -623,6 +639,29 @@ impl Endpoint {
             Self::AudioSpeech => EndpointSpec {
                 response_mode: ResponseMode::BinaryStream,
                 non_text_token_estimation: true,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::AudioTasksCreate => EndpointSpec {
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::AudioTask),
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::AudioTasksGet | Self::AudioTasksCancel => EndpointSpec {
+                model_source: ModelSource::None,
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::MediaUpload => EndpointSpec {
+                accepts_multipart: true,
+                model_source: ModelSource::None,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::MediaAsset),
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::MediaImport => EndpointSpec {
+                model_source: ModelSource::None,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::MediaAsset),
                 ..base(Protocol::OpenAiChat)
             },
             Self::AudioTranscriptions | Self::AudioTranslations => EndpointSpec {
@@ -795,6 +834,7 @@ impl Endpoint {
             | Self::VideosList
             | Self::VideosRetrieve
             | Self::VideosDelete
+            | Self::VideosCancel
             | Self::VideosContent
             | Self::VideosRemix => "v1/videos",
             Self::VideosGenerations => "v1/videos/generations",
@@ -808,8 +848,13 @@ impl Endpoint {
             Self::MinimaxFileRetrieve => "v1/files/retrieve",
             // Audio & Standard OpenAI
             Self::AudioSpeech => "v1/audio/speech",
+            Self::AudioTasksCreate | Self::AudioTasksGet | Self::AudioTasksCancel => {
+                "v1/audio/tasks"
+            }
             Self::AudioTranscriptions => "v1/audio/transcriptions",
             Self::AudioTranslations => "v1/audio/translations",
+            Self::MediaUpload => "v1/media",
+            Self::MediaImport => "v1/media/import",
             Self::Embeddings => "v1/embeddings",
             Self::Rerank => "v1/rerank",
             Self::Moderations => "v1/moderations",
@@ -874,6 +919,7 @@ impl Endpoint {
             Self::VideosList => "videos_list",
             Self::VideosRetrieve => "videos_retrieve",
             Self::VideosDelete => "videos_delete",
+            Self::VideosCancel => "videos_cancel",
             Self::VideosContent => "videos_content",
             Self::VideosRemix => "videos_remix",
             Self::VideosGenerations => "videos_generations",
@@ -887,8 +933,13 @@ impl Endpoint {
             Self::MinimaxFileRetrieve => "minimax_file_retrieve",
             // Audio & Standard OpenAI
             Self::AudioSpeech => "audio_speech",
+            Self::AudioTasksCreate => "audio_tasks_create",
+            Self::AudioTasksGet => "audio_tasks_get",
+            Self::AudioTasksCancel => "audio_tasks_cancel",
             Self::AudioTranscriptions => "audio_transcriptions",
             Self::AudioTranslations => "audio_translations",
+            Self::MediaUpload => "media_upload",
+            Self::MediaImport => "media_import",
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
             Self::Moderations => "moderations",
@@ -969,6 +1020,8 @@ pub struct UpstreamModelCatalog {
     /// 为 `true` 时，未带 `call_price` 的条目可视作明确非按次计费；
     /// 为 `false` 时（如纯 `{id}` 列表），说明该端点不返回价格信息。
     pub has_pricing_metadata: bool,
+    /// 条目是否具有极序工作台特征签名（用于按需补查 `/api/v1/ai/model/listOpenApiModels`）。
+    pub is_jixu_like: bool,
 }
 
 /// 拉取并解析上游模型目录（含 Sub2API `per_request_pricing` 等按次单价元数据）。
@@ -1060,6 +1113,7 @@ pub fn parse_model_catalog(
         std::collections::HashMap::new();
     let mut entries: Vec<UpstreamModelEntry> = Vec::new();
     let mut has_pricing_metadata = false;
+    let mut is_jixu_like = false;
 
     let mut push_entry = |trimmed: &str, raw_entry: &serde_json::Value| {
         if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 256 {
@@ -1068,6 +1122,7 @@ pub fn parse_model_catalog(
         let (call_price, has_meta) = extract_entry_call_price(raw_entry);
         let price_quote = extract_entry_price_quote(raw_entry, call_price);
         has_pricing_metadata |= has_meta || price_quote.is_some();
+        is_jixu_like |= crate::multiplier::probe::looks_like_jixu_model_entry(raw_entry);
         if let Some(&idx) = index_by_id.get(trimmed) {
             if entries[idx].call_price.is_none() && call_price.is_some() {
                 entries[idx].call_price = call_price;
@@ -1085,7 +1140,22 @@ pub fn parse_model_catalog(
         }
     };
 
-    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
+    let data_array = body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            (body.get("code").and_then(serde_json::Value::as_i64) == Some(0))
+                .then(|| {
+                    body.pointer("/data/data")
+                        .and_then(serde_json::Value::as_array)
+                })
+                .flatten()
+        });
+    if let Some(data) = data_array {
+        let from_jixu_envelope = body.get("code").and_then(serde_json::Value::as_i64) == Some(0)
+            && body
+                .pointer("/data/data")
+                .is_some_and(serde_json::Value::is_array);
         for entry in data {
             if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
                 push_entry(id.trim(), entry);
@@ -1094,6 +1164,7 @@ pub fn parse_model_catalog(
         return Ok(UpstreamModelCatalog {
             entries,
             has_pricing_metadata,
+            is_jixu_like: is_jixu_like || from_jixu_envelope,
         });
     }
     if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
@@ -1115,6 +1186,7 @@ pub fn parse_model_catalog(
         return Ok(UpstreamModelCatalog {
             entries,
             has_pricing_metadata,
+            is_jixu_like,
         });
     }
     Err(UpstreamError::BadResponse(
@@ -1146,6 +1218,10 @@ fn extract_entry_call_price(
     let has_meta = PRICING_KEYS
         .iter()
         .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+
+    if let Some((call_price, _)) = crate::multiplier::probe::extract_jixu_model_pricing(entry) {
+        return (call_price, true);
+    }
 
     if let Some(prp) = obj
         .get("per_request_pricing")
@@ -1196,6 +1272,9 @@ fn extract_entry_price_quote(
     entry: &serde_json::Value,
     call_price: Option<crate::domain::Multiplier>,
 ) -> Option<crate::multiplier::probe::ModelPriceQuote> {
+    if let Some((_, quote)) = crate::multiplier::probe::extract_jixu_model_pricing(entry) {
+        return Some(quote);
+    }
     let obj = entry.as_object()?;
     if let Some(pricing) = obj.get("pricing").filter(|v| v.is_object())
         && let Some(quote) =
@@ -2203,6 +2282,78 @@ mod tests {
         assert_eq!(
             img_entry.price_quote.as_ref().unwrap().billing_mode,
             crate::multiplier::probe::PriceBillingMode::PerRequest
+        );
+    }
+
+    #[test]
+    fn parse_model_catalog_supports_jixu_models_and_envelope() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "code": 0,
+            "msg": "success",
+            "data": {
+                "object": "list",
+                "data": [
+                    {
+                        "id": "denebola-seedream-5-5",
+                        "family": "Seedream",
+                        "capabilities": ["text-to-image", "image-to-image"],
+                        "pricing": {
+                            "creditCost": 7,
+                            "creditUnit": "generation",
+                            "image": {
+                                "isConfigured": true,
+                                "resolutionPrices": { "1K": 4, "1.5K": 4, "2K": 7 }
+                            }
+                        }
+                    },
+                    {
+                        "id": "antares-happywan",
+                        "family": "HappyWan",
+                        "capabilities": ["text-to-video"],
+                        "pricing": {
+                            "creditCost": 0,
+                            "creditUnit": "second",
+                            "video": {
+                                "billingUnit": "second",
+                                "modePrices": { "text-to-video": { "720p": 54, "1080p": 104 } }
+                            }
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let cat = parse_model_catalog(&body).unwrap();
+        assert!(cat.has_pricing_metadata);
+        assert!(cat.is_jixu_like);
+        assert_eq!(cat.entries.len(), 2);
+
+        let img = &cat.entries[0];
+        assert_eq!(
+            img.call_price,
+            Some(crate::domain::Multiplier::parse("0.07").unwrap())
+        );
+        let img_quote = img.price_quote.as_ref().unwrap();
+        assert_eq!(
+            img_quote.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Image
+        );
+        assert_eq!(
+            img_quote.call_price_tiers.get("1.5k"),
+            Some(&crate::domain::Multiplier::parse("0.04").unwrap())
+        );
+
+        let vid = &cat.entries[1];
+        assert_eq!(vid.call_price, None);
+        let vid_quote = vid.price_quote.as_ref().unwrap();
+        assert_eq!(
+            vid_quote.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Video
+        );
+        assert_eq!(
+            vid_quote.video_per_sec,
+            Some(crate::domain::Multiplier::parse("0.54").unwrap())
         );
     }
 }

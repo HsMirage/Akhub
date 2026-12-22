@@ -327,14 +327,34 @@ impl DownstreamGroup {
 /// 单次请求携带的按次/视频档位定价提示（从请求体零拷贝/轻量提取）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestPricingHint {
+    /// 图片按次档位候选（优先 `size_to_image_tier`，不含音频 `mode`）。
     pub call_tier_candidates: Vec<String>,
+    /// 非图片按次（按次视频/音频/通用）档位候选（白名单音频 `mode` + 优先 `size_to_video_tier`）。
+    pub per_request_tier_candidates: Vec<String>,
     pub video_tier_candidates: Vec<String>,
 }
 
+const SUPPORTED_AUDIO_MODES: &[&str] = &[
+    "audio_generation",
+    "video_dubbing",
+    "video_translation_dubbing",
+    "audio_separation",
+];
+
 impl RequestPricingHint {
+    /// 按计费模式返回对应的按次档位候选顺序：图片优先 `2k` 等图片档位，按次视频优先 `1080p` 等视频档位。
+    pub fn call_candidates_for(&self, mode: PriceBillingMode) -> &[String] {
+        if mode == PriceBillingMode::Image {
+            &self.call_tier_candidates
+        } else {
+            &self.per_request_tier_candidates
+        }
+    }
+
     /// 从推理/生图/视频请求体提取档位候选键（按精确优先顺序去重）。
     pub fn from_request_body(body: &serde_json::Value) -> Self {
-        let mut call_tiers = Vec::new();
+        let mut img_call_tiers = Vec::new();
+        let mut per_req_tiers = Vec::new();
         let mut video_tiers = Vec::new();
         let push_unique = |list: &mut Vec<String>, raw: String| {
             let norm = normalize_tier_label(&raw);
@@ -359,33 +379,53 @@ impl RequestPricingHint {
         .into_iter()
         .flatten()
         {
-            push_unique(&mut call_tiers, img_size.to_string());
+            push_unique(&mut img_call_tiers, img_size.to_string());
+            push_unique(&mut per_req_tiers, img_size.to_string());
             if let Some(mapped) = size_to_image_tier(img_size) {
-                push_unique(&mut call_tiers, mapped.to_string());
+                push_unique(&mut img_call_tiers, mapped.to_string());
+                push_unique(&mut per_req_tiers, mapped.to_string());
             }
         }
 
         // OpenAI / 通用生图质量：`quality`
         if let Some(quality) = body.get("quality").and_then(serde_json::Value::as_str) {
-            push_unique(&mut call_tiers, quality.to_string());
+            push_unique(&mut img_call_tiers, quality.to_string());
+            push_unique(&mut per_req_tiers, quality.to_string());
         }
 
-        // `size` 与 `resolution` 同时服务图片与视频档位匹配
-        for field in ["size", "resolution"] {
+        // 极序音频任务模式：仅接纳受支持的音频模式白名单，且仅进入非图片按次候选。
+        if let Some(mode) = body.get("mode").and_then(serde_json::Value::as_str) {
+            let norm_mode = normalize_tier_label(mode);
+            if SUPPORTED_AUDIO_MODES.contains(&norm_mode.as_str()) {
+                push_unique(&mut per_req_tiers, norm_mode);
+            }
+        }
+
+        // `resolution` 优先于 `size`，避免显式分辨率（如 `1.5K` / `4K`）被比例型或默认 `size` 覆盖。
+        // 图片模型优先匹配 `size_to_image_tier`（如 `1920x1080` → `2k`）；
+        // 按次视频优先匹配 `size_to_video_tier`（如 `1920x1080` → `1080p`）。
+        for field in ["resolution", "size"] {
             if let Some(raw) = body.get(field).and_then(serde_json::Value::as_str) {
-                push_unique(&mut call_tiers, raw.to_string());
+                push_unique(&mut img_call_tiers, raw.to_string());
+                push_unique(&mut per_req_tiers, raw.to_string());
                 if let Some(img_tier) = size_to_image_tier(raw) {
-                    push_unique(&mut call_tiers, img_tier.to_string());
+                    push_unique(&mut img_call_tiers, img_tier.to_string());
                 }
                 if let Some(vid_tier) = size_to_video_tier(raw) {
+                    push_unique(&mut img_call_tiers, vid_tier.to_string());
+                    push_unique(&mut per_req_tiers, vid_tier.to_string());
                     push_unique(&mut video_tiers, vid_tier.to_string());
+                }
+                if let Some(img_tier) = size_to_image_tier(raw) {
+                    push_unique(&mut per_req_tiers, img_tier.to_string());
                 }
                 push_unique(&mut video_tiers, raw.to_string());
             }
         }
 
         Self {
-            call_tier_candidates: call_tiers,
+            call_tier_candidates: img_call_tiers,
+            per_request_tier_candidates: per_req_tiers,
             video_tier_candidates: video_tiers,
         }
     }
@@ -634,7 +674,7 @@ impl View {
         let down_mult =
             dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, snap.peak_tz_offset_secs);
         let candidates = hint
-            .map(|h| h.call_tier_candidates.as_slice())
+            .map(|h| h.call_candidates_for(dm.quote.billing_mode))
             .unwrap_or(&[]);
         let (_, down_base) = dm.quote.call_price_for_candidates(candidates)?;
         if down_base < Multiplier::ZERO {
@@ -819,13 +859,16 @@ fn evaluate_snapshot(
             return None;
         }
 
-        let call_cands = hint
-            .map(|h| h.call_tier_candidates.as_slice())
+        let up_cands = hint
+            .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
             .unwrap_or(&[]);
-        if !call_cands.is_empty() {
+        let down_cands = hint
+            .map(|h| h.call_candidates_for(dm.quote.billing_mode))
+            .unwrap_or(&[]);
+        if !up_cands.is_empty() || !down_cands.is_empty() {
             if let (Some((up_tier, cost)), Some((_, down_base))) = (
-                target.effective_call_price_for_candidates(upstream_effective_mult, call_cands),
-                dm.quote.call_price_for_candidates(call_cands),
+                target.effective_call_price_for_candidates(upstream_effective_mult, up_cands),
+                dm.quote.call_price_for_candidates(down_cands),
             ) && cost > Multiplier::ZERO
                 && down_base >= Multiplier::ZERO
             {
@@ -2563,5 +2606,126 @@ mod tests {
                 .evaluate_target_detailed(&group, &vid_target, "vid-pro", m("1.0"), None, now + 120)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resolution_takes_precedence_over_size_for_1_5k_and_2k_tiers() {
+        let hint = RequestPricingHint::from_request_body(&json!({
+            "size": "16:9",
+            "resolution": "1.5K"
+        }));
+        assert_eq!(
+            hint.call_tier_candidates.first().map(String::as_str),
+            Some("1.5k")
+        );
+
+        let vid_hint = RequestPricingHint::from_request_body(&json!({
+            "size": "1280x720",
+            "resolution": "2K"
+        }));
+        assert_eq!(
+            vid_hint.video_tier_candidates.first().map(String::as_str),
+            Some("2k")
+        );
+    }
+
+    #[test]
+    fn per_call_video_size_and_audio_modes_match_call_price_tiers() {
+        let vid_size_hint = RequestPricingHint::from_request_body(&json!({
+            "size": "1920x1080"
+        }));
+        assert_eq!(
+            vid_size_hint
+                .call_candidates_for(PriceBillingMode::Image)
+                .iter()
+                .position(|t| t == "2k")
+                .unwrap(),
+            1,
+            "图片 2k 档位优先级仍应高于视频 1080p 映射"
+        );
+        assert_eq!(
+            vid_size_hint
+                .call_candidates_for(PriceBillingMode::PerRequest)
+                .iter()
+                .position(|t| t == "1080p")
+                .unwrap(),
+            1,
+            "按次视频 1080p 档位优先级应高于图片 2k 映射"
+        );
+
+        let mut video_tiers = std::collections::BTreeMap::new();
+        video_tiers.insert("720p".into(), m("6.5"));
+        video_tiers.insert("1080p".into(), m("9.2"));
+        video_tiers.insert("2k".into(), m("10.79"));
+        let vid_quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: Some(m("6.5")),
+            call_price_tiers: video_tiers.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            vid_quote.call_price_for_candidates(
+                vid_size_hint.call_candidates_for(PriceBillingMode::PerRequest)
+            ),
+            Some((Some("1080p"), m("9.2")))
+        );
+
+        let img_quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::Image,
+            call_price: Some(m("6.5")),
+            call_price_tiers: video_tiers,
+            ..Default::default()
+        };
+        assert_eq!(
+            img_quote.call_price_for_candidates(
+                vid_size_hint.call_candidates_for(PriceBillingMode::Image)
+            ),
+            Some((Some("2k"), m("10.79")))
+        );
+
+        // 非白名单 mode 不应影响任何按次候选，避免串扰其他接口。
+        let non_audio_mode_hint = RequestPricingHint::from_request_body(&json!({
+            "mode": "4k",
+            "size": "1920x1080"
+        }));
+        assert_eq!(
+            non_audio_mode_hint
+                .call_candidates_for(PriceBillingMode::PerRequest)
+                .first()
+                .map(String::as_str),
+            Some("1920x1080")
+        );
+        assert!(
+            !non_audio_mode_hint
+                .call_candidates_for(PriceBillingMode::Image)
+                .iter()
+                .any(|t| t == "4k")
+        );
+
+        let mut audio_tiers = std::collections::BTreeMap::new();
+        audio_tiers.insert("audio_generation".into(), m("0.04"));
+        audio_tiers.insert("video_dubbing".into(), m("0.13"));
+        audio_tiers.insert("video_translation_dubbing".into(), m("0.21"));
+        audio_tiers.insert("audio_separation".into(), m("0.09"));
+        let audio_quote = ModelPriceQuote {
+            billing_mode: PriceBillingMode::PerRequest,
+            call_price: Some(m("0.04")),
+            call_price_tiers: audio_tiers,
+            ..Default::default()
+        };
+        for (mode, expected) in [
+            ("video_dubbing", "0.13"),
+            ("video_translation_dubbing", "0.21"),
+            ("audio_separation", "0.09"),
+        ] {
+            let hint = RequestPricingHint::from_request_body(&json!({ "mode": mode }));
+            assert_eq!(
+                audio_quote.call_price_for_candidates(
+                    hint.call_candidates_for(PriceBillingMode::PerRequest)
+                ),
+                Some((Some(mode), m(expected))),
+                "mode={mode}"
+            );
+        }
     }
 }

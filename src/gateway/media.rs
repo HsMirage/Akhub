@@ -179,7 +179,7 @@ pub fn normalize_image_request(body: &mut Value) {
 fn is_resolution_tier(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
-        "1k" | "2k" | "4k" | "480p" | "720p" | "1080p"
+        "1k" | "1.5k" | "2k" | "4k" | "480p" | "720p" | "1080p"
     )
 }
 
@@ -208,6 +208,14 @@ pub fn image_size_from_aspect_and_resolution(
         ("2k", "3:2") => "2496x1664",
         ("2k", "2:3") => "1664x2496",
         ("2k", "21:9") => "3072x1280",
+        ("1.5k", "1:1") => "1536x1536",
+        ("1.5k", "16:9") => "1600x900",
+        ("1.5k", "9:16") => "900x1600",
+        ("1.5k", "4:3") => "1600x1200",
+        ("1.5k", "3:4") => "1200x1600",
+        ("1.5k", "3:2") => "1536x1024",
+        ("1.5k", "2:3") => "1024x1536",
+        ("1.5k", "21:9") => "1680x720",
         ("1080p", "16:9") => "1920x1080",
         ("1080p", "9:16") => "1080x1920",
         ("1080p", "1:1") => "1080x1080",
@@ -3347,5 +3355,24 @@ mod tests {
         assert_eq!(oai_from_imagen["n"], 2);
         assert_eq!(oai_from_imagen["size"], "2560x1440");
         assert_eq!(oai_from_imagen["response_format"], "b64_json");
+    }
+
+    #[test]
+    fn normalize_image_request_preserves_1_5k_resolution_tier() {
+        let mut square = json!({
+            "prompt": "test",
+            "resolution": "1.5K"
+        });
+        normalize_image_request(&mut square);
+        assert_eq!(square["size"], "1536x1536");
+
+        let mut wide = json!({
+            "prompt": "test",
+            "resolution": "1.5K",
+            "aspect_ratio": "16:9",
+            "size": "1.5K"
+        });
+        normalize_image_request(&mut wide);
+        assert_eq!(wide["size"], "1600x900");
     }
 }

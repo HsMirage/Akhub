@@ -5584,6 +5584,8 @@ pub async fn refresh_account_call_prices(
         "sub2api_models" => "Sub2API 模型列表",
         "sub2api_plaza" => "Sub2API 模型广场",
         "new_api_pricing" => "New API 定价表",
+        "jixu_openapi_models" => "极序模型目录",
+        "sub2api_models+jixu_openapi_models" => "模型列表 + 极序模型目录",
         other => other,
     };
     let notice = if report.total_models == 0 {
