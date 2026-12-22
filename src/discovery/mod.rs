@@ -1180,32 +1180,39 @@ async fn fetch_call_price_resolution(
         }
         MultiplierMode::Manual => {
             let mut models_map: Option<ModelCatalogPricingMap> = None;
-            if let Ok((cat, _, _)) =
-                fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
-                && cat.has_pricing_metadata
-            {
-                let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
-                let models_has_video = cat.entries.iter().any(|e| {
-                    e.price_quote
-                        .as_ref()
-                        .is_some_and(|q| q.has_any_video_price())
-                });
-                let models_has_token = cat.entries.iter().any(|e| {
-                    e.price_quote.as_ref().is_some_and(|q| {
-                        q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
-                    })
-                });
-                let map: ModelCatalogPricingMap = cat
-                    .entries
-                    .into_iter()
-                    .map(|e| (e.id, (e.call_price, e.price_quote)))
-                    .collect();
-                if (models_has_call || models_has_video) && models_has_token {
-                    return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+            let mut last_transient_err: Option<String> = None;
+            let mut note_err = |err: &anyhow::Error| {
+                if is_transient_price_probe_error(err) && last_transient_err.is_none() {
+                    last_transient_err = Some(crate::security::redact::text(&format!("{err:#}")));
                 }
-                if models_has_call || models_has_video || models_has_token {
-                    models_map = Some(map);
+            };
+            match fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await {
+                Ok((cat, _, _)) if cat.has_pricing_metadata => {
+                    let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                    let models_has_video = cat.entries.iter().any(|e| {
+                        e.price_quote
+                            .as_ref()
+                            .is_some_and(|q| q.has_any_video_price())
+                    });
+                    let models_has_token = cat.entries.iter().any(|e| {
+                        e.price_quote.as_ref().is_some_and(|q| {
+                            q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
+                        })
+                    });
+                    let map: ModelCatalogPricingMap = cat
+                        .entries
+                        .into_iter()
+                        .map(|e| (e.id, (e.call_price, e.price_quote)))
+                        .collect();
+                    if (models_has_call || models_has_video) && models_has_token {
+                        return Ok((PricingResolution::ModelCatalog(map), "sub2api_models"));
+                    }
+                    if models_has_call || models_has_video || models_has_token {
+                        models_map = Some(map);
+                    }
                 }
+                Ok(_) => {}
+                Err(err) => note_err(&err),
             }
             if new_api_creds.is_none()
                 && crate::downstream::is_official_api_host(account.management_url())
@@ -1213,11 +1220,14 @@ async fn fetch_call_price_resolution(
                 if let Some(models) = models_map {
                     return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
                 }
+                if let Some(detail) = last_transient_err {
+                    bail!("自动探测上游价格临时失败：{detail}");
+                }
                 bail!(
                     "未能从上游自动获取按次价格（官方直连域名已跳过中转站定价接口探测）；可在模型列表中直接手动填写单次价格"
                 );
             }
-            if let Ok(site) = probe::new_api_pricing(
+            match probe::new_api_pricing(
                 &state.upstream,
                 account.management_url(),
                 new_api_creds
@@ -1227,15 +1237,18 @@ async fn fetch_call_price_resolution(
                 account.allow_private_network,
             )
             .await
-                && !site.is_empty()
             {
-                return match models_map {
-                    Some(models) => Ok((
-                        PricingResolution::Combined { models, site },
-                        "sub2api_models+new_api_pricing",
-                    )),
-                    None => Ok((PricingResolution::SiteCatalog(site), "new_api_pricing")),
-                };
+                Ok(site) if !site.is_empty() => {
+                    return match models_map {
+                        Some(models) => Ok((
+                            PricingResolution::Combined { models, site },
+                            "sub2api_models+new_api_pricing",
+                        )),
+                        None => Ok((PricingResolution::SiteCatalog(site), "new_api_pricing")),
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => note_err(&err),
             }
             let account_models: Vec<String> = state
                 .store
@@ -1245,50 +1258,81 @@ async fn fetch_call_price_resolution(
                 .into_iter()
                 .map(|row| row.upstream_model)
                 .collect();
-            if let Ok(plaza) = fetch_sub2api_plaza_with_hints(
+            match fetch_sub2api_plaza_with_hints(
                 state,
                 account,
                 first_key.as_deref(),
                 &account_models,
             )
             .await
-                && !plaza.is_empty()
             {
-                return match models_map {
-                    Some(models) => Ok((
-                        PricingResolution::Combined {
-                            models,
-                            site: plaza,
-                        },
-                        "sub2api_models+plaza",
-                    )),
-                    None => Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza")),
-                };
+                Ok(plaza) if !plaza.is_empty() => {
+                    return match models_map {
+                        Some(models) => Ok((
+                            PricingResolution::Combined {
+                                models,
+                                site: plaza,
+                            },
+                            "sub2api_models+plaza",
+                        )),
+                        None => Ok((PricingResolution::SiteCatalog(plaza), "sub2api_plaza")),
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => note_err(&err),
             }
-            if let Ok(jixu) = probe::jixu_openapi_pricing(
+            match probe::jixu_openapi_pricing(
                 &state.upstream,
                 account.management_url(),
                 account.allow_private_network,
             )
             .await
-                && !jixu.is_empty()
             {
-                return match models_map {
-                    Some(models) => Ok((
-                        PricingResolution::Combined { models, site: jixu },
-                        "sub2api_models+jixu_openapi_models",
-                    )),
-                    None => Ok((PricingResolution::SiteCatalog(jixu), "jixu_openapi_models")),
-                };
+                Ok(jixu) if !jixu.is_empty() => {
+                    return match models_map {
+                        Some(models) => Ok((
+                            PricingResolution::Combined { models, site: jixu },
+                            "sub2api_models+jixu_openapi_models",
+                        )),
+                        None => Ok((PricingResolution::SiteCatalog(jixu), "jixu_openapi_models")),
+                    };
+                }
+                Ok(_) => {}
+                Err(err) => note_err(&err),
             }
             if let Some(models) = models_map {
                 return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
+            }
+            if let Some(detail) = last_transient_err {
+                bail!("自动探测上游价格临时失败：{detail}");
             }
             bail!(
                 "未能从上游自动获取按次价格（已尝试 /v1/models 定价字段、New API /api/pricing、Sub2API 模型广场与极序模型目录）；可在模型列表中直接手动填写单次价格"
             )
         }
     }
+}
+
+/// 判断一次上游价格探测错误是否属于瞬态故障（网络抖动、超时、429、5xx）。
+///
+/// 命中时不能断言上游没有自动定价接口，应保留短退避重试，避免把临时波动误判为长退避。
+fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    let lower = text.to_ascii_lowercase();
+    text.contains("状态码 429")
+        || text.contains("HTTP 429")
+        || text.contains("状态码 5")
+        || text.contains("HTTP 5")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("dns error")
+        || lower.contains("broken pipe")
+        || lower.contains("error sending request")
+        || text.contains("超时")
+        || text.contains("连接失败")
+        || text.contains("请求失败")
 }
 
 async fn fetch_sub2api_plaza_with_hints(

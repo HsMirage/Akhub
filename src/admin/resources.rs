@@ -511,8 +511,10 @@ fn group_alerts(
             if !target.account.enabled || !target.target.enabled {
                 continue;
             }
-            let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
-            if effective.status.is_usable() && effective.value <= group.multiplier_limit {
+            let eff_limit =
+                down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
+            let effective = multipliers.effective(&target.account, eff_limit, now);
+            if effective.status.is_usable() && effective.value <= eff_limit {
                 if crate::routing::check_call_price_limit(
                     group,
                     &model.model,
@@ -792,7 +794,7 @@ pub async fn create_group(
     let weights = validate_weights(payload.weights.unwrap_or_default())?;
 
     let (key, prefix) = crate::security::generate_group_key().map_err(AdminError::internal)?;
-    let mut group = Group {
+    let group = Group {
         id: ids::group(),
         name,
         key_prefix: prefix,
@@ -816,25 +818,28 @@ pub async fn create_group(
         per_call_lowest_price_first: payload.per_call_lowest_price_first.unwrap_or(false),
         created_at: OffsetDateTime::now_utc(),
     };
-    if group.enforce_downstream_price {
-        let down_view = state.runtime.downstream.view();
-        let snap = down_view.snapshot();
-        if snap.enabled
-            && let Some(dg) = snap.match_group(&group)
-        {
-            let target_limit = dg
-                .effective_rate_multiplier(crate::storage::now_unix(), snap.peak_tz_offset_secs);
-            if target_limit >= Multiplier::ZERO {
-                group.multiplier_limit = target_limit;
+    let group = state
+        .write_config(admin.revision, async |tx| -> AdminResult<Group> {
+            let mut group = group;
+            if group.enforce_downstream_price {
+                let down_view = state.runtime.downstream.view();
+                let snap = down_view.snapshot();
+                let now_unix = crate::storage::now_unix();
+                if snap.enabled
+                    && !snap.is_stale(now_unix)
+                    && let Some(dg) = snap.match_group(&group)
+                {
+                    let target_limit =
+                        dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
+                    if target_limit >= Multiplier::ZERO {
+                        group.multiplier_limit = target_limit;
+                    }
+                }
             }
-        }
-    }
-
-    state
-        .write_config(admin.revision, async |tx| -> AdminResult<()> {
             tx.insert_group(&group)
                 .await
-                .map_err(|e| conflict_or_internal(e, "分组名称已存在"))
+                .map_err(|e| conflict_or_internal(e, "分组名称已存在"))?;
+            Ok(group)
         })
         .await?;
     audit(&state, &admin, "create_group", &group.id).await;
@@ -894,20 +899,8 @@ pub async fn update_group(
     let rebind_downstream = group.name != prev_name
         || group.downstream_group_id != prev_down_id
         || group.downstream_group_name != prev_down_name
-        || (!prev_enforce && group.enforce_downstream_price);
-    if group.enforce_downstream_price && rebind_downstream {
-        let down_view = state.runtime.downstream.view();
-        let snap = down_view.snapshot();
-        if snap.enabled
-            && let Some(dg) = snap.match_group(&group)
-        {
-            let target_limit = dg
-                .effective_rate_multiplier(crate::storage::now_unix(), snap.peak_tz_offset_secs);
-            if target_limit >= Multiplier::ZERO {
-                group.multiplier_limit = target_limit;
-            }
-        }
-    }
+        || (!prev_enforce && group.enforce_downstream_price)
+        || patch.multiplier_limit.is_some();
     if let Some(call_limit) = parse_call_price_patch(patch.call_price_limit.as_ref())? {
         group.call_price_limit = call_limit;
     }
@@ -915,11 +908,28 @@ pub async fn update_group(
         group.per_call_lowest_price_first = lowest_first;
     }
 
-    state
-        .write_config(admin.revision, async |tx| -> AdminResult<()> {
+    let group = state
+        .write_config(admin.revision, async |tx| -> AdminResult<Group> {
+            let mut group = group;
+            if group.enforce_downstream_price && rebind_downstream {
+                let down_view = state.runtime.downstream.view();
+                let snap = down_view.snapshot();
+                let now_unix = crate::storage::now_unix();
+                if snap.enabled
+                    && !snap.is_stale(now_unix)
+                    && let Some(dg) = snap.match_group(&group)
+                {
+                    let target_limit =
+                        dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
+                    if target_limit >= Multiplier::ZERO {
+                        group.multiplier_limit = target_limit;
+                    }
+                }
+            }
             tx.update_group(&group)
                 .await
-                .map_err(|e| conflict_or_internal(e, "分组名称已存在"))
+                .map_err(|e| conflict_or_internal(e, "分组名称已存在"))?;
+            Ok(group)
         })
         .await?;
     audit(&state, &admin, "update_group", &group.id).await;
@@ -1604,7 +1614,6 @@ pub fn effective_target_status_for_model(
     logical_model_name: &str,
     target: &crate::config::TargetView,
 ) -> &'static str {
-    let multiplier_limit = group.multiplier_limit;
     if !target.account.enabled {
         return "disabled";
     }
@@ -1614,6 +1623,11 @@ pub fn effective_target_status_for_model(
         return "missing_model";
     }
     let now = crate::storage::now_unix();
+    let multiplier_limit = state
+        .runtime
+        .downstream
+        .view()
+        .effective_multiplier_limit_for_target(group, target, logical_model_name, now);
     let effective =
         state
             .runtime
@@ -4674,10 +4688,16 @@ fn multiplier_pause_reason(
             owned_group
         }
     };
-    let limit = group_ref
-        .map(|group| group.multiplier_limit)
-        .unwrap_or(crate::domain::Multiplier::ONE);
     let now = crate::storage::now_unix();
+    let limit = match (group_ref, logical_model_name) {
+        (Some(group_ref), Some(model_name)) => state
+            .runtime
+            .downstream
+            .view()
+            .effective_multiplier_limit_for_target(group_ref, view, model_name, now),
+        (Some(group_ref), None) => group_ref.multiplier_limit,
+        (None, _) => crate::domain::Multiplier::ONE,
+    };
     let effective = state
         .runtime
         .multipliers
@@ -4851,12 +4871,18 @@ fn model_scores(
         .zip(target_stats.iter())
         .zip(pause_reasons.iter())
     {
-        let effective = multipliers.effective(&target.account, group.group.multiplier_limit, now);
+        let eff_limit = downstream.effective_multiplier_limit_for_target(
+            &group.group,
+            target,
+            &model.model.name,
+            now,
+        );
+        let effective = multipliers.effective(&target.account, eff_limit, now);
         let schedulable = reason.is_none()
             && target.account.enabled
             && target.target.enabled
             && effective.status.is_usable()
-            && effective.value <= group.group.multiplier_limit;
+            && effective.value <= eff_limit;
         let pool_dimension = if target.account.is_backup {
             backup_dimension
         } else {

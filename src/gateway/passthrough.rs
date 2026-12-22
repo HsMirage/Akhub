@@ -4017,7 +4017,13 @@ impl Walk<'_> {
         candidate: &routing::Candidate,
     ) -> Result<Multiplier, (ErrorCode, String)> {
         let now = crate::storage::now_unix();
-        let limit = self.forward.group.group.multiplier_limit;
+        let downstream = self.forward.state.runtime.downstream.view();
+        let limit = downstream.effective_multiplier_limit_for_target(
+            &self.forward.group.group,
+            &candidate.target,
+            &self.forward.logical_model,
+            now,
+        );
         let effective = self.forward.state.runtime.multipliers.view().effective(
             &candidate.target.account,
             limit,

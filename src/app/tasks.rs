@@ -694,7 +694,10 @@ async fn downstream_pricing_refresh(
                 tracing::debug!(groups, synced, "下游 Sub2API 定价快照刷新完成");
             }
             Err(error) => {
-                tracing::warn!(%error, "刷新下游 Sub2API 定价快照失败，继续保留上一份快照");
+                // 即使本次网络拉取失败，只要内存中保留的快照尚未过期，也应重算当前峰谷时段倍率。
+                let synced =
+                    crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                tracing::warn!(%error, synced, "刷新下游 Sub2API 定价快照失败，继续保留上一份快照");
             }
         }
         let mut next_secs = cfg.refresh_secs.clamp(30, 3600);

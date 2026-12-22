@@ -1363,11 +1363,19 @@ async fn group_multiplier_limit_auto_syncs_with_downstream_in_both_directions() 
     assert_eq!(changed_down, 1);
     let groups = hub.state.store.list_groups().await.unwrap();
     assert_eq!(
-        groups.iter().find(|g| g.name == "auto-sync-grp").unwrap().multiplier_limit,
+        groups
+            .iter()
+            .find(|g| g.name == "auto-sync-grp")
+            .unwrap()
+            .multiplier_limit,
         Multiplier::parse("0.30").unwrap()
     );
     assert_eq!(
-        groups.iter().find(|g| g.name == "manual-grp").unwrap().multiplier_limit,
+        groups
+            .iter()
+            .find(|g| g.name == "manual-grp")
+            .unwrap()
+            .multiplier_limit,
         Multiplier::parse("0.90").unwrap()
     );
 
@@ -1385,34 +1393,41 @@ async fn group_multiplier_limit_auto_syncs_with_downstream_in_both_directions() 
     assert_eq!(changed_up, 1);
     let groups = hub.state.store.list_groups().await.unwrap();
     assert_eq!(
-        groups.iter().find(|g| g.name == "auto-sync-grp").unwrap().multiplier_limit,
+        groups
+            .iter()
+            .find(|g| g.name == "auto-sync-grp")
+            .unwrap()
+            .multiplier_limit,
         Multiplier::parse("0.55").unwrap()
     );
     assert_eq!(
-        groups.iter().find(|g| g.name == "manual-grp").unwrap().multiplier_limit,
+        groups
+            .iter()
+            .find(|g| g.name == "manual-grp")
+            .unwrap()
+            .multiplier_limit,
         Multiplier::parse("0.90").unwrap()
     );
 }
 
 #[tokio::test]
 async fn manual_non_autosync_account_with_models_gets_auto_price_synced() {
-    let up_app = Router::new()
-        .route(
-            "/v1/models",
-            get(|| async {
-                Json(json!({
-                    "object": "list",
-                    "data": [{
-                        "id": "rigel-gpt-image-2.6",
-                        "object": "model",
-                        "pricing": {
-                            "billing_mode": "image",
-                            "per_request_price": 0.03
-                        }
-                    }]
-                }))
-            }),
-        );
+    let up_app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({
+                "object": "list",
+                "data": [{
+                    "id": "rigel-gpt-image-2.6",
+                    "object": "model",
+                    "pricing": {
+                        "billing_mode": "image",
+                        "per_request_price": 0.03
+                    }
+                }]
+            }))
+        }),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -1500,5 +1515,272 @@ async fn manual_non_autosync_account_with_models_gets_auto_price_synced() {
     assert_eq!(
         rows[0].upstream_call_price,
         Some(Multiplier::parse("0.03").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn independent_image_rate_survives_group_multiplier_sync_and_patch_realigns_limit() {
+    let up = FakeUpstream::spawn().await;
+    up.fallback(Behavior::Json(
+        200,
+        json!({
+            "id": "cmpl-img-ok",
+            "object": "chat.completion",
+            "model": "gpt-image-2",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        }),
+    ));
+
+    let plaza_app = Router::new().route(
+        "/api/v1/model-plaza",
+        get(|| async {
+            Json(json!({
+                "data": {
+                    "groups": [{
+                        "id": 91,
+                        "name": "mixed-img-grp",
+                        "platform": "openai",
+                        "rate_multiplier": 0.20,
+                        "image_rate_independent": true,
+                        "image_rate_multiplier": 1.0,
+                        "models": [{
+                            "name": "gpt-image-2",
+                            "pricing": {
+                                "billing_mode": "image",
+                                "per_request_price": 0.02,
+                                "intervals": [
+                                    {"tier_label": "1K", "per_request_price": 0.02},
+                                    {"tier_label": "4K", "per_request_price": 0.06}
+                                ]
+                            }
+                        }]
+                    }]
+                }
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plaza_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, plaza_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "mixed-img-grp".into();
+        g.multiplier_limit = Multiplier::parse("1.50").unwrap();
+        g.enforce_downstream_price = true;
+    })
+    .await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "img-1x-acc",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "gpt-image-2",
+            "gpt-image-2",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "gpt-image-2".into(),
+                public_name: "gpt-image-2".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.015").unwrap()),
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Image,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.015").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: plaza_url,
+        allow_private_network: true,
+        ..downstream::Config::default()
+    };
+    downstream::save_config(&hub.state.store, &hub.state.cipher, &cfg, None)
+        .await
+        .unwrap();
+    downstream::refresh_once(
+        &hub.state.store,
+        &hub.state.cipher,
+        &hub.state.upstream,
+        &hub.state.runtime.downstream,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        downstream::sync_group_multipliers_from_downstream(&hub.state).await,
+        1
+    );
+    let group_id = hub.state.store.list_groups().await.unwrap()[0].id.clone();
+    assert_eq!(
+        hub.state.store.list_groups().await.unwrap()[0].multiplier_limit,
+        Multiplier::parse("0.20").unwrap(),
+        "普通分组倍率应已自动同步为 0.20"
+    );
+
+    // 1. 路由转发：1.0x 图片账号（单价 0.015 <= 0.02）不得被普通倍率 0.20 拦截。
+    let resp: Value = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "gpt-image-2",
+            "messages": [{"role": "user", "content": "draw"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["id"], "cmpl-img-ok");
+
+    // 2. /v1/models 应正常列出 gpt-image-2。
+    let models_body: Value = client()
+        .get(format!("{}/v1/models", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        models_body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "gpt-image-2"),
+        "独立图片倍率模型应在 /v1/models 中可见: {models_body}"
+    );
+
+    // 3. 管理台目标状态应为 active；且仅改 multiplier_limit 保存时仍保持与下游 0.20 对齐。
+    let admin = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(hub.data_dir().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    assert_eq!(
+        admin
+            .post(format!("{}/admin/api/setup", hub.base_url))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*")
+            .json(&json!({"username": "admin", "password": "correct horse battery"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let targets: Value = admin
+        .get(format!("{}/admin/api/targets", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = targets["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["upstream_model"] == "gpt-image-2")
+        .unwrap();
+    assert_eq!(row["status"], "active", "{row}");
+
+    let patched: Value = admin
+        .patch(format!("{}/admin/api/groups/{group_id}", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({ "multiplier_limit": "0.99" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched["multiplier_limit"], "0.2",
+        "开启下游门控且命中下游分组时，保存 multiplier_limit 应立即对齐下游有效倍率"
+    );
+}
+
+#[tokio::test]
+async fn manual_probe_transient_503_is_not_classified_as_unsupported_pricing() {
+    let flaky_app =
+        Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, flaky_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "flaky-grp".into();
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+    })
+    .await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "flaky-manual",
+            &up_url,
+            Protocol::OpenAiChat,
+            "gpt-image-2.6",
+            "gpt-image-2.6",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    let account = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == wired.account_id)
+        .unwrap();
+    let err = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .expect_err("全部探测 503 应返回错误");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("自动探测上游价格临时失败") && !msg.contains("未能从上游自动获取按次价格"),
+        "503 临时故障不得归类为不支持定价接口: {msg}"
     );
 }

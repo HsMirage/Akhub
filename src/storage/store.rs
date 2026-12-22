@@ -2281,9 +2281,7 @@ impl Store {
     }
 
     /// 列出模型目录中至少包含一条记录的账号 ID 集合（供后台自动同步上游价格）。
-    pub async fn account_ids_with_models(
-        &self,
-    ) -> Result<std::collections::HashSet<String>> {
+    pub async fn account_ids_with_models(&self) -> Result<std::collections::HashSet<String>> {
         let rows = sqlx::query("SELECT DISTINCT account_id FROM account_models")
             .fetch_all(&self.pool)
             .await?;
