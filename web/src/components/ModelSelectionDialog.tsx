@@ -573,10 +573,26 @@ export function ModelSelectionDialog({
     const manualCacheWrite = normalizeOpt(editTokenPrices.cacheWrite);
     const mult = account.effective_multiplier ?? "1";
     const originalRow = rows.find((item) => item.upstream_model === editing);
-    const pendingMedia = pending.current.get(editing)?.media_capabilities;
+    const pendingRow = pending.current.get(editing);
+    const pendingMedia = pendingRow?.media_capabilities;
     const baselineMedia =
       pendingMedia !== undefined ? pendingMedia : (originalRow?.media_capabilities ?? null);
     const mediaChanged = !mediaCapabilitiesEqual(baselineMedia, editMediaCaps);
+    const baselineToken = (
+      pendingVal: string | null | undefined,
+      rowVal: string | null | undefined,
+    ): string | null => (pendingVal !== undefined ? pendingVal : (rowVal ?? null));
+    const inputChanged =
+      manualInput !== baselineToken(pendingRow?.manual_input_price, originalRow?.manual_input_price);
+    const outputChanged =
+      manualOutput !==
+      baselineToken(pendingRow?.manual_output_price, originalRow?.manual_output_price);
+    const cacheReadChanged =
+      manualCacheRead !==
+      baselineToken(pendingRow?.manual_cache_read_price, originalRow?.manual_cache_read_price);
+    const cacheWriteChanged =
+      manualCacheWrite !==
+      baselineToken(pendingRow?.manual_cache_write_price, originalRow?.manual_cache_write_price);
     setRows((current) =>
       current.map((row) => {
         if (row.upstream_model !== editing) return row;
@@ -587,24 +603,61 @@ export function ModelSelectionDialog({
             : row.upstream_call_price != null
               ? "upstream"
               : null;
-        const baseIn = manualInput ?? row.upstream_input_price ?? null;
-        const baseOut = manualOutput ?? row.upstream_output_price ?? null;
-        const baseCr = manualCacheRead ?? row.upstream_cache_read_price ?? null;
-        const baseCw = manualCacheWrite ?? row.upstream_cache_write_price ?? null;
+        const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+        const upstreamIsUsd = upCur === "" || upCur === "USD";
+        // 手动覆盖价固定为 USD；未手动覆盖时优先沿用服务端已按币种/汇率折算好的 effective 值，
+        // 避免把 CNY/RMB 上游基准价按 1:1 误显示为 USD。
+        const previewEffectiveToken = (
+          manualVal: string | null,
+          prevManual: string | null | undefined,
+          upstreamVal: string | null | undefined,
+          prevEffective: string | null | undefined,
+        ): string | null => {
+          if (manualVal !== null) {
+            return computeEffectiveCallPrice(manualVal, mult);
+          }
+          if (prevManual == null) {
+            return prevEffective ?? null;
+          }
+          if (upstreamVal != null && upstreamIsUsd) {
+            return computeEffectiveCallPrice(upstreamVal, mult);
+          }
+          return null;
+        };
         const updated: AccountModel = {
           ...row,
           public_name: alias === "" ? row.upstream_model : alias,
           manual_call_price: manualPrice,
           effective_call_price: computeEffectiveCallPrice(basePrice, mult),
           call_price_source: source,
-          manual_input_price: manualInput,
-          manual_output_price: manualOutput,
-          manual_cache_read_price: manualCacheRead,
-          manual_cache_write_price: manualCacheWrite,
-          effective_input_price: computeEffectiveCallPrice(baseIn, mult),
-          effective_output_price: computeEffectiveCallPrice(baseOut, mult),
-          effective_cache_read_price: computeEffectiveCallPrice(baseCr, mult),
-          effective_cache_write_price: computeEffectiveCallPrice(baseCw, mult),
+          ...(inputChanged ? { manual_input_price: manualInput } : {}),
+          ...(outputChanged ? { manual_output_price: manualOutput } : {}),
+          ...(cacheReadChanged ? { manual_cache_read_price: manualCacheRead } : {}),
+          ...(cacheWriteChanged ? { manual_cache_write_price: manualCacheWrite } : {}),
+          effective_input_price: previewEffectiveToken(
+            manualInput,
+            row.manual_input_price,
+            row.upstream_input_price,
+            row.effective_input_price,
+          ),
+          effective_output_price: previewEffectiveToken(
+            manualOutput,
+            row.manual_output_price,
+            row.upstream_output_price,
+            row.effective_output_price,
+          ),
+          effective_cache_read_price: previewEffectiveToken(
+            manualCacheRead,
+            row.manual_cache_read_price,
+            row.upstream_cache_read_price,
+            row.effective_cache_read_price,
+          ),
+          effective_cache_write_price: previewEffectiveToken(
+            manualCacheWrite,
+            row.manual_cache_write_price,
+            row.upstream_cache_write_price,
+            row.effective_cache_write_price,
+          ),
           ...(mediaChanged ? { media_capabilities: editMediaCaps } : {}),
         };
         return { ...updated, exposed_names: exposedNames(updated, hideOriginal) };
@@ -613,25 +666,21 @@ export function ModelSelectionDialog({
     const draftPatch: PendingChange = {
       alias,
       manual_call_price: manualPrice,
-      manual_input_price: manualInput,
-      manual_output_price: manualOutput,
-      manual_cache_read_price: manualCacheRead,
-      manual_cache_write_price: manualCacheWrite,
     };
+    if (inputChanged) draftPatch.manual_input_price = manualInput;
+    if (outputChanged) draftPatch.manual_output_price = manualOutput;
+    if (cacheReadChanged) draftPatch.manual_cache_read_price = manualCacheRead;
+    if (cacheWriteChanged) draftPatch.manual_cache_write_price = manualCacheWrite;
     if (mediaChanged) {
       draftPatch.media_capabilities = editMediaCaps;
     }
     queueDraft(editing, draftPatch);
     cancelEdit();
-    const hasManualToken =
-      manualInput !== null ||
-      manualOutput !== null ||
-      manualCacheRead !== null ||
-      manualCacheWrite !== null;
+    const tokenChanged = inputChanged || outputChanged || cacheReadChanged || cacheWriteChanged;
     setNotice(
       manualPrice !== null
         ? `已更新「${editing}」（按次基准价 ${manualPrice}/次），点右下角「保存」后生效。`
-        : hasManualToken
+        : tokenChanged
           ? `已更新「${editing}」手动 Token 基准单价，点右下角「保存」后生效并重新核价。`
           : mediaChanged
             ? `已更新「${editing}」的媒体能力覆盖，点右下角「保存」后生效。`
@@ -967,20 +1016,31 @@ export function ModelSelectionDialog({
         onClose={onClose}
         // 草稿之外，"正在输入但还没点「加入待保存」"的内容同样算脏：
         // 行内改名框与添加模型表单填了一半就关窗，输入会无声消失。
-        dirty={
-          draftCount > 0 ||
-          (editing !== null &&
-            (editAlias.trim() !== "" ||
-              editCallPrice.trim() !== "" ||
-              !mediaCapabilitiesEqual(
-                rows.find((item) => item.upstream_model === editing)?.media_capabilities ?? null,
-                editMediaCaps,
-              ))) ||
-          (adding &&
+        dirty={(() => {
+          if (draftCount > 0) return true;
+          if (editing !== null) {
+            const editingRow = rows.find((item) => item.upstream_model === editing);
+            const baseAlias = editingRow && hasDownstreamName(editingRow) ? editingRow.public_name : "";
+            const baseCall = editingRow?.manual_call_price ?? "";
+            if (
+              editAlias.trim() !== baseAlias ||
+              editCallPrice.trim() !== baseCall ||
+              editTokenPrices.input.trim() !== (editingRow?.manual_input_price ?? "") ||
+              editTokenPrices.output.trim() !== (editingRow?.manual_output_price ?? "") ||
+              editTokenPrices.cacheRead.trim() !== (editingRow?.manual_cache_read_price ?? "") ||
+              editTokenPrices.cacheWrite.trim() !== (editingRow?.manual_cache_write_price ?? "") ||
+              !mediaCapabilitiesEqual(editingRow?.media_capabilities ?? null, editMediaCaps)
+            ) {
+              return true;
+            }
+          }
+          return (
+            adding &&
             (newUpstream.trim() !== "" ||
               newAlias.trim() !== "" ||
-              newCallPrice.trim() !== ""))
-        }
+              newCallPrice.trim() !== "")
+          );
+        })()}
         title={account ? `模型管理 · ${account.name}` : "模型管理"}
         className="model-selection-modal"
         footer={
@@ -2036,21 +2096,45 @@ const ModelRow = memo(function ModelRow({
               </div>
               <span className="field-hint" style={{ display: "block", marginTop: 4 }}>
                 {(() => {
-                  const baseIn =
-                    editTokenPrices.input.trim() !== ""
-                      ? editTokenPrices.input.trim()
-                      : (row.upstream_input_price ?? null);
-                  const baseOut =
-                    editTokenPrices.output.trim() !== ""
-                      ? editTokenPrices.output.trim()
-                      : (row.upstream_output_price ?? null);
-                  const effIn = computeEffectiveCallPrice(baseIn, accountMultiplier);
-                  const effOut = computeEffectiveCallPrice(baseOut, accountMultiplier);
+                  const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+                  const upstreamIsUsd = upCur === "" || upCur === "USD";
+                  const previewDim = (
+                    draftRaw: string,
+                    prevManual: string | null | undefined,
+                    upstreamVal: string | null | undefined,
+                    serverEffective: string | null | undefined,
+                  ): string | null => {
+                    const trimmed = draftRaw.trim();
+                    if (trimmed !== "") {
+                      return computeEffectiveCallPrice(trimmed, accountMultiplier);
+                    }
+                    if (prevManual == null) {
+                      return serverEffective ?? null;
+                    }
+                    if (upstreamVal != null && upstreamIsUsd) {
+                      return computeEffectiveCallPrice(upstreamVal, accountMultiplier);
+                    }
+                    return null;
+                  };
+                  const effIn = previewDim(
+                    editTokenPrices.input,
+                    row.manual_input_price,
+                    row.upstream_input_price,
+                    row.effective_input_price,
+                  );
+                  const effOut = previewDim(
+                    editTokenPrices.output,
+                    row.manual_output_price,
+                    row.upstream_output_price,
+                    row.effective_output_price,
+                  );
                   const parts: string[] = [];
                   if (effIn != null || effOut != null) {
                     parts.push(
                       `折后实付（× ${accountMultiplier}）：入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}/MTok`,
                     );
+                  } else if (!upstreamIsUsd && (row.upstream_input_price != null || row.upstream_output_price != null)) {
+                    parts.push(`清空后将按上游 ${upCur} 报价与下游汇率在保存时重新折算`);
                   }
                   if (row.downstream_input_price != null || row.downstream_output_price != null) {
                     parts.push(

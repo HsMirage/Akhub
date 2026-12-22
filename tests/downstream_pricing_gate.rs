@@ -2436,4 +2436,90 @@ async fn token_missing_price_fail_closed_manual_override_and_effective_price_all
             .contains("输出价"),
         "{trow_over}"
     );
+
+    // 5. POST /admin/api/accounts/:id/models 局部更新手动 Token 单价时，
+    //    省略的维度必须保留既有覆盖，仅显式传 null/"" 时清空。
+    let partial_post = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "upstream_model": "deepseek-v4.1-flash-1017",
+            "manual_input_price": "0.75"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial_post.status(), 204);
+    let models_after_partial: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mrow_partial = models_after_partial
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(mrow_partial["manual_input_price"], "0.75", "{mrow_partial}");
+    assert_eq!(
+        mrow_partial["manual_output_price"], "5.5",
+        "省略 manual_output_price 时必须保留原有覆盖: {mrow_partial}"
+    );
+    assert_eq!(
+        mrow_partial["manual_cache_read_price"], "0.02",
+        "省略 manual_cache_read_price 时必须保留原有覆盖: {mrow_partial}"
+    );
+
+    let clear_output_post = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "upstream_model": "deepseek-v4.1-flash-1017",
+            "manual_output_price": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_output_post.status(), 204);
+    let models_after_clear: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mrow_cleared = models_after_clear
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(mrow_cleared["manual_input_price"], "0.75", "{mrow_cleared}");
+    assert!(
+        mrow_cleared["manual_output_price"].is_null(),
+        "显式传 null 时必须清空 manual_output_price: {mrow_cleared}"
+    );
+    assert_eq!(
+        mrow_cleared["manual_cache_read_price"], "0.02",
+        "{mrow_cleared}"
+    );
 }

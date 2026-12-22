@@ -1484,7 +1484,7 @@ pub async fn add_manual_model(
     upstream_model: &str,
     public_name: Option<&str>,
     manual_call_price: Option<Option<Multiplier>>,
-    manual_token_prices: Option<crate::multiplier::probe::ManualTokenPrices>,
+    manual_token_prices: crate::multiplier::probe::ManualTokenPricePatch,
     media_capabilities: Option<Option<MediaCapabilities>>,
     revision: Revision,
 ) -> Result<()> {
@@ -1509,13 +1509,12 @@ pub async fn add_manual_model(
                 Some(override_price) => override_price,
                 None => existing.as_ref().and_then(|row| row.manual_call_price),
             };
-            let resolved_manual_token_prices = match manual_token_prices {
-                Some(override_tokens) => override_tokens,
-                None => existing
+            let resolved_manual_token_prices = manual_token_prices.apply_to(
+                existing
                     .as_ref()
                     .map(|row| row.manual_token_prices)
                     .unwrap_or_default(),
-            };
+            );
             let resolved_media_capabilities = match &media_capabilities {
                 Some(override_caps) => override_caps.clone(),
                 None => existing

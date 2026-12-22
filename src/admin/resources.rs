@@ -6255,17 +6255,12 @@ pub async fn add_manual_model(
     let m_out = parse_call_price_patch(payload.manual_output_price.as_ref())?;
     let m_cr = parse_call_price_patch(payload.manual_cache_read_price.as_ref())?;
     let m_cw = parse_call_price_patch(payload.manual_cache_write_price.as_ref())?;
-    let manual_token_prices =
-        if m_in.is_some() || m_out.is_some() || m_cr.is_some() || m_cw.is_some() {
-            Some(crate::multiplier::probe::ManualTokenPrices {
-                input_per_mtok: m_in.flatten(),
-                output_per_mtok: m_out.flatten(),
-                cache_read_per_mtok: m_cr.flatten(),
-                cache_write_per_mtok: m_cw.flatten(),
-            })
-        } else {
-            None
-        };
+    let manual_token_prices = crate::multiplier::probe::ManualTokenPricePatch {
+        input_per_mtok: m_in,
+        output_per_mtok: m_out,
+        cache_read_per_mtok: m_cr,
+        cache_write_per_mtok: m_cw,
+    };
     discovery::add_manual_model(
         &state,
         &account,

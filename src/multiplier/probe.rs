@@ -950,6 +950,28 @@ impl ManualTokenPrices {
     }
 }
 
+/// 手动 Token 基准单价的三态补丁（每个字段：`None` 保留原值，`Some(None)` 清空，`Some(Some(p))` 更新）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManualTokenPricePatch {
+    pub input_per_mtok: Option<Option<Multiplier>>,
+    pub output_per_mtok: Option<Option<Multiplier>>,
+    pub cache_read_per_mtok: Option<Option<Multiplier>>,
+    pub cache_write_per_mtok: Option<Option<Multiplier>>,
+}
+
+impl ManualTokenPricePatch {
+    pub fn apply_to(self, base: ManualTokenPrices) -> ManualTokenPrices {
+        ManualTokenPrices {
+            input_per_mtok: self.input_per_mtok.unwrap_or(base.input_per_mtok),
+            output_per_mtok: self.output_per_mtok.unwrap_or(base.output_per_mtok),
+            cache_read_per_mtok: self.cache_read_per_mtok.unwrap_or(base.cache_read_per_mtok),
+            cache_write_per_mtok: self
+                .cache_write_per_mtok
+                .unwrap_or(base.cache_write_per_mtok),
+        }
+    }
+}
+
 /// 单个模型的基准价格快照（未乘账号或分组倍率）。
 ///
 /// - `call_price`：按次/按张单价（定点 `10^6`）

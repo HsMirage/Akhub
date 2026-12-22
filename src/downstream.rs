@@ -657,7 +657,7 @@ impl View {
         if !snap.enabled || !group.enforce_downstream_price || snap.groups.is_empty() {
             return group.multiplier_limit;
         }
-        if snap.is_stale(now_unix) {
+        if snap.fail_closed_on_stale && snap.is_stale(now_unix) {
             return group.multiplier_limit;
         }
         let Some(dg) = snap.match_group(group) else {
@@ -1270,6 +1270,7 @@ fn evaluate_snapshot(
     //    - 上游缺失 Token 核心基础单价时，默认开启的 `fail_closed_on_missing_price` 将直接严格停调，
     //      引导管理员配置站点会话或手动填写模型价格；关闭严格模式时回退倍率上限兜底。
     if dm.quote.billing_mode == PriceBillingMode::Token {
+        let down_mult = dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
         if has_complete_core_token_prices(target, dm, snap.cny_per_usd) {
             let dims = [
                 (
@@ -1320,9 +1321,31 @@ fn evaluate_snapshot(
                     });
                 }
             }
+            // 若上游倍率高于下游分组倍率，仅当上游覆盖了下游已定价的全部 Token 维度（含缓存读/写）
+            // 才允许放宽倍率上限；若下游对缓存维度有报价而上游缺失对应维度，保留原倍率硬约束防盲区倒挂。
+            if upstream_effective_mult > down_mult
+                && !has_all_downstream_token_dims(target, dm, snap.cny_per_usd)
+            {
+                return Some(BlockDecision {
+                    kind: BlockKind::PriceExceeded,
+                    reason: format!(
+                        "账号「{}」有效倍率 {upstream_effective_mult} 高于下游分组「{}」倍率 {down_mult}，且上游缺少下游已定价的缓存单价维度，无法放宽倍率上限",
+                        target.account.name, dg.name
+                    ),
+                });
+            }
             return None;
         }
         if fail_closed_on_missing_price {
+            if dm.quote.input_per_mtok.is_none() || dm.quote.output_per_mtok.is_none() {
+                return Some(BlockDecision {
+                    kind: BlockKind::MissingPrice,
+                    reason: format!(
+                        "下游分组「{}」缺少模型 {logical_model_name} 的完整 Token 输入/输出售价，缺价严格停调",
+                        dg.name
+                    ),
+                });
+            }
             let hint_msg =
                 if target.account.multiplier_mode == crate::domain::MultiplierMode::Sub2Api {
                     "请配置 Sub2API 站点会话或在模型管理中手动填写价格"
@@ -1337,7 +1360,6 @@ fn evaluate_snapshot(
                 ),
             });
         }
-        let down_mult = dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
         if upstream_effective_mult > down_mult {
             return Some(BlockDecision {
                 kind: BlockKind::PriceExceeded,
@@ -1385,7 +1407,7 @@ fn is_supported_token_currency(currency: &str, cny_per_usd: Multiplier) -> bool 
     }
 }
 
-/// 判断目标与下游 Token 模型是否具备完整的核心可比单价（输入/输出），用于决定是否可直接以折后实付价放行。
+/// 判断目标与下游 Token 模型是否具备完整的核心可比单价（下游与上游同时具备输入和输出单价且币种可折算）。
 fn has_complete_core_token_prices(
     target: &TargetView,
     dm: &DownstreamModel,
@@ -1399,34 +1421,39 @@ fn has_complete_core_token_prices(
     }
     let up_in = target.effective_token_input();
     let up_out = target.effective_token_output();
-    let up_cr = target.effective_token_cache_read();
-    let up_cw = target.effective_token_cache_write();
 
-    let need_in = dm
-        .quote
-        .input_per_mtok
-        .is_some_and(|p| p > Multiplier::ZERO);
-    let need_out = dm
-        .quote
-        .output_per_mtok
-        .is_some_and(|p| p > Multiplier::ZERO);
-    if need_in && !up_in.is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd)) {
+    dm.quote.input_per_mtok.is_some()
+        && dm.quote.output_per_mtok.is_some()
+        && up_in.is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd))
+        && up_out.is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd))
+}
+
+/// 判断上游是否完整覆盖下游已定价的全部 Token 维度（在核心输入/输出基础上，下游标了缓存读或缓存写时上游也须具备）。
+///
+/// 仅当全部已定价维度都可核实成本不高于售价时，才允许把倍率门限放宽到超过分组倍率上限。
+fn has_all_downstream_token_dims(
+    target: &TargetView,
+    dm: &DownstreamModel,
+    cny_per_usd: Multiplier,
+) -> bool {
+    if !has_complete_core_token_prices(target, dm, cny_per_usd) {
         return false;
     }
-    if need_out && !up_out.is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd))
+    if dm.quote.cache_read_per_mtok.is_some()
+        && !target
+            .effective_token_cache_read()
+            .is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd))
     {
         return false;
     }
-    // 至少存在一个双方都具备且币种可折算的维度。
-    let pairs = [
-        (up_in, dm.quote.input_per_mtok),
-        (up_out, dm.quote.output_per_mtok),
-        (up_cr, dm.quote.cache_read_per_mtok),
-        (up_cw, dm.quote.cache_write_per_mtok),
-    ];
-    pairs.iter().any(|(u, d)| {
-        u.is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd)) && d.is_some()
-    })
+    if dm.quote.cache_write_per_mtok.is_some()
+        && !target
+            .effective_token_cache_write()
+            .is_some_and(|(_, cur, _)| is_supported_token_currency(cur, cny_per_usd))
+    {
+        return false;
+    }
+    true
 }
 
 /// 计算“使上游折后实付价不超过下游售价”的最大隐含倍率上限（用于避免倍率硬门误杀低基准价高倍率渠道）。
@@ -1442,7 +1469,7 @@ fn implied_safe_multiplier_limit(
         dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, snap.peak_tz_offset_secs);
 
     if dm.quote.billing_mode == PriceBillingMode::Token {
-        if !has_complete_core_token_prices(target, dm, snap.cny_per_usd) {
+        if !has_all_downstream_token_dims(target, dm, snap.cny_per_usd) {
             return None;
         }
         let down_currency = dm.quote.normalized_currency();
@@ -3724,5 +3751,174 @@ mod tests {
                 .is_none(),
             "手动填写低价 Token 基准价后应按折后实付价放行"
         );
+    }
+
+    #[test]
+    fn stale_snapshot_multiplier_limit_respects_fail_closed_on_stale() {
+        let fetched_at = 1_797_724_800;
+        let expired_now = fetched_at + 3600;
+        let reg = Registry::new();
+
+        // 1. 宽松过期模式（fail_closed_on_stale = false）：非空过期快照应继续保留按次独立倍率与隐含倍率门限。
+        let cfg_loose = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            max_stale_secs: 600,
+            fail_closed_on_stale: false,
+            ..Config::default()
+        };
+        reg.replace_success(&cfg_loose, sample_plaza(), fetched_at);
+
+        let img_group = test_group("Image-Cheap", "0.20");
+        let img_target = test_target(
+            "img-up",
+            "gpt-image-2.6",
+            Some("0.01"),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.01")),
+                ..Default::default()
+            },
+        );
+        assert!(
+            reg.view().effective_multiplier_limit_for_target(
+                &img_group,
+                &img_target,
+                "gpt-image-2.6",
+                expired_now,
+            ) >= m("1.0"),
+            "宽松过期模式下应保留生图独立倍率/隐含倍率上限"
+        );
+
+        let tok_group = test_group("GPT-Standard", "0.30");
+        let cheap_tok = test_target(
+            "cheap-1x",
+            "gpt-6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                input_per_mtok: Some(m("0.50")),
+                output_per_mtok: Some(m("2.00")),
+                cache_read_per_mtok: Some(m("0.05")),
+                ..Default::default()
+            },
+        );
+        assert!(
+            reg.view().effective_multiplier_limit_for_target(
+                &tok_group,
+                &cheap_tok,
+                "gpt-6",
+                expired_now,
+            ) >= m("1.0"),
+            "宽松过期模式下应保留低基准价 Token 模型的隐含倍率上限"
+        );
+
+        // 2. 严格过期模式（fail_closed_on_stale = true）：过期快照应退回分组本地倍率上限。
+        let cfg_strict = Config {
+            fail_closed_on_stale: true,
+            ..cfg_loose
+        };
+        reg.replace_success(&cfg_strict, sample_plaza(), fetched_at);
+        assert_eq!(
+            reg.view().effective_multiplier_limit_for_target(
+                &img_group,
+                &img_target,
+                "gpt-image-2.6",
+                expired_now,
+            ),
+            m("0.20")
+        );
+        assert_eq!(
+            reg.view().effective_multiplier_limit_for_target(
+                &tok_group,
+                &cheap_tok,
+                "gpt-6",
+                expired_now,
+            ),
+            m("0.30")
+        );
+    }
+
+    #[test]
+    fn incomplete_token_dimensions_do_not_bypass_strict_gate_or_loosen_multiplier_limit() {
+        let off_peak = 1_797_724_800;
+        let reg = Registry::new();
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            fail_closed_on_missing_price: true,
+            ..Config::default()
+        };
+
+        // Case A: 下游 Token 模型仅配置了输入价、缺少输出价时，不视为完整核价，严格模式按缺价拦截。
+        let mut partial_plaza = sample_plaza();
+        if let Some(gpt6) = partial_plaza[0].models.get_mut("gpt-6") {
+            gpt6.quote.output_per_mtok = None;
+        }
+        reg.replace_success(&cfg, partial_plaza, off_peak);
+
+        let group = test_group("GPT-Standard", "0.30");
+        let full_up = test_target(
+            "cheap-1x",
+            "gpt-6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                input_per_mtok: Some(m("0.50")),
+                output_per_mtok: Some(m("2.00")),
+                cache_read_per_mtok: Some(m("0.05")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            reg.view()
+                .effective_multiplier_limit_for_target(&group, &full_up, "gpt-6", off_peak),
+            m("0.30"),
+            "下游缺少完整输入/输出单价时不得放宽倍率门限"
+        );
+        let missing_down = reg
+            .view()
+            .evaluate_target_detailed(&group, &full_up, "gpt-6", m("0.25"), None, off_peak)
+            .expect("下游缺少输出售价时严格模式应按缺价拦截");
+        assert_eq!(missing_down.kind, BlockKind::MissingPrice);
+        assert!(
+            missing_down.reason.contains("下游分组"),
+            "{}",
+            missing_down.reason
+        );
+
+        // Case B: 下游完整标了输入/输出/缓存读价，但上游缺少缓存读价时，
+        // 不允许仅凭输入/输出便宜就把高倍率（1.0x > 0.30x）渠道的倍率上限放宽。
+        reg.replace_success(&cfg, sample_plaza(), off_peak);
+        let no_cache_read_up = test_target(
+            "no-cache-read-1x",
+            "gpt-6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                input_per_mtok: Some(m("0.50")),
+                output_per_mtok: Some(m("2.00")),
+                cache_read_per_mtok: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            reg.view().effective_multiplier_limit_for_target(
+                &group,
+                &no_cache_read_up,
+                "gpt-6",
+                off_peak,
+            ),
+            m("0.30"),
+            "上游缺失下游已定价的缓存读单价时不得放宽倍率门限"
+        );
+        let blocked = reg
+            .view()
+            .evaluate_target_detailed(&group, &no_cache_read_up, "gpt-6", m("1.0"), None, off_peak)
+            .expect("缺失缓存读单价的高倍率渠道不得越过分组倍率上限");
+        assert_eq!(blocked.kind, BlockKind::PriceExceeded);
     }
 }
