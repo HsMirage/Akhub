@@ -1171,41 +1171,44 @@ fn evaluate_snapshot(
         let video_cands = hint
             .map(|h| h.video_tier_candidates.as_slice())
             .unwrap_or(&[]);
+        let mut video_compared = false;
         if !video_cands.is_empty() {
             if let (Some((up_tier, cost)), Some((_, down_base))) = (
                 target.effective_video_price_for_candidates(upstream_effective_mult, video_cands),
                 dm.quote.video_price_for_candidates(video_cands),
-            ) && cost > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
-            {
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    let tier_label = up_tier.map(|t| format!("（{t} 档）")).unwrap_or_default();
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name}{tier_label} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
-                            target.account.name, dg.name
-                        ),
-                    });
+            ) {
+                video_compared = true;
+                if cost > Multiplier::ZERO && down_base >= Multiplier::ZERO {
+                    let sell = mul_floor(down_base, down_model_mult);
+                    if cost > sell {
+                        let tier_label = up_tier.map(|t| format!("（{t} 档）")).unwrap_or_default();
+                        return Some(BlockDecision {
+                            kind: BlockKind::PriceExceeded,
+                            reason: format!(
+                                "账号「{}」模型 {logical_model_name}{tier_label} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
+                                target.account.name, dg.name
+                            ),
+                        });
+                    }
                 }
             }
         } else if hint.is_some() && dm.quote.video_per_sec.is_some() {
             if let (Some(up_base), Some(down_base)) =
                 (upstream_quote.video_per_sec, dm.quote.video_per_sec)
-                && up_base > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
             {
-                let cost = up_base.mul_ceil(upstream_effective_mult);
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
-                            target.account.name, dg.name
-                        ),
-                    });
+                video_compared = true;
+                if up_base > Multiplier::ZERO && down_base >= Multiplier::ZERO {
+                    let cost = up_base.mul_ceil(upstream_effective_mult);
+                    let sell = mul_floor(down_base, down_model_mult);
+                    if cost > sell {
+                        return Some(BlockDecision {
+                            kind: BlockKind::PriceExceeded,
+                            reason: format!(
+                                "账号「{}」模型 {logical_model_name} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
+                                target.account.name, dg.name
+                            ),
+                        });
+                    }
                 }
             }
         } else {
@@ -1237,6 +1240,7 @@ fn evaluate_snapshot(
                 }
             }
             if compared > 0 {
+                video_compared = true;
                 if inverted == compared {
                     return Some(BlockDecision {
                         kind: BlockKind::PriceExceeded,
@@ -1245,20 +1249,45 @@ fn evaluate_snapshot(
                 }
             } else if let (Some(up_base), Some(down_base)) =
                 (upstream_quote.video_per_sec, dm.quote.video_per_sec)
-                && up_base > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
             {
-                let cost = up_base.mul_ceil(upstream_effective_mult);
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
-                            target.account.name, dg.name
-                        ),
-                    });
+                video_compared = true;
+                if up_base > Multiplier::ZERO && down_base >= Multiplier::ZERO {
+                    let cost = up_base.mul_ceil(upstream_effective_mult);
+                    let sell = mul_floor(down_base, down_model_mult);
+                    if cost > sell {
+                        return Some(BlockDecision {
+                            kind: BlockKind::PriceExceeded,
+                            reason: format!(
+                                "账号「{}」模型 {logical_model_name} 视频单价 {cost}/秒 高于下游「{}」售价 {sell}/秒",
+                                target.account.name, dg.name
+                            ),
+                        });
+                    }
                 }
+            }
+        }
+        if !video_compared {
+            if fail_closed_on_missing_price {
+                let tier_hint = video_cands
+                    .first()
+                    .map(|t| format!(" {t} 档"))
+                    .unwrap_or_default();
+                return Some(BlockDecision {
+                    kind: BlockKind::MissingPrice,
+                    reason: format!(
+                        "账号「{}」模型 {logical_model_name} 缺少{tier_hint}成对视频单价，严格模式已停调",
+                        target.account.name
+                    ),
+                });
+            }
+            if upstream_effective_mult > down_model_mult {
+                return Some(BlockDecision {
+                    kind: BlockKind::PriceExceeded,
+                    reason: format!(
+                        "账号「{}」有效倍率 {upstream_effective_mult} 高于下游分组「{}」视频倍率 {down_model_mult}，且缺少请求档位成对视频单价，无法放宽倍率上限",
+                        target.account.name, dg.name
+                    ),
+                });
             }
         }
         return None;
@@ -3920,5 +3949,129 @@ mod tests {
             .evaluate_target_detailed(&group, &no_cache_read_up, "gpt-6", m("1.0"), None, off_peak)
             .expect("缺失缓存读单价的高倍率渠道不得越过分组倍率上限");
         assert_eq!(blocked.kind, BlockKind::PriceExceeded);
+    }
+
+    #[test]
+    fn video_tier_without_paired_price_blocks_in_strict_and_never_loosens_multiplier() {
+        let now = 1_797_724_800;
+        let reg = Registry::new();
+        let video_group = DownstreamGroup {
+            id: 30,
+            name: "Video-Tiered".into(),
+            platform: "openai".into(),
+            rate_multiplier: m("0.50"),
+            peak: None,
+            image_rate_independent: false,
+            image_rate_multiplier: None,
+            video_rate_independent: true,
+            video_rate_multiplier: Some(m("0.50")),
+            tool_rate_independent: false,
+            tool_rate_multiplier: None,
+            models: std::collections::HashMap::from([(
+                "sora-2".into(),
+                DownstreamModel {
+                    name: "sora-2".into(),
+                    quote: ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Video,
+                        video_per_sec: None,
+                        video_price_tiers: std::collections::BTreeMap::from([
+                            ("720p".into(), m("0.40")),
+                            ("1080p".into(), m("0.60")),
+                        ]),
+                        ..Default::default()
+                    },
+                },
+            )]),
+        };
+
+        let group = test_group("Video-Tiered", "0.50");
+        // 上游仅报了 720p（$0.10/s），未报 1080p 且无默认 video_per_sec。
+        // 720p 档在 1.0x 倍率下（$0.10 <= 下游 0.40*0.50=$0.20）可以放行，但 1080p 档缺少成对报价不得放行。
+        let up_720_only = test_target(
+            "video-720-only",
+            "sora-2",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_per_sec: None,
+                video_price_tiers: std::collections::BTreeMap::from([("720p".into(), m("0.10"))]),
+                ..Default::default()
+            },
+        );
+        let hint_720 = RequestPricingHint {
+            video_tier_candidates: vec!["720p".into()],
+            ..Default::default()
+        };
+        let hint_1080 = RequestPricingHint {
+            video_tier_candidates: vec!["1080p".into()],
+            ..Default::default()
+        };
+
+        let cfg_strict = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            fail_closed_on_missing_price: true,
+            ..Config::default()
+        };
+        reg.replace_success(&cfg_strict, vec![video_group.clone()], now);
+
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(
+                    &group,
+                    &up_720_only,
+                    "sora-2",
+                    m("1.0"),
+                    Some(&hint_720),
+                    now,
+                )
+                .is_none(),
+            "720p 具备成对报价且 0.10 <= 0.20 应放行"
+        );
+        let strict_1080 = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &up_720_only,
+                "sora-2",
+                m("1.0"),
+                Some(&hint_1080),
+                now,
+            )
+            .expect("严格模式下缺少 1080p 成对报价必须拦截");
+        assert_eq!(strict_1080.kind, BlockKind::MissingPrice);
+
+        let cfg_loose = Config {
+            fail_closed_on_missing_price: false,
+            ..cfg_strict
+        };
+        reg.replace_success(&cfg_loose, vec![video_group], now);
+
+        let loose_high_mult = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &up_720_only,
+                "sora-2",
+                m("1.0"),
+                Some(&hint_1080),
+                now,
+            )
+            .expect("非严格模式下缺失 1080p 成对报价时，高倍率渠道不得借其他档位放宽倍率上限");
+        assert_eq!(loose_high_mult.kind, BlockKind::PriceExceeded);
+
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(
+                    &group,
+                    &up_720_only,
+                    "sora-2",
+                    m("0.50"),
+                    Some(&hint_1080),
+                    now,
+                )
+                .is_none(),
+            "非严格模式下未超过下游视频倍率（0.50 <= 0.50）保持原放行行为"
+        );
     }
 }

@@ -605,8 +605,8 @@ export function ModelSelectionDialog({
               : null;
         const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
         const upstreamIsUsd = upCur === "" || upCur === "USD";
-        // 手动覆盖价固定为 USD；未手动覆盖时优先沿用服务端已按币种/汇率折算好的 effective 值，
-        // 避免把 CNY/RMB 上游基准价按 1:1 误显示为 USD。
+        // 手动覆盖价固定为 USD；未手动覆盖时，若上游为 USD 则按当前最新倍率重算预览
+        // （避免后台倍率刷新后仍显示旧值），非 USD（如 CNY/RMB）则沿用服务端按汇率折算好的 effective 值。
         const previewEffectiveToken = (
           manualVal: string | null,
           prevManual: string | null | undefined,
@@ -616,11 +616,11 @@ export function ModelSelectionDialog({
           if (manualVal !== null) {
             return computeEffectiveCallPrice(manualVal, mult);
           }
-          if (prevManual == null) {
-            return prevEffective ?? null;
-          }
           if (upstreamVal != null && upstreamIsUsd) {
             return computeEffectiveCallPrice(upstreamVal, mult);
+          }
+          if (prevManual == null) {
+            return prevEffective ?? null;
           }
           return null;
         };
@@ -2108,11 +2108,11 @@ const ModelRow = memo(function ModelRow({
                     if (trimmed !== "") {
                       return computeEffectiveCallPrice(trimmed, accountMultiplier);
                     }
-                    if (prevManual == null) {
-                      return serverEffective ?? null;
-                    }
                     if (upstreamVal != null && upstreamIsUsd) {
                       return computeEffectiveCallPrice(upstreamVal, accountMultiplier);
+                    }
+                    if (prevManual == null) {
+                      return serverEffective ?? null;
                     }
                     return null;
                   };
