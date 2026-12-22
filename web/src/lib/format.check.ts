@@ -12,6 +12,10 @@ function equal(actual: unknown, expected: unknown) {
 
 equal(statusTone(200, "upstream_protocol_error"), "danger");
 equal(statusTone(200, "client_gone"), "warn");
+equal(statusTone(200, "cyber_policy"), "warn");
+equal(statusTone(200, "context_length_exceeded"), "warn");
+equal(statusTone(200, "content_filtered"), "warn");
+equal(statusTone(200, "session_unroutable"), "warn");
 equal(statusTone(200, null), "success");
 equal(formatTokenPair(123, null), "123 / 未知");
 equal(formatTokenPair(null, 5), "未知 / 5");
