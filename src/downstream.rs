@@ -1139,7 +1139,7 @@ fn evaluate_snapshot(
                     });
                 }
             }
-        } else if hint.is_some() {
+        } else if hint.is_some() && dm.quote.video_per_sec.is_some() {
             if let (Some(up_base), Some(down_base)) =
                 (upstream_quote.video_per_sec, dm.quote.video_per_sec)
                 && up_base > Multiplier::ZERO
@@ -1694,6 +1694,15 @@ pub async fn sync_group_multipliers_from_downstream(state: &crate::app::AppState
                 let latest_view = state.runtime.downstream.view();
                 let latest_snap = latest_view.snapshot();
                 let commit_now = crate::storage::now_unix();
+                let persisted_cfg = match tx.get_app_setting(SETTINGS_KEY).await? {
+                    Some(raw) => serde_json::from_str::<Config>(&raw).unwrap_or_default(),
+                    None => Config::default(),
+                };
+                if !persisted_cfg.enabled
+                    || origin_key(&persisted_cfg.base_url) != latest_snap.source_origin
+                {
+                    return Ok(Vec::new());
+                }
                 if !latest_snap.enabled
                     || latest_snap.groups.is_empty()
                     || latest_snap.is_stale(commit_now)

@@ -1733,8 +1733,10 @@ async fn independent_image_rate_survives_group_multiplier_sync_and_patch_realign
         .expect("应返回分组行");
     let alert_texts: Vec<&str> = group_row["alerts"]
         .as_array()
-        .map(|arr| arr.iter().filter_map(|a| a["message"].as_str()).collect())
-        .unwrap_or_default();
+        .expect("分组行应包含 alerts 数组")
+        .iter()
+        .map(|a| a["text"].as_str().expect("告警对象应包含字符串字段 text"))
+        .collect();
     assert!(
         !alert_texts
             .iter()

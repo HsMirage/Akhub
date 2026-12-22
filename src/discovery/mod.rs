@@ -1328,6 +1328,14 @@ async fn fetch_call_price_resolution(
 /// 先按明确 HTTP 状态区分瞬态（429/5xx）与非瞬态（4xx，如 404 端点不存在），再检查
 /// 传输/超时错误，避免把带通用“请求失败”包装文案的 404 误判为瞬态故障。
 fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
+    if err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::security::url_guard::UrlGuardError>(),
+            Some(crate::security::url_guard::UrlGuardError::ResolutionFailed { .. })
+        )
+    }) {
+        return true;
+    }
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
     if text.contains("状态码 429")
@@ -2071,5 +2079,18 @@ mod tests {
         assert!(is_transient_price_probe_error(&anyhow::anyhow!(
             "上游连接失败"
         )));
+        let dns_err: anyhow::Error = anyhow::Error::new(
+            crate::security::url_guard::UrlGuardError::ResolutionFailed {
+                host: "example.invalid".into(),
+                source: std::io::Error::other("temporary dns failure"),
+            },
+        )
+        .context("探测定价接口失败");
+        assert!(is_transient_price_probe_error(&dns_err));
+        let blocked_err: anyhow::Error =
+            anyhow::Error::new(crate::security::url_guard::UrlGuardError::BlockedAddress(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ));
+        assert!(!is_transient_price_probe_error(&blocked_err));
     }
 }
