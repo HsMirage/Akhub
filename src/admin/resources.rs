@@ -563,13 +563,36 @@ fn group_alerts(
     }
 
     // 账号维度：硬停与倍率问题都会让整个分组掉能力，所以按账号去重后再报。
+    // 计算每个账号在本组各模型下的最大适用上限（考虑独立图片/视频倍率），避免宽限期误判。
+    let mut account_limits: HashMap<&str, Multiplier> = HashMap::new();
+    for (model_name, model) in &view.models {
+        for target in &model.targets {
+            if !target.account.enabled {
+                continue;
+            }
+            let eff_limit =
+                down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
+            account_limits
+                .entry(target.account.id.as_str())
+                .and_modify(|cur| {
+                    if eff_limit > *cur {
+                        *cur = eff_limit;
+                    }
+                })
+                .or_insert(eff_limit);
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let (mut hard_stopped, mut stale, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     for target in view.models.values().flat_map(|m| m.targets.iter()) {
         if !target.account.enabled || !seen.insert(target.account.id.clone()) {
             continue;
         }
-        let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
+        let account_limit = account_limits
+            .get(target.account.id.as_str())
+            .copied()
+            .unwrap_or(group.multiplier_limit);
+        let effective = multipliers.effective(&target.account, account_limit, now);
         match effective.status {
             crate::multiplier::Status::Unknown => unknown.push(target.account.name.clone()),
             crate::multiplier::Status::Stale => stale.push(target.account.name.clone()),
@@ -660,9 +683,10 @@ fn group_alerts(
         for target in &model.targets {
             total += 1;
             let enabled = target.account.enabled && target.target.enabled;
-            let effective = multipliers.effective(&target.account, group.multiplier_limit, now);
-            let multiplier_ok =
-                effective.status.is_usable() && effective.value <= group.multiplier_limit;
+            let eff_limit =
+                down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
+            let effective = multipliers.effective(&target.account, eff_limit, now);
+            let multiplier_ok = effective.status.is_usable() && effective.value <= eff_limit;
             let account = state.runtime.health.account(&target.account.id);
             let target_state = state.runtime.health.target(&target.target.id);
             // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
@@ -860,57 +884,83 @@ pub async fn update_group(
     Path(id): Path<String>,
     Json(patch): Json<GroupPatch>,
 ) -> AdminResult<Json<GroupDto>> {
-    let mut group = find_group(&state, &id).await?;
-    let prev_name = group.name.clone();
-    let prev_down_id = group.downstream_group_id;
-    let prev_down_name = group.downstream_group_name.clone();
-    let prev_enforce = group.enforce_downstream_price;
-    if let Some(name) = patch.name {
-        group.name = require_name(&name, "分组名称")?;
-    }
-    if let Some(limit) = patch.multiplier_limit {
-        group.multiplier_limit = limit;
-    }
-    if let Some(weights) = patch.weights {
-        group.weights = validate_weights(weights)?;
-    }
-    if let Some(max_wait) = patch.max_wait_secs {
-        group.max_wait_secs = validate_max_wait(Some(max_wait))?;
-    }
-    if let Some(allow) = patch.allow_managed_background {
-        group.allow_managed_background = allow;
-    }
-    if let Some(capacity) = patch.queue_capacity {
-        group.queue_capacity = capacity;
-    }
-    if let Some(allow) = patch.allow_degrade {
-        group.allow_degrade = allow;
-    }
-    if let Some(down_id) = patch.downstream_group_id {
-        group.downstream_group_id = (down_id > 0).then_some(down_id);
-    }
-    if let Some(down_name) = patch.downstream_group_name {
-        let trimmed = down_name.trim().to_string();
-        group.downstream_group_name = (!trimmed.is_empty()).then_some(trimmed);
-    }
-    if let Some(enforce) = patch.enforce_downstream_price {
-        group.enforce_downstream_price = enforce;
-    }
-    let rebind_downstream = group.name != prev_name
-        || group.downstream_group_id != prev_down_id
-        || group.downstream_group_name != prev_down_name
-        || (!prev_enforce && group.enforce_downstream_price)
-        || patch.multiplier_limit.is_some();
-    if let Some(call_limit) = parse_call_price_patch(patch.call_price_limit.as_ref())? {
-        group.call_price_limit = call_limit;
-    }
-    if let Some(lowest_first) = patch.per_call_lowest_price_first {
-        group.per_call_lowest_price_first = lowest_first;
-    }
+    let validated_name = match patch.name {
+        Some(name) => Some(require_name(&name, "分组名称")?),
+        None => None,
+    };
+    let validated_weights = match patch.weights {
+        Some(weights) => Some(validate_weights(weights)?),
+        None => None,
+    };
+    let validated_max_wait = match patch.max_wait_secs {
+        Some(max_wait) => Some(validate_max_wait(Some(max_wait))?),
+        None => None,
+    };
+    let validated_call_limit = parse_call_price_patch(patch.call_price_limit.as_ref())?;
+    let patched_multiplier_limit = patch.multiplier_limit;
+    let patched_allow_managed_background = patch.allow_managed_background;
+    let patched_queue_capacity = patch.queue_capacity;
+    let patched_allow_degrade = patch.allow_degrade;
+    let patched_down_id = patch.downstream_group_id;
+    let patched_down_name = patch.downstream_group_name;
+    let patched_enforce = patch.enforce_downstream_price;
+    let patched_lowest_first = patch.per_call_lowest_price_first;
 
     let group = state
         .write_config(admin.revision, async |tx| -> AdminResult<Group> {
-            let mut group = group;
+            let mut group = tx
+                .list_groups()
+                .await
+                .map_err(AdminError::internal)?
+                .into_iter()
+                .find(|g| g.id == id)
+                .ok_or_else(|| AdminError::not_found("分组不存在"))?;
+            let prev_name = group.name.clone();
+            let prev_down_id = group.downstream_group_id;
+            let prev_down_name = group.downstream_group_name.clone();
+            let prev_enforce = group.enforce_downstream_price;
+            if let Some(name) = validated_name.clone() {
+                group.name = name;
+            }
+            if let Some(limit) = patched_multiplier_limit {
+                group.multiplier_limit = limit;
+            }
+            if let Some(weights) = validated_weights {
+                group.weights = weights;
+            }
+            if let Some(max_wait) = validated_max_wait {
+                group.max_wait_secs = max_wait;
+            }
+            if let Some(allow) = patched_allow_managed_background {
+                group.allow_managed_background = allow;
+            }
+            if let Some(capacity) = patched_queue_capacity {
+                group.queue_capacity = capacity;
+            }
+            if let Some(allow) = patched_allow_degrade {
+                group.allow_degrade = allow;
+            }
+            if let Some(down_id) = patched_down_id {
+                group.downstream_group_id = (down_id > 0).then_some(down_id);
+            }
+            if let Some(down_name) = patched_down_name.as_deref() {
+                let trimmed = down_name.trim().to_string();
+                group.downstream_group_name = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(enforce) = patched_enforce {
+                group.enforce_downstream_price = enforce;
+            }
+            if let Some(call_limit) = validated_call_limit {
+                group.call_price_limit = call_limit;
+            }
+            if let Some(lowest_first) = patched_lowest_first {
+                group.per_call_lowest_price_first = lowest_first;
+            }
+            let rebind_downstream = group.name != prev_name
+                || group.downstream_group_id != prev_down_id
+                || group.downstream_group_name != prev_down_name
+                || (!prev_enforce && group.enforce_downstream_price)
+                || patched_multiplier_limit.is_some();
             if group.enforce_downstream_price && rebind_downstream {
                 let down_view = state.runtime.downstream.view();
                 let snap = down_view.snapshot();

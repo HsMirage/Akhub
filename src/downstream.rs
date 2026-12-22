@@ -1010,69 +1010,7 @@ fn evaluate_snapshot(
             return None;
         }
 
-        let up_cands = hint
-            .map(|h| h.call_candidates_for(target.upstream_price.billing_mode))
-            .unwrap_or(&[]);
-        let down_cands = hint
-            .map(|h| h.call_candidates_for(dm.quote.billing_mode))
-            .unwrap_or(&[]);
-        if !up_cands.is_empty() || !down_cands.is_empty() {
-            if let (Some((up_tier, cost)), Some((_, down_base))) = (
-                target.effective_call_price_for_candidates(upstream_effective_mult, up_cands),
-                dm.quote.call_price_for_candidates(down_cands),
-            ) && cost > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
-            {
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    let tier_label = up_tier.map(|t| format!("（{t} 档）")).unwrap_or_default();
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name}{tier_label} 按次价 {cost} 高于下游「{}」售价 {sell}",
-                            target.account.name, dg.name
-                        ),
-                    });
-                }
-            }
-        } else if hint.is_some() {
-            // 真实请求但未携带尺寸/档位：保守取默认价与优选默认档（如 1K）的较小值核价，防止无尺寸请求倒挂亏本。
-            if let (Some(up_base), Some(down_base)) = (
-                upstream_call_base,
-                conservative_default_call_price(&dm.quote),
-            ) && up_base > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
-            {
-                let cost = up_base.mul_ceil(upstream_effective_mult);
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name} 按次价 {cost} 高于下游「{}」售价 {sell}",
-                            target.account.name, dg.name
-                        ),
-                    });
-                }
-            }
-        } else {
-            // 静态检查：先对比默认单价（已剔除高于全部档位的残留虚高值），再检查全部可比档位是否整体倒挂。
-            if let (Some(up_base), Some(down_base)) = (upstream_call_base, dm.quote.call_price)
-                && up_base > Multiplier::ZERO
-                && down_base >= Multiplier::ZERO
-            {
-                let cost = up_base.mul_ceil(upstream_effective_mult);
-                let sell = mul_floor(down_base, down_model_mult);
-                if cost > sell {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name} 按次价 {cost} 高于下游「{}」售价 {sell}",
-                            target.account.name, dg.name
-                        ),
-                    });
-                }
-            }
+        let all_call_tiers_inverted = || -> Option<BlockDecision> {
             let mut compared = 0usize;
             let mut inverted = 0usize;
             let mut first_reason = None;
@@ -1099,11 +1037,67 @@ fn evaluate_snapshot(
                     }
                 }
             }
-            if compared > 0 && inverted == compared {
-                return Some(BlockDecision {
-                    kind: BlockKind::PriceExceeded,
-                    reason: first_reason.unwrap_or_default(),
-                });
+            (compared > 0 && inverted == compared).then(|| BlockDecision {
+                kind: BlockKind::PriceExceeded,
+                reason: first_reason.unwrap_or_default(),
+            })
+        };
+
+        if let Some(req_hint) = hint {
+            let up_cands = req_hint.call_candidates_for(target.upstream_price.billing_mode);
+            let down_cands = req_hint.call_candidates_for(dm.quote.billing_mode);
+            let up_resolved =
+                target.effective_call_price_for_candidates(upstream_effective_mult, up_cands);
+            // 若候选命中明确下游档位（如 4K）使用该档售价；未命中任何档位（无尺寸或如 "quality":"auto"）
+            // 一律回退到保守默认售价，避免默认档倒挂被放行。
+            let down_resolved = match dm.quote.call_price_for_candidates(down_cands) {
+                Some((Some(tier), base)) => Some((Some(tier), base)),
+                _ => conservative_default_call_price(&dm.quote).map(|base| (None, base)),
+            };
+            if let (Some((up_tier, cost)), Some((_, down_base))) =
+                (up_resolved.as_ref(), down_resolved)
+                && *cost > Multiplier::ZERO
+                && down_base >= Multiplier::ZERO
+            {
+                let sell = mul_floor(down_base, down_model_mult);
+                if *cost > sell {
+                    let tier_label = up_tier
+                        .as_deref()
+                        .map(|t| format!("（{t} 档）"))
+                        .unwrap_or_default();
+                    return Some(BlockDecision {
+                        kind: BlockKind::PriceExceeded,
+                        reason: format!(
+                            "账号「{}」模型 {logical_model_name}{tier_label} 按次价 {cost} 高于下游「{}」售价 {sell}",
+                            target.account.name, dg.name
+                        ),
+                    });
+                }
+            } else if up_resolved.is_none()
+                && let Some(decision) = all_call_tiers_inverted()
+            {
+                return Some(decision);
+            }
+        } else {
+            // 静态检查：先对比默认单价（已剔除高于全部档位的残留虚高值），再检查全部可比档位是否整体倒挂。
+            if let (Some(up_base), Some(down_base)) = (upstream_call_base, dm.quote.call_price)
+                && up_base > Multiplier::ZERO
+                && down_base >= Multiplier::ZERO
+            {
+                let cost = up_base.mul_ceil(upstream_effective_mult);
+                let sell = mul_floor(down_base, down_model_mult);
+                if cost > sell {
+                    return Some(BlockDecision {
+                        kind: BlockKind::PriceExceeded,
+                        reason: format!(
+                            "账号「{}」模型 {logical_model_name} 按次价 {cost} 高于下游「{}」售价 {sell}",
+                            target.account.name, dg.name
+                        ),
+                    });
+                }
+            }
+            if let Some(decision) = all_call_tiers_inverted() {
+                return Some(decision);
             }
         }
         return None;
@@ -3166,6 +3160,51 @@ mod tests {
             )
             .expect("无尺寸真实请求应按收紧后的默认价 0.01 拦截 0.015");
         assert_eq!(no_size_decision.kind, BlockKind::PriceExceeded);
+
+        // 携带未命中下游分档的候选（如 quality: "auto"）同样必须回退保守默认价 0.01 拦截。
+        let auto_quality_hint =
+            RequestPricingHint::from_request_body(&json!({ "quality": "auto" }));
+        let auto_quality_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &mid_upstream,
+                "gpt-image-2.6",
+                m("1.0"),
+                Some(&auto_quality_hint),
+                now,
+            )
+            .expect("未命中分档的 quality=auto 请求应按保守默认价 0.01 拦截 0.015");
+        assert_eq!(auto_quality_decision.kind, BlockKind::PriceExceeded);
+
+        // 上游仅有分档报价（无 upstream_call_price / manual_call_price）且全档倒挂时，无尺寸请求也必须拦截。
+        let tiered_only_over = test_target(
+            "tiered-only-over",
+            "gpt-image-2.6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: None,
+                call_price_tiers: std::collections::BTreeMap::from([
+                    ("1k".into(), m("0.03")),
+                    ("2k".into(), m("0.04")),
+                    ("4k".into(), m("0.05")),
+                ]),
+                ..Default::default()
+            },
+        );
+        let tiered_no_size_decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &tiered_only_over,
+                "gpt-image-2.6",
+                m("1.0"),
+                Some(&RequestPricingHint::default()),
+                now,
+            )
+            .expect("上游仅有分档报价且全档倒挂时，无尺寸请求必须拦截");
+        assert_eq!(tiered_no_size_decision.kind, BlockKind::PriceExceeded);
         let hint_4k = RequestPricingHint::from_request_body(&json!({ "size": "4096x4096" }));
         assert!(
             reg.view()

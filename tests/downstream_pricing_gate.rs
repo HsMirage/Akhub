@@ -1716,6 +1716,50 @@ async fn independent_image_rate_survives_group_multiplier_sync_and_patch_realign
         .unwrap();
     assert_eq!(row["status"], "active", "{row}");
 
+    // 3b. 分组列表告警不得把独立图片倍率的可用目标误判为"调度目标当前全部不可用"。
+    let groups_resp: Value = admin
+        .get(format!("{}/admin/api/groups", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_row = groups_resp["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == group_id)
+        .expect("应返回分组行");
+    let alert_texts: Vec<&str> = group_row["alerts"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|a| a["message"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !alert_texts
+            .iter()
+            .any(|msg| msg.contains("全部不可用") || msg.contains("倍率")),
+        "独立图片倍率可用目标不应触发分组不可用或倍率告警: {alert_texts:?}"
+    );
+
+    // 3c. 无关字段 PATCH（如 queue_capacity）不应覆盖后台已同步的 multiplier_limit。
+    let patched_queue: Value = admin
+        .patch(format!("{}/admin/api/groups/{group_id}", hub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({ "queue_capacity": 88 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_queue["queue_capacity"], 88);
+    assert_eq!(
+        patched_queue["multiplier_limit"], "0.2",
+        "无关字段 PATCH 应保留最新同步的 multiplier_limit"
+    );
+
     let patched: Value = admin
         .patch(format!("{}/admin/api/groups/{group_id}", hub.base_url))
         .header("x-akhub-csrf", "1")
@@ -1782,5 +1826,250 @@ async fn manual_probe_transient_503_is_not_classified_as_unsupported_pricing() {
     assert!(
         msg.contains("自动探测上游价格临时失败") && !msg.contains("未能从上游自动获取按次价格"),
         "503 临时故障不得归类为不支持定价接口: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn manual_probe_404_is_unsupported_and_tiered_only_v1_models_pricing_succeeds() {
+    // 1) 全部端点返回 404 时，应判定为不支持自动定价，不得误归类为瞬态故障。
+    let app_404 = Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+    let listener_404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_404 = format!("http://{}", listener_404.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_404, app_404).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "probe-404-grp".into();
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+    })
+    .await;
+
+    let wired_404 = wire_target(
+        &hub,
+        TargetSpec::new(
+            "manual-404",
+            &url_404,
+            Protocol::OpenAiChat,
+            "gpt-image-2.6",
+            "gpt-image-2.6",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    let account_404 = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == wired_404.account_id)
+        .unwrap();
+    let err = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account_404,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .expect_err("全部 404 应返回不支持定价错误");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("未能从上游自动获取按次价格") && !msg.contains("自动探测上游价格临时失败"),
+        "404 不得被包装文案误判为瞬态失败: {msg}"
+    );
+
+    // 2) `/v1/models` 仅返回按尺寸分档（无顶层 per_request_price）时，Manual 模式也必须识别为已含按次价并保存。
+    let tiered_only_app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "tiered-img-model",
+                        "object": "model",
+                        "pricing": {
+                            "billing_mode": "image",
+                            "by_size": {
+                                "1K": 0.015,
+                                "4K": 0.04
+                            }
+                        }
+                    }]
+                }))
+            }),
+        )
+        .fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+    let listener_tiered = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_tiered = format!("http://{}", listener_tiered.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_tiered, tiered_only_app).await;
+    });
+
+    let wired_tiered = wire_target(
+        &hub,
+        TargetSpec::new(
+            "manual-tiered-only",
+            &url_tiered,
+            Protocol::OpenAiChat,
+            "tiered-img-model",
+            "tiered-img-model",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired_tiered.account_id,
+            &AccountModelRow {
+                upstream_model: "tiered-img-model".into(),
+                public_name: "tiered-img-model".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote::default(),
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let account_tiered = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == wired_tiered.account_id)
+        .unwrap();
+    let report = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account_tiered,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.priced_models, 1);
+    let rows = hub
+        .state
+        .store
+        .list_account_models(&wired_tiered.account_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].upstream_price.call_price_tiers.get("1k").copied(),
+        Some(Multiplier::parse("0.015").unwrap())
+    );
+    assert_eq!(
+        rows[0].upstream_price.call_price_tiers.get("4k").copied(),
+        Some(Multiplier::parse("0.04").unwrap())
+    );
+
+    // 3) 当 `/v1/models` 同时包含纯分档按次模型与按 token 模型时，应直接短路，不打后续回退探测端点。
+    let fallback_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fallback_hits_ref = Arc::clone(&fallback_hits);
+    let tiered_plus_token_app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "tiered-img-model",
+                            "object": "model",
+                            "pricing": {
+                                "billing_mode": "image",
+                                "by_size": {
+                                    "1K": 0.015,
+                                    "4K": 0.04
+                                }
+                            }
+                        },
+                        {
+                            "id": "gpt-4o",
+                            "object": "model",
+                            "pricing": {
+                                "billing_mode": "token",
+                                "input_price_per_million": 2.5,
+                                "output_price_per_million": 10.0
+                            }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .fallback(move || {
+            let hits = Arc::clone(&fallback_hits_ref);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+    let listener_combo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_combo = format!("http://{}", listener_combo.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_combo, tiered_plus_token_app).await;
+    });
+    let wired_combo = wire_target(
+        &hub,
+        TargetSpec::new(
+            "manual-tiered-combo",
+            &url_combo,
+            Protocol::OpenAiChat,
+            "tiered-img-model",
+            "tiered-img-model",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired_combo.account_id,
+            &AccountModelRow {
+                upstream_model: "tiered-img-model".into(),
+                public_name: "tiered-img-model".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote::default(),
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let account_combo = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == wired_combo.account_id)
+        .unwrap();
+    let report_combo = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account_combo,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report_combo.priced_models, 1);
+    assert_eq!(
+        fallback_hits.load(Ordering::SeqCst),
+        0,
+        "同时具备纯分档按次价与 token 价时应直接短路，不再打后续探测端点"
     );
 }

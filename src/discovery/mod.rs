@@ -1118,7 +1118,12 @@ async fn fetch_call_price_resolution(
                     account_models = cat.entries.iter().map(|e| e.id.clone()).collect();
                 }
                 if cat.has_pricing_metadata {
-                    let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                    let models_has_call = cat.entries.iter().any(|e| {
+                        e.call_price.is_some()
+                            || e.price_quote
+                                .as_ref()
+                                .is_some_and(|q| q.has_any_call_price())
+                    });
                     let models_has_token = cat.entries.iter().any(|e| {
                         e.price_quote.as_ref().is_some_and(|q| {
                             q.billing_mode == crate::multiplier::probe::PriceBillingMode::Token
@@ -1188,7 +1193,12 @@ async fn fetch_call_price_resolution(
             };
             match fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await {
                 Ok((cat, _, _)) if cat.has_pricing_metadata => {
-                    let models_has_call = cat.entries.iter().any(|e| e.call_price.is_some());
+                    let models_has_call = cat.entries.iter().any(|e| {
+                        e.call_price.is_some()
+                            || e.price_quote
+                                .as_ref()
+                                .is_some_and(|q| q.has_any_call_price())
+                    });
                     let models_has_video = cat.entries.iter().any(|e| {
                         e.price_quote
                             .as_ref()
@@ -1315,15 +1325,22 @@ async fn fetch_call_price_resolution(
 
 /// 判断一次上游价格探测错误是否属于瞬态故障（网络抖动、超时、429、5xx）。
 ///
-/// 命中时不能断言上游没有自动定价接口，应保留短退避重试，避免把临时波动误判为长退避。
+/// 先按明确 HTTP 状态区分瞬态（429/5xx）与非瞬态（4xx，如 404 端点不存在），再检查
+/// 传输/超时错误，避免把带通用“请求失败”包装文案的 404 误判为瞬态故障。
 fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
-    text.contains("状态码 429")
+    if text.contains("状态码 429")
         || text.contains("HTTP 429")
         || text.contains("状态码 5")
         || text.contains("HTTP 5")
-        || lower.contains("timed out")
+    {
+        return true;
+    }
+    if text.contains("状态码 4") || text.contains("HTTP 4") {
+        return false;
+    }
+    lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection refused")
         || lower.contains("connection reset")
@@ -1332,7 +1349,6 @@ fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
         || lower.contains("error sending request")
         || text.contains("超时")
         || text.contains("连接失败")
-        || text.contains("请求失败")
 }
 
 async fn fetch_sub2api_plaza_with_hints(
@@ -2027,5 +2043,33 @@ mod tests {
             assert_eq!(names, vec!["gemini-4-argon"]);
             srv.abort();
         }
+    }
+
+    #[test]
+    fn transient_price_probe_error_distinguishes_4xx_from_429_5xx_and_transport() {
+        assert!(!is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: 上游返回状态码 404"
+        )));
+        assert!(!is_transient_price_probe_error(&anyhow::anyhow!(
+            "探测定价接口失败: HTTP 404 Not Found"
+        )));
+        assert!(!is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: 上游返回状态码 401"
+        )));
+        assert!(is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: 上游返回状态码 429"
+        )));
+        assert!(is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: 上游返回状态码 503"
+        )));
+        assert!(is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: HTTP 502 Bad Gateway"
+        )));
+        assert!(is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游模型列表请求失败: operation timed out"
+        )));
+        assert!(is_transient_price_probe_error(&anyhow::anyhow!(
+            "上游连接失败"
+        )));
     }
 }
