@@ -59,6 +59,8 @@ pub struct AccountModelRow {
     pub upstream_call_price: Option<Multiplier>,
     /// 管理员手动配置的按次基准单价覆盖；非空时优先于 `upstream_call_price`。
     pub manual_call_price: Option<Multiplier>,
+    /// 管理员手动配置的 Token 基准单价覆盖（USD/MTok，未乘有效倍率）；非空字段优先于 `upstream_price`。
+    pub manual_token_prices: crate::multiplier::probe::ManualTokenPrices,
     /// 模型级媒体端点能力覆盖；非空时优先于账号级 `media_capabilities`。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 上游模型基准价格快照（含 Token 计费模式与单价，供下游定价门控逐维比对）。
@@ -309,6 +311,20 @@ fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow
             .try_get::<Option<i64>, _>("upstream_cache_write_price")?
             .map(Multiplier::from_raw),
     };
+    let manual_token_prices = crate::multiplier::probe::ManualTokenPrices {
+        input_per_mtok: row
+            .try_get::<Option<i64>, _>("manual_input_price")?
+            .map(Multiplier::from_raw),
+        output_per_mtok: row
+            .try_get::<Option<i64>, _>("manual_output_price")?
+            .map(Multiplier::from_raw),
+        cache_read_per_mtok: row
+            .try_get::<Option<i64>, _>("manual_cache_read_price")?
+            .map(Multiplier::from_raw),
+        cache_write_per_mtok: row
+            .try_get::<Option<i64>, _>("manual_cache_write_price")?
+            .map(Multiplier::from_raw),
+    };
     Ok(AccountModelRow {
         upstream_model: row.try_get("upstream_model")?,
         public_name: row.try_get("public_name")?,
@@ -319,6 +335,7 @@ fn row_to_account_model(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelRow
         manual_call_price: row
             .try_get::<Option<i64>, _>("manual_call_price")?
             .map(Multiplier::from_raw),
+        manual_token_prices,
         media_capabilities: parse_media_capabilities_column(
             row.try_get::<Option<String>, _>("media_capabilities")?,
         )?,
@@ -1232,8 +1249,10 @@ impl ConfigTx {
                     media_capabilities, upstream_billing_mode, upstream_price_currency,
                     upstream_input_price, upstream_output_price, upstream_cache_read_price,
                     upstream_cache_write_price, upstream_call_price_tiers,
-                    upstream_video_price, upstream_video_price_tiers, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    upstream_video_price, upstream_video_price_tiers,
+                    manual_input_price, manual_output_price, manual_cache_read_price,
+                    manual_cache_write_price, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, upstream_model) DO UPDATE SET
                     public_name = excluded.public_name,
                     selected = excluded.selected,
@@ -1250,7 +1269,11 @@ impl ConfigTx {
                     upstream_cache_write_price = excluded.upstream_cache_write_price,
                     upstream_call_price_tiers = excluded.upstream_call_price_tiers,
                     upstream_video_price = excluded.upstream_video_price,
-                    upstream_video_price_tiers = excluded.upstream_video_price_tiers",
+                    upstream_video_price_tiers = excluded.upstream_video_price_tiers,
+                    manual_input_price = excluded.manual_input_price,
+                    manual_output_price = excluded.manual_output_price,
+                    manual_cache_read_price = excluded.manual_cache_read_price,
+                    manual_cache_write_price = excluded.manual_cache_write_price",
             )
             .bind(account_id)
             .bind(&row.upstream_model)
@@ -1284,6 +1307,18 @@ impl ConfigTx {
             .bind(crate::multiplier::probe::serialize_price_tiers(
                 &row.upstream_price.video_price_tiers,
             ))
+            .bind(row.manual_token_prices.input_per_mtok.map(Multiplier::raw))
+            .bind(row.manual_token_prices.output_per_mtok.map(Multiplier::raw))
+            .bind(
+                row.manual_token_prices
+                    .cache_read_per_mtok
+                    .map(Multiplier::raw),
+            )
+            .bind(
+                row.manual_token_prices
+                    .cache_write_per_mtok
+                    .map(Multiplier::raw),
+            )
             .bind(row.discovered_at)
             .execute(self.conn())
             .await

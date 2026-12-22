@@ -187,6 +187,12 @@ async fn per_call_pricing_fields_round_trip_and_legacy_backups_default_safely() 
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.03").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: akhub::multiplier::probe::ManualTokenPrices {
+                    input_per_mtok: Some(Multiplier::parse("0.8").unwrap()),
+                    output_per_mtok: Some(Multiplier::parse("3.2").unwrap()),
+                    cache_read_per_mtok: Some(Multiplier::parse("0.02").unwrap()),
+                    cache_write_per_mtok: Some(Multiplier::parse("1.0").unwrap()),
+                },
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Video,
@@ -252,6 +258,22 @@ async fn per_call_pricing_fields_round_trip_and_legacy_backups_default_safely() 
     assert_eq!(
         restored_am.upstream_price.video_price_tiers.get("1080p"),
         Some(&Multiplier::parse("0.30").unwrap())
+    );
+    assert_eq!(
+        restored_am.manual_token_prices.input_per_mtok,
+        Some(Multiplier::parse("0.8").unwrap())
+    );
+    assert_eq!(
+        restored_am.manual_token_prices.output_per_mtok,
+        Some(Multiplier::parse("3.2").unwrap())
+    );
+    assert_eq!(
+        restored_am.manual_token_prices.cache_read_per_mtok,
+        Some(Multiplier::parse("0.02").unwrap())
+    );
+    assert_eq!(
+        restored_am.manual_token_prices.cache_write_per_mtok,
+        Some(Multiplier::parse("1.0").unwrap())
     );
 
     // 模拟旧版备份去掉新字段，恢复时应回退到安全默认值。

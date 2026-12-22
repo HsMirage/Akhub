@@ -493,6 +493,10 @@ export const api = {
       alias?: string;
       selected?: boolean;
       manual_call_price?: string | null;
+      manual_input_price?: string | null;
+      manual_output_price?: string | null;
+      manual_cache_read_price?: string | null;
+      manual_cache_write_price?: string | null;
       media_capabilities?: MediaCapability[] | null;
       delete?: boolean;
     }[],

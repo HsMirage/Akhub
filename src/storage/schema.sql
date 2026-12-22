@@ -463,6 +463,11 @@ CREATE TABLE IF NOT EXISTS account_models (
     upstream_call_price_tiers  TEXT,
     upstream_video_price       INTEGER,
     upstream_video_price_tiers TEXT,
+    -- 管理员手动填写的 Token 基准单价覆盖（v36，USD/MTok 定点 10^6，未乘账号有效倍率）。
+    manual_input_price         INTEGER,
+    manual_output_price        INTEGER,
+    manual_cache_read_price    INTEGER,
+    manual_cache_write_price   INTEGER,
     discovered_at INTEGER NOT NULL,
     PRIMARY KEY (account_id, upstream_model)
 );

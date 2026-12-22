@@ -1693,6 +1693,10 @@ impl Store {
                         "upstream_call_price_tiers",
                         "upstream_video_price",
                         "upstream_video_price_tiers",
+                        "manual_input_price",
+                        "manual_output_price",
+                        "manual_cache_read_price",
+                        "manual_cache_write_price",
                         "discovered_at",
                     ],
                 )
@@ -1980,8 +1984,10 @@ impl Store {
                     media_capabilities, upstream_billing_mode, upstream_price_currency,
                     upstream_input_price, upstream_output_price, upstream_cache_read_price,
                     upstream_cache_write_price, upstream_call_price_tiers,
-                    upstream_video_price, upstream_video_price_tiers, discovered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    upstream_video_price, upstream_video_price_tiers,
+                    manual_input_price, manual_output_price, manual_cache_read_price,
+                    manual_cache_write_price, discovered_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(str_field(row, "account_id"))
             .bind(str_field(row, "upstream_model"))
@@ -2022,6 +2028,22 @@ impl Store {
                     str_opt_field(row, "upstream_video_price_tiers").as_deref(),
                 ),
             ))
+            .bind(
+                int_opt_field(row, "manual_input_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(
+                int_opt_field(row, "manual_output_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(
+                int_opt_field(row, "manual_cache_read_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
+            .bind(
+                int_opt_field(row, "manual_cache_write_price")
+                    .filter(|&v| (0..=1_000_000 * crate::domain::fixed::SCALE).contains(&v)),
+            )
             .bind(int_field(row, "discovered_at"))
             .execute(&mut *tx)
             .await?;

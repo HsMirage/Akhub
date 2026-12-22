@@ -490,6 +490,7 @@ async fn manual_account_syncs_jixu_openapi_pricing_and_registers_for_refresh() {
                     missing: false,
                     upstream_call_price: None,
                     manual_call_price: None,
+                    manual_token_prices: Default::default(),
                     media_capabilities: None,
                     upstream_price: Default::default(),
                     discovered_at: now,

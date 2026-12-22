@@ -926,6 +926,30 @@ impl PriceBillingMode {
     }
 }
 
+/// 管理员手动设定的 Token 基准单价覆盖（每百万 Token，USD/MTok，未乘账号有效倍率）。
+///
+/// 任一字段非空时优先于自动拉取的上游对应字段；未填字段继续沿用上游自动报价。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ManualTokenPrices {
+    pub input_per_mtok: Option<Multiplier>,
+    pub output_per_mtok: Option<Multiplier>,
+    pub cache_read_per_mtok: Option<Multiplier>,
+    pub cache_write_per_mtok: Option<Multiplier>,
+}
+
+impl ManualTokenPrices {
+    pub fn is_empty(&self) -> bool {
+        self.input_per_mtok.is_none()
+            && self.output_per_mtok.is_none()
+            && self.cache_read_per_mtok.is_none()
+            && self.cache_write_per_mtok.is_none()
+    }
+
+    pub fn is_any_set(&self) -> bool {
+        !self.is_empty()
+    }
+}
+
 /// 单个模型的基准价格快照（未乘账号或分组倍率）。
 ///
 /// - `call_price`：按次/按张单价（定点 `10^6`）

@@ -64,9 +64,27 @@ interface PendingChange {
   alias?: string;
   selected?: boolean;
   manual_call_price?: string | null;
+  manual_input_price?: string | null;
+  manual_output_price?: string | null;
+  manual_cache_read_price?: string | null;
+  manual_cache_write_price?: string | null;
   media_capabilities?: MediaCapability[] | null;
   delete?: boolean;
 }
+
+interface TokenPriceDraft {
+  input: string;
+  output: string;
+  cacheRead: string;
+  cacheWrite: string;
+}
+
+const EMPTY_TOKEN_DRAFT: TokenPriceDraft = {
+  input: "",
+  output: "",
+  cacheRead: "",
+  cacheWrite: "",
+};
 
 /** 提交给 `/models/apply` 的一行。 */
 type ModelChange = PendingChange & { upstream_model: string };
@@ -137,6 +155,7 @@ export function ModelSelectionDialog({
   const [editing, setEditing] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState("");
   const [editCallPrice, setEditCallPrice] = useState("");
+  const [editTokenPrices, setEditTokenPrices] = useState<TokenPriceDraft>(EMPTY_TOKEN_DRAFT);
   const [editMediaCaps, setEditMediaCaps] = useState<MediaCapability[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [newUpstream, setNewUpstream] = useState("");
@@ -503,6 +522,12 @@ export function ModelSelectionDialog({
       const row = current.find((item) => item.upstream_model === upstreamModel);
       setEditAlias(row && hasDownstreamName(row) ? row.public_name : "");
       setEditCallPrice(row?.manual_call_price ?? "");
+      setEditTokenPrices({
+        input: row?.manual_input_price ?? "",
+        output: row?.manual_output_price ?? "",
+        cacheRead: row?.manual_cache_read_price ?? "",
+        cacheWrite: row?.manual_cache_write_price ?? "",
+      });
       setEditMediaCaps(row?.media_capabilities ?? null);
       return current;
     });
@@ -512,6 +537,7 @@ export function ModelSelectionDialog({
     setEditing(null);
     setEditAlias("");
     setEditCallPrice("");
+    setEditTokenPrices(EMPTY_TOKEN_DRAFT);
     setEditMediaCaps(null);
   }, []);
 
@@ -522,10 +548,29 @@ export function ModelSelectionDialog({
       toast.error(`按次单价填写有误：${priceError}`);
       return;
     }
+    const tokenFields: [keyof TokenPriceDraft, string][] = [
+      ["input", "Token 输入基准价"],
+      ["output", "Token 输出基准价"],
+      ["cacheRead", "Token 缓存读基准价"],
+      ["cacheWrite", "Token 缓存写基准价"],
+    ];
+    for (const [key, label] of tokenFields) {
+      const err = validateOptionalCallPrice(editTokenPrices[key]);
+      if (err) {
+        toast.error(`${label}填写有误：${err}`);
+        return;
+      }
+    }
+    const normalizeOpt = (raw: string): string | null => {
+      const trimmed = raw.trim();
+      return trimmed === "" ? null : (computeEffectiveCallPrice(trimmed, "1") ?? trimmed);
+    };
     const alias = editAlias.trim();
-    const rawManualPrice = editCallPrice.trim();
-    const manualPrice =
-      rawManualPrice === "" ? null : (computeEffectiveCallPrice(rawManualPrice, "1") ?? rawManualPrice);
+    const manualPrice = normalizeOpt(editCallPrice);
+    const manualInput = normalizeOpt(editTokenPrices.input);
+    const manualOutput = normalizeOpt(editTokenPrices.output);
+    const manualCacheRead = normalizeOpt(editTokenPrices.cacheRead);
+    const manualCacheWrite = normalizeOpt(editTokenPrices.cacheWrite);
     const mult = account.effective_multiplier ?? "1";
     const originalRow = rows.find((item) => item.upstream_model === editing);
     const pendingMedia = pending.current.get(editing)?.media_capabilities;
@@ -536,38 +581,77 @@ export function ModelSelectionDialog({
       current.map((row) => {
         if (row.upstream_model !== editing) return row;
         const basePrice = manualPrice ?? row.upstream_call_price ?? null;
-        const source = manualPrice !== null
-          ? "manual"
-          : row.upstream_call_price != null
-            ? "upstream"
-            : null;
+        const source =
+          manualPrice !== null
+            ? "manual"
+            : row.upstream_call_price != null
+              ? "upstream"
+              : null;
+        const baseIn = manualInput ?? row.upstream_input_price ?? null;
+        const baseOut = manualOutput ?? row.upstream_output_price ?? null;
+        const baseCr = manualCacheRead ?? row.upstream_cache_read_price ?? null;
+        const baseCw = manualCacheWrite ?? row.upstream_cache_write_price ?? null;
         const updated: AccountModel = {
           ...row,
           public_name: alias === "" ? row.upstream_model : alias,
           manual_call_price: manualPrice,
           effective_call_price: computeEffectiveCallPrice(basePrice, mult),
           call_price_source: source,
+          manual_input_price: manualInput,
+          manual_output_price: manualOutput,
+          manual_cache_read_price: manualCacheRead,
+          manual_cache_write_price: manualCacheWrite,
+          effective_input_price: computeEffectiveCallPrice(baseIn, mult),
+          effective_output_price: computeEffectiveCallPrice(baseOut, mult),
+          effective_cache_read_price: computeEffectiveCallPrice(baseCr, mult),
+          effective_cache_write_price: computeEffectiveCallPrice(baseCw, mult),
           ...(mediaChanged ? { media_capabilities: editMediaCaps } : {}),
         };
         return { ...updated, exposed_names: exposedNames(updated, hideOriginal) };
       }),
     );
-    const draftPatch: PendingChange = { alias, manual_call_price: manualPrice };
+    const draftPatch: PendingChange = {
+      alias,
+      manual_call_price: manualPrice,
+      manual_input_price: manualInput,
+      manual_output_price: manualOutput,
+      manual_cache_read_price: manualCacheRead,
+      manual_cache_write_price: manualCacheWrite,
+    };
     if (mediaChanged) {
       draftPatch.media_capabilities = editMediaCaps;
     }
     queueDraft(editing, draftPatch);
     cancelEdit();
+    const hasManualToken =
+      manualInput !== null ||
+      manualOutput !== null ||
+      manualCacheRead !== null ||
+      manualCacheWrite !== null;
     setNotice(
       manualPrice !== null
         ? `已更新「${editing}」（按次基准价 ${manualPrice}/次），点右下角「保存」后生效。`
-        : mediaChanged
-          ? `已更新「${editing}」的媒体能力覆盖，点右下角「保存」后生效。`
-          : alias
-            ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
-            : `已更新「${editing}」配置，点「保存」后生效。`,
+        : hasManualToken
+          ? `已更新「${editing}」手动 Token 基准单价，点右下角「保存」后生效并重新核价。`
+          : mediaChanged
+            ? `已更新「${editing}」的媒体能力覆盖，点右下角「保存」后生效。`
+            : alias
+              ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
+              : `已更新「${editing}」配置，点「保存」后生效。`,
     );
-  }, [account, editing, editAlias, editCallPrice, editMediaCaps, rows, hideOriginal, queueDraft, cancelEdit, toast]);
+  }, [
+    account,
+    editing,
+    editAlias,
+    editCallPrice,
+    editTokenPrices,
+    editMediaCaps,
+    rows,
+    hideOriginal,
+    queueDraft,
+    cancelEdit,
+    toast,
+  ]);
 
   const saveHideOriginal = async (next: boolean) => {
     if (!account) return;
@@ -1318,8 +1402,8 @@ export function ModelSelectionDialog({
                     <th>上游模型名</th>
                     <th>下游模型名</th>
                     <th>下游可用名称</th>
-                    <th title="按次收费模型的有效单次价格（基准按次价 × 账号有效倍率）；未配置按次价的模型按倍率计费">
-                      按次价格
+                    <th title="模型折后实付价格（基础单价 × 账号有效倍率）与下游售价对比；点「编辑」可手动填写按次或 Token 单价">
+                      模型价格（折后实付）
                     </th>
                     <th>{managed ? "状态（后台托管）" : "状态（点击切换）"}</th>
                     <th />
@@ -1349,6 +1433,7 @@ export function ModelSelectionDialog({
                           locked={rowBusy}
                           editAlias={isEditing ? editAlias : ""}
                           editCallPrice={isEditing ? editCallPrice : ""}
+                          editTokenPrices={isEditing ? editTokenPrices : EMPTY_TOKEN_DRAFT}
                           editMediaCaps={isEditing ? editMediaCaps : null}
                           mergeSuggestions={isEditing ? mergeSuggestions : NO_NAMES}
                           existingNames={isEditing ? existingNames : NO_NAMES}
@@ -1356,6 +1441,7 @@ export function ModelSelectionDialog({
                           onCancelEdit={cancelEdit}
                           onAliasChange={setEditAlias}
                           onCallPriceChange={setEditCallPrice}
+                          onTokenPricesChange={setEditTokenPrices}
                           onMediaCapsChange={setEditMediaCaps}
                           onSave={saveEdit}
                           onToggle={toggleRow}
@@ -1445,6 +1531,7 @@ const ModelRow = memo(function ModelRow({
   selected,
   editAlias,
   editCallPrice,
+  editTokenPrices,
   editMediaCaps,
   mergeSuggestions,
   existingNames,
@@ -1452,6 +1539,7 @@ const ModelRow = memo(function ModelRow({
   onCancelEdit,
   onAliasChange,
   onCallPriceChange,
+  onTokenPricesChange,
   onMediaCapsChange,
   onSave,
   onToggle,
@@ -1474,6 +1562,7 @@ const ModelRow = memo(function ModelRow({
   selected: boolean;
   editAlias: string;
   editCallPrice: string;
+  editTokenPrices: TokenPriceDraft;
   editMediaCaps: MediaCapability[] | null;
   mergeSuggestions: string[];
   existingNames: string[];
@@ -1481,6 +1570,7 @@ const ModelRow = memo(function ModelRow({
   onCancelEdit: () => void;
   onAliasChange: (value: string) => void;
   onCallPriceChange: (value: string) => void;
+  onTokenPricesChange: (value: TokenPriceDraft) => void;
   onMediaCapsChange: (value: MediaCapability[] | null) => void;
   onSave: () => void;
   onToggle: (upstreamModel: string, selected: boolean) => void;
@@ -1623,29 +1713,62 @@ const ModelRow = memo(function ModelRow({
                   </span>
                 )}
             </div>
-          ) : row.upstream_billing_mode === "token" &&
-            (row.upstream_input_price != null || row.upstream_output_price != null) ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              <span className="mono text-faint" style={{ fontSize: 11 }}>
-                {(() => {
-                  const cur = (row.upstream_price_currency ?? "").trim().toUpperCase();
-                  const prefix =
-                    cur === "" || cur === "USD"
-                      ? "$"
-                      : cur === "CNY" || cur === "RMB"
-                        ? "¥"
-                        : `${cur} `;
-                  return `${prefix}${row.upstream_input_price ?? "—"} / ${prefix}${row.upstream_output_price ?? "—"}`;
-                })()}
+          ) : row.effective_input_price != null ||
+            row.effective_output_price != null ||
+            row.upstream_input_price != null ||
+            row.upstream_output_price != null ||
+            row.manual_input_price != null ||
+            row.manual_output_price != null ? (
+            <div className="stack" style={{ gap: 2 }}>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <span className="mono cell-strong" style={{ fontSize: 12 }}>
+                  入 ${row.effective_input_price ?? "—"} / 出 ${row.effective_output_price ?? "—"}
+                </span>
+                {(row.manual_input_price != null ||
+                  row.manual_output_price != null ||
+                  row.manual_cache_read_price != null ||
+                  row.manual_cache_write_price != null) && <Badge tone="info">手动</Badge>}
+              </div>
+              {(row.effective_cache_read_price != null || row.effective_cache_write_price != null) && (
+                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                  {[
+                    row.effective_cache_read_price != null
+                      ? `缓读 $${row.effective_cache_read_price}`
+                      : null,
+                    row.effective_cache_write_price != null
+                      ? `缓写 $${row.effective_cache_write_price}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              )}
+              <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                基准 {row.manual_input_price ?? row.upstream_input_price ?? "—"}/
+                {row.manual_output_price ?? row.upstream_output_price ?? "—"} × {accountMultiplier}
               </span>
-              <span className="text-faint" style={{ fontSize: 10 }}>
-                基准 / MTok
-              </span>
+              {(row.downstream_input_price != null || row.downstream_output_price != null) && (
+                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                  下游 入 ${row.downstream_input_price ?? "—"} / 出 $
+                  {row.downstream_output_price ?? "—"}
+                </span>
+              )}
             </div>
           ) : (
-            <span className="text-faint" style={{ fontSize: 12 }}>
-              按倍率
-            </span>
+            <div className="stack" style={{ gap: 2 }}>
+              <span className="text-faint" style={{ fontSize: 12 }}>
+                未获取到单价
+              </span>
+              {(row.downstream_input_price != null ||
+                row.downstream_output_price != null ||
+                row.downstream_call_price != null) && (
+                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
+                  {row.downstream_call_price != null
+                    ? `下游 ${row.downstream_call_price}/次`
+                    : `下游 入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`}
+                </span>
+              )}
+            </div>
           )}
         </td>
         <td>
@@ -1681,6 +1804,20 @@ const ModelRow = memo(function ModelRow({
               </button>
             )}
             {row.excluded && !row.missing && <Badge tone="warn">你停用过</Badge>}
+            {!row.missing && row.downstream_price_status === "missing_price" && (
+              <span title={row.downstream_price_reason ?? "缺价严格停调"}>
+                <Badge tone="danger" dot>
+                  缺价严格停调
+                </Badge>
+              </span>
+            )}
+            {!row.missing && row.downstream_price_status === "price_exceeded" && (
+              <span title={row.downstream_price_reason ?? "实付价高于下游售价"}>
+                <Badge tone="warn" dot>
+                  超下游售价
+                </Badge>
+              </span>
+            )}
           </div>
         </td>
         <td>
@@ -1811,6 +1948,120 @@ const ModelRow = memo(function ModelRow({
                   取消
                 </Button>
               </div>
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <div className="row" style={{ justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
+                <span className="field-label">
+                  手动 Token 基准单价覆盖（USD/MTok，倍率前，可选）
+                </span>
+                {(editTokenPrices.input.trim() !== "" ||
+                  editTokenPrices.output.trim() !== "" ||
+                  editTokenPrices.cacheRead.trim() !== "" ||
+                  editTokenPrices.cacheWrite.trim() !== "" ||
+                  row.manual_input_price != null ||
+                  row.manual_output_price != null ||
+                  row.manual_cache_read_price != null ||
+                  row.manual_cache_write_price != null) && (
+                  <button
+                    type="button"
+                    className="link-button"
+                    style={{ fontSize: 11.5 }}
+                    onClick={() => onTokenPricesChange(EMPTY_TOKEN_DRAFT)}
+                  >
+                    {row.upstream_input_price != null || row.upstream_output_price != null
+                      ? "恢复跟随上游"
+                      : "清空手动 Token 价"}
+                  </button>
+                )}
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(4, minmax(110px, 1fr))",
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                    输入 ($/MTok)
+                  </label>
+                  <input
+                    className="input mono"
+                    value={editTokenPrices.input}
+                    placeholder={row.upstream_input_price ?? "如 2"}
+                    onChange={(e) =>
+                      onTokenPricesChange({ ...editTokenPrices, input: e.target.value })
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                    输出 ($/MTok)
+                  </label>
+                  <input
+                    className="input mono"
+                    value={editTokenPrices.output}
+                    placeholder={row.upstream_output_price ?? "如 8"}
+                    onChange={(e) =>
+                      onTokenPricesChange({ ...editTokenPrices, output: e.target.value })
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                    缓存读 ($/MTok)
+                  </label>
+                  <input
+                    className="input mono"
+                    value={editTokenPrices.cacheRead}
+                    placeholder={row.upstream_cache_read_price ?? "可选"}
+                    onChange={(e) =>
+                      onTokenPricesChange({ ...editTokenPrices, cacheRead: e.target.value })
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                    缓存写 ($/MTok)
+                  </label>
+                  <input
+                    className="input mono"
+                    value={editTokenPrices.cacheWrite}
+                    placeholder={row.upstream_cache_write_price ?? "可选"}
+                    onChange={(e) =>
+                      onTokenPricesChange({ ...editTokenPrices, cacheWrite: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+              <span className="field-hint" style={{ display: "block", marginTop: 4 }}>
+                {(() => {
+                  const baseIn =
+                    editTokenPrices.input.trim() !== ""
+                      ? editTokenPrices.input.trim()
+                      : (row.upstream_input_price ?? null);
+                  const baseOut =
+                    editTokenPrices.output.trim() !== ""
+                      ? editTokenPrices.output.trim()
+                      : (row.upstream_output_price ?? null);
+                  const effIn = computeEffectiveCallPrice(baseIn, accountMultiplier);
+                  const effOut = computeEffectiveCallPrice(baseOut, accountMultiplier);
+                  const parts: string[] = [];
+                  if (effIn != null || effOut != null) {
+                    parts.push(
+                      `折后实付（× ${accountMultiplier}）：入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}/MTok`,
+                    );
+                  }
+                  if (row.downstream_input_price != null || row.downstream_output_price != null) {
+                    parts.push(
+                      `下游售价：入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}/MTok`,
+                    );
+                  }
+                  return parts.length > 0
+                    ? parts.join(" · ")
+                    : "填写上游未乘倍率的 Token 基准单价；系统自动乘当前有效倍率与下游售价逐项比对，折后实付价 ≤ 下游售价即放行";
+                })()}
+              </span>
             </div>
             <div style={{ marginTop: 10 }}>
               <span className="field-label" style={{ display: "block", marginBottom: 4 }}>

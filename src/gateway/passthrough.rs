@@ -4058,21 +4058,14 @@ impl Walk<'_> {
         {
             return Err((ErrorCode::MultiplierExceeded, reason));
         }
-        if let Some(decision) = self
-            .forward
-            .state
-            .runtime
-            .downstream
-            .view()
-            .evaluate_target_detailed(
-                &self.forward.group.group,
-                &candidate.target,
-                &self.forward.logical_model,
-                effective.value,
-                Some(&self.pricing_hint),
-                now,
-            )
-        {
+        if let Some(decision) = downstream.evaluate_target_detailed(
+            &self.forward.group.group,
+            &candidate.target,
+            &self.forward.logical_model,
+            effective.value,
+            Some(&self.pricing_hint),
+            now,
+        ) {
             return Err((ErrorCode::MultiplierExceeded, decision.reason));
         }
         Ok(effective.value)

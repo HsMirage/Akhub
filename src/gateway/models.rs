@@ -501,6 +501,7 @@ mod tests {
                     priority: 50,
                     upstream_call_price: None,
                     manual_call_price: None,
+                    manual_token_prices: crate::multiplier::probe::ManualTokenPrices::default(),
                     media_capabilities: None,
                     upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
                 })

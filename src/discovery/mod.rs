@@ -715,6 +715,7 @@ async fn merge_catalog_in_tx(
                 discovered_at: now,
                 upstream_call_price,
                 manual_call_price: None,
+                manual_token_prices: crate::multiplier::probe::ManualTokenPrices::default(),
                 media_capabilities: None,
                 upstream_price,
             },
@@ -739,11 +740,15 @@ async fn merge_catalog_in_tx(
         }
         let has_manual_override = prev.public_name != prev.upstream_model
             || prev.manual_call_price.is_some()
+            || prev.manual_token_prices.is_any_set()
             || prev.media_capabilities.is_some();
         let keep = if account.auto_sync {
             has_manual_override
         } else {
-            prev.selected || prev.manual_call_price.is_some() || prev.media_capabilities.is_some()
+            prev.selected
+                || prev.manual_call_price.is_some()
+                || prev.manual_token_prices.is_any_set()
+                || prev.media_capabilities.is_some()
         };
         if !keep {
             continue;
@@ -1472,12 +1477,14 @@ pub async fn remove_missing(
 ///
 /// 指定的对外名写入目录行，因此后续刷新会保住这个名字；已存在的记录只会
 /// 被重新启用并更新对外配置，不会被整表拉取覆盖。
+#[allow(clippy::too_many_arguments)]
 pub async fn add_manual_model(
     state: &SharedState,
     account: &Account,
     upstream_model: &str,
     public_name: Option<&str>,
     manual_call_price: Option<Option<Multiplier>>,
+    manual_token_prices: Option<crate::multiplier::probe::ManualTokenPrices>,
     media_capabilities: Option<Option<MediaCapabilities>>,
     revision: Revision,
 ) -> Result<()> {
@@ -1502,6 +1509,13 @@ pub async fn add_manual_model(
                 Some(override_price) => override_price,
                 None => existing.as_ref().and_then(|row| row.manual_call_price),
             };
+            let resolved_manual_token_prices = match manual_token_prices {
+                Some(override_tokens) => override_tokens,
+                None => existing
+                    .as_ref()
+                    .map(|row| row.manual_token_prices)
+                    .unwrap_or_default(),
+            };
             let resolved_media_capabilities = match &media_capabilities {
                 Some(override_caps) => override_caps.clone(),
                 None => existing
@@ -1517,6 +1531,7 @@ pub async fn add_manual_model(
                 discovered_at,
                 upstream_call_price,
                 manual_call_price: resolved_manual_price,
+                manual_token_prices: resolved_manual_token_prices,
                 media_capabilities: resolved_media_capabilities,
                 upstream_price: existing
                     .as_ref()
@@ -1545,6 +1560,14 @@ pub struct ModelChange {
     pub selected: Option<bool>,
     /// `None` 表示不改手动按次价；`Some(None)` 清空手动覆盖；`Some(Some(p))` 设定手动按次基准价。
     pub manual_call_price: Option<Option<Multiplier>>,
+    /// `None` 表示不改手动 Token 输入基准价；`Some(None)` 清空；`Some(Some(p))` 设定（USD/MTok）。
+    pub manual_input_price: Option<Option<Multiplier>>,
+    /// `None` 表示不改手动 Token 输出基准价；`Some(None)` 清空；`Some(Some(p))` 设定（USD/MTok）。
+    pub manual_output_price: Option<Option<Multiplier>>,
+    /// `None` 表示不改手动 Token 缓存读基准价；`Some(None)` 清空；`Some(Some(p))` 设定（USD/MTok）。
+    pub manual_cache_read_price: Option<Option<Multiplier>>,
+    /// `None` 表示不改手动 Token 缓存写基准价；`Some(None)` 清空；`Some(Some(p))` 设定（USD/MTok）。
+    pub manual_cache_write_price: Option<Option<Multiplier>>,
     /// `None` 表示不改媒体能力覆盖；`Some(None)` 清空覆盖（继承账号）；`Some(Some(caps))` 设定覆盖。
     pub media_capabilities: Option<Option<MediaCapabilities>>,
     /// 从目录里删除这一行（连同它的调度目标）。
@@ -1625,6 +1648,18 @@ pub async fn apply_changes(
                 }
                 if let Some(manual_call_price) = change.manual_call_price {
                     updated.manual_call_price = manual_call_price;
+                }
+                if let Some(p) = change.manual_input_price {
+                    updated.manual_token_prices.input_per_mtok = p;
+                }
+                if let Some(p) = change.manual_output_price {
+                    updated.manual_token_prices.output_per_mtok = p;
+                }
+                if let Some(p) = change.manual_cache_read_price {
+                    updated.manual_token_prices.cache_read_per_mtok = p;
+                }
+                if let Some(p) = change.manual_cache_write_price {
+                    updated.manual_token_prices.cache_write_per_mtok = p;
                 }
                 if let Some(media_capabilities) = &change.media_capabilities {
                     updated.media_capabilities = media_capabilities.clone();
