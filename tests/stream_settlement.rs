@@ -1633,6 +1633,176 @@ async fn pre_commit_stream_business_rejection_clears_sticky_binding() {
     );
 }
 
+/// 回归：无显式 `code` 的 `response.failed` 消息超过 200 字符（关键词位于截断之后）时，
+/// 首字前 `Sniffer` 路径仍必须从完整 payload 分类为 `cyber_policy`（422、不冷却目标）。
+#[tokio::test]
+async fn long_message_cyber_failure_before_content_still_classifies_cyber_policy() {
+    async fn handler(body: String) -> axum::response::Response {
+        let frames = if body.contains("normal_ok") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+            ]
+            .concat()
+        } else {
+            let long_msg = format!(
+                "{} This content was flagged for possible cybersecurity risk. Apply for Daybreak access.",
+                "Notice: request inspected. ".repeat(10)
+            );
+            format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_long\",\"status\":\"in_progress\"}}}}\n\nevent: response.failed\ndata: {}\n\n",
+                json!({"type":"response.failed","response":{"id":"resp_long","status":"failed","error":{"message": long_msg}}})
+            )
+        };
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app = Router::new().route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstream = format!("http://{addr}");
+
+    let akhub = spawn_akhub().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "账号A",
+            &upstream,
+            Protocol::OpenAiResponses,
+            "gpt-6.1-terra",
+            "gpt-6.1-terra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    let res = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "trigger"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422);
+    let text = res.text().await.unwrap();
+    assert!(text.contains(r#""code":"cyber_policy""#), "{text}");
+    let rec = wait_for_record(&akhub, 1).await;
+    assert_eq!(rec.error_code.as_deref(), Some("cyber_policy"));
+
+    let ok_res = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "normal_ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), 200);
+    let _ = ok_res.text().await.unwrap();
+    let ok_rec = wait_for_record(&akhub, 2).await;
+    assert_eq!(ok_rec.attempts, 1);
+    assert_eq!(ok_rec.error_code, None);
+}
+
+/// 回归：跨协议（上游 Responses → 下游 Chat Completions）在首字前和正文后收到
+/// `code: "context_length_exceeded", message: "too large"` 时，均必须保留错误码且不冷却目标。
+#[tokio::test]
+async fn cross_protocol_responses_to_chat_preserves_context_length_exceeded() {
+    async fn handler(body: String) -> axum::response::Response {
+        let frames = if body.contains("before_content") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ctx1\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_ctx1\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too large\"}}}\n\n",
+            ]
+            .concat()
+        } else if body.contains("after_content") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ctx2\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_ctx2\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too large\"}}}\n\n",
+            ]
+            .concat()
+        } else {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+            ]
+            .concat()
+        };
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app = Router::new().route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstream = format!("http://{addr}");
+
+    let akhub = spawn_akhub().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "账号A",
+            &upstream,
+            Protocol::OpenAiResponses,
+            "gpt-6.1-terra",
+            "gpt-6.1-terra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    // 1) 首字前错误：返回 400 + context_length_exceeded
+    let res1 = client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "messages": [{"role": "user", "content": "before_content"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), 400);
+    let text1 = res1.text().await.unwrap();
+    assert!(
+        text1.contains(r#""code":"context_length_exceeded""#),
+        "{text1}"
+    );
+    let rec1 = wait_for_record(&akhub, 1).await;
+    assert_eq!(rec1.error_code.as_deref(), Some("context_length_exceeded"));
+
+    // 2) 正文后错误：流内保留 context_length_exceeded 并按 context_length_exceeded 落库
+    let res2 = client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "messages": [{"role": "user", "content": "after_content"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+    let text2 = res2.text().await.unwrap();
+    assert!(
+        text2.contains(r#""code":"context_length_exceeded""#),
+        "{text2}"
+    );
+    let rec2 = wait_for_record(&akhub, 2).await;
+    assert_eq!(rec2.error_code.as_deref(), Some("context_length_exceeded"));
+
+    // 3) 后续正常请求仍直接命中同一目标
+    let res3 = client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "messages": [{"role": "user", "content": "normal_ok"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res3.status(), 200);
+    let _ = res3.text().await.unwrap();
+    let rec3 = wait_for_record(&akhub, 3).await;
+    assert_eq!(rec3.attempts, 1);
+    assert_eq!(rec3.error_code, None);
+}
+
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。
 async fn wait_for_record(
     akhub: &common::Akhub,

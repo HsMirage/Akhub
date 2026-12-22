@@ -466,7 +466,23 @@ pub(crate) fn classify_stream_error(
     let status = root
         .and_then(|r| r.pointer("/error/status"))
         .and_then(serde_json::Value::as_str);
-    let lower = message.to_ascii_lowercase();
+    // 调用方（如 Sniffer）可能已将展示用的 `message` 截断到 200 字符；
+    // 优先合并原始 JSON payload 里的完整消息再做关键词匹配，避免长文案漏判。
+    let mut full_message = message.to_string();
+    if let Some(r) = root {
+        for ptr in ["/error/message", "/response/error/message", "/message"] {
+            if let Some(text) = r.pointer(ptr).and_then(serde_json::Value::as_str)
+                && !text.is_empty()
+                && !full_message.contains(text)
+            {
+                if !full_message.is_empty() {
+                    full_message.push(' ');
+                }
+                full_message.push_str(text);
+            }
+        }
+    }
+    let lower = full_message.to_ascii_lowercase();
 
     // 1. CyberPolicy（优先于泛化内容审核：sub2api 依赖 error.code == "cyber_policy" 按量计费）。
     if codes.iter().any(|c| c == CYBER_POLICY)
@@ -497,8 +513,10 @@ pub(crate) fn classify_stream_error(
         .any(|needle| lower.contains(needle))
         || (lower.contains("context window")
             && (lower.contains("exceed") || lower.contains("too long") || lower.contains("limit")))
-        || (message.contains("上下文")
-            && (message.contains("超长") || message.contains("超出") || message.contains("超过")))
+        || (full_message.contains("上下文")
+            && (full_message.contains("超长")
+                || full_message.contains("超出")
+                || full_message.contains("超过")))
     {
         return ErrorCode::ContextLengthExceeded;
     }
@@ -1116,6 +1134,21 @@ mod tests {
         assert!(
             cyber_out.contains(r#""code":"cyber_policy""#),
             "{cyber_out}"
+        );
+        // 超过 200 字符、关键词在截断位置之后的无 code 消息也必须从 payload 完整文案识别。
+        let long_cyber_msg = format!(
+            "{} This content was flagged for possible cybersecurity risk.",
+            "a".repeat(240)
+        );
+        let truncated: String = long_cyber_msg.chars().take(200).collect();
+        assert_eq!(
+            classify_stream_error(
+                Some(
+                    &json!({"type": "response.failed", "response": {"status": "failed", "error": {"message": long_cyber_msg}}})
+                ),
+                &truncated,
+            ),
+            ErrorCode::CyberPolicy
         );
 
         let ctx_msg = "Your input exceeds the context window of this model. Please adjust your input and try again.";
