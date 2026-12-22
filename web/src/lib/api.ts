@@ -17,6 +17,7 @@ import type {
   KeyReveal,
   Limits,
   LogicalModel,
+  MediaCapability,
   Overview,
   Page,
   RequestFilters,
@@ -231,6 +232,8 @@ export interface AccountInput {
   keys?: AccountKeyInput[];
   preferred_protocol: Account["preferred_protocol"];
   adaptive_protocol?: boolean;
+  /** 账号级媒体端点能力覆盖：省略表示不改；null 表示恢复自动推测；数组表示显式声明。 */
+  media_capabilities?: MediaCapability[] | null;
   default_priority?: number;
   calibration?: string;
   multiplier_mode?: Account["multiplier_mode"];
@@ -462,12 +465,16 @@ export const api = {
     upstreamModel: string,
     publicName?: string,
     manualCallPrice?: string,
+    mediaCapabilities?: MediaCapability[] | null,
   ) =>
     post<void>(`/accounts/${id}/models`, {
       upstream_model: upstreamModel,
       public_name: publicName || undefined,
       ...(manualCallPrice && manualCallPrice.trim()
         ? { manual_call_price: manualCallPrice.trim() }
+        : {}),
+      ...(mediaCapabilities !== undefined
+        ? { media_capabilities: mediaCapabilities }
         : {}),
     }),
   /**
@@ -486,6 +493,7 @@ export const api = {
       alias?: string;
       selected?: boolean;
       manual_call_price?: string | null;
+      media_capabilities?: MediaCapability[] | null;
       delete?: boolean;
     }[],
     force = false,

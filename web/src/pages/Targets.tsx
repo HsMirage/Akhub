@@ -18,6 +18,7 @@ import type {
 } from "../lib/types";
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
 import { formatLimits, validateOptionalCallPrice } from "../lib/format";
+import { formatMediaCapabilitiesTitle } from "../components/MediaCapabilitiesEditor";
 import type { Data } from "../lib/store";
 import { useRouteParams } from "../lib/store";
 import type { Route } from "../routes";
@@ -1019,6 +1020,23 @@ const ModelBlock = memo(function ModelBlock({
                           >
                             {target.upstream_model}
                           </span>
+                          {target.effective_media_capabilities != null && (
+                            <span
+                              className="text-faint"
+                              style={{ fontSize: 10.5 }}
+                              title={formatMediaCapabilitiesTitle(
+                                target.effective_media_capabilities,
+                                target.media_capabilities != null
+                                  ? "生效媒体能力（模型独立覆盖）"
+                                  : "生效媒体能力（继承账号级）",
+                              )}
+                            >
+                              {target.effective_media_capabilities.length > 0
+                                ? `媒体能力 ${target.effective_media_capabilities.length} 项`
+                                : "媒体能力（空）"}
+                              {target.media_capabilities != null ? " · 覆盖" : ""}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="mono">

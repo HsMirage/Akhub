@@ -33,11 +33,17 @@ import { computeEffectiveCallPrice, validateOptionalCallPrice } from "../lib/for
 import type {
   Account,
   AccountModel,
+  MediaCapability,
   TargetRef,
   SelectionWarning,
   TestResult,
 } from "../lib/types";
 import { Badge, Button, ConfirmDialog, Modal, Switch, useToast } from "./ui";
+import {
+  MediaCapabilitiesEditor,
+  formatMediaCapabilitiesTitle,
+  mediaCapabilitiesEqual,
+} from "./MediaCapabilitiesEditor";
 import {
   IconCheck,
   IconEdit,
@@ -58,6 +64,7 @@ interface PendingChange {
   alias?: string;
   selected?: boolean;
   manual_call_price?: string | null;
+  media_capabilities?: MediaCapability[] | null;
   delete?: boolean;
 }
 
@@ -130,6 +137,7 @@ export function ModelSelectionDialog({
   const [editing, setEditing] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState("");
   const [editCallPrice, setEditCallPrice] = useState("");
+  const [editMediaCaps, setEditMediaCaps] = useState<MediaCapability[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [newUpstream, setNewUpstream] = useState("");
   const [newAlias, setNewAlias] = useState("");
@@ -495,6 +503,7 @@ export function ModelSelectionDialog({
       const row = current.find((item) => item.upstream_model === upstreamModel);
       setEditAlias(row && hasDownstreamName(row) ? row.public_name : "");
       setEditCallPrice(row?.manual_call_price ?? "");
+      setEditMediaCaps(row?.media_capabilities ?? null);
       return current;
     });
   }, []);
@@ -503,6 +512,7 @@ export function ModelSelectionDialog({
     setEditing(null);
     setEditAlias("");
     setEditCallPrice("");
+    setEditMediaCaps(null);
   }, []);
 
   const saveEdit = useCallback(() => {
@@ -517,6 +527,11 @@ export function ModelSelectionDialog({
     const manualPrice =
       rawManualPrice === "" ? null : (computeEffectiveCallPrice(rawManualPrice, "1") ?? rawManualPrice);
     const mult = account.effective_multiplier ?? "1";
+    const originalRow = rows.find((item) => item.upstream_model === editing);
+    const pendingMedia = pending.current.get(editing)?.media_capabilities;
+    const baselineMedia =
+      pendingMedia !== undefined ? pendingMedia : (originalRow?.media_capabilities ?? null);
+    const mediaChanged = !mediaCapabilitiesEqual(baselineMedia, editMediaCaps);
     setRows((current) =>
       current.map((row) => {
         if (row.upstream_model !== editing) return row;
@@ -532,20 +547,27 @@ export function ModelSelectionDialog({
           manual_call_price: manualPrice,
           effective_call_price: computeEffectiveCallPrice(basePrice, mult),
           call_price_source: source,
+          ...(mediaChanged ? { media_capabilities: editMediaCaps } : {}),
         };
         return { ...updated, exposed_names: exposedNames(updated, hideOriginal) };
       }),
     );
-    queueDraft(editing, { alias, manual_call_price: manualPrice });
+    const draftPatch: PendingChange = { alias, manual_call_price: manualPrice };
+    if (mediaChanged) {
+      draftPatch.media_capabilities = editMediaCaps;
+    }
+    queueDraft(editing, draftPatch);
     cancelEdit();
     setNotice(
       manualPrice !== null
         ? `已更新「${editing}」（按次基准价 ${manualPrice}/次），点右下角「保存」后生效。`
-        : alias
-          ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
-          : `已更新「${editing}」配置，点「保存」后生效。`,
+        : mediaChanged
+          ? `已更新「${editing}」的媒体能力覆盖，点右下角「保存」后生效。`
+          : alias
+            ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
+            : `已更新「${editing}」配置，点「保存」后生效。`,
     );
-  }, [account, editing, editAlias, editCallPrice, hideOriginal, queueDraft, cancelEdit, toast]);
+  }, [account, editing, editAlias, editCallPrice, editMediaCaps, rows, hideOriginal, queueDraft, cancelEdit, toast]);
 
   const saveHideOriginal = async (next: boolean) => {
     if (!account) return;
@@ -677,7 +699,8 @@ export function ModelSelectionDialog({
       if (
         change.alias === undefined &&
         change.selected === undefined &&
-        change.manual_call_price === undefined
+        change.manual_call_price === undefined &&
+        change.media_capabilities === undefined
       ) {
         pending.current.delete(row.upstream_model);
       } else {
@@ -862,7 +885,13 @@ export function ModelSelectionDialog({
         // 行内改名框与添加模型表单填了一半就关窗，输入会无声消失。
         dirty={
           draftCount > 0 ||
-          (editing !== null && (editAlias.trim() !== "" || editCallPrice.trim() !== "")) ||
+          (editing !== null &&
+            (editAlias.trim() !== "" ||
+              editCallPrice.trim() !== "" ||
+              !mediaCapabilitiesEqual(
+                rows.find((item) => item.upstream_model === editing)?.media_capabilities ?? null,
+                editMediaCaps,
+              ))) ||
           (adding &&
             (newUpstream.trim() !== "" ||
               newAlias.trim() !== "" ||
@@ -1311,6 +1340,7 @@ export function ModelSelectionDialog({
                           key={row.upstream_model}
                           row={row}
                           accountMultiplier={accountMultiplier}
+                          accountMediaCapabilities={account?.media_capabilities ?? null}
                           renamed={hasDownstreamName(row)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
                           hideOriginal={hideOriginal}
@@ -1319,12 +1349,14 @@ export function ModelSelectionDialog({
                           locked={rowBusy}
                           editAlias={isEditing ? editAlias : ""}
                           editCallPrice={isEditing ? editCallPrice : ""}
+                          editMediaCaps={isEditing ? editMediaCaps : null}
                           mergeSuggestions={isEditing ? mergeSuggestions : NO_NAMES}
                           existingNames={isEditing ? existingNames : NO_NAMES}
                           onEdit={beginEdit}
                           onCancelEdit={cancelEdit}
                           onAliasChange={setEditAlias}
                           onCallPriceChange={setEditCallPrice}
+                          onMediaCapsChange={setEditMediaCaps}
                           onSave={saveEdit}
                           onToggle={toggleRow}
                           selected={selectedNames.has(row.upstream_model)}
@@ -1403,6 +1435,7 @@ export function ModelSelectionDialog({
 const ModelRow = memo(function ModelRow({
   row,
   accountMultiplier,
+  accountMediaCapabilities,
   renamed,
   hiddenWithoutName,
   hideOriginal,
@@ -1412,12 +1445,14 @@ const ModelRow = memo(function ModelRow({
   selected,
   editAlias,
   editCallPrice,
+  editMediaCaps,
   mergeSuggestions,
   existingNames,
   onEdit,
   onCancelEdit,
   onAliasChange,
   onCallPriceChange,
+  onMediaCapsChange,
   onSave,
   onToggle,
   onSelect,
@@ -1427,6 +1462,7 @@ const ModelRow = memo(function ModelRow({
 }: {
   row: AccountModel;
   accountMultiplier: string;
+  accountMediaCapabilities: MediaCapability[] | null;
   renamed: boolean;
   hiddenWithoutName: boolean;
   hideOriginal: boolean;
@@ -1438,12 +1474,14 @@ const ModelRow = memo(function ModelRow({
   selected: boolean;
   editAlias: string;
   editCallPrice: string;
+  editMediaCaps: MediaCapability[] | null;
   mergeSuggestions: string[];
   existingNames: string[];
   onEdit: (upstreamModel: string) => void;
   onCancelEdit: () => void;
   onAliasChange: (value: string) => void;
   onCallPriceChange: (value: string) => void;
+  onMediaCapsChange: (value: MediaCapability[] | null) => void;
   onSave: () => void;
   onToggle: (upstreamModel: string, selected: boolean) => void;
   onSelect: (upstreamModel: string, on: boolean) => void;
@@ -1476,6 +1514,19 @@ const ModelRow = memo(function ModelRow({
           </div>
           <div className="row model-row-badges">
             {row.is_new && <Badge tone="info">本次新增</Badge>}
+            {row.media_capabilities != null && (
+              <Badge
+                tone="neutral"
+                title={formatMediaCapabilitiesTitle(
+                  row.media_capabilities,
+                  "模型独立媒体能力覆盖",
+                )}
+              >
+                {row.media_capabilities.length > 0
+                  ? `媒体覆盖 ${row.media_capabilities.length} 项`
+                  : "媒体覆盖（空）"}
+              </Badge>
+            )}
           </div>
         </td>
         <td>
@@ -1760,6 +1811,19 @@ const ModelRow = memo(function ModelRow({
                   取消
                 </Button>
               </div>
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <span className="field-label" style={{ display: "block", marginBottom: 4 }}>
+                媒体端点能力覆盖（可选）
+              </span>
+              <MediaCapabilitiesEditor
+                mode="model"
+                compact
+                value={editMediaCaps}
+                inherited={accountMediaCapabilities}
+                onChange={onMediaCapsChange}
+                disabled={locked}
+              />
             </div>
             {mergeSuggestions.length > 0 && (
               <div className="model-merge-suggestions">

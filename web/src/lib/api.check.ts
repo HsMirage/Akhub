@@ -89,6 +89,38 @@ globalThis.fetch = async (url, init) => {
 const batchRes = await api.batchAccounts({ ids: ["a1", "a2"], action: "disable" });
 check(batchRes.affected_ids.length === 2 && batchBody.includes("\"disable\""), "batchAccounts 请求或响应异常");
 
+let mediaPatchBody = "";
+globalThis.fetch = async (url, init) => {
+  check(String(url).endsWith("/accounts/acc-media") && init?.method === "PATCH", "updateAccount media_capabilities 路径错误");
+  mediaPatchBody = String(init?.body ?? "");
+  return response(7, JSON.stringify({ id: "acc-media" }));
+};
+await api.updateAccount("acc-media", { media_capabilities: ["gemini_veo", "minimax_video"] });
+check(
+  mediaPatchBody.includes("\"gemini_veo\"") && mediaPatchBody.includes("\"minimax_video\""),
+  "updateAccount 必须序列化 media_capabilities 数组：" + mediaPatchBody,
+);
+await api.updateAccount("acc-media", { media_capabilities: null });
+check(
+  mediaPatchBody.includes("\"media_capabilities\":null"),
+  "updateAccount 清空 media_capabilities 时必须显式发送 null：" + mediaPatchBody,
+);
+
+let modelApplyBody = "";
+globalThis.fetch = async (url, init) => {
+  check(String(url).endsWith("/accounts/acc-media/models/apply") && init?.method === "POST", "applyAccountModels 路径错误");
+  modelApplyBody = String(init?.body ?? "");
+  return response(8, "[]");
+};
+await api.applyAccountModels("acc-media", [
+  { upstream_model: "veo-3", media_capabilities: ["gemini_veo"] },
+  { upstream_model: "legacy-img", media_capabilities: null },
+]);
+check(
+  modelApplyBody.includes("\"gemini_veo\"") && modelApplyBody.includes("\"media_capabilities\":null"),
+  "applyAccountModels 必须保留数组和显式 null：" + modelApplyBody,
+);
+
 globalThis.fetch = async () => { throw new TypeError("network"); };
 let network: unknown;
 try { await api.overview(); } catch (error) { network = error; }

@@ -8,6 +8,7 @@ import type {
   BatchModelSyncResult,
   BatchMultiplierRefreshResult,
   Limits,
+  MediaCapability,
   MultiplierMode,
   NewApiPreviewResult,
   Protocol,
@@ -46,6 +47,10 @@ import {
   validateDrafts,
   type KeyDraft,
 } from "../components/KeyPoolEditor";
+import {
+  MediaCapabilitiesEditor,
+  formatMediaCapabilitiesTitle,
+} from "../components/MediaCapabilitiesEditor";
 import { IconPlus, IconRefresh, IconSearch, IconServer, IconTrash } from "../components/Icons";
 
 const loadModelSelectionDialog = () =>
@@ -951,9 +956,24 @@ export function Accounts({
                               </Badge>
                             )}
                           </div>
-                          <div className="text-faint" style={{ fontSize: 12 }}>
-                            {PROTOCOL_LABELS[account.preferred_protocol] ??
-                              account.preferred_protocol}
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <span className="text-faint" style={{ fontSize: 12 }}>
+                              {PROTOCOL_LABELS[account.preferred_protocol] ??
+                                account.preferred_protocol}
+                            </span>
+                            {account.media_capabilities != null && (
+                              <Badge
+                                tone="neutral"
+                                title={formatMediaCapabilitiesTitle(
+                                  account.media_capabilities,
+                                  "显式声明的媒体能力",
+                                )}
+                              >
+                                {account.media_capabilities.length > 0
+                                  ? `媒体 ${account.media_capabilities.length} 项`
+                                  : "媒体（空）"}
+                              </Badge>
+                            )}
                           </div>
                         </td>
                         <td>
@@ -1644,6 +1664,7 @@ function AccountDrawer({
   };
 
   const [isBackupTouched, setIsBackupTouched] = useState(false);
+  const [mediaCapabilitiesTouched, setMediaCapabilitiesTouched] = useState(false);
   const [form, setForm] = useState({
     // 只有一个分组时新账号默认放进去；多个分组时默认"未分配"，建好再决定流量
     // 归属。空串在提交时转成 null（§4.2.3）。
@@ -1673,6 +1694,7 @@ function AccountDrawer({
     auto_sync: account?.auto_sync ?? false,
     hide_original: account?.hide_original ?? false,
     adaptive_protocol: account?.adaptive_protocol ?? true,
+    media_capabilities: (account?.media_capabilities ?? null) as MediaCapability[] | null,
   });
   const [busy, setBusy] = useState(false);
   const [detecting, setDetecting] = useState(false);
@@ -2025,6 +2047,9 @@ function AccountDrawer({
     if (!editing || isBackupTouched) {
       payload.is_backup = form.is_backup;
     }
+    if (!editing ? form.media_capabilities !== null : mediaCapabilitiesTouched) {
+      payload.media_capabilities = form.media_capabilities;
+    }
     if (form.new_api_token.trim()) payload.new_api_token = form.new_api_token.trim();
     if (editing && sameNamePeers.length > 0 && syncSameName) {
       payload.sync_same_name = true;
@@ -2174,6 +2199,22 @@ function AccountDrawer({
             )}
           </Field>
         </div>
+
+        <Field
+          label="媒体端点能力（可选）"
+          hint="显式声明后，调度器严格按能力集选路并按需启用生图 / 视频跨协议适配（原生优先）。"
+        >
+          {() => (
+            <MediaCapabilitiesEditor
+              mode="account"
+              value={form.media_capabilities}
+              onChange={(next) => {
+                setMediaCapabilitiesTouched(true);
+                set("media_capabilities", next);
+              }}
+            />
+          )}
+        </Field>
 
         <Field
           label="API 地址（Base URL）"

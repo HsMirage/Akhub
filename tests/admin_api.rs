@@ -1895,3 +1895,102 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
     assert_eq!(a["score"]["samples"], 30, "{a}");
     assert_eq!(b["score"]["samples"], 0, "{b}");
 }
+
+#[tokio::test]
+async fn admin_api_media_capabilities_accepts_gemini_veo() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+
+    let group: Value = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/groups"),
+    )
+    .json(&json!({"name": "media-grp", "multiplier_limit": "1"}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let group_id = group["group"]["id"]
+        .as_str()
+        .or_else(|| group["id"].as_str())
+        .expect("group id");
+
+    let created: Value = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts"),
+    )
+    .json(&json!({
+        "group_id": group_id,
+        "name": "veo-acct",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "preferred_protocol": "gemini",
+        "media_capabilities": ["gemini_veo", "minimax_video"]
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let account_id = created["id"].as_str().unwrap();
+    assert_eq!(
+        created["media_capabilities"],
+        json!(["minimax_video", "gemini_veo"])
+    );
+
+    // 清空账号级能力后，通过模型目录单独设置 gemini_veo 覆盖。
+    let clear_resp = write(
+        &client,
+        reqwest::Method::PATCH,
+        format!("{base}/admin/api/accounts/{account_id}"),
+    )
+    .json(&json!({"media_capabilities": null}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::OK);
+    let cleared: Value = clear_resp.json().await.unwrap();
+    assert_eq!(cleared.get("media_capabilities"), Some(&Value::Null));
+
+    bind_model(&base, &client, account_id, "veo-3-real", "veo-3").await;
+    let applied: Value = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/accounts/{account_id}/models/apply"),
+    )
+    .json(&json!({
+        "changes": [{
+            "upstream_model": "veo-3-real",
+            "media_capabilities": ["gemini_veo"]
+        }]
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let models = applied.as_array().unwrap();
+    assert_eq!(models[0]["media_capabilities"], json!(["gemini_veo"]));
+
+    let targets: Value = client
+        .get(format!("{base}/admin/api/targets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = targets["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["account_id"] == account_id)
+        .unwrap();
+    assert_eq!(row["media_capabilities"], json!(["gemini_veo"]));
+    assert_eq!(row["effective_media_capabilities"], json!(["gemini_veo"]));
+}
