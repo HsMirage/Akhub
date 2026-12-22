@@ -623,6 +623,12 @@ export interface DispatchTarget {
   price_block_reason?: string | null;
   /** 若静态放行但某些高档位（如 4K / 1080p）存在倒挂风险，返回提示文案。 */
   tier_risk_notice?: string | null;
+  /** 命中的下游 Sub2API 模型有效按次售价（已乘下游倍率并向下取整）。 */
+  downstream_call_price?: string | null;
+  /** 命中的下游 Sub2API 模型分档有效按次售价（已乘下游倍率并向下取整）。 */
+  downstream_call_price_tiers?: Record<string, string>;
+  /** 命中的下游 Sub2API 模型有效视频按秒售价（已乘下游倍率并向下取整）。 */
+  downstream_video_per_sec?: string | null;
   /** 模型级媒体端点能力覆盖（null 表示继承账号级）。 */
   media_capabilities?: MediaCapability[] | null;
   /** 生效的媒体端点能力集合（模型级优先于账号级）。 */

@@ -1207,6 +1207,16 @@ async fn fetch_call_price_resolution(
                     models_map = Some(map);
                 }
             }
+            if new_api_creds.is_none()
+                && crate::downstream::is_official_api_host(account.management_url())
+            {
+                if let Some(models) = models_map {
+                    return Ok((PricingResolution::ModelCatalog(models), "sub2api_models"));
+                }
+                bail!(
+                    "未能从上游自动获取按次价格（官方直连域名已跳过中转站定价接口探测）；可在模型列表中直接手动填写单次价格"
+                );
+            }
             if let Ok(site) = probe::new_api_pricing(
                 &state.upstream,
                 account.management_url(),

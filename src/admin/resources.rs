@@ -792,7 +792,7 @@ pub async fn create_group(
     let weights = validate_weights(payload.weights.unwrap_or_default())?;
 
     let (key, prefix) = crate::security::generate_group_key().map_err(AdminError::internal)?;
-    let group = Group {
+    let mut group = Group {
         id: ids::group(),
         name,
         key_prefix: prefix,
@@ -816,6 +816,19 @@ pub async fn create_group(
         per_call_lowest_price_first: payload.per_call_lowest_price_first.unwrap_or(false),
         created_at: OffsetDateTime::now_utc(),
     };
+    if group.enforce_downstream_price {
+        let down_view = state.runtime.downstream.view();
+        let snap = down_view.snapshot();
+        if snap.enabled
+            && let Some(dg) = snap.match_group(&group)
+        {
+            let target_limit = dg
+                .effective_rate_multiplier(crate::storage::now_unix(), snap.peak_tz_offset_secs);
+            if target_limit >= Multiplier::ZERO {
+                group.multiplier_limit = target_limit;
+            }
+        }
+    }
 
     state
         .write_config(admin.revision, async |tx| -> AdminResult<()> {
@@ -843,6 +856,10 @@ pub async fn update_group(
     Json(patch): Json<GroupPatch>,
 ) -> AdminResult<Json<GroupDto>> {
     let mut group = find_group(&state, &id).await?;
+    let prev_name = group.name.clone();
+    let prev_down_id = group.downstream_group_id;
+    let prev_down_name = group.downstream_group_name.clone();
+    let prev_enforce = group.enforce_downstream_price;
     if let Some(name) = patch.name {
         group.name = require_name(&name, "分组名称")?;
     }
@@ -873,6 +890,23 @@ pub async fn update_group(
     }
     if let Some(enforce) = patch.enforce_downstream_price {
         group.enforce_downstream_price = enforce;
+    }
+    let rebind_downstream = group.name != prev_name
+        || group.downstream_group_id != prev_down_id
+        || group.downstream_group_name != prev_down_name
+        || (!prev_enforce && group.enforce_downstream_price);
+    if group.enforce_downstream_price && rebind_downstream {
+        let down_view = state.runtime.downstream.view();
+        let snap = down_view.snapshot();
+        if snap.enabled
+            && let Some(dg) = snap.match_group(&group)
+        {
+            let target_limit = dg
+                .effective_rate_multiplier(crate::storage::now_unix(), snap.peak_tz_offset_secs);
+            if target_limit >= Multiplier::ZERO {
+                group.multiplier_limit = target_limit;
+            }
+        }
     }
     if let Some(call_limit) = parse_call_price_patch(patch.call_price_limit.as_ref())? {
         group.call_price_limit = call_limit;
@@ -4206,6 +4240,12 @@ pub struct TargetDto {
     pub price_block_reason: Option<String>,
     /// 若静态放行但某些高档位（如 4K / 1080p）存在倒挂风险，返回提示文案。
     pub tier_risk_notice: Option<String>,
+    /// 命中的下游 Sub2API 模型有效按次售价（已乘下游倍率并向下取整）。
+    pub downstream_call_price: Option<Multiplier>,
+    /// 命中的下游 Sub2API 模型分档有效按次售价（已乘下游倍率并向下取整）。
+    pub downstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    /// 命中的下游 Sub2API 模型有效视频按秒售价（已乘下游倍率并向下取整）。
+    pub downstream_video_per_sec: Option<Multiplier>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 生效的媒体端点能力集合（模型级优先于账号级）。
@@ -4469,6 +4509,20 @@ fn target_dto(
         ),
     };
 
+    let downstream_sell = match (view, group_view, logical_model_name) {
+        (Some(view), Some(gv), Some(model_name)) => state
+            .runtime
+            .downstream
+            .view()
+            .effective_sell_quote(&gv.group, model_name, &view.target.upstream_model, now),
+        _ => None,
+    };
+    let (downstream_call_price, downstream_call_price_tiers, downstream_video_per_sec) =
+        match downstream_sell {
+            Some(sell) => (sell.call_price, sell.call_price_tiers, sell.video_per_sec),
+            None => (None, std::collections::BTreeMap::new(), None),
+        };
+
     TargetDto {
         id: target.id.clone(),
         logical_model_id: target.logical_model_id.clone(),
@@ -4532,6 +4586,9 @@ fn target_dto(
         video_price_tiers,
         price_block_reason,
         tier_risk_notice,
+        downstream_call_price,
+        downstream_call_price_tiers,
+        downstream_video_per_sec,
         media_capabilities: view.and_then(|v| v.media_capabilities.clone()),
         effective_media_capabilities: view.and_then(|v| v.effective_media_capabilities().cloned()),
     }
@@ -5722,6 +5779,7 @@ pub async fn apply_account_models(
     match discovery::apply_changes(&state, &account, &changes, payload.force, admin.revision).await
     {
         Ok(_) => {
+            kick_model_sync(&state, &account);
             audit(&state, &admin, "apply_account_models", &id).await;
             Ok(account_models_json(&state, &id).await?.into_response())
         }
@@ -7620,9 +7678,9 @@ fn kick_multiplier_refresh(state: &SharedState, account: &Account) {
     }
 }
 
-/// 把开启自动同步的已启用账号插队到模型同步队列并立刻唤醒后台任务（§16.2）。
+/// 把已启用账号插队到模型/上游价格同步队列并立刻唤醒后台任务（§16.2）。
 fn kick_model_sync(state: &SharedState, account: &Account) {
-    if account.enabled && account.auto_sync {
+    if account.enabled {
         state.model_sync.force(&account.id);
     }
 }
@@ -7895,6 +7953,7 @@ pub async fn update_downstream_pricing(
     } else {
         state.runtime.downstream.apply_runtime_flags(&cfg);
         if cfg.enabled {
+            let _ = crate::downstream::sync_group_multipliers_from_downstream(&state).await;
             state.downstream_refresh.trigger();
         }
     }
@@ -7917,6 +7976,9 @@ pub async fn refresh_downstream_pricing(
     )
     .await
     .map_err(|e| AdminError::bad_request(format!("刷新下游 Sub2API 定价失败：{e:#}")))?;
+    if cfg.enabled {
+        let _ = crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+    }
     audit(&state, &admin, "refresh_downstream_pricing", "downstream").await;
     Ok(Json(downstream_pricing_dto(&state, &cfg, token.is_some())))
 }

@@ -2280,6 +2280,20 @@ impl Store {
         Ok(out)
     }
 
+    /// 列出模型目录中至少包含一条记录的账号 ID 集合（供后台自动同步上游价格）。
+    pub async fn account_ids_with_models(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let rows = sqlx::query("SELECT DISTINCT account_id FROM account_models")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            out.insert(row.try_get::<String, _>("account_id")?);
+        }
+        Ok(out)
+    }
+
     /// 读取尚未过期的粘性绑定。
     pub async fn load_sticky_bindings(&self, not_before: i64) -> Result<Vec<StickyBindingRow>> {
         let rows = sqlx::query("SELECT * FROM sticky_bindings WHERE last_used_at >= ?")

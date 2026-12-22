@@ -229,7 +229,9 @@ export function Groups({
                             </div>
                           ) : group.downstream_rate_multiplier !== null ? (
                             <div className="text-faint" style={{ fontSize: 11 }}>
-                              下游 {group.downstream_rate_multiplier}
+                              {group.downstream_rate_multiplier === group.multiplier_limit
+                                ? "自动同步自 Sub2API"
+                                : `自动同步 · 下游 ${group.downstream_rate_multiplier}`}
                             </div>
                           ) : null}
                         </td>
@@ -651,7 +653,7 @@ function GroupDrawer({
             error={limitError ?? undefined}
             hint={
               <span>
-                硬红线：有效倍率高于它的目标会被暂停。想「便宜优先」用优先级表达。
+                硬红线：有效倍率高于它的目标会被暂停；开启下游价格门控且命中 Sub2API 同名/绑定分组时，倍率上限会自动拉取并跟随 Sub2API 更新。
                 <InfoTip label="什么是倍率上限">
                   倍率是上游计费折扣；有效倍率 = 上游倍率 × 校准系数。
                 </InfoTip>
