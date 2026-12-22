@@ -1686,6 +1686,7 @@ mod tests {
             priority,
             upstream_call_price: None,
             manual_call_price: None,
+            manual_token_prices: crate::multiplier::probe::ManualTokenPrices::default(),
             media_capabilities: None,
             upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
         })
@@ -1711,6 +1712,7 @@ mod tests {
             priority,
             upstream_call_price: None,
             manual_call_price: None,
+            manual_token_prices: crate::multiplier::probe::ManualTokenPrices::default(),
             media_capabilities: None,
             upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
         })
@@ -3179,6 +3181,7 @@ mod tests {
             priority,
             upstream_call_price: Some(Multiplier::parse(call_price).unwrap()),
             manual_call_price: None,
+            manual_token_prices: crate::multiplier::probe::ManualTokenPrices::default(),
             media_capabilities: None,
             upstream_price: crate::multiplier::probe::ModelPriceQuote::default(),
         })

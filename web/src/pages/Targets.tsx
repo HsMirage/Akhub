@@ -1112,8 +1112,73 @@ const ModelBlock = memo(function ModelBlock({
                               </span>
                             )}
                           </div>
+                        ) : target.effective_input_price != null ||
+                          target.effective_output_price != null ? (
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span
+                              className="cell-strong"
+                              title={`上游折后实付价（USD/MTok）：入 $${target.effective_input_price ?? "—"} / 出 $${target.effective_output_price ?? "—"}${
+                                target.effective_cache_read_price != null
+                                  ? ` / 缓读 $${target.effective_cache_read_price}`
+                                  : ""
+                              }${
+                                target.effective_cache_write_price != null
+                                  ? ` / 缓写 $${target.effective_cache_write_price}`
+                                  : ""
+                              }`}
+                            >
+                              入 ${target.effective_input_price ?? "—"} / 出 $
+                              {target.effective_output_price ?? "—"}
+                            </span>
+                            {(target.effective_cache_read_price != null ||
+                              target.effective_cache_write_price != null) && (
+                              <span className="text-faint" style={{ fontSize: 10 }}>
+                                {[
+                                  target.effective_cache_read_price != null
+                                    ? `缓读 $${target.effective_cache_read_price}`
+                                    : null,
+                                  target.effective_cache_write_price != null
+                                    ? `缓写 $${target.effective_cache_write_price}`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            )}
+                            <span className="text-faint" style={{ fontSize: 10.5 }}>
+                              基准 {target.base_input_price ?? "—"}/{target.base_output_price ?? "—"} ×{" "}
+                              {account?.effective_multiplier ?? "1"}
+                              {target.token_price_source === "manual" ? " · 手动" : " · API"}
+                            </span>
+                            {(target.downstream_input_price != null ||
+                              target.downstream_output_price != null) && (
+                              <span
+                                className="text-faint"
+                                style={{ fontSize: 10 }}
+                                title="已从下游 Sub2API 自动拉取并对比的折后售价（USD/MTok）"
+                              >
+                                下游 入 ${target.downstream_input_price ?? "—"} / 出 $
+                                {target.downstream_output_price ?? "—"}
+                                {target.downstream_cache_read_price != null
+                                  ? ` · 缓读 $${target.downstream_cache_read_price}`
+                                  : ""}
+                                {target.downstream_cache_write_price != null
+                                  ? ` · 缓写 $${target.downstream_cache_write_price}`
+                                  : ""}
+                              </span>
+                            )}
+                          </div>
                         ) : (
-                          account?.effective_multiplier ?? "—"
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span>{account?.effective_multiplier ?? "—"}</span>
+                            {(target.downstream_input_price != null ||
+                              target.downstream_output_price != null) && (
+                              <span className="text-faint" style={{ fontSize: 10 }}>
+                                下游 入 ${target.downstream_input_price ?? "—"} / 出 $
+                                {target.downstream_output_price ?? "—"}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td>
@@ -1445,6 +1510,12 @@ function TargetStatusBadge({
       return (
         <Badge tone="warn" dot>
           {TARGET_STATUS_LABELS.downstream_price_exceeded}
+        </Badge>
+      );
+    case "downstream_missing_price":
+      return (
+        <Badge tone="danger" dot>
+          {TARGET_STATUS_LABELS.downstream_missing_price}
         </Badge>
       );
     case "cooldown":

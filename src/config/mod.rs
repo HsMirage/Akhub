@@ -46,6 +46,8 @@ pub struct TargetView {
     pub upstream_call_price: Option<Multiplier>,
     /// 管理员手动设定的按次基准单价（优先于 `upstream_call_price`）。
     pub manual_call_price: Option<Multiplier>,
+    /// 管理员手动设定的 Token 基准单价覆盖（USD/MTok，未乘有效倍率；非空字段优先于 `upstream_price`）。
+    pub manual_token_prices: crate::multiplier::probe::ManualTokenPrices,
     /// 模型级媒体端点能力覆盖（优先于账号级 `account.media_capabilities`）。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 上游模型基准价格快照（含 Token 计费模式与单价，供下游 Sub2API 定价门控比对）。
@@ -110,6 +112,51 @@ impl TargetView {
                     base.mul_ceil(effective_multiplier),
                 )
             })
+    }
+
+    /// 解析指定 Token 维度的生效基准单价与币种（手动覆盖优先且固定 USD/MTok，其余沿用上游报价与币种）。
+    pub fn effective_token_dim(
+        &self,
+        manual: Option<Multiplier>,
+        upstream: Option<Multiplier>,
+    ) -> Option<(Multiplier, &str, bool)> {
+        if let Some(price) = manual {
+            Some((price, "USD", true))
+        } else {
+            upstream.map(|price| (price, self.upstream_price.normalized_currency(), false))
+        }
+    }
+
+    pub fn effective_token_input(&self) -> Option<(Multiplier, &str, bool)> {
+        self.effective_token_dim(
+            self.manual_token_prices.input_per_mtok,
+            self.upstream_price.input_per_mtok,
+        )
+    }
+
+    pub fn effective_token_output(&self) -> Option<(Multiplier, &str, bool)> {
+        self.effective_token_dim(
+            self.manual_token_prices.output_per_mtok,
+            self.upstream_price.output_per_mtok,
+        )
+    }
+
+    pub fn effective_token_cache_read(&self) -> Option<(Multiplier, &str, bool)> {
+        self.effective_token_dim(
+            self.manual_token_prices.cache_read_per_mtok,
+            self.upstream_price.cache_read_per_mtok,
+        )
+    }
+
+    pub fn effective_token_cache_write(&self) -> Option<(Multiplier, &str, bool)> {
+        self.effective_token_dim(
+            self.manual_token_prices.cache_write_per_mtok,
+            self.upstream_price.cache_write_per_mtok,
+        )
+    }
+
+    pub fn has_any_token_price(&self) -> bool {
+        self.manual_token_prices.is_any_set() || self.upstream_price.has_token_prices()
     }
 
     /// 该目标生效的媒体端点能力集合：模型级覆盖优先于账号级默认值；
@@ -500,6 +547,7 @@ fn build_with_account_models(
     type ModelRowMeta = (
         Option<Multiplier>,
         Option<Multiplier>,
+        crate::multiplier::probe::ManualTokenPrices,
         Option<MediaCapabilities>,
         crate::multiplier::probe::ModelPriceQuote,
     );
@@ -511,6 +559,7 @@ fn build_with_account_models(
                 (
                     row.upstream_call_price,
                     row.manual_call_price,
+                    row.manual_token_prices,
                     row.media_capabilities,
                     row.upstream_price,
                 ),
@@ -573,18 +622,24 @@ fn build_with_account_models(
         }
         // 调度目标不再有独立优先级：统一继承账号默认人工优先级（§9.2 修订）。
         let priority = account.default_priority;
-        let (upstream_call_price, manual_call_price, media_capabilities, upstream_price) =
-            model_meta_by_row
-                .get(&(target.account_id.clone(), target.upstream_model.clone()))
-                .cloned()
-                .unwrap_or_else(|| {
-                    (
-                        None,
-                        None,
-                        None,
-                        crate::multiplier::probe::ModelPriceQuote::default(),
-                    )
-                });
+        let (
+            upstream_call_price,
+            manual_call_price,
+            manual_token_prices,
+            media_capabilities,
+            upstream_price,
+        ) = model_meta_by_row
+            .get(&(target.account_id.clone(), target.upstream_model.clone()))
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    None,
+                    None,
+                    crate::multiplier::probe::ManualTokenPrices::default(),
+                    None,
+                    crate::multiplier::probe::ModelPriceQuote::default(),
+                )
+            });
         targets_by_model
             .entry(target.logical_model_id.clone())
             .or_default()
@@ -594,6 +649,7 @@ fn build_with_account_models(
                 priority,
                 upstream_call_price,
                 manual_call_price,
+                manual_token_prices,
                 media_capabilities,
                 upstream_price,
             }));

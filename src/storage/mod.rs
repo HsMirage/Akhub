@@ -52,7 +52,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// v35：`groups` 新增 `call_price_limit` / `per_call_lowest_price_first`，`logical_models` 新增
 /// `call_price_limit`，`account_models` 新增 `upstream_call_price_tiers` / `upstream_video_price` /
 /// `upstream_video_price_tiers`。
-pub const SCHEMA_VERSION: i64 = 35;
+///
+/// v36：`account_models` 新增手动 Token 基准单价覆盖列 `manual_input_price` / `manual_output_price` /
+/// `manual_cache_read_price` / `manual_cache_write_price`（USD/MTok 定点 10^6，未乘账号倍率）。
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -206,6 +209,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 35 {
                 migrate_v34_to_v35(pool).await?;
+            }
+            if version < 36 {
+                migrate_v35_to_v36(pool).await?;
             }
         }
         Some(_) => {}
@@ -838,6 +844,39 @@ async fn migrate_v34_to_v35(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// v35 → v36：`account_models` 新增手动 Token 基准单价覆盖列（输入/输出/缓存读/缓存写，USD/MTok 定点 10^6）。
+async fn migrate_v35_to_v36(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v36 迁移事务失败")?;
+
+    let model_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 account_models 列清单失败")?;
+    for (col, ddl) in [
+        ("manual_input_price", "INTEGER"),
+        ("manual_output_price", "INTEGER"),
+        ("manual_cache_read_price", "INTEGER"),
+        ("manual_cache_write_price", "INTEGER"),
+    ] {
+        if !model_cols.iter().any(|name| name == col) {
+            let stmt = format!("ALTER TABLE account_models ADD COLUMN {col} {ddl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("v36 迁移新增 account_models.{col} 失败"))?;
+        }
+    }
+
+    write_schema_version_of(&mut tx, 36).await?;
+    tx.commit().await.context("提交 v36 迁移失败")?;
+    tracing::info!("数据库结构已从 v35 升级到 v36");
+    Ok(())
+}
+
 /// 打开一个仅存在于内存中的数据库，供测试使用。
 pub async fn open_in_memory() -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -1061,6 +1100,60 @@ mod tests {
             "upstream_call_price_tiers",
             "upstream_video_price",
             "upstream_video_price_tiers",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "account_models 缺少列 {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_v35_to_v36_adds_manual_token_price_columns_and_is_idempotent() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '35', 0);
+            CREATE TABLE account_models (
+                account_id TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                PRIMARY KEY (account_id, upstream_model)
+            );
+            INSERT INTO account_models (account_id, upstream_model) VALUES ('acc_1', 'deepseek-v4.1-flash');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v35_to_v36(&pool).await.unwrap();
+        migrate_v35_to_v36(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "36");
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('account_models')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for expected in [
+            "manual_input_price",
+            "manual_output_price",
+            "manual_cache_read_price",
+            "manual_cache_write_price",
         ] {
             assert!(
                 cols.iter().any(|c| c == expected),

@@ -1229,6 +1229,7 @@ pub async fn wire_extra_target_with_media(
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities,
                 upstream_price: akhub::multiplier::probe::ModelPriceQuote::default(),
                 discovered_at: akhub::storage::now_unix(),

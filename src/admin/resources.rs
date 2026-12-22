@@ -1673,36 +1673,21 @@ pub fn effective_target_status_for_model(
         return "missing_model";
     }
     let now = crate::storage::now_unix();
-    let multiplier_limit = state
-        .runtime
-        .downstream
-        .view()
-        .effective_multiplier_limit_for_target(group, target, logical_model_name, now);
+    let down_view = state.runtime.downstream.view();
+    let multiplier_limit =
+        down_view.effective_multiplier_limit_for_target(group, target, logical_model_name, now);
     let effective =
         state
             .runtime
             .multipliers
             .view()
             .effective(&target.account, multiplier_limit, now);
-    match effective.status {
-        crate::multiplier::Status::Unknown => return "multiplier_unknown",
-        crate::multiplier::Status::Known | crate::multiplier::Status::Stale => {
-            if effective.value > multiplier_limit {
-                return "multiplier_exceeded";
-            }
-        }
+    if effective.status == crate::multiplier::Status::Unknown {
+        return "multiplier_unknown";
     }
-    if let Some(model) = logical_model
-        && crate::routing::check_call_price_limit(group, model, target, effective.value, None)
-            .is_some()
-    {
-        return "call_price_exceeded";
-    }
-    if state
-        .runtime
-        .downstream
-        .view()
-        .evaluate_target_detailed(
+    let matched_down_model = down_view.has_matched_model(group, target, logical_model_name);
+    if matched_down_model
+        && let Some(decision) = down_view.evaluate_target_detailed(
             group,
             target,
             logical_model_name,
@@ -1710,9 +1695,35 @@ pub fn effective_target_status_for_model(
             None,
             now,
         )
-        .is_some()
     {
-        return "downstream_price_exceeded";
+        return match decision.kind {
+            crate::downstream::BlockKind::MissingPrice => "downstream_missing_price",
+            _ => "downstream_price_exceeded",
+        };
+    }
+    if effective.value > multiplier_limit {
+        return "multiplier_exceeded";
+    }
+    if let Some(model) = logical_model
+        && crate::routing::check_call_price_limit(group, model, target, effective.value, None)
+            .is_some()
+    {
+        return "call_price_exceeded";
+    }
+    if !matched_down_model
+        && let Some(decision) = down_view.evaluate_target_detailed(
+            group,
+            target,
+            logical_model_name,
+            effective.value,
+            None,
+            now,
+        )
+    {
+        return match decision.kind {
+            crate::downstream::BlockKind::MissingPrice => "downstream_missing_price",
+            _ => "downstream_price_exceeded",
+        };
     }
     let account = state.runtime.health.account(&target.account.id);
     let health = state.runtime.health.target(&target.target.id);
@@ -4310,6 +4321,23 @@ pub struct TargetDto {
     pub downstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     /// 命中的下游 Sub2API 模型有效视频按秒售价（已乘下游倍率并向下取整）。
     pub downstream_video_per_sec: Option<Multiplier>,
+    /// Token 计费价格来源：`"manual"` / `"upstream"` / `None`。
+    pub token_price_source: Option<&'static str>,
+    /// 生效的上游 Token 基准单价（每百万 Token，未乘倍率）。
+    pub base_input_price: Option<Multiplier>,
+    pub base_output_price: Option<Multiplier>,
+    pub base_cache_read_price: Option<Multiplier>,
+    pub base_cache_write_price: Option<Multiplier>,
+    /// 结合当前有效倍率与汇率折算后的上游 Token 实付单价（USD/MTok，折后）。
+    pub effective_input_price: Option<Multiplier>,
+    pub effective_output_price: Option<Multiplier>,
+    pub effective_cache_read_price: Option<Multiplier>,
+    pub effective_cache_write_price: Option<Multiplier>,
+    /// 命中的下游 Sub2API 模型有效 Token 售价（USD/MTok，已乘下游倍率并向下取整）。
+    pub downstream_input_price: Option<Multiplier>,
+    pub downstream_output_price: Option<Multiplier>,
+    pub downstream_cache_read_price: Option<Multiplier>,
+    pub downstream_cache_write_price: Option<Multiplier>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 生效的媒体端点能力集合（模型级优先于账号级）。
@@ -4519,18 +4547,20 @@ fn target_dto(
                 .upstream_price
                 .video_per_sec
                 .map(|v| v.mul_ceil(eff_mult));
-            let price_block_reason =
-                if status == "call_price_exceeded" || status == "downstream_price_exceeded" {
-                    multiplier_pause_reason(
-                        state,
-                        group_view.map(|gv| &gv.group),
-                        logical_model_ref,
-                        logical_model_name,
-                        Some(view),
-                    )
-                } else {
-                    None
-                };
+            let price_block_reason = if matches!(
+                status,
+                "call_price_exceeded" | "downstream_price_exceeded" | "downstream_missing_price"
+            ) {
+                multiplier_pause_reason(
+                    state,
+                    group_view.map(|gv| &gv.group),
+                    logical_model_ref,
+                    logical_model_name,
+                    Some(view),
+                )
+            } else {
+                None
+            };
             let tier_risk_notice = if price_block_reason.is_none()
                 && let (Some(gv), Some(model_name)) = (group_view, logical_model_name)
             {
@@ -4573,19 +4603,90 @@ fn target_dto(
         ),
     };
 
+    let down_view = state.runtime.downstream.view();
+    let cny_per_usd = down_view.snapshot().cny_per_usd;
     let downstream_sell = match (view, group_view, logical_model_name) {
-        (Some(view), Some(gv), Some(model_name)) => state
-            .runtime
-            .downstream
-            .view()
-            .effective_sell_quote(&gv.group, model_name, &view.target.upstream_model, now),
+        (Some(view), Some(gv), Some(model_name)) => {
+            down_view.effective_sell_quote(&gv.group, model_name, &view.target.upstream_model, now)
+        }
         _ => None,
     };
-    let (downstream_call_price, downstream_call_price_tiers, downstream_video_per_sec) =
-        match downstream_sell {
-            Some(sell) => (sell.call_price, sell.call_price_tiers, sell.video_per_sec),
-            None => (None, std::collections::BTreeMap::new(), None),
-        };
+    let (
+        downstream_call_price,
+        downstream_call_price_tiers,
+        downstream_video_per_sec,
+        downstream_input_price,
+        downstream_output_price,
+        downstream_cache_read_price,
+        downstream_cache_write_price,
+    ) = match downstream_sell {
+        Some(sell) => (
+            sell.call_price,
+            sell.call_price_tiers,
+            sell.video_per_sec,
+            sell.input_per_mtok,
+            sell.output_per_mtok,
+            sell.cache_read_per_mtok,
+            sell.cache_write_per_mtok,
+        ),
+        None => (
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    };
+    let (
+        token_price_source,
+        base_input_price,
+        base_output_price,
+        base_cache_read_price,
+        base_cache_write_price,
+        effective_input_price,
+        effective_output_price,
+        effective_cache_read_price,
+        effective_cache_write_price,
+    ) = match view {
+        Some(view) if view.has_any_token_price() => {
+            let token_limit = match (group_view, logical_model_name) {
+                (Some(gv), Some(model_name)) => down_view
+                    .effective_multiplier_limit_for_target(&gv.group, view, model_name, now),
+                (Some(gv), None) => gv.group.multiplier_limit,
+                (None, _) => Multiplier::ONE,
+            };
+            let eff_mult = state
+                .runtime
+                .multipliers
+                .view()
+                .effective(&view.account, token_limit, now)
+                .value;
+            let resolve = |dim: Option<(Multiplier, &str, bool)>| {
+                let Some((base, cur, _)) = dim else {
+                    return (None, None);
+                };
+                let eff = crate::downstream::convert_cost_to_usd(
+                    base.mul_ceil(eff_mult),
+                    cur,
+                    cny_per_usd,
+                );
+                (Some(base), eff)
+            };
+            let (b_in, e_in) = resolve(view.effective_token_input());
+            let (b_out, e_out) = resolve(view.effective_token_output());
+            let (b_cr, e_cr) = resolve(view.effective_token_cache_read());
+            let (b_cw, e_cw) = resolve(view.effective_token_cache_write());
+            let src = if view.manual_token_prices.is_any_set() {
+                Some("manual")
+            } else {
+                Some("upstream")
+            };
+            (src, b_in, b_out, b_cr, b_cw, e_in, e_out, e_cr, e_cw)
+        }
+        _ => (None, None, None, None, None, None, None, None, None),
+    };
 
     TargetDto {
         id: target.id.clone(),
@@ -4653,6 +4754,19 @@ fn target_dto(
         downstream_call_price,
         downstream_call_price_tiers,
         downstream_video_per_sec,
+        token_price_source,
+        base_input_price,
+        base_output_price,
+        base_cache_read_price,
+        base_cache_write_price,
+        effective_input_price,
+        effective_output_price,
+        effective_cache_read_price,
+        effective_cache_write_price,
+        downstream_input_price,
+        downstream_output_price,
+        downstream_cache_read_price,
+        downstream_cache_write_price,
         media_capabilities: view.and_then(|v| v.media_capabilities.clone()),
         effective_media_capabilities: view.and_then(|v| v.effective_media_capabilities().cloned()),
     }
@@ -4739,12 +4853,11 @@ fn multiplier_pause_reason(
         }
     };
     let now = crate::storage::now_unix();
+    let down_view = state.runtime.downstream.view();
     let limit = match (group_ref, logical_model_name) {
-        (Some(group_ref), Some(model_name)) => state
-            .runtime
-            .downstream
-            .view()
-            .effective_multiplier_limit_for_target(group_ref, view, model_name, now),
+        (Some(group_ref), Some(model_name)) => {
+            down_view.effective_multiplier_limit_for_target(group_ref, view, model_name, now)
+        }
         (Some(group_ref), None) => group_ref.multiplier_limit,
         (None, _) => crate::domain::Multiplier::ONE,
     };
@@ -4753,15 +4866,33 @@ fn multiplier_pause_reason(
         .multipliers
         .view()
         .effective(&view.account, limit, now);
-    match effective.status {
-        crate::multiplier::Status::Unknown => return Some("倍率未知且已超过宽限期".to_string()),
-        _ if effective.value > limit => {
-            return Some(format!(
-                "有效倍率 {} 高于分组上限 {}",
-                effective.value, limit
-            ));
+    if effective.status == crate::multiplier::Status::Unknown {
+        return Some("倍率未知且已超过宽限期".to_string());
+    }
+    let matched_down_model = match (group_ref, logical_model_name) {
+        (Some(group_ref), Some(model_name)) => {
+            down_view.has_matched_model(group_ref, view, model_name)
         }
-        _ => {}
+        _ => false,
+    };
+    if matched_down_model
+        && let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name)
+        && let Some(decision) = down_view.evaluate_target_detailed(
+            group_ref,
+            view,
+            model_name,
+            effective.value,
+            None,
+            now,
+        )
+    {
+        return Some(decision.reason);
+    }
+    if effective.value > limit {
+        return Some(format!(
+            "有效倍率 {} 高于分组上限 {}",
+            effective.value, limit
+        ));
     }
     if let (Some(group_ref), Some(model)) = (group_ref, logical_model)
         && let Some(reason) =
@@ -4769,11 +4900,10 @@ fn multiplier_pause_reason(
     {
         return Some(reason);
     }
-    if let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name) {
-        return state
-            .runtime
-            .downstream
-            .view()
+    if !matched_down_model
+        && let (Some(group_ref), Some(model_name)) = (group_ref, logical_model_name)
+    {
+        return down_view
             .evaluate_target_detailed(group_ref, view, model_name, effective.value, None, now)
             .map(|d| d.reason);
     }
@@ -5497,6 +5627,8 @@ pub struct AccountModelDto {
     pub manual_call_price: Option<Multiplier>,
     /// 结合账号当前有效倍率计算出的有效按次单价（`基准按次价 × 有效倍率`）。
     pub effective_call_price: Option<Multiplier>,
+    /// 服务端计算本行有效价时实际采用的账号有效倍率。
+    pub effective_multiplier: Multiplier,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
     /// 上游计费模式（`"token"` / `"per_request"` / `"image"` / `"video"`）。
@@ -5511,6 +5643,26 @@ pub struct AccountModelDto {
     pub upstream_cache_read_price: Option<Multiplier>,
     /// 上游 Token 缓存写基准价（$/MTok，未乘账号倍率）。
     pub upstream_cache_write_price: Option<Multiplier>,
+    /// 管理员手动设定的 Token 基准单价覆盖（USD/MTok，未乘账号倍率）。
+    pub manual_input_price: Option<Multiplier>,
+    pub manual_output_price: Option<Multiplier>,
+    pub manual_cache_read_price: Option<Multiplier>,
+    pub manual_cache_write_price: Option<Multiplier>,
+    /// 结合账号当前有效倍率与汇率折算后的 Token 实付单价（USD/MTok，折后）。
+    pub effective_input_price: Option<Multiplier>,
+    pub effective_output_price: Option<Multiplier>,
+    pub effective_cache_read_price: Option<Multiplier>,
+    pub effective_cache_write_price: Option<Multiplier>,
+    /// 命中的下游 Sub2API 有效售价（折后）。
+    pub downstream_call_price: Option<Multiplier>,
+    pub downstream_input_price: Option<Multiplier>,
+    pub downstream_output_price: Option<Multiplier>,
+    pub downstream_cache_read_price: Option<Multiplier>,
+    pub downstream_cache_write_price: Option<Multiplier>,
+    /// 下游定价门控评估状态：`"missing_price"` / `"price_exceeded"` / `"ok"` / `None`。
+    pub downstream_price_status: Option<&'static str>,
+    /// 若被下游门控拦截（缺价严格停调或超下游售价），返回可读原因。
+    pub downstream_price_reason: Option<String>,
     /// 上游按次/生图多档位基准单价（未乘账号倍率）。
     pub upstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     /// 上游视频按秒基准单价（未乘账号倍率）。
@@ -5566,16 +5718,116 @@ fn account_current_multiplier(state: &SharedState, account: &Account) -> Multipl
 }
 
 fn account_model_dto(
+    account: &Account,
+    group: Option<&Group>,
+    down_view: &crate::downstream::View,
     row: &crate::storage::store::AccountModelRow,
     is_new: bool,
-    hide_original: bool,
-    managed: bool,
     effective_multiplier: Multiplier,
+    now_unix: i64,
 ) -> AccountModelDto {
+    let hide_original = account.hide_original;
+    let managed = account.auto_sync;
     let (effective_call_price, call_price_source) = match row.configured_call_price() {
         Some((base, source)) => (Some(base.mul_ceil(effective_multiplier)), Some(source)),
         None => (None, None),
     };
+    let cny_per_usd = down_view.snapshot().cny_per_usd;
+    let up_cur = row.upstream_price.normalized_currency();
+    let resolve_eff_token = |manual: Option<Multiplier>, upstream: Option<Multiplier>| {
+        let (base, cur) = if let Some(m) = manual {
+            (m, "USD")
+        } else {
+            (upstream?, up_cur)
+        };
+        crate::downstream::convert_cost_to_usd(
+            base.mul_ceil(effective_multiplier),
+            cur,
+            cny_per_usd,
+        )
+    };
+    let effective_input_price = resolve_eff_token(
+        row.manual_token_prices.input_per_mtok,
+        row.upstream_price.input_per_mtok,
+    );
+    let effective_output_price = resolve_eff_token(
+        row.manual_token_prices.output_per_mtok,
+        row.upstream_price.output_per_mtok,
+    );
+    let effective_cache_read_price = resolve_eff_token(
+        row.manual_token_prices.cache_read_per_mtok,
+        row.upstream_price.cache_read_per_mtok,
+    );
+    let effective_cache_write_price = resolve_eff_token(
+        row.manual_token_prices.cache_write_per_mtok,
+        row.upstream_price.cache_write_per_mtok,
+    );
+
+    let (
+        downstream_call_price,
+        downstream_input_price,
+        downstream_output_price,
+        downstream_cache_read_price,
+        downstream_cache_write_price,
+        downstream_price_status,
+        downstream_price_reason,
+    ) = if let Some(group) = group {
+        let sell =
+            down_view.effective_sell_quote(group, &row.public_name, &row.upstream_model, now_unix);
+        let (d_call, d_in, d_out, d_cr, d_cw) = match sell {
+            Some(s) => (
+                s.call_price,
+                s.input_per_mtok,
+                s.output_per_mtok,
+                s.cache_read_per_mtok,
+                s.cache_write_per_mtok,
+            ),
+            None => (None, None, None, None, None),
+        };
+        let (st, reason) = if down_view.snapshot().enabled && group.enforce_downstream_price {
+            let synthetic = crate::config::TargetView {
+                target: crate::domain::DispatchTarget {
+                    id: String::new(),
+                    logical_model_id: String::new(),
+                    account_id: account.id.clone(),
+                    upstream_model: row.upstream_model.clone(),
+                    limits: crate::domain::Limits::default(),
+                    enabled: true,
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                },
+                account: std::sync::Arc::new(account.clone()),
+                priority: account.default_priority,
+                upstream_call_price: row.upstream_call_price,
+                manual_call_price: row.manual_call_price,
+                manual_token_prices: row.manual_token_prices,
+                media_capabilities: row.media_capabilities.clone(),
+                upstream_price: row.upstream_price.clone(),
+            };
+            match down_view.evaluate_target_detailed(
+                group,
+                &synthetic,
+                &row.public_name,
+                effective_multiplier,
+                None,
+                now_unix,
+            ) {
+                Some(decision) => {
+                    let kind_str = match decision.kind {
+                        crate::downstream::BlockKind::MissingPrice => "missing_price",
+                        _ => "price_exceeded",
+                    };
+                    (Some(kind_str), Some(decision.reason))
+                }
+                None => (Some("ok"), None),
+            }
+        } else {
+            (None, None)
+        };
+        (d_call, d_in, d_out, d_cr, d_cw, st, reason)
+    } else {
+        (None, None, None, None, None, None, None)
+    };
+
     AccountModelDto {
         upstream_model: row.upstream_model.clone(),
         public_name: row.public_name.clone(),
@@ -5590,6 +5842,7 @@ fn account_model_dto(
         upstream_call_price: row.upstream_call_price,
         manual_call_price: row.manual_call_price,
         effective_call_price,
+        effective_multiplier,
         call_price_source,
         upstream_billing_mode: row.upstream_price.billing_mode.as_opt_str(),
         upstream_price_currency: row.upstream_price.currency.clone(),
@@ -5597,6 +5850,21 @@ fn account_model_dto(
         upstream_output_price: row.upstream_price.output_per_mtok,
         upstream_cache_read_price: row.upstream_price.cache_read_per_mtok,
         upstream_cache_write_price: row.upstream_price.cache_write_per_mtok,
+        manual_input_price: row.manual_token_prices.input_per_mtok,
+        manual_output_price: row.manual_token_prices.output_per_mtok,
+        manual_cache_read_price: row.manual_token_prices.cache_read_per_mtok,
+        manual_cache_write_price: row.manual_token_prices.cache_write_per_mtok,
+        effective_input_price,
+        effective_output_price,
+        effective_cache_read_price,
+        effective_cache_write_price,
+        downstream_call_price,
+        downstream_input_price,
+        downstream_output_price,
+        downstream_cache_read_price,
+        downstream_cache_write_price,
+        downstream_price_status,
+        downstream_price_reason,
         upstream_call_price_tiers: row.upstream_price.call_price_tiers.clone(),
         upstream_video_price: row.upstream_price.video_per_sec,
         effective_video_price: row
@@ -5625,6 +5893,14 @@ async fn account_models_json(
 ) -> AdminResult<Json<Vec<AccountModelDto>>> {
     let account = find_account(state, account_id).await?;
     let eff_mult = account_current_multiplier(state, &account);
+    let config = state.config.current();
+    let group = account
+        .group_id
+        .as_deref()
+        .and_then(|id| config.group_by_id(id))
+        .map(|gv| &gv.group);
+    let down_view = state.runtime.downstream.view();
+    let now_unix = crate::storage::now_unix();
     let rows = state
         .store
         .list_account_models(account_id)
@@ -5633,13 +5909,7 @@ async fn account_models_json(
     Ok(Json(
         rows.iter()
             .map(|row| {
-                account_model_dto(
-                    row,
-                    false,
-                    account.hide_original,
-                    account.auto_sync,
-                    eff_mult,
-                )
+                account_model_dto(&account, group, &down_view, row, false, eff_mult, now_unix)
             })
             .collect(),
     ))
@@ -5679,16 +5949,26 @@ pub async fn refresh_account_models(
         .record_external(&account.id, true, state.settings.get().model_sync);
     audit(&state, &admin, "refresh_account_models", &id).await;
     let eff_mult = account_current_multiplier(&state, &account);
+    let config = state.config.current();
+    let group = account
+        .group_id
+        .as_deref()
+        .and_then(|gid| config.group_by_id(gid))
+        .map(|gv| &gv.group);
+    let down_view = state.runtime.downstream.view();
+    let now_unix = crate::storage::now_unix();
     Ok(Json(
         entries
             .iter()
             .map(|entry| {
                 account_model_dto(
+                    &account,
+                    group,
+                    &down_view,
                     &entry.row,
                     entry.is_new,
-                    account.hide_original,
-                    account.auto_sync,
                     eff_mult,
+                    now_unix,
                 )
             })
             .collect(),
@@ -5799,6 +6079,18 @@ pub struct ModelChangePayload {
     /// 手动按次基准单价：字段省略表示不改；`null` 或 `""` 表示清空手动覆盖；数值/十进制字符串表示设置按次单价。
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub manual_call_price: Option<serde_json::Value>,
+    /// 手动 Token 输入基准价（USD/MTok，未乘倍率）：省略不改、`null`/空串清空、数值/十进制串设置。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_input_price: Option<serde_json::Value>,
+    /// 手动 Token 输出基准价（USD/MTok，未乘倍率）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_output_price: Option<serde_json::Value>,
+    /// 手动 Token 缓存读基准价（USD/MTok，未乘倍率）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_cache_read_price: Option<serde_json::Value>,
+    /// 手动 Token 缓存写基准价（USD/MTok，未乘倍率）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_cache_write_price: Option<serde_json::Value>,
     /// 模型级媒体端点能力覆盖：字段省略表示不改；`null` 表示清空（继承账号级）；数组表示显式声明。
     #[serde(default, deserialize_with = "double_option")]
     pub media_capabilities: Option<Option<MediaCapabilities>>,
@@ -5826,11 +6118,21 @@ pub async fn apply_account_models(
     let mut changes: Vec<discovery::ModelChange> = Vec::with_capacity(payload.changes.len());
     for change in payload.changes {
         let manual_call_price = parse_call_price_patch(change.manual_call_price.as_ref())?;
+        let manual_input_price = parse_call_price_patch(change.manual_input_price.as_ref())?;
+        let manual_output_price = parse_call_price_patch(change.manual_output_price.as_ref())?;
+        let manual_cache_read_price =
+            parse_call_price_patch(change.manual_cache_read_price.as_ref())?;
+        let manual_cache_write_price =
+            parse_call_price_patch(change.manual_cache_write_price.as_ref())?;
         changes.push(discovery::ModelChange {
             upstream_model: change.upstream_model,
             alias: change.alias,
             selected: change.selected,
             manual_call_price,
+            manual_input_price,
+            manual_output_price,
+            manual_cache_read_price,
+            manual_cache_write_price,
             media_capabilities: change.media_capabilities,
             delete: change.delete,
         });
@@ -5929,6 +6231,15 @@ pub struct ManualModelPayload {
     /// 手动按次基准单价（可选）。
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub manual_call_price: Option<serde_json::Value>,
+    /// 手动 Token 基准单价（USD/MTok，未乘倍率，可选）。
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_input_price: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_output_price: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_cache_read_price: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub manual_cache_write_price: Option<serde_json::Value>,
     /// 模型级媒体端点能力覆盖（可选）。
     #[serde(default, deserialize_with = "double_option")]
     pub media_capabilities: Option<Option<MediaCapabilities>>,
@@ -5943,12 +6254,23 @@ pub async fn add_manual_model(
 ) -> AdminResult<StatusCode> {
     let account = find_account(&state, &id).await?;
     let manual_call_price = parse_call_price_patch(payload.manual_call_price.as_ref())?;
+    let m_in = parse_call_price_patch(payload.manual_input_price.as_ref())?;
+    let m_out = parse_call_price_patch(payload.manual_output_price.as_ref())?;
+    let m_cr = parse_call_price_patch(payload.manual_cache_read_price.as_ref())?;
+    let m_cw = parse_call_price_patch(payload.manual_cache_write_price.as_ref())?;
+    let manual_token_prices = crate::multiplier::probe::ManualTokenPricePatch {
+        input_per_mtok: m_in,
+        output_per_mtok: m_out,
+        cache_read_per_mtok: m_cr,
+        cache_write_per_mtok: m_cw,
+    };
     discovery::add_manual_model(
         &state,
         &account,
         &payload.upstream_model,
         payload.public_name.as_deref(),
         manual_call_price,
+        manual_token_prices,
         payload.media_capabilities,
         admin.revision,
     )

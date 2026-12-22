@@ -182,6 +182,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Token,
@@ -225,6 +226,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Token,
@@ -413,11 +415,11 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .iter()
         .find(|t| t["upstream_model"] == "gpt-test-overpriced")
         .unwrap();
-    assert_eq!(over_t["status"], "multiplier_exceeded");
+    assert_eq!(over_t["status"], "downstream_missing_price");
     assert!(
         over_t["pause_reason"]
             .as_str()
-            .is_some_and(|s| s.contains("倍率"))
+            .is_some_and(|s| s.contains("缺价严格停调"))
     );
     assert_eq!(over_t["share"].as_f64().unwrap(), 0.0);
 
@@ -430,7 +432,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .await
         .unwrap();
     assert_eq!(overview["target_status"]["downstream_price_exceeded"], 1);
-    assert_eq!(overview["target_status"]["multiplier_exceeded"], 1);
+    assert_eq!(overview["target_status"]["downstream_missing_price"], 1);
     assert_eq!(overview["target_status"]["active"], 1);
 
     let trap_models: Value = admin
@@ -536,6 +538,7 @@ async fn mixed_v1_models_and_plaza_preserves_token_quotes() {
                     missing: false,
                     upstream_call_price: None,
                     manual_call_price: None,
+                    manual_token_prices: Default::default(),
                     media_capabilities: None,
                     upstream_price: ModelPriceQuote::default(),
                     discovered_at: 1,
@@ -838,6 +841,7 @@ async fn multi_tier_4k_failover_preview_while_disabled_and_strict_toggles() {
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.03").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Image,
@@ -881,6 +885,7 @@ async fn multi_tier_4k_failover_preview_while_disabled_and_strict_toggles() {
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Image,
@@ -924,6 +929,7 @@ async fn multi_tier_4k_failover_preview_while_disabled_and_strict_toggles() {
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.06").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Image,
@@ -1200,6 +1206,7 @@ async fn targets_view_blocks_overpriced_per_call_and_exposes_downstream_price() 
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.03").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Image,
@@ -1466,6 +1473,7 @@ async fn manual_non_autosync_account_with_models_gets_auto_price_synced() {
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote::default(),
                 discovered_at: 1,
@@ -1597,6 +1605,7 @@ async fn independent_image_rate_survives_group_multiplier_sync_and_patch_realign
                 missing: false,
                 upstream_call_price: Some(Multiplier::parse("0.015").unwrap()),
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote {
                     billing_mode: PriceBillingMode::Image,
@@ -1935,6 +1944,7 @@ async fn manual_probe_404_is_unsupported_and_tiered_only_v1_models_pricing_succe
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote::default(),
                 discovered_at: 1,
@@ -2045,6 +2055,7 @@ async fn manual_probe_404_is_unsupported_and_tiered_only_v1_models_pricing_succe
                 missing: false,
                 upstream_call_price: None,
                 manual_call_price: None,
+                manual_token_prices: Default::default(),
                 media_capabilities: None,
                 upstream_price: ModelPriceQuote::default(),
                 discovered_at: 1,
@@ -2073,5 +2084,442 @@ async fn manual_probe_404_is_unsupported_and_tiered_only_v1_models_pricing_succe
         fallback_hits.load(Ordering::SeqCst),
         0,
         "同时具备纯分档按次价与 token 价时应直接短路，不再打后续探测端点"
+    );
+}
+
+#[tokio::test]
+async fn token_missing_price_fail_closed_manual_override_and_effective_price_allow_e2e() {
+    let up = FakeUpstream::spawn().await;
+    up.fallback(Behavior::Json(
+        200,
+        json!({
+            "id": "cmpl-ds-manual-ok",
+            "object": "chat.completion",
+            "model": "deepseek-v4.1-flash-1017",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        }),
+    ));
+
+    // 下游 DeepSeek教学（0.60x）：基础入 $2 / 出 $8 / 缓读 $0.04 -> 折后售价 入 $1.20 / 出 $4.80 / 缓读 $0.024。
+    let plaza_app = Router::new().route(
+        "/api/v1/model-plaza",
+        get(|| async {
+            Json(json!({
+                "data": {
+                    "groups": [{
+                        "id": 52,
+                        "name": "DeepSeek教学",
+                        "platform": "deepseek",
+                        "rate_multiplier": 0.60,
+                        "models": [{
+                            "name": "deepseek-v4.1-flash-1017",
+                            "pricing": {
+                                "billing_mode": "token",
+                                "pricing_currency": "USD",
+                                "input_price": 2e-6,
+                                "output_price": 8e-6,
+                                "cache_read_price": 4e-8
+                            }
+                        }]
+                    }]
+                }
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plaza_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, plaza_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "DeepSeek教学".into();
+        g.multiplier_limit = Multiplier::parse("0.60").unwrap();
+        g.enforce_downstream_price = true;
+    })
+    .await;
+
+    // 账号倍率 1.0x（高于分组倍率 0.60x），初始无任何上游 Token 报价。
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "pojia-manual-rescue",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "deepseek-v4.1-flash-1017".into(),
+                public_name: "deepseek-v4.1-flash-1017".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote::default(),
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: plaza_url,
+        allow_private_network: true,
+        ..downstream::Config::default()
+    };
+    assert!(cfg.fail_closed_on_missing_price);
+    downstream::save_config(&hub.state.store, &hub.state.cipher, &cfg, None)
+        .await
+        .unwrap();
+    downstream::refresh_once(
+        &hub.state.store,
+        &hub.state.cipher,
+        &hub.state.upstream,
+        &hub.state.runtime.downstream,
+    )
+    .await
+    .unwrap();
+
+    let admin = reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-akhub-setup-token"),
+            reqwest::header::HeaderValue::from_str(
+                std::fs::read_to_string(hub.data_dir().join("setup-token"))
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    assert_eq!(
+        admin
+            .post(format!("{}/admin/api/setup", hub.base_url))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*")
+            .json(&json!({"username": "admin", "password": "correct horse battery"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1. 缺失上游 Token 基础价时：调度视图与模型管理均标记缺价严格停调，且网关拒绝路由。
+    let models_before: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mrow_before = models_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(
+        mrow_before["downstream_price_status"], "missing_price",
+        "{mrow_before}"
+    );
+    assert_eq!(
+        mrow_before["downstream_input_price"], "1.2",
+        "{mrow_before}"
+    );
+    assert_eq!(
+        mrow_before["downstream_output_price"], "4.8",
+        "{mrow_before}"
+    );
+
+    // 1b. 再接入一个低倍率（0.25x <= 0.60x）但同样缺上游 Token 价的账号（模拟 pojia.cc），
+    //     确认调度视图直接显示 `downstream_missing_price`（缺价严格停调）。
+    let wired_low = wire_target(
+        &hub,
+        TargetSpec::new(
+            "pojia-low-mult-unpriced",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017",
+            20,
+        )
+        .multiplier(MultiplierMode::Manual, "0.25"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired_low.account_id,
+            &AccountModelRow {
+                upstream_model: "deepseek-v4.1-flash-1017".into(),
+                public_name: "deepseek-v4.1-flash-1017".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote::default(),
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let targets_before: Value = admin
+        .get(format!("{}/admin/api/targets", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trow_low = targets_before["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["account_id"] == wired_low.account_id)
+        .unwrap();
+    assert_eq!(trow_low["status"], "downstream_missing_price", "{trow_low}");
+    assert!(
+        trow_low["price_block_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("缺价严格停调"),
+        "{trow_low}"
+    );
+
+    let blocked_resp = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "deepseek-v4.1-flash-1017",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), 403);
+
+    // 2. 管理员通过模型管理手动填写上游 Token 基准价（入 $0.8 / 出 $3.2 / 缓读 $0.02），
+    //    尽管账号倍率 1.0x > 分组倍率 0.60x，但折后实付 $0.8/$3.2/$0.02 <= 下游 $1.2/$4.8/$0.024，必须放行！
+    let apply_resp = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models/apply",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "changes": [{
+                "upstream_model": "deepseek-v4.1-flash-1017",
+                "manual_input_price": "0.8",
+                "manual_output_price": "3.2",
+                "manual_cache_read_price": "0.02"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_resp.status(), 200);
+    let models_after: Value = apply_resp.json().await.unwrap();
+    let mrow_after = models_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(mrow_after["downstream_price_status"], "ok", "{mrow_after}");
+    assert_eq!(mrow_after["manual_input_price"], "0.8", "{mrow_after}");
+    assert_eq!(mrow_after["effective_input_price"], "0.8", "{mrow_after}");
+    assert_eq!(mrow_after["effective_output_price"], "3.2", "{mrow_after}");
+
+    let targets_after: Value = admin
+        .get(format!("{}/admin/api/targets", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trow = targets_after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["account_id"] == wired.account_id)
+        .unwrap();
+    assert_eq!(trow["status"], "active", "{trow}");
+    assert_eq!(trow["token_price_source"], "manual", "{trow}");
+    assert_eq!(trow["effective_input_price"], "0.8", "{trow}");
+    assert_eq!(trow["effective_output_price"], "3.2", "{trow}");
+    assert_eq!(trow["downstream_input_price"], "1.2", "{trow}");
+    assert_eq!(trow["downstream_output_price"], "4.8", "{trow}");
+
+    // 3. 真实请求必须通过倍率终检并成功返回 200。
+    let ok_resp: Value = client()
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "deepseek-v4.1-flash-1017",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp["id"], "cmpl-ds-manual-ok");
+
+    // 4. 若管理员调高手动输出价至 $5.5（实付 $5.5 > 下游 $4.8），调度视图应立即标为超下游售价并停调。
+    let over_apply = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models/apply",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "changes": [{
+                "upstream_model": "deepseek-v4.1-flash-1017",
+                "manual_output_price": "5.5"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_apply.status(), 200);
+    let targets_over: Value = admin
+        .get(format!("{}/admin/api/targets", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trow_over = targets_over["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["account_id"] == wired.account_id)
+        .unwrap();
+    assert_eq!(
+        trow_over["status"], "downstream_price_exceeded",
+        "{trow_over}"
+    );
+    assert!(
+        trow_over["price_block_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("输出价"),
+        "{trow_over}"
+    );
+
+    // 5. POST /admin/api/accounts/:id/models 局部更新手动 Token 单价时，
+    //    省略的维度必须保留既有覆盖，仅显式传 null/"" 时清空。
+    let partial_post = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "upstream_model": "deepseek-v4.1-flash-1017",
+            "manual_input_price": "0.75"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial_post.status(), 204);
+    let models_after_partial: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mrow_partial = models_after_partial
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(mrow_partial["manual_input_price"], "0.75", "{mrow_partial}");
+    assert_eq!(
+        mrow_partial["manual_output_price"], "5.5",
+        "省略 manual_output_price 时必须保留原有覆盖: {mrow_partial}"
+    );
+    assert_eq!(
+        mrow_partial["manual_cache_read_price"], "0.02",
+        "省略 manual_cache_read_price 时必须保留原有覆盖: {mrow_partial}"
+    );
+
+    let clear_output_post = admin
+        .post(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "upstream_model": "deepseek-v4.1-flash-1017",
+            "manual_output_price": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_output_post.status(), 204);
+    let models_after_clear: Value = admin
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            hub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mrow_cleared = models_after_clear
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "deepseek-v4.1-flash-1017")
+        .unwrap();
+    assert_eq!(mrow_cleared["manual_input_price"], "0.75", "{mrow_cleared}");
+    assert!(
+        mrow_cleared["manual_output_price"].is_null(),
+        "显式传 null 时必须清空 manual_output_price: {mrow_cleared}"
+    );
+    assert_eq!(
+        mrow_cleared["manual_cache_read_price"], "0.02",
+        "{mrow_cleared}"
     );
 }

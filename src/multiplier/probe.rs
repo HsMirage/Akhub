@@ -926,6 +926,52 @@ impl PriceBillingMode {
     }
 }
 
+/// 管理员手动设定的 Token 基准单价覆盖（每百万 Token，USD/MTok，未乘账号有效倍率）。
+///
+/// 任一字段非空时优先于自动拉取的上游对应字段；未填字段继续沿用上游自动报价。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ManualTokenPrices {
+    pub input_per_mtok: Option<Multiplier>,
+    pub output_per_mtok: Option<Multiplier>,
+    pub cache_read_per_mtok: Option<Multiplier>,
+    pub cache_write_per_mtok: Option<Multiplier>,
+}
+
+impl ManualTokenPrices {
+    pub fn is_empty(&self) -> bool {
+        self.input_per_mtok.is_none()
+            && self.output_per_mtok.is_none()
+            && self.cache_read_per_mtok.is_none()
+            && self.cache_write_per_mtok.is_none()
+    }
+
+    pub fn is_any_set(&self) -> bool {
+        !self.is_empty()
+    }
+}
+
+/// 手动 Token 基准单价的三态补丁（每个字段：`None` 保留原值，`Some(None)` 清空，`Some(Some(p))` 更新）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManualTokenPricePatch {
+    pub input_per_mtok: Option<Option<Multiplier>>,
+    pub output_per_mtok: Option<Option<Multiplier>>,
+    pub cache_read_per_mtok: Option<Option<Multiplier>>,
+    pub cache_write_per_mtok: Option<Option<Multiplier>>,
+}
+
+impl ManualTokenPricePatch {
+    pub fn apply_to(self, base: ManualTokenPrices) -> ManualTokenPrices {
+        ManualTokenPrices {
+            input_per_mtok: self.input_per_mtok.unwrap_or(base.input_per_mtok),
+            output_per_mtok: self.output_per_mtok.unwrap_or(base.output_per_mtok),
+            cache_read_per_mtok: self.cache_read_per_mtok.unwrap_or(base.cache_read_per_mtok),
+            cache_write_per_mtok: self
+                .cache_write_per_mtok
+                .unwrap_or(base.cache_write_per_mtok),
+        }
+    }
+}
+
 /// 单个模型的基准价格快照（未乘账号或分组倍率）。
 ///
 /// - `call_price`：按次/按张单价（定点 `10^6`）
