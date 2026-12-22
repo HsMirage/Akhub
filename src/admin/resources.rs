@@ -5627,6 +5627,8 @@ pub struct AccountModelDto {
     pub manual_call_price: Option<Multiplier>,
     /// 结合账号当前有效倍率计算出的有效按次单价（`基准按次价 × 有效倍率`）。
     pub effective_call_price: Option<Multiplier>,
+    /// 服务端计算本行有效价时实际采用的账号有效倍率。
+    pub effective_multiplier: Multiplier,
     /// 按次单价来源：`"manual"` / `"upstream"` / `None`。
     pub call_price_source: Option<&'static str>,
     /// 上游计费模式（`"token"` / `"per_request"` / `"image"` / `"video"`）。
@@ -5840,6 +5842,7 @@ fn account_model_dto(
         upstream_call_price: row.upstream_call_price,
         manual_call_price: row.manual_call_price,
         effective_call_price,
+        effective_multiplier,
         call_price_source,
         upstream_billing_mode: row.upstream_price.billing_mode.as_opt_str(),
         upstream_price_currency: row.upstream_price.currency.clone(),

@@ -413,6 +413,8 @@ export interface AccountModel {
   manual_call_price?: string | null;
   /** 结合账号当前有效倍率折算后的实际按次单价（基准按次价 × 有效倍率）。 */
   effective_call_price?: string | null;
+  /** 服务端计算本行有效价时实际采用的账号有效倍率。 */
+  effective_multiplier?: string | null;
   /** 当前生效按次单价的来源。 */
   call_price_source?: CallPriceSource | null;
   /** 上游计费模式（token / per_request / image / video）。 */

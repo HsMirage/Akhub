@@ -179,8 +179,6 @@ export function ModelSelectionDialog({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
-  /** 目录读取/刷新时账号对应的有效倍率，用于判断非 USD 服务端折算价是否已过期。 */
-  const [loadedMultiplier, setLoadedMultiplier] = useState<string | null>(null);
   /** 本地草稿：上游模型名 → 待保存的改动。只有点「保存」时才提交。 */
   const pending = useRef<Map<string, PendingChange>>(new Map());
   const onChangedRef = useRef(onChanged);
@@ -203,7 +201,6 @@ export function ModelSelectionDialog({
     try {
       const list = await api.accountModels(accountId);
       setRows(list);
-      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "读取模型目录失败");
     } finally {
@@ -257,10 +254,7 @@ export function ModelSelectionDialog({
       setSaving(true);
       try {
         const list = await api.applyAccountModels(requestedFor, changes, force);
-        if (accountIdRef.current === requestedFor) {
-          setRows(list);
-          setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
-        }
+        if (accountIdRef.current === requestedFor) setRows(list);
         if (confirmWarningsRef.current !== null) setConfirmWarnings(null);
         setRemovedRows([]);
         toast.success(`已保存 ${changes.length} 项模型改动`);
@@ -627,7 +621,7 @@ export function ModelSelectionDialog({
           }
           if (
             prevManual == null &&
-            (loadedMultiplier === null || loadedMultiplier === mult)
+            (row.effective_multiplier == null || row.effective_multiplier === mult)
           ) {
             return prevEffective ?? null;
           }
@@ -911,7 +905,6 @@ export function ModelSelectionDialog({
       if (!(await commitDraft())) return;
       const list = await api.refreshAccountModels(account.id);
       setRows(list);
-      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
       const created = list.filter((row) => row.is_new).length;
       const missing = list.filter((row) => row.missing).length;
       const priced = list.filter((row) => row.effective_call_price != null).length;
@@ -937,7 +930,6 @@ export function ModelSelectionDialog({
       if (!(await commitDraft())) return;
       const res = await api.refreshAccountCallPrices(account.id);
       setRows(res.models);
-      setLoadedMultiplier(accountRef.current?.effective_multiplier ?? "1");
       setNotice(res.notice);
       toast.success(res.notice);
       await onChanged();
@@ -1495,7 +1487,6 @@ export function ModelSelectionDialog({
                           key={row.upstream_model}
                           row={row}
                           accountMultiplier={accountMultiplier}
-                          loadedMultiplier={loadedMultiplier}
                           accountMediaCapabilities={account?.media_capabilities ?? null}
                           renamed={hasDownstreamName(row)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
@@ -1593,7 +1584,6 @@ export function ModelSelectionDialog({
 const ModelRow = memo(function ModelRow({
   row,
   accountMultiplier,
-  loadedMultiplier,
   accountMediaCapabilities,
   renamed,
   hiddenWithoutName,
@@ -1623,7 +1613,6 @@ const ModelRow = memo(function ModelRow({
 }: {
   row: AccountModel;
   accountMultiplier: string;
-  loadedMultiplier: string | null;
   accountMediaCapabilities: MediaCapability[] | null;
   renamed: boolean;
   hiddenWithoutName: boolean;
@@ -2148,7 +2137,8 @@ const ModelRow = memo(function ModelRow({
                   const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
                   const upstreamIsUsd = upCur === "" || upCur === "USD";
                   const multChanged =
-                    loadedMultiplier !== null && loadedMultiplier !== accountMultiplier;
+                    row.effective_multiplier != null &&
+                    row.effective_multiplier !== accountMultiplier;
                   const previewDim = (
                     draftRaw: string,
                     prevManual: string | null | undefined,

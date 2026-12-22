@@ -1172,30 +1172,57 @@ fn evaluate_snapshot(
             .map(|h| h.video_tier_candidates.as_slice())
             .unwrap_or(&[]);
         // 当报价包含显式分辨率分档时，生产解析器会把默认档（如 720p）同时写入 `video_per_sec`；
-        // 因此显式请求某一分辨率档位时，只能在非空分档表里精确命中，绝不能回退到其他档位推导出的 `video_per_sec`；
-        // 仅当分档表为空（纯按秒一口价）时才使用 `video_per_sec`。
-        fn resolve_video_tier<'a>(
-            quote: &'a ModelPriceQuote,
+        // 因此显式请求分辨率档位时，上下游若均为分档表，须在同一候选档位键上同时命中，
+        // 绝不能拿上游 720p 对比下游 1080p，也不能回退到其他档位推导出的 `video_per_sec`；
+        // 仅当某侧分档表为空（纯按秒一口价）时才使用其 `video_per_sec`。
+        fn resolve_paired_video_tier<'a>(
+            up: &'a ModelPriceQuote,
+            down: &'a ModelPriceQuote,
             video_cands: &[String],
-        ) -> Option<(Option<&'a str>, Multiplier)> {
-            if !quote.video_price_tiers.is_empty() {
-                for cand in video_cands {
-                    let key = cand.trim().to_ascii_lowercase();
-                    if let Some((tier, price)) = quote.video_price_tiers.get_key_value(&key) {
-                        return Some((Some(tier.as_str()), *price));
+        ) -> Option<(Option<&'a str>, Multiplier, Multiplier)> {
+            let up_tiered = !up.video_price_tiers.is_empty();
+            let down_tiered = !down.video_price_tiers.is_empty();
+            match (up_tiered, down_tiered) {
+                (true, true) => {
+                    for cand in video_cands {
+                        let key = cand.trim().to_ascii_lowercase();
+                        if let (Some((tier, up_p)), Some(&down_p)) = (
+                            up.video_price_tiers.get_key_value(&key),
+                            down.video_price_tiers.get(&key),
+                        ) {
+                            return Some((Some(tier.as_str()), *up_p, down_p));
+                        }
                     }
+                    None
                 }
-                None
-            } else {
-                quote.video_per_sec.map(|price| (None, price))
+                (true, false) => {
+                    let down_p = down.video_per_sec?;
+                    for cand in video_cands {
+                        let key = cand.trim().to_ascii_lowercase();
+                        if let Some((tier, up_p)) = up.video_price_tiers.get_key_value(&key) {
+                            return Some((Some(tier.as_str()), *up_p, down_p));
+                        }
+                    }
+                    None
+                }
+                (false, true) => {
+                    let up_p = up.video_per_sec?;
+                    for cand in video_cands {
+                        let key = cand.trim().to_ascii_lowercase();
+                        if let Some((tier, down_p)) = down.video_price_tiers.get_key_value(&key) {
+                            return Some((Some(tier.as_str()), up_p, *down_p));
+                        }
+                    }
+                    None
+                }
+                (false, false) => Some((None, up.video_per_sec?, down.video_per_sec?)),
             }
         }
         let mut video_compared = false;
         if !video_cands.is_empty() {
-            if let (Some((up_tier, up_base)), Some((_, down_base))) = (
-                resolve_video_tier(upstream_quote, video_cands),
-                resolve_video_tier(&dm.quote, video_cands),
-            ) {
+            if let Some((up_tier, up_base, down_base)) =
+                resolve_paired_video_tier(upstream_quote, &dm.quote, video_cands)
+            {
                 let cost = up_base.mul_ceil(upstream_effective_mult);
                 video_compared = true;
                 if cost > Multiplier::ZERO && down_base >= Multiplier::ZERO {
@@ -1314,62 +1341,63 @@ fn evaluate_snapshot(
     }
 
     // 4. Token 模型四维折后实付价对比（输入 / 输出 / 缓存读 / 缓存写）：
+    //    - 无论核心报价是否完整，先逐维比对所有已具备的上下游成对单价，已知维度超价立即拦截；
     //    - 上下游均具备完整核心 Token 报价时，以折后实付价为准放行（不再因上游倍率数字高于下游倍率误杀，
     //      同时精准拦截“低倍率 + 虚高基础单价”的亏本渠道）；
-    //    - 上游缺失 Token 核心基础单价时，默认开启的 `fail_closed_on_missing_price` 将直接严格停调，
+    //    - 缺失 Token 核心基础单价时，默认开启的 `fail_closed_on_missing_price` 将直接严格停调，
     //      引导管理员配置站点会话或手动填写模型价格；关闭严格模式时回退倍率上限兜底。
     if dm.quote.billing_mode == PriceBillingMode::Token {
         let down_mult = dg.effective_rate_multiplier(now_unix, snap.peak_tz_offset_secs);
-        if has_complete_core_token_prices(target, dm, snap.cny_per_usd) {
-            let dims = [
-                (
-                    "输入价",
-                    target.effective_token_input(),
-                    dm.quote.input_per_mtok,
-                ),
-                (
-                    "输出价",
-                    target.effective_token_output(),
-                    dm.quote.output_per_mtok,
-                ),
-                (
-                    "缓存读价",
-                    target.effective_token_cache_read(),
-                    dm.quote.cache_read_per_mtok,
-                ),
-                (
-                    "缓存写价",
-                    target.effective_token_cache_write(),
-                    dm.quote.cache_write_per_mtok,
-                ),
-            ];
-            for (label, up_opt, down_opt) in dims {
-                let (Some((up_base, up_currency, _)), Some(down_base)) = (up_opt, down_opt) else {
-                    continue;
-                };
-                if up_base <= Multiplier::ZERO || down_base < Multiplier::ZERO {
-                    continue;
-                }
-                let up_eff_raw = up_base.mul_ceil(upstream_effective_mult);
-                let down_eff_raw = mul_floor(down_base, down_model_mult);
-                let up_usd = convert_cost_to_usd(up_eff_raw, up_currency, snap.cny_per_usd);
-                let down_usd = convert_sell_to_usd(
-                    down_eff_raw,
-                    dm.quote.normalized_currency(),
-                    snap.cny_per_usd,
-                );
-                if let (Some(cost), Some(sell)) = (up_usd, down_usd)
-                    && cost > sell
-                {
-                    return Some(BlockDecision {
-                        kind: BlockKind::PriceExceeded,
-                        reason: format!(
-                            "账号「{}」模型 {logical_model_name} {label}实付 ${cost}/MTok 高于下游「{}」售价 ${sell}/MTok",
-                            target.account.name, dg.name
-                        ),
-                    });
-                }
+        let dims = [
+            (
+                "输入价",
+                target.effective_token_input(),
+                dm.quote.input_per_mtok,
+            ),
+            (
+                "输出价",
+                target.effective_token_output(),
+                dm.quote.output_per_mtok,
+            ),
+            (
+                "缓存读价",
+                target.effective_token_cache_read(),
+                dm.quote.cache_read_per_mtok,
+            ),
+            (
+                "缓存写价",
+                target.effective_token_cache_write(),
+                dm.quote.cache_write_per_mtok,
+            ),
+        ];
+        for (label, up_opt, down_opt) in dims {
+            let (Some((up_base, up_currency, _)), Some(down_base)) = (up_opt, down_opt) else {
+                continue;
+            };
+            if up_base <= Multiplier::ZERO || down_base < Multiplier::ZERO {
+                continue;
             }
+            let up_eff_raw = up_base.mul_ceil(upstream_effective_mult);
+            let down_eff_raw = mul_floor(down_base, down_model_mult);
+            let up_usd = convert_cost_to_usd(up_eff_raw, up_currency, snap.cny_per_usd);
+            let down_usd = convert_sell_to_usd(
+                down_eff_raw,
+                dm.quote.normalized_currency(),
+                snap.cny_per_usd,
+            );
+            if let (Some(cost), Some(sell)) = (up_usd, down_usd)
+                && cost > sell
+            {
+                return Some(BlockDecision {
+                    kind: BlockKind::PriceExceeded,
+                    reason: format!(
+                        "账号「{}」模型 {logical_model_name} {label}实付 ${cost}/MTok 高于下游「{}」售价 ${sell}/MTok",
+                        target.account.name, dg.name
+                    ),
+                });
+            }
+        }
+        if has_complete_core_token_prices(target, dm, snap.cny_per_usd) {
             // 若上游倍率高于下游分组倍率，仅当上游覆盖了下游已定价的全部 Token 维度（含缓存读/写）
             // 才允许放宽倍率上限；若下游对缓存维度有报价而上游缺失对应维度，保留原倍率硬约束防盲区倒挂。
             if upstream_effective_mult > down_mult
@@ -4064,7 +4092,7 @@ mod tests {
 
         let cfg_loose = Config {
             fail_closed_on_missing_price: false,
-            ..cfg_strict
+            ..cfg_strict.clone()
         };
         reg.replace_success(&cfg_loose, vec![video_group], now);
 
@@ -4094,5 +4122,96 @@ mod tests {
                 .is_none(),
             "非严格模式下未超过下游视频倍率（0.50 <= 0.50）保持原放行行为"
         );
+
+        // 多候选档位（如同时带 resolution=720p 与 size=1920x1080）：
+        // 若上游仅含 720p、下游仅含 1080p，不得跨档位比较，严格模式必须返回 MissingPrice。
+        let down_1080_only = DownstreamGroup {
+            id: 31,
+            name: "Video-1080-Only".into(),
+            platform: "openai".into(),
+            rate_multiplier: m("0.50"),
+            peak: None,
+            image_rate_independent: false,
+            image_rate_multiplier: None,
+            video_rate_independent: true,
+            video_rate_multiplier: Some(m("0.50")),
+            tool_rate_independent: false,
+            tool_rate_multiplier: None,
+            models: std::collections::HashMap::from([(
+                "sora-2".into(),
+                DownstreamModel {
+                    name: "sora-2".into(),
+                    quote: ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Video,
+                        video_per_sec: Some(m("0.60")),
+                        video_price_tiers: std::collections::BTreeMap::from([(
+                            "1080p".into(),
+                            m("0.60"),
+                        )]),
+                        ..Default::default()
+                    },
+                },
+            )]),
+        };
+        let group_1080 = test_group("Video-1080-Only", "0.50");
+        reg.replace_success(&cfg_strict, vec![down_1080_only], now);
+        let multi_cand_hint = RequestPricingHint {
+            video_tier_candidates: vec!["720p".into(), "1080p".into()],
+            ..Default::default()
+        };
+        let cross_tier = reg
+            .view()
+            .evaluate_target_detailed(
+                &group_1080,
+                &up_720_only,
+                "sora-2",
+                m("0.50"),
+                Some(&multi_cand_hint),
+                now,
+            )
+            .expect("上下游无共同命中档位时不得跨档位放行");
+        assert_eq!(cross_tier.kind, BlockKind::MissingPrice);
+    }
+
+    #[test]
+    fn partial_token_prices_still_block_overpriced_known_dim_in_non_strict_mode() {
+        let off_peak = 1_797_724_800;
+        let reg = Registry::new();
+        let cfg_loose = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            fail_closed_on_missing_price: false,
+            ..Config::default()
+        };
+        reg.replace_success(&cfg_loose, sample_plaza(), off_peak);
+
+        let group = test_group("GPT-Standard", "0.30");
+        // 上游仅报了输入价 $100/MTok、缺失输出价；即使账号倍率 0.20 <= 下游 0.30 且关闭严格缺价，
+        // 已知输入实付 $20 > 下游售价 $0.60 仍必须立即拦截。
+        let partial_expensive = test_target(
+            "partial-expensive",
+            "gpt-6",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                input_per_mtok: Some(m("100")),
+                output_per_mtok: None,
+                ..Default::default()
+            },
+        );
+        let decision = reg
+            .view()
+            .evaluate_target_detailed(
+                &group,
+                &partial_expensive,
+                "gpt-6",
+                m("0.20"),
+                None,
+                off_peak,
+            )
+            .expect("非严格模式下核心报价不完整时，已知超价维度仍必须拦截");
+        assert_eq!(decision.kind, BlockKind::PriceExceeded);
+        assert!(decision.reason.contains("输入价"), "{}", decision.reason);
     }
 }
