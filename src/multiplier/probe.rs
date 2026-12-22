@@ -3153,21 +3153,82 @@ fn is_request_billing_unit(unit: &str) -> bool {
 
 // ------------------------------------------------------------ 极序工作台定价
 
-/// 极序积分换算：1 积分 = ¥0.01（定点 `SCALE = 10^6` 下即 `credits × 10_000`，向上取整）。
+/// 极序积分换算：1 积分 = ¥0.01（定点 `SCALE = 10^6` 下即 `credits × 10_000`，精确十进制向上取整）。
 fn credits_to_price(raw: &serde_json::Value) -> Option<Multiplier> {
-    let raw_credits = to_multiplier(raw).ok()?;
-    let max_credits =
-        i128::from(MAX_CALL_PRICE_UNITS) * 100 * i128::from(crate::domain::fixed::SCALE);
-    let credits_i128 = i128::from(raw_credits.raw());
-    if credits_i128 <= 0 || credits_i128 > max_credits {
-        return None;
-    }
-    let converted = (credits_i128 + 99) / 100;
+    let text = match raw {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let (digits, exp10) = parse_positive_decimal_digits(&text)?;
+    // 目标单位是 ¥ * 10^6 = (credits / 100) * 10^6 = credits * 10^4。
+    let shift = exp10.checked_add(4)?;
     let max_price = i128::from(MAX_CALL_PRICE_UNITS) * i128::from(crate::domain::fixed::SCALE);
+    let converted: i128 = if shift >= 0 {
+        let mut val: i128 = digits.parse().ok()?;
+        for _ in 0..shift {
+            val = val.checked_mul(10)?;
+            if val > max_price {
+                return None;
+            }
+        }
+        val
+    } else {
+        let frac_len = (-shift) as usize;
+        if digits.len() <= frac_len {
+            // 严格为正且 < 1 个最小刻度，向上取整为 1。
+            1
+        } else {
+            let split = digits.len() - frac_len;
+            let int_part = &digits[..split];
+            let frac_part = &digits[split..];
+            let mut val: i128 = int_part.parse().ok()?;
+            if frac_part.bytes().any(|b| b != b'0') {
+                val = val.checked_add(1)?;
+            }
+            val
+        }
+    };
     if converted <= 0 || converted > max_price {
         return None;
     }
     Some(Multiplier::from_raw(converted as i64))
+}
+
+/// 解析正十进制文本（支持可选科学计数法）为 `(去前导零数字串, 10 的指数)`，
+/// 使 `value == digits * 10^exp10`；零、负数或非法文本返回 `None`。
+fn parse_positive_decimal_digits(text: &str) -> Option<(String, i32)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let (mantissa, explicit_exp) = match unsigned.find(['e', 'E']) {
+        Some(idx) => {
+            let exp: i32 = unsigned[idx + 1..].parse().ok()?;
+            (&unsigned[..idx], exp)
+        }
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let combined = format!("{int_part}{frac_part}");
+    let stripped = combined.trim_start_matches('0');
+    if stripped.is_empty() {
+        return None;
+    }
+    let exp10 = explicit_exp.checked_sub(i32::try_from(frac_part.len()).ok()?)?;
+    Some((stripped.to_string(), exp10))
 }
 
 fn insert_max_tier(
@@ -3289,7 +3350,7 @@ pub(crate) fn extract_jixu_model_pricing(
                 video_price_tiers: tiers,
                 ..Default::default()
             };
-            return (!quote.is_empty()).then_some((None, quote));
+            return quote.has_any_video_price().then_some((None, quote));
         }
         let quote = ModelPriceQuote {
             billing_mode: PriceBillingMode::PerRequest,
@@ -3297,7 +3358,7 @@ pub(crate) fn extract_jixu_model_pricing(
             call_price_tiers: tiers,
             ..Default::default()
         };
-        return (!quote.is_empty()).then_some((default_price, quote));
+        return quote.has_any_call_price().then_some((default_price, quote));
     }
 
     // 2. 音频模型（pricing.audio 为对象）
@@ -3334,7 +3395,7 @@ pub(crate) fn extract_jixu_model_pricing(
             call_price_tiers: tiers,
             ..Default::default()
         };
-        return (!quote.is_empty()).then_some((base, quote));
+        return quote.has_any_call_price().then_some((base, quote));
     }
 
     // 3. 图片模型（pricing.image 存在或 capabilities 包含生图能力）
@@ -3371,7 +3432,7 @@ pub(crate) fn extract_jixu_model_pricing(
             call_price_tiers: tiers,
             ..Default::default()
         };
-        return (!quote.is_empty()).then_some((call_price, quote));
+        return quote.has_any_call_price().then_some((call_price, quote));
     }
 
     // 4. 通用兜底
@@ -4749,5 +4810,63 @@ mod tests {
         let vid = catalog.lookup_quote("antares-happywan").unwrap();
         assert_eq!(vid.billing_mode, PriceBillingMode::Video);
         assert_eq!(vid.video_per_sec, Some(multiplier("0.54")));
+    }
+
+    #[test]
+    fn credits_to_price_ceils_without_pre_truncating_and_rejects_empty_quotes() {
+        assert_eq!(
+            credits_to_price(&json!("0.0001001")),
+            Some(Multiplier::from_raw(2))
+        );
+        assert_eq!(
+            credits_to_price(&json!("0.0001")),
+            Some(Multiplier::from_raw(1))
+        );
+        assert_eq!(
+            credits_to_price(&json!("1.5e-4")),
+            Some(Multiplier::from_raw(2))
+        );
+        assert_eq!(credits_to_price(&json!("0")), None);
+        assert_eq!(credits_to_price(&json!("-1")), None);
+
+        // 各分支价格字段全空/为 0 时必须返回 None，不得写入空报价。
+        assert!(
+            extract_jixu_model_pricing(&json!({
+                "id": "empty-vid-sec",
+                "pricing": { "creditCost": 0, "creditUnit": "second", "video": {} }
+            }))
+            .is_none()
+        );
+        assert!(
+            extract_jixu_model_pricing(&json!({
+                "id": "empty-vid-call",
+                "pricing": { "creditCost": 0, "creditUnit": "generation", "video": {} }
+            }))
+            .is_none()
+        );
+        assert!(
+            extract_jixu_model_pricing(&json!({
+                "id": "empty-audio",
+                "pricing": { "creditCost": 0, "creditUnit": "generation", "audio": {} }
+            }))
+            .is_none()
+        );
+        assert!(
+            extract_jixu_model_pricing(&json!({
+                "id": "empty-img",
+                "pricing": { "creditCost": 0, "creditUnit": "image", "image": {} }
+            }))
+            .is_none()
+        );
+        let empty_catalog = json!({
+            "code": 0,
+            "data": {
+                "data": [{
+                    "id": "empty-vid-sec",
+                    "pricing": { "creditCost": 0, "creditUnit": "second", "video": {} }
+                }]
+            }
+        });
+        assert!(parse_jixu_openapi_pricing(empty_catalog.to_string().as_bytes()).is_err());
     }
 }

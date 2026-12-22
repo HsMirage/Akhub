@@ -548,3 +548,118 @@ async fn manual_account_syncs_jixu_openapi_pricing_and_registers_for_refresh() {
         .unwrap();
     assert!(priced_ids.contains(&account.id));
 }
+
+#[tokio::test]
+async fn ark_backed_videos_cancel_checks_queued_state_preserves_mapping_and_normalizes_empty_object()
+ {
+    let (url, seen) = MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/v3/contents/generations/tasks/ark_done") => (
+            StatusCode::OK,
+            axum::Json(json!({"id": "ark_done", "status": "succeeded"})),
+        )
+            .into_response(),
+        ("GET", "/api/v3/contents/generations/tasks/ark_queued") => (
+            StatusCode::OK,
+            axum::Json(json!({"id": "ark_queued", "status": "queued"})),
+        )
+            .into_response(),
+        ("DELETE", "/api/v3/contents/generations/tasks/ark_queued") => {
+            (StatusCode::OK, axum::Json(json!({}))).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+
+    let hub = spawn_akhub().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "ark-acct",
+            &url,
+            Protocol::OpenAiChat,
+            "ark-video",
+            "ark-video-upstream",
+            100,
+        ),
+    )
+    .await;
+    let now = akhub::storage::now_unix();
+    let meta = serde_json::to_string(&json!({
+        "upstream_adapter": "openai_videos_to_ark"
+    }))
+    .unwrap();
+    for rid in ["ark_done", "ark_queued"] {
+        hub.state
+            .store
+            .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+                group_id: hub.group_id.clone(),
+                kind: "video".into(),
+                resource_id: rid.into(),
+                account_id: wired.account_id.clone(),
+                target_id: wired.target_id.clone(),
+                key_digest: String::new(),
+                logical_model: "ark-video".into(),
+                upstream_model: "ark-video-upstream".into(),
+                protocol: "openai_chat".into(),
+                endpoint: "videos_create".into(),
+                meta_json: Some(meta.clone()),
+                created_at: now,
+                expires_at: now + 3600,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. 已完成（succeeded）任务取消必须被拦截为 409，绝不向 Ark 发 DELETE，且保留定位。
+    let done_cancel = client()
+        .post(format!("{}/v1/videos/ark_done/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done_cancel.status(), StatusCode::CONFLICT);
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.contains("ark_done"))
+    );
+    assert!(
+        hub.state
+            .store
+            .lookup_upstream_resource(&hub.group_id, "video", "ark_done", now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. 排队中（queued）任务取消：Ark 返回 {} 仍要规范化为 video/cancelled，且保留本地定位供后续 GET。
+    let queued_cancel = client()
+        .post(format!("{}/v1/videos/ark_queued/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued_cancel.status(), StatusCode::OK);
+    let body: Value = queued_cancel.json().await.unwrap();
+    assert_eq!(body["id"], "ark_queued");
+    assert_eq!(body["object"], "video");
+    assert_eq!(body["status"], "cancelled");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "DELETE"
+                && r.path == "/api/v3/contents/generations/tasks/ark_queued")
+    );
+    assert!(
+        hub.state
+            .store
+            .lookup_upstream_resource(&hub.group_id, "video", "ark_queued", now)
+            .await
+            .unwrap()
+            .is_some(),
+        "Ark 取消成功后应保留本地定位，保证后续 GET /v1/videos/{{id}} 可查"
+    );
+}

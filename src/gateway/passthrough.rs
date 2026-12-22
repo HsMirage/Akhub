@@ -7035,7 +7035,7 @@ fn resolve_pinned_resource_candidate(
         model
             .targets
             .iter()
-            .filter(|t| t.account.enabled && t.account.id == pin.account_id)
+            .filter(|t| t.account.enabled && t.target.enabled && t.account.id == pin.account_id)
             .find(|t| !pin.target_id.is_empty() && t.target.id == pin.target_id)
             .or_else(|| {
                 model

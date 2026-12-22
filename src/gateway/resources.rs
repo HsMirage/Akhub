@@ -421,9 +421,175 @@ impl DirectResourceProxy {
         let logical_model = (!row.logical_model.is_empty()).then(|| row.logical_model.clone());
 
         // 8. 发送上游请求（二进制流用响应头超时，JSON 用 POLL_TIMEOUT 或 request_timeout）。
+        // Ark 仅允许取消排队中的任务；对终态任务发 DELETE 会直接删掉记录，因此先 GET 校验状态。
         let client = state
             .upstream
             .http_for(target.account.allow_private_network);
+        if req.endpoint == Endpoint::VideosCancel
+            && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+        {
+            let mut probe_headers = upstream_headers.clone();
+            probe_headers.remove(header::CONTENT_TYPE);
+            let probe_res = client
+                .get(url.clone())
+                .headers(probe_headers)
+                .timeout(POLL_TIMEOUT)
+                .send()
+                .await
+                .map_err(SendFail::Reqwest);
+            let probe_response = match probe_res {
+                Ok(resp) => resp,
+                Err(fail) => {
+                    admission.settle(health::Outcome::Fault, None);
+                    let code = fail.error_code();
+                    record_resource_call(
+                        &state,
+                        &group.group.id,
+                        req.endpoint,
+                        protocol,
+                        logical_model.as_deref(),
+                        Some(&target),
+                        Some(&upstream_cred),
+                        &request_id,
+                        request_bytes,
+                        started_unix,
+                        started,
+                        None,
+                        code.status(),
+                        Some(code),
+                        stream::UsageBreakdown::default(),
+                        false,
+                    );
+                    return GatewayError::new(
+                        code,
+                        format!("账号「{}」的取消前状态查询失败", target.account.name),
+                    )
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                }
+            };
+            let probe_status = probe_response.status();
+            let probe_bytes = match passthrough::read_upstream_body(
+                probe_response,
+                passthrough::MAX_UPSTREAM_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    admission.settle(health::Outcome::Fault, None);
+                    record_resource_call(
+                        &state,
+                        &group.group.id,
+                        req.endpoint,
+                        protocol,
+                        logical_model.as_deref(),
+                        Some(&target),
+                        Some(&upstream_cred),
+                        &request_id,
+                        request_bytes,
+                        started_unix,
+                        started,
+                        Some(probe_status.as_u16()),
+                        ErrorCode::UpstreamProtocolError.status(),
+                        Some(ErrorCode::UpstreamProtocolError),
+                        stream::UsageBreakdown::default(),
+                        false,
+                    );
+                    return GatewayError::new(
+                        ErrorCode::UpstreamProtocolError,
+                        "读取 Ark 任务状态响应失败",
+                    )
+                    .with_protocol(protocol)
+                    .with_request_id(request_id)
+                    .into_response();
+                }
+            };
+            if !probe_status.is_success() {
+                let outcome = if probe_status.is_server_error() {
+                    health::Outcome::Fault
+                } else {
+                    health::Outcome::Success
+                };
+                admission.settle(outcome, None);
+                record_resource_call(
+                    &state,
+                    &group.group.id,
+                    req.endpoint,
+                    protocol,
+                    logical_model.as_deref(),
+                    Some(&target),
+                    Some(&upstream_cred),
+                    &request_id,
+                    request_bytes,
+                    started_unix,
+                    started,
+                    Some(probe_status.as_u16()),
+                    probe_status,
+                    None,
+                    stream::UsageBreakdown::default(),
+                    false,
+                );
+                let redactor = ErrorRedactor::new(
+                    &target.account.name,
+                    &target.account.base_url,
+                    upstream_cred.secret.as_ref(),
+                );
+                let mut resp = crate::gateway::error::upstream_response(
+                    probe_status,
+                    protocol,
+                    &request_id,
+                    redactor.payload(&serde_json::from_slice(&probe_bytes).unwrap_or(Value::Null)),
+                );
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return resp;
+            }
+            let current_status = serde_json::from_slice::<Value>(&probe_bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                });
+            if !matches!(current_status.as_deref(), Some("queued" | "pending")) {
+                let state_label = current_status.as_deref().unwrap_or("unknown");
+                admission.settle(health::Outcome::Success, None);
+                record_resource_call(
+                    &state,
+                    &group.group.id,
+                    req.endpoint,
+                    protocol,
+                    logical_model.as_deref(),
+                    Some(&target),
+                    Some(&upstream_cred),
+                    &request_id,
+                    request_bytes,
+                    started_unix,
+                    started,
+                    Some(probe_status.as_u16()),
+                    StatusCode::CONFLICT,
+                    None,
+                    stream::UsageBreakdown::default(),
+                    false,
+                );
+                let err_body = json!({
+                    "error": {
+                        "message": format!("仅排队中的 Ark 视频任务允许取消，当前状态：{state_label}"),
+                        "type": "invalid_request_error",
+                        "code": "video_not_cancellable",
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::CONFLICT)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-akhub-request-id", &request_id)
+                    .body(Body::from(err_body.to_string()))
+                    .unwrap_or_else(|_| StatusCode::CONFLICT.into_response());
+            }
+        }
         let mut builder = client
             .request(effective_method.clone(), url.clone())
             .headers(upstream_headers);
@@ -1076,11 +1242,13 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
     };
     ctx.admission.settle(outcome, None);
 
-    // DELETE 收到 2xx，或使用原建单凭据收到 404 时清理本地资源映射；
+    // 真正的 DELETE 收到 2xx，或使用原建单凭据收到 404 时清理本地资源映射；
+    // VideosCancel（即便底层映射到 Ark DELETE）只是将任务置为 cancelled，保留定位以便后续查询。
     // 若原凭据停用后改用替代凭据收到 404，保留原定位避免误删（按凭据隔离的上游）。
     let used_original_credential =
         ctx.row.key_digest.is_empty() || ctx.credential.credential_digest == ctx.row.key_digest;
     if ctx.method == Method::DELETE
+        && ctx.endpoint != Endpoint::VideosCancel
         && (upstream_status.is_success()
             || (upstream_status == StatusCode::NOT_FOUND && used_original_credential))
         && let Err(error) = ctx
@@ -1220,7 +1388,17 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             .await;
 
             let mut modified = crate::gateway::error::sanitize_failure(&mut value, &redactor);
-            if ctx.endpoint == Endpoint::VideosRetrieve
+            if ctx.endpoint == Endpoint::VideosCancel
+                && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
+                && value.as_object().is_some_and(serde_json::Map::is_empty)
+            {
+                value = json!({
+                    "id": ctx.row.resource_id,
+                    "object": "video",
+                    "status": "cancelled",
+                });
+                modified = true;
+            } else if ctx.endpoint == Endpoint::VideosRetrieve
                 && video_adapter == Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK)
             {
                 let (video_url, last_frame_url) = media::extract_ark_media_urls(&value);

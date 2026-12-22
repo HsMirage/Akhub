@@ -1121,6 +1121,7 @@ fn resolve_requested_model(
 /// 从 `POST /v1/audio/tasks` 请求体中提取引用的非远程 URL 媒体素材 ID（按出现顺序去重）。
 fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
     let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut push = |raw: &str| {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1130,7 +1131,7 @@ fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return;
         }
-        if !ids.iter().any(|existing| existing == trimmed) {
+        if seen.insert(trimmed.to_string()) {
             ids.push(trimmed.to_string());
         }
     };
