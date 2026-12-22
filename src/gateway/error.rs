@@ -534,10 +534,13 @@ pub(crate) fn classify_stream_error(
     .any(|needle| lower.contains(needle));
     let attributable_param_error = [
         "content_type",
-        "parameter",
+        "invalid",
         "must be",
         "required",
         "missing",
+        "unsupported",
+        "not supported",
+        "parameter",
     ]
     .iter()
     .any(|needle| lower.contains(needle));
@@ -1139,6 +1142,14 @@ mod tests {
         );
         assert_eq!(
             classify_stream_error(None, "Invalid content_filter parameter: must be boolean"),
+            ErrorCode::UpstreamProtocolError
+        );
+        assert_eq!(
+            classify_stream_error(None, "content_filter is not supported"),
+            ErrorCode::UpstreamProtocolError
+        );
+        assert_eq!(
+            classify_stream_error(None, "unsupported content_filter value"),
             ErrorCode::UpstreamProtocolError
         );
 

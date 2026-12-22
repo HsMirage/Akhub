@@ -1559,6 +1559,80 @@ async fn responses_stream_failures_are_classified_separately_in_records() {
     );
 }
 
+/// 首字前的业务拒绝（如内容审核）虽以 Neutral 结算，仍必须按目标条件解除粘性绑定，
+/// 避免候选耗尽后下次请求仍被强粘性钉回同一拒绝渠道。
+#[tokio::test]
+async fn pre_commit_stream_business_rejection_clears_sticky_binding() {
+    async fn handler() -> axum::response::Response {
+        let frames = [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_rej\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_rej\",\"status\":\"failed\",\"error\":{\"code\":\"content_filter\",\"message\":\"Request was blocked by upstream content filtering.\"}}}\n\n",
+        ]
+        .concat();
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app = Router::new().route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstream = format!("http://{addr}");
+
+    let akhub = spawn_akhub().await;
+    let wired = wire_target(
+        &akhub,
+        TargetSpec::new(
+            "账号A",
+            &upstream,
+            Protocol::OpenAiResponses,
+            "gpt-6.1-terra",
+            "gpt-6.1-terra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    let body = json!({
+        "model": "gpt-6.1-terra",
+        "stream": true,
+        "input": "hello",
+        "prompt_cache_key": "pre-commit-reject-sticky"
+    });
+    let (key, _) = akhub::routing::sticky::derive(
+        &akhub.state.key_digest,
+        &akhub.group_id,
+        "gpt-6.1-terra",
+        &axum::http::HeaderMap::new(),
+        &body,
+    )
+    .expect("prompt_cache_key 必须能推导出粘性键");
+    let now = akhub::storage::now_unix();
+    akhub.state.runtime.sticky.bind(
+        key.clone(),
+        &akhub.group_id,
+        "gpt-6.1-terra",
+        &wired.target_id,
+        None,
+        now,
+        4096,
+    );
+    assert!(akhub.state.runtime.sticky.get(&key, now).is_some());
+
+    let res = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422);
+    let _ = res.text().await.unwrap();
+    assert!(
+        akhub.state.runtime.sticky.get(&key, now).is_none(),
+        "首字前业务拒绝耗尽候选后必须解除指向该目标的粘性绑定"
+    );
+}
+
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。
 async fn wait_for_record(
     akhub: &common::Akhub,

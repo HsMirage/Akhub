@@ -2974,6 +2974,27 @@ impl Walk<'_> {
                         self.now_unix,
                     );
                 }
+                // 首字前的业务拒绝（安全策略、内容审核、会话不可路由）以 Neutral 结算、
+                // 不会冷却目标；若保留强粘性/项目粘性，候选耗尽后下次请求仍会先落回
+                // 同一个拒绝渠道。这里按目标条件解绑，后续候选成功时仍会正常重绑。
+                if matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::SessionUnroutable
+                ) {
+                    for key in sticky_key
+                        .iter()
+                        .map(|(key, _)| key)
+                        .chain(self.project_key.iter())
+                    {
+                        self.forward
+                            .state
+                            .runtime
+                            .sticky
+                            .clear_if_target(key, &candidate.target.target.id);
+                    }
+                }
                 tracing::warn!(
                     request_id = self.forward.request_id,
                     target = candidate.target.target.id,
