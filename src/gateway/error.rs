@@ -178,24 +178,14 @@ fn private_error_frame(
     let safe_usage = payload.as_ref().and_then(extract_safe_usage);
     let detail = redactor.payload(payload.as_ref().unwrap_or(&serde_json::Value::Null));
     tracing::warn!(request_id, detail = %detail.as_str(), "上游流式错误原因（已脱敏）");
-    // cyber_policy 是公开的 OpenAI 错误码，不含渠道信息：原样保留。sub2api 只认
-    // `error.code == "cyber_policy"` 才按上游已扣的 token 计费，改写成
-    // upstream_protocol_error 会让它当成免费失败，上游扣的钱就落在我们身上。
-    let cyber = payload.as_ref().is_some_and(|p| {
-        ["/error/code", "/response/error/code"]
-            .iter()
-            .any(|path| p.pointer(path).and_then(serde_json::Value::as_str) == Some(CYBER_POLICY))
-    });
+    let code = classify_stream_error(payload.as_ref(), detail.as_str());
     if protocol == Protocol::OpenAiResponses
         && let Some(mut response) =
             payload.and_then(|mut p| p.get_mut("response").map(serde_json::Value::take))
-        && sanitize_failure(&mut response, redactor)
+        && sanitize_failure_with_code(&mut response, redactor, code)
     {
         if let Some(usage) = safe_usage {
             response["usage"] = usage;
-        }
-        if cyber {
-            response["error"]["code"] = json!(CYBER_POLICY);
         }
         return crate::protocol::sse::format_frame(
             Some("response.failed"),
@@ -203,13 +193,8 @@ fn private_error_frame(
                 .to_string(),
         );
     }
-    let mut frame = crate::protocol::stream_error_public(
-        protocol,
-        ErrorCode::UpstreamProtocolError,
-        &detail,
-        Some(request_id),
-    );
-    if cyber {
+    let mut frame = crate::protocol::stream_error_public(protocol, code, &detail, Some(request_id));
+    if code == ErrorCode::CyberPolicy {
         frame = with_cyber_code(&frame);
     }
     if let Some(usage) = safe_usage {
@@ -445,8 +430,180 @@ fn with_cyber_code(frame: &axum::body::Bytes) -> axum::body::Bytes {
     crate::protocol::sse::format_frame(frame.event.as_deref(), &value.to_string())
 }
 
+/// 将流内/SSE 上游错误帧归类为稳定的网关错误码（不泄漏供应商自定义错误码）。
+///
+/// 仅匹配明确公开的标准错误码与错误文案；未知供应商错误码一律兜底为
+/// [`ErrorCode::UpstreamProtocolError`]。
+pub(crate) fn classify_stream_error(
+    payload: Option<&serde_json::Value>,
+    message: &str,
+) -> ErrorCode {
+    let root = payload.map(|p| p.as_array().and_then(|arr| arr.first()).unwrap_or(p));
+    let codes: Vec<String> = root
+        .into_iter()
+        .flat_map(|r| {
+            [
+                "/error/code",
+                "/response/error/code",
+                "/code",
+                "/akhub_error_code",
+                "/error/akhub_error_code",
+            ]
+            .into_iter()
+            .filter_map(|ptr| r.pointer(ptr).and_then(serde_json::Value::as_str))
+            .map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let types: Vec<String> = root
+        .into_iter()
+        .flat_map(|r| {
+            ["/error/type", "/response/error/type"]
+                .into_iter()
+                .filter_map(|ptr| r.pointer(ptr).and_then(serde_json::Value::as_str))
+                .map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let status = root
+        .and_then(|r| r.pointer("/error/status"))
+        .and_then(serde_json::Value::as_str);
+    let lower = message.to_ascii_lowercase();
+
+    // 1. CyberPolicy（优先于泛化内容审核：sub2api 依赖 error.code == "cyber_policy" 按量计费）。
+    if codes.iter().any(|c| c == CYBER_POLICY)
+        || [
+            "cybersecurity risk",
+            "cyber policy",
+            "cyber_policy",
+            "daybreak access",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return ErrorCode::CyberPolicy;
+    }
+
+    // 2. ContextLengthExceeded
+    if codes.iter().any(|c| c == "context_length_exceeded")
+        || [
+            "context_length_exceeded",
+            "exceeds the context window",
+            "maximum context length",
+            "prompt is too long",
+            "input is too long",
+            "exceeds the maximum number of tokens",
+            "token count exceeds",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || (lower.contains("context window")
+            && (lower.contains("exceed") || lower.contains("too long") || lower.contains("limit")))
+        || (message.contains("上下文")
+            && (message.contains("超长") || message.contains("超出") || message.contains("超过")))
+    {
+        return ErrorCode::ContextLengthExceeded;
+    }
+
+    // 3. ContentFiltered（排除可归因的参数错误措辞）。
+    let has_content_filter_code = codes.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "content_filtered"
+                | "content_filter"
+                | "content_policy_violation"
+                | "content_policy"
+                | "moderation_blocked"
+        )
+    });
+    let has_content_filter_text = [
+        "content filtering",
+        "content filter",
+        "content_filter",
+        "content_policy",
+        "content policy",
+        "safety system",
+        "blocked by upstream",
+        "responsible ai",
+        "prohibited_content",
+        "harm_category_",
+        "内容审核",
+        "敏感词",
+        "内容安全",
+        "违规内容",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let attributable_param_error = [
+        "content_type",
+        "parameter",
+        "must be",
+        "required",
+        "missing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if has_content_filter_code || (has_content_filter_text && !attributable_param_error) {
+        return ErrorCode::ContentFiltered;
+    }
+
+    // 4. SessionUnroutable
+    if codes.iter().any(|c| c == "session_unroutable")
+        || [
+            "can no longer be routed",
+            "routed to its original account",
+            "start a new claude code session",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || (lower.contains("encrypted")
+            && [
+                "could not be decrypted",
+                "could not be verified",
+                "decryption failed",
+                "verification failed",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle)))
+    {
+        return ErrorCode::SessionUnroutable;
+    }
+
+    // 5. RateLimited
+    if codes.iter().chain(types.iter()).any(|s| {
+        matches!(
+            s.as_str(),
+            "rate_limited" | "rate_limit_exceeded" | "rate_limit_error"
+        )
+    }) || status == Some("RESOURCE_EXHAUSTED")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("too many requests")
+    {
+        return ErrorCode::RateLimited;
+    }
+
+    // 6. UpstreamTimeout
+    if codes.iter().any(|c| c == "upstream_timeout") || status == Some("DEADLINE_EXCEEDED") {
+        return ErrorCode::UpstreamTimeout;
+    }
+
+    // 7. UpstreamExhausted
+    if codes.iter().any(|c| c == "upstream_exhausted") {
+        return ErrorCode::UpstreamExhausted;
+    }
+
+    // 8. 兜底为协议错误（绝不透传供应商自定义错误码）。
+    ErrorCode::UpstreamProtocolError
+}
+
 /// HTTP 200 的异步失败只保留安全任务字段和脱敏原因。
 pub(crate) fn sanitize_failure(value: &mut serde_json::Value, redactor: &ErrorRedactor) -> bool {
+    sanitize_failure_with_code(value, redactor, ErrorCode::UpstreamProtocolError)
+}
+
+fn sanitize_failure_with_code(
+    value: &mut serde_json::Value,
+    redactor: &ErrorRedactor,
+    code: ErrorCode,
+) -> bool {
     let detail = redactor.payload(value);
     let failed = matches!(
         value.get("status").and_then(|v| v.as_str()),
@@ -472,7 +629,7 @@ pub(crate) fn sanitize_failure(value: &mut serde_json::Value, redactor: &ErrorRe
         }
         object.insert(
             "error".into(),
-            json!({"code":"upstream_protocol_error", "message":detail.as_str()}),
+            json!({"code": code.as_str(), "message": detail.as_str()}),
         );
     }
     failed
@@ -508,6 +665,10 @@ pub enum ErrorCode {
     /// 账号自己的**审核策略，同一份请求在别的账号上是能过的。所以它与
     /// `unsupported_parameter` 必须分开：前者要换渠道、且要让用户知道被拦在哪，
     /// 后者换到哪都是同一个结果。
+    /// 上游网络安全策略拦截（如 OpenAI Daybreak / `cyber_policy` 风控）。
+    CyberPolicy,
+    /// 输入超出上游模型的上下文窗口上限。
+    ContextLengthExceeded,
     ContentFiltered,
     /// 上游已经把这个会话**钉在某个账号/渠道**上了，换账号就路由不过去（§13.3）。
     ///
@@ -542,6 +703,10 @@ impl ErrorCode {
             Self::MultiplierUnknown | Self::MultiplierExceeded => "当前模型暂不可用，请联系管理员",
             // 内容审核是唯一一种"换个账号可能就过"的拒绝：如实说，别让客户端
             // 以为自己的参数写错了（§13.3）。
+            Self::CyberPolicy => "请求内容触发上游安全策略拦截，请调整表述后重试",
+            Self::ContextLengthExceeded => {
+                "输入内容超出模型上下文窗口上限，请精简上下文或开启新会话后重试"
+            }
             Self::ContentFiltered => "请求内容被上游内容审核拒绝，换用其它渠道或调整输入后重试",
             // 上游把会话钉在某个渠道上了：换个渠道可能就过，但客户端多半要新开会话。
             Self::SessionUnroutable => {
@@ -572,6 +737,8 @@ impl ErrorCode {
         Self::ResponseStateExpired,
         Self::RateLimited,
         Self::UpstreamProtocolError,
+        Self::CyberPolicy,
+        Self::ContextLengthExceeded,
         Self::ContentFiltered,
         Self::SessionUnroutable,
         Self::InternalError,
@@ -614,6 +781,8 @@ impl ErrorCode {
             Self::ResponseStateExpired => "response_state_expired",
             Self::RateLimited => "rate_limited",
             Self::UpstreamProtocolError => "upstream_protocol_error",
+            Self::CyberPolicy => "cyber_policy",
+            Self::ContextLengthExceeded => "context_length_exceeded",
             Self::ContentFiltered => "content_filtered",
             Self::SessionUnroutable => "session_unroutable",
             Self::InternalError => "internal_error",
@@ -637,8 +806,10 @@ impl ErrorCode {
             | Self::ResourceNotFound
             | Self::ResponseStateExpired
             | Self::ImageTaskNotFound => StatusCode::NOT_FOUND,
-            Self::UnsupportedParameter => StatusCode::BAD_REQUEST,
-            Self::ContentFiltered | Self::SessionUnroutable => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::UnsupportedParameter | Self::ContextLengthExceeded => StatusCode::BAD_REQUEST,
+            Self::CyberPolicy | Self::ContentFiltered | Self::SessionUnroutable => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
@@ -911,6 +1082,126 @@ mod tests {
         assert!(text.contains("upstream_protocol_error") && !text.contains("private_code"));
     }
 
+    #[test]
+    fn classify_stream_error_separates_business_and_protocol_errors() {
+        let cyber_msg = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://example.com before retrying.";
+        assert_eq!(
+            classify_stream_error(
+                Some(
+                    &json!({"type": "response.failed", "response": {"status": "failed", "error": {"message": cyber_msg}}})
+                ),
+                cyber_msg,
+            ),
+            ErrorCode::CyberPolicy
+        );
+        // message-only Daybreak 拒绝经过 private_error_frame 也必须保留 cyber_policy 码供下游计费。
+        let redactor = ErrorRedactor::new("private-channel", "https://example.com", "secret");
+        let raw_cyber = format!(
+            "event: response.failed\ndata: {}\n\n",
+            json!({"type": "response.failed", "response": {"id": "r1", "status": "failed", "error": {"message": cyber_msg}}})
+        );
+        let cyber_out = String::from_utf8(
+            private_error_frame(
+                raw_cyber.as_bytes(),
+                Protocol::OpenAiResponses,
+                "req_cyber",
+                &redactor,
+            )
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            cyber_out.contains(r#""code":"cyber_policy""#),
+            "{cyber_out}"
+        );
+
+        let ctx_msg = "Your input exceeds the context window of this model. Please adjust your input and try again.";
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!({"error": {"code": "context_length_exceeded", "message": ctx_msg}})),
+                ctx_msg,
+            ),
+            ErrorCode::ContextLengthExceeded
+        );
+        assert_eq!(
+            classify_stream_error(None, ctx_msg),
+            ErrorCode::ContextLengthExceeded
+        );
+        assert_eq!(
+            classify_stream_error(None, "输入上下文超长，请缩短历史"),
+            ErrorCode::ContextLengthExceeded
+        );
+
+        let filter_msg = "Request was blocked by upstream content filtering.";
+        assert_eq!(
+            classify_stream_error(None, filter_msg),
+            ErrorCode::ContentFiltered
+        );
+        assert_eq!(
+            classify_stream_error(None, "Invalid content_filter parameter: must be boolean"),
+            ErrorCode::UpstreamProtocolError
+        );
+
+        let unroutable_msg = "Encrypted function output content could not be decrypted or decoded.";
+        assert_eq!(
+            classify_stream_error(None, unroutable_msg),
+            ErrorCode::SessionUnroutable
+        );
+
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!({"error": {"type": "rate_limit_error", "message": "slow down"}})),
+                "slow down",
+            ),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            classify_stream_error(None, "Upstream rate limit exceeded, please retry later"),
+            ErrorCode::RateLimited
+        );
+
+        // Gemini 单元素数组包裹与 DEADLINE_EXCEEDED / RESOURCE_EXHAUSTED
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!([{"error": {"status": "DEADLINE_EXCEEDED", "message": "timeout"}}])),
+                "timeout",
+            ),
+            ErrorCode::UpstreamTimeout
+        );
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!([{"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}}])),
+                "quota",
+            ),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!({"error": {"code": "upstream_exhausted", "message": "exhausted"}})),
+                "exhausted",
+            ),
+            ErrorCode::UpstreamExhausted
+        );
+
+        // 未知供应商错误码必须兜底为 upstream_protocol_error 且不泄漏。
+        let raw_unknown = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r2\",\"status\":\"failed\",\"error\":{\"code\":\"private_code\",\"message\":\"boom\"}}}\n\n";
+        let unknown_out = String::from_utf8(
+            private_error_frame(
+                raw_unknown.as_bytes(),
+                Protocol::OpenAiResponses,
+                "req_unk",
+                &redactor,
+            )
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            unknown_out.contains(r#""code":"upstream_protocol_error""#),
+            "{unknown_out}"
+        );
+        assert!(!unknown_out.contains("private_code"), "{unknown_out}");
+    }
+
     #[tokio::test]
     async fn private_stream_preserves_sanitized_usage_on_and_after_error_frames() {
         use axum::body::{Body, Bytes, to_bytes};
@@ -1035,6 +1326,8 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 ErrorCode::UpstreamTimeout,
                 ErrorCode::UpstreamProtocolError,
+                ErrorCode::CyberPolicy,
+                ErrorCode::ContextLengthExceeded,
                 ErrorCode::InternalError,
                 ErrorCode::NoEligibleTarget,
                 ErrorCode::RateLimited,
@@ -1074,6 +1367,8 @@ mod tests {
                 | ErrorCode::ResponseStateExpired
                 | ErrorCode::RateLimited
                 | ErrorCode::UpstreamProtocolError
+                | ErrorCode::CyberPolicy
+                | ErrorCode::ContextLengthExceeded
                 | ErrorCode::ContentFiltered
                 | ErrorCode::SessionUnroutable
                 | ErrorCode::InternalError => ErrorCode::ALL,
@@ -1148,6 +1443,16 @@ mod tests {
             !ErrorCode::ContentFiltered.is_retryable(),
             "同一份输入重试还是被拦，重试标记交给客户端按提示决定"
         );
+        assert_eq!(
+            ErrorCode::CyberPolicy.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!ErrorCode::CyberPolicy.is_retryable());
+        assert_eq!(
+            ErrorCode::ContextLengthExceeded.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!ErrorCode::ContextLengthExceeded.is_retryable());
         assert_eq!(
             ErrorCode::RequestTooLarge.status(),
             StatusCode::PAYLOAD_TOO_LARGE

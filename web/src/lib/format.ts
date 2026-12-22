@@ -52,7 +52,15 @@ export function formatRelative(unixSeconds: number, nowMs: number = Date.now()):
 
 /** HTTP 状态码对应的语义色。 */
 export function statusTone(status: number, code: string | null): "success" | "warn" | "danger" | "neutral" {
-  if (code === "client_gone") return "warn";
+  if (
+    code === "client_gone" ||
+    code === "cyber_policy" ||
+    code === "content_filtered" ||
+    code === "context_length_exceeded" ||
+    code === "session_unroutable"
+  ) {
+    return "warn";
+  }
   if (status >= 200 && status < 300) return code === null ? "success" : "danger";
   if (status < 400) return "neutral";
   if (status < 500) return "warn";
@@ -226,6 +234,7 @@ export function formatAttemptOutcome(outcome: string): string {
     // 但不是请求本身的问题"，与网关自己判定的失败区分开。
     opaque_rejection: "无法归因的 400",
     content_filtered: "内容审核拒绝",
+    session_unroutable: "会话不可路由",
     effort_exhausted: "思考档位被拒",
     // 同一目标内因为档位被拒而重发的那一跳：它没换来成功，也不该算失败，
     // 但用户必须看得出"这次请求打了几次上游"（§14.6）。

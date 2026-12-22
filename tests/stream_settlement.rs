@@ -856,10 +856,7 @@ async fn an_upstream_error_event_bills_usage_before_the_error_frame() {
 
     // akhub 自己的记录也要能看到这次计费的用量，控制台不再显示「未知 / 未知」。
     let record = wait_for_record(&akhub, 1).await;
-    assert_eq!(
-        record.error_code.as_deref(),
-        Some("upstream_protocol_error")
-    );
+    assert_eq!(record.error_code.as_deref(), Some("cyber_policy"));
     assert!(
         record.input_tokens.unwrap_or(0) > 0,
         "记录必须显示计费用量：{record:?}"
@@ -928,6 +925,8 @@ async fn a_responses_cyber_failure_keeps_its_code_and_bills_usage_first() {
         !text.contains(r#""input_tokens":0"#),
         "用量帧的输入不能是 0：{text}"
     );
+    let record = wait_for_record(&akhub, 1).await;
+    assert_eq!(record.error_code.as_deref(), Some("cyber_policy"));
 }
 
 /// **碎片回归**：上游按 TCP 分片、一帧被切成多块到达时，错误帧之前的用量帧
@@ -1428,6 +1427,136 @@ async fn empty_completed_chat_response_fails_over_to_healthy_upstream() {
     assert_eq!(rec2.attempts, 2, "非流式空完结同样应自动切号：{rec2:?}");
     assert_eq!(rec2.output_tokens, Some(8));
     assert_eq!(bad_stream_hits.load(Ordering::Relaxed), 2);
+}
+
+/// 现场回归：流内 `response.failed` 的业务错误必须与真正的 `upstream_protocol_error` 区分落库，
+/// 且无显式 `code` 的 Daybreak 网络安全拦截仍需向下游输出 `code: "cyber_policy"` 以便按量计费。
+#[tokio::test]
+async fn responses_stream_failures_are_classified_separately_in_records() {
+    async fn handler(body: String) -> axum::response::Response {
+        let frames = if body.contains("ctx_overflow") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ctx\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_ctx\",\"status\":\"failed\",\"error\":{\"message\":\"Your input exceeds the context window of this model. Please adjust your input and try again.\"}}}\n\n",
+            ]
+            .concat()
+        } else if body.contains("cyber_msg_only") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cyb\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_cyb\",\"status\":\"failed\",\"error\":{\"message\":\"This content was flagged for possible cybersecurity risk. Apply for Daybreak access before retrying.\"}}}\n\n",
+            ]
+            .concat()
+        } else if body.contains("normal_ok") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+            ]
+            .concat()
+        } else {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_unk\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_unk\",\"status\":\"failed\",\"error\":{\"code\":\"vendor_boom\",\"message\":\"Unexpected upstream failure.\"}}}\n\n",
+            ]
+            .concat()
+        };
+        ([("content-type", "text/event-stream")], frames).into_response()
+    }
+    let app = Router::new().route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstream = format!("http://{addr}");
+
+    let akhub = spawn_akhub().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "账号A",
+            &upstream,
+            Protocol::OpenAiResponses,
+            "gpt-6.1-terra",
+            "gpt-6.1-terra",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+
+    // 1) 上下文超长
+    let res_ctx = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "ctx_overflow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ctx.status(), 200);
+    let text_ctx = res_ctx.text().await.unwrap();
+    assert!(
+        text_ctx.contains(r#""code":"context_length_exceeded""#),
+        "{text_ctx}"
+    );
+    let rec_ctx = wait_for_record(&akhub, 1).await;
+    assert_eq!(
+        rec_ctx.error_code.as_deref(),
+        Some("context_length_exceeded")
+    );
+
+    // 2) 仅文案命中的 Daybreak 网络安全拦截
+    let res_cyber = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "cyber_msg_only"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_cyber.status(), 200);
+    let text_cyber = res_cyber.text().await.unwrap();
+    assert!(
+        text_cyber.contains(r#""code":"cyber_policy""#),
+        "{text_cyber}"
+    );
+    let rec_cyber = wait_for_record(&akhub, 2).await;
+    assert_eq!(rec_cyber.error_code.as_deref(), Some("cyber_policy"));
+
+    // 3) 业务拒答不会把健康目标冷却：后续正常请求仍直接命中同一目标并成功完成
+    let res_ok = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "normal_ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), 200);
+    let _ = res_ok.text().await.unwrap();
+    let rec_ok = wait_for_record(&akhub, 3).await;
+    assert_eq!(rec_ok.attempts, 1);
+    assert_eq!(rec_ok.error_code, None);
+
+    // 4) 未知供应商错误码：仍归为 upstream_protocol_error 且不泄漏供应商码
+    let res_unk = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model": "gpt-6.1-terra", "stream": true, "input": "unknown_err"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_unk.status(), 200);
+    let text_unk = res_unk.text().await.unwrap();
+    assert!(
+        text_unk.contains(r#""code":"upstream_protocol_error""#),
+        "{text_unk}"
+    );
+    assert!(!text_unk.contains("vendor_boom"), "{text_unk}");
+    let rec_unk = wait_for_record(&akhub, 4).await;
+    assert_eq!(
+        rec_unk.error_code.as_deref(),
+        Some("upstream_protocol_error")
+    );
 }
 
 /// 等请求记录真正落库（写入是攒批的，最多 1 秒刷一次）。
