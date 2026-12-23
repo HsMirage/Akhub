@@ -1149,3 +1149,390 @@ async fn new_api_tiered_expr_pricing_syncs_token_prices_end_to_end() {
     assert_eq!(row["upstream_cache_read_price"], "0.25");
     assert_eq!(row["upstream_cache_write_price"], "3.125");
 }
+
+/// 端到端验证：
+/// 1. 保存 / 测试 Sub2API 站点会话后自动唤醒匹配该站点的全部启用账号（含托管与手动选模）完成价格同步；
+/// 2. 批量同步接口 `POST /admin/api/accounts/sync-models` 同时同步托管账号模型+价格、刷新手动选模账号上游价格（不改选模）并刷新下游 Sub2API 定价。
+#[tokio::test]
+async fn sub2api_site_auto_triggers_sync_and_bulk_sync_refreshes_manual_and_downstream() {
+    let (akhub, client) = spawn_admin().await;
+    akhub::app::tasks::spawn(&akhub.state);
+    let group_id = akhub.group_id.clone();
+    let group_name = akhub
+        .state
+        .store
+        .list_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == group_id)
+        .unwrap()
+        .name;
+
+    let up_input_price = Arc::new(std::sync::Mutex::new(0.000003_f64)); // $3/M -> later $4/M
+    let down_input_price = Arc::new(std::sync::Mutex::new(0.000005_f64)); // $5/M -> later $6/M
+    let down_plaza_hits = Arc::new(AtomicUsize::new(0));
+
+    let up_router = Router::new()
+        .route(
+            "/api/v1/auth/refresh",
+            post(|| async {
+                Json(json!({
+                    "code": 0,
+                    "data": {
+                        "access_token": "jwt_auto_sync_1",
+                        "refresh_token": "rt_auto_sync_2",
+                        "expires_in": 3600
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/settings/public",
+            get(|| async { Json(json!({ "code": 0, "data": { "custom_endpoints": [] } })) }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        { "id": "model-a" },
+                        { "id": "model-b" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/sub2api/key",
+            get(|| async { Json(json!({ "group_id": 10 })) }),
+        )
+        .route(
+            "/api/v1/model-plaza",
+            get({
+                let up_input_price = Arc::clone(&up_input_price);
+                move |headers: HeaderMap| {
+                    let up_input_price = Arc::clone(&up_input_price);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer jwt_auto_sync_1" {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"code": 401, "message": "Authentication required"})),
+                            );
+                        }
+                        let price = *up_input_price.lock().unwrap();
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "code": 0,
+                                "data": {
+                                    "groups": [{
+                                        "id": 10,
+                                        "name": "主分组",
+                                        "rate_multiplier": 1.0,
+                                        "models": [
+                                            {
+                                                "name": "model-a",
+                                                "pricing": {
+                                                    "billing_mode": "token",
+                                                    "input_price": price,
+                                                    "output_price": price * 5.0
+                                                }
+                                            },
+                                            {
+                                                "name": "model-b",
+                                                "pricing": {
+                                                    "billing_mode": "token",
+                                                    "input_price": price,
+                                                    "output_price": price * 5.0
+                                                }
+                                            }
+                                        ]
+                                    }]
+                                }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_url = format!("http://{}", up_listener.local_addr().unwrap());
+    let up_server = tokio::spawn(async move { axum::serve(up_listener, up_router).await.unwrap() });
+
+    let down_router = Router::new().route(
+        "/api/v1/model-plaza",
+        get({
+            let down_input_price = Arc::clone(&down_input_price);
+            let down_plaza_hits = Arc::clone(&down_plaza_hits);
+            let group_name = group_name.clone();
+            move || {
+                let down_input_price = Arc::clone(&down_input_price);
+                let down_plaza_hits = Arc::clone(&down_plaza_hits);
+                let group_name = group_name.clone();
+                async move {
+                    down_plaza_hits.fetch_add(1, Ordering::SeqCst);
+                    let price = *down_input_price.lock().unwrap();
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "groups": [{
+                                "id": 101,
+                                "name": group_name,
+                                "rate_multiplier": 0.8,
+                                "models": [{
+                                    "name": "model-a",
+                                    "pricing": {
+                                        "billing_mode": "token",
+                                        "input_price": price,
+                                        "output_price": price * 5.0
+                                    }
+                                }]
+                            }]
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+    let down_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down_url = format!("http://{}", down_listener.local_addr().unwrap());
+    let down_server =
+        tokio::spawn(async move { axum::serve(down_listener, down_router).await.unwrap() });
+
+    // 开启下游定价
+    let set_down = client
+        .put(format!("{}/admin/api/downstream-pricing", akhub.base_url))
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", "*")
+        .json(&json!({
+            "enabled": true,
+            "base_url": down_url,
+            "allow_private_network": true,
+            "refresh_secs": 3600
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_down.status(), 200);
+
+    // 1. 创建一个托管账号 + 一个手动选模账号（手动账号先只勾选 model-a）
+    let managed_res = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": group_id,
+            "name": "托管账号",
+            "base_url": up_url,
+            "keys": [{"api_key": "sk-managed-key"}],
+            "preferred_protocol": "gemini",
+            "adaptive_protocol": true,
+            "multiplier_mode": "sub2api",
+            "allow_private_network": true,
+            "auto_sync": true,
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        managed_res.status(),
+        201,
+        "创建托管账号失败: {}",
+        managed_res.text().await.unwrap()
+    );
+    let managed_id = managed_res.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let manual_res = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": group_id,
+            "name": "手动选模账号",
+            "base_url": up_url,
+            "keys": [{"api_key": "sk-manual-key"}],
+            "preferred_protocol": "gemini",
+            "adaptive_protocol": true,
+            "multiplier_mode": "sub2api",
+            "allow_private_network": true,
+            "auto_sync": false,
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        manual_res.status(),
+        201,
+        "创建手动账号失败: {}",
+        manual_res.text().await.unwrap()
+    );
+    let manual_id = manual_res.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 为手动选模账号先拉一次模型目录并仅选中 model-a（此时未配会话，上游价为 NULL）
+    let refresh_manual = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{manual_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(refresh_manual.status(), 200);
+    let apply_manual = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{manual_id}/models/apply",
+            akhub.base_url
+        ),
+        json!({
+            "changes": [
+                { "upstream_model": "model-a", "public_name": "model-a", "selected": true },
+                { "upstream_model": "model-b", "public_name": "model-b", "selected": false }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        apply_manual.status(),
+        200,
+        "应用手动选模失败: {}",
+        apply_manual.text().await.unwrap()
+    );
+
+    // 2. 保存 Sub2API 站点会话并测试连接：应报告触发 2 个关联启用账号，且后台自动把两个账号的上游单价都同步落库
+    let save_res = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": up_url,
+            "refresh_token": "rt_auto_sync_init"
+        }),
+    )
+    .await;
+    assert_eq!(save_res.status(), 200);
+
+    let test_res = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites/test", akhub.base_url),
+        json!({
+            "base_url": up_url,
+            "allow_private_network": true
+        }),
+    )
+    .await;
+    assert_eq!(test_res.status(), 200);
+    let test_body: Value = test_res.json().await.unwrap();
+    assert_eq!(test_body["triggered_accounts"], 2);
+
+    // 等待后台自动同步完成（无需任何手工点刷新）
+    let mut auto_synced = false;
+    for _ in 0..50 {
+        let managed_rows = akhub
+            .state
+            .store
+            .list_account_models(&managed_id)
+            .await
+            .unwrap();
+        let manual_rows = akhub
+            .state
+            .store
+            .list_account_models(&manual_id)
+            .await
+            .unwrap();
+        let m1_ok = managed_rows
+            .iter()
+            .any(|r| r.upstream_model == "model-a" && r.upstream_price.input_per_mtok.is_some());
+        let m2_ok = manual_rows
+            .iter()
+            .any(|r| r.upstream_model == "model-a" && r.upstream_price.input_per_mtok.is_some());
+        if m1_ok && m2_ok {
+            auto_synced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        auto_synced,
+        "保存/测试站点会话后应自动完成关联启用账号的价格同步"
+    );
+
+    // 3. 上游涨价到 $4/M、下游涨价到 $6/M，调用批量「同步全部模型」应同时更新托管号、手动号价格与下游定价
+    *up_input_price.lock().unwrap() = 0.000004_f64;
+    *down_input_price.lock().unwrap() = 0.000006_f64;
+    let hits_before = down_plaza_hits.load(Ordering::SeqCst);
+
+    let bulk_res = admin_post(
+        &client,
+        format!("{}/admin/api/accounts/sync-models", akhub.base_url),
+        json!({}),
+    )
+    .await;
+    assert_eq!(bulk_res.status(), 200);
+    let bulk_body: Value = bulk_res.json().await.unwrap();
+    assert_eq!(bulk_body["managed_total"], 1);
+    assert_eq!(bulk_body["managed_synced"], 1);
+    assert_eq!(bulk_body["price_total"], 1);
+    assert_eq!(bulk_body["price_refreshed"], 1);
+    assert_eq!(bulk_body["failed"], 0);
+    assert_eq!(bulk_body["downstream_synced"], true);
+    assert!(
+        down_plaza_hits.load(Ordering::SeqCst) > hits_before,
+        "批量同步模型必须触发下游 Sub2API 定价刷新"
+    );
+
+    // 手动选模账号价格应已更新到 $4/M，且 model-b 仍保持未选中
+    let manual_after = akhub
+        .state
+        .store
+        .list_account_models(&manual_id)
+        .await
+        .unwrap();
+    let row_a = manual_after
+        .iter()
+        .find(|r| r.upstream_model == "model-a")
+        .unwrap();
+    assert_eq!(
+        row_a.upstream_price.input_per_mtok.map(|m| m.to_string()),
+        Some("4".to_string())
+    );
+    assert!(row_a.selected);
+    let row_b = manual_after
+        .iter()
+        .find(|r| r.upstream_model == "model-b")
+        .unwrap();
+    assert!(
+        !row_b.selected,
+        "批量刷新价格绝不能改动手动选模账号的勾选状态"
+    );
+
+    // 下游快照已更新到 $6/M * 0.8 = $4.8/M
+    let group = akhub
+        .state
+        .store
+        .list_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.id == group_id)
+        .unwrap();
+    let down_view = akhub.state.runtime.downstream.view();
+    let sell = down_view
+        .effective_sell_quote(&group, "model-a", "model-a", 1_798_000_000)
+        .expect("downstream sell quote");
+    assert_eq!(
+        sell.input_per_mtok.map(|m| m.to_string()),
+        Some("4.8".to_string())
+    );
+
+    up_server.abort();
+    down_server.abort();
+}

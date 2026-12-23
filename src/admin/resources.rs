@@ -2919,7 +2919,11 @@ pub async fn refresh_all_multipliers(
     })))
 }
 
-/// 批量同步所有启用中的自动同步（托管）账号的上游模型列表（§16.2）。
+/// 批量同步所有启用中账号的上游模型与上下游定价（§16.2）：
+/// - 开启自动同步（`auto_sync=1`）的启用账号：全量同步上游模型目录与单价；
+/// - 手动选模（`auto_sync=0`）且目录已有模型的启用账号：仅刷新上游单价（不增删改勾选状态），
+///   对纯手动倍率且上游本就不提供公开价格接口的账号静默跳过，避免误报失败；
+/// - 若已启用下游 Sub2API 定价，并发刷新一次下游售价与分组倍率。
 ///
 /// 按站点交错并经 `ProbeGate` 限流（跨站点有界并发、单站点串行、写库前释放闸门），
 /// 单个账号失败不影响其他账号，并立即清除成功账号在后台任务里的旧退避状态。
@@ -2929,71 +2933,212 @@ pub async fn sync_all_account_models(
 ) -> AdminResult<Json<Value>> {
     use futures::stream::{self, StreamExt as _};
 
-    let accounts: Vec<_> = state
+    let all_accounts = state
         .store
         .list_accounts()
         .await
-        .map_err(AdminError::internal)?
+        .map_err(AdminError::internal)?;
+    let accounts_with_models = state
+        .store
+        .account_ids_with_models()
+        .await
+        .map_err(AdminError::internal)?;
+    let accounts_with_upstream_prices = state
+        .store
+        .account_ids_with_upstream_prices()
+        .await
+        .unwrap_or_default();
+
+    let target_accounts: Vec<_> = all_accounts
         .into_iter()
-        .filter(|account| account.enabled && account.auto_sync)
+        .filter(|account| {
+            account.enabled && (account.auto_sync || accounts_with_models.contains(&account.id))
+        })
         .collect();
 
-    let mut synced = Vec::new();
-    let mut failed = Vec::new();
-    let gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
-        crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS,
-    ));
-    let borrowed: Vec<&Account> = accounts.iter().collect();
-    let interleaved: Vec<Account> =
-        crate::multiplier::refresh::interleave_by_site(&borrowed, borrowed.len())
-            .into_iter()
-            .cloned()
-            .collect();
-    let window = interleaved
-        .len()
-        .clamp(1, crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS * 4);
-    let mut results = stream::iter(interleaved.into_iter().map(|account| {
-        let state = state.clone();
-        let gate = Arc::clone(&gate);
-        async move {
-            let result = discovery::sync_managed_with_gate(&state, &account, &gate).await;
-            (account, result)
+    let downstream_future = async {
+        match crate::downstream::load_config(&state.store, &state.cipher).await {
+            Ok((cfg, _)) if cfg.enabled => {
+                match crate::downstream::refresh_for_preview_or_live(
+                    &state.store,
+                    &state.cipher,
+                    &state.upstream,
+                    &state.runtime.downstream,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let _ =
+                            crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                        (Some(true), None)
+                    }
+                    Err(error) => (
+                        Some(false),
+                        Some(crate::security::redact::text(&format!("{error:#}"))),
+                    ),
+                }
+            }
+            Ok(_) => (None, None),
+            Err(error) => (
+                Some(false),
+                Some(crate::security::redact::text(&format!("{error:#}"))),
+            ),
         }
-    }))
-    .buffer_unordered(window);
+    };
 
-    let sync_interval = state.settings.get().model_sync;
-    while let Some((account, outcome)) = results.next().await {
-        match outcome {
-            Ok(managed_models) => {
-                state
-                    .model_sync
-                    .record_external(&account.id, true, sync_interval);
-                synced.push(json!({
-                    "account_id": account.id,
-                    "name": account.name,
-                    "managed_models": managed_models,
-                }));
+    enum BulkSyncOutcome {
+        Managed(anyhow::Result<usize>),
+        PricingOnly(anyhow::Result<usize>),
+    }
+
+    let upstream_future = async {
+        let mut synced = Vec::new();
+        let mut failed = Vec::new();
+        let mut managed_total = 0usize;
+        let mut managed_synced = 0usize;
+        let mut price_total = 0usize;
+        let mut price_refreshed = 0usize;
+        let gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
+            crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS,
+        ));
+        let borrowed: Vec<&Account> = target_accounts.iter().collect();
+        let interleaved: Vec<Account> =
+            crate::multiplier::refresh::interleave_by_site(&borrowed, borrowed.len())
+                .into_iter()
+                .cloned()
+                .collect();
+        let window = interleaved
+            .len()
+            .clamp(1, crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS * 4);
+        let mut results = stream::iter(interleaved.into_iter().map(|account| {
+            let state = state.clone();
+            let gate = Arc::clone(&gate);
+            async move {
+                let outcome = if account.auto_sync {
+                    BulkSyncOutcome::Managed(
+                        discovery::sync_managed_with_gate(&state, &account, &gate).await,
+                    )
+                } else {
+                    BulkSyncOutcome::PricingOnly(
+                        discovery::refresh_call_prices_with_gate(
+                            &state,
+                            &account,
+                            Revision::Background,
+                            &gate,
+                        )
+                        .await
+                        .map(|report| report.priced_models),
+                    )
+                };
+                (account, outcome)
             }
-            Err(error) => {
-                failed.push(json!({
-                    "account_id": account.id,
-                    "name": account.name,
-                    "error": crate::security::redact::text(&format!("{error:#}")),
-                }));
+        }))
+        .buffer_unordered(window);
+
+        let sync_interval = state.settings.get().model_sync;
+        while let Some((account, outcome)) = results.next().await {
+            match outcome {
+                BulkSyncOutcome::Managed(Ok(managed_models)) => {
+                    managed_total += 1;
+                    managed_synced += 1;
+                    state
+                        .model_sync
+                        .record_external(&account.id, true, sync_interval);
+                    synced.push(json!({
+                        "account_id": account.id,
+                        "name": account.name,
+                        "mode": "managed",
+                        "managed_models": managed_models,
+                    }));
+                }
+                BulkSyncOutcome::Managed(Err(error)) => {
+                    managed_total += 1;
+                    failed.push(json!({
+                        "account_id": account.id,
+                        "name": account.name,
+                        "error": crate::security::redact::text(&format!("{error:#}")),
+                    }));
+                }
+                BulkSyncOutcome::PricingOnly(Ok(priced_models)) => {
+                    price_total += 1;
+                    price_refreshed += 1;
+                    state
+                        .model_sync
+                        .record_external(&account.id, true, sync_interval);
+                    synced.push(json!({
+                        "account_id": account.id,
+                        "name": account.name,
+                        "mode": "pricing_only",
+                        "managed_models": priced_models,
+                        "priced_models": priced_models,
+                    }));
+                }
+                BulkSyncOutcome::PricingOnly(Err(error)) => {
+                    // 纯手动倍率账号且历史上从未拉到过上游价格时，说明该上游不提供公开价目接口，
+                    // 静默跳过不计入失败，避免点击批量同步时出现无关红字报错。
+                    let skip_unsupported = account.multiplier_mode == MultiplierMode::Manual
+                        && !accounts_with_upstream_prices.contains(&account.id)
+                        && crate::app::tasks::is_unsupported_pricing_error(&error);
+                    if skip_unsupported {
+                        continue;
+                    }
+                    price_total += 1;
+                    failed.push(json!({
+                        "account_id": account.id,
+                        "name": account.name,
+                        "error": crate::security::redact::text(&format!("{error:#}")),
+                    }));
+                }
             }
         }
-    }
+        (
+            synced,
+            failed,
+            managed_total,
+            managed_synced,
+            price_total,
+            price_refreshed,
+        )
+    };
+
+    let (
+        (synced, failed, managed_total, managed_synced, price_total, price_refreshed),
+        (downstream_synced, downstream_error),
+    ) = tokio::join!(upstream_future, downstream_future);
+
     audit(&state, &admin, "sync_all_account_models", "all").await;
-    let total = accounts.len();
+    let total = managed_total + price_total;
     let ok = synced.len();
+    let mut parts = Vec::new();
+    if managed_total > 0 || price_total == 0 {
+        parts.push(format!(
+            "已同步 {managed_synced}/{managed_total} 个托管账号模型与价格"
+        ));
+    }
+    if price_total > 0 {
+        parts.push(format!(
+            "刷新 {price_refreshed}/{price_total} 个手动选模账号上游价格"
+        ));
+    }
+    match downstream_synced {
+        Some(true) => parts.push("已同步下游定价".into()),
+        Some(false) => parts.push("下游定价刷新失败".into()),
+        None => {}
+    }
+    let notice = parts.join("，");
     Ok(Json(json!({
         "total": total,
         "synced": ok,
         "failed": failed.len(),
+        "managed_total": managed_total,
+        "managed_synced": managed_synced,
+        "price_total": price_total,
+        "price_refreshed": price_refreshed,
+        "downstream_synced": downstream_synced,
+        "downstream_error": downstream_error,
         "results": synced,
         "errors": failed,
-        "notice": format!("已同步 {ok}/{total} 个自动同步账号的模型"),
+        "notice": notice,
     })))
 }
 
@@ -3256,8 +3401,13 @@ pub async fn save_new_api_site(
                 .map_err(AdminError::internal)
         })
         .await?;
+    let triggered_accounts = trigger_new_api_site_sync(&state, &base_url).await;
     audit(&state, &admin, "save_new_api_site", &base_url).await;
-    Ok(Json(json!({"base_url": base_url, "user_id": user_id})))
+    Ok(Json(json!({
+        "base_url": base_url,
+        "user_id": user_id,
+        "triggered_accounts": triggered_accounts,
+    })))
 }
 
 /// 删除站点级凭据；已单独填过凭据的账号不受影响。
@@ -3416,6 +3566,7 @@ pub async fn save_sub2api_site(
                 "首次配置必须提供 Sub2API refresh_token（或个人密钥 uak_...）",
             ));
         };
+        let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
         audit(&state, &admin, "save_sub2api_site", &base_url).await;
         return Ok(Json(json!(summary)));
     };
@@ -3447,8 +3598,79 @@ pub async fn save_sub2api_site(
         .runtime
         .sub2api_sessions
         .clear_pending_before(&base_url, new_generation);
+    let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
     audit(&state, &admin, "save_sub2api_site", &base_url).await;
     Ok(Json(json!(summary)))
+}
+
+/// 匹配与指定 Sub2API 站点（含主域回退与 `alias_urls`）关联的所有启用账号，立即唤醒后台模型与价格同步。
+async fn trigger_sub2api_site_model_sync(
+    state: &SharedState,
+    base_url: &str,
+    alias_urls: &[String],
+) -> usize {
+    let accounts = match state.store.list_accounts().await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            tracing::warn!(%error, site = base_url, "保存/测试 Sub2API 站点会话后读取账号列表失败，跳过即时同步触发");
+            return 0;
+        }
+    };
+    let mut triggered = 0usize;
+    for account in accounts {
+        if !account.enabled || account.multiplier_mode == MultiplierMode::NewApi {
+            continue;
+        }
+        let acc_canonical =
+            crate::storage::config::canonical_sub2api_site_key(account.management_url());
+        let acc_key = crate::storage::config::normalize_sub2api_site(account.management_url());
+        let acc_apex = crate::multiplier::probe::derive_apex_origin(&acc_key)
+            .map(|o| crate::storage::config::normalize_sub2api_site(&o));
+        let matched = acc_canonical == base_url
+            || acc_key == base_url
+            || acc_apex.as_deref() == Some(base_url)
+            || alias_urls.iter().any(|alias| {
+                alias == &acc_canonical
+                    || alias == &acc_key
+                    || acc_apex.as_deref().is_some_and(|a| alias == a)
+            });
+        if matched {
+            state.model_sync.force(&account.id);
+            triggered += 1;
+        }
+    }
+    triggered
+}
+
+/// 匹配与指定 New API 站点关联的所有启用账号，立即唤醒倍率与模型价格同步。
+async fn trigger_new_api_site_sync(state: &SharedState, base_url: &str) -> usize {
+    let accounts = match state.store.list_accounts().await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            tracing::warn!(%error, site = base_url, "保存 New API 站点凭据后读取账号列表失败，跳过即时同步触发");
+            return 0;
+        }
+    };
+    let site_norm = crate::storage::config::normalize_sub2api_site(base_url);
+    let mut triggered = 0usize;
+    for account in accounts {
+        if !account.enabled || account.multiplier_mode != MultiplierMode::NewApi {
+            continue;
+        }
+        let raw_mgmt = account.management_url().trim().trim_end_matches('/');
+        let acc_norm = crate::storage::config::normalize_sub2api_site(raw_mgmt);
+        let acc_apex = crate::multiplier::probe::derive_apex_origin(&acc_norm)
+            .map(|o| crate::storage::config::normalize_sub2api_site(&o));
+        let matched = raw_mgmt == base_url
+            || acc_norm == site_norm
+            || acc_apex.as_deref() == Some(site_norm.as_str());
+        if matched {
+            state.refresh.force(&account.id);
+            state.model_sync.force(&account.id);
+            triggered += 1;
+        }
+    }
+    triggered
 }
 
 /// 定位已保存的 Sub2API 站点键：优先按精确规范键匹配（避免 `/proxy/v1/v1` 二次剥离），未命中时再按原始地址归一化。
@@ -3514,6 +3736,8 @@ pub async fn test_sub2api_site(
         .await
     {
         Ok((site, stats)) => {
+            let triggered_accounts =
+                trigger_sub2api_site_model_sync(&state, &site.base_url, &site.alias_urls).await;
             audit(&state, &admin, "test_sub2api_site", &base_url).await;
             Ok(Json(json!({
                 "site": site,
@@ -3521,6 +3745,7 @@ pub async fn test_sub2api_site(
                 "models": stats.models,
                 "per_call_models": stats.per_call_models,
                 "source": stats.source,
+                "triggered_accounts": triggered_accounts,
             })))
         }
         Err(error) => {

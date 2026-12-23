@@ -103,6 +103,8 @@ struct ModelSyncSchedule {
     fail_streaks: HashMap<String, u32>,
     /// 记录账号上一次观察时的 `auto_sync` 开关，检测从关闭切到开启并立刻同步。
     was_auto_sync: HashMap<String, bool>,
+    /// 单调递增的强制同步代际号，确保在途旧任务完成后不会覆盖同刻度发生的 `force()`。
+    force_gen: HashMap<String, u64>,
     /// 最近生效的同步间隔，用于在设置缩短间隔时立即收紧已有排期。
     last_interval: Option<Duration>,
 }
@@ -133,10 +135,15 @@ pub struct ModelSyncHandle {
 }
 
 impl ModelSyncHandle {
-    /// 清除失败退避、把账号排期提前到现在并立即唤醒模型同步循环。
+    /// 清除失败退避、推进代际号、把账号排期提前到现在并立即唤醒模型同步循环。
     pub fn force(&self, account_id: &str) {
         if let Ok(mut schedule) = self.schedule.lock() {
             schedule.fail_streaks.remove(account_id);
+            let generation = schedule
+                .force_gen
+                .entry(account_id.to_string())
+                .or_insert(0);
+            *generation = generation.wrapping_add(1);
             schedule
                 .next_run
                 .insert(account_id.to_string(), Instant::now());
@@ -285,14 +292,19 @@ async fn multiplier_refresh(
         let interval = state.settings.get().multiplier_refresh;
 
         let now = Instant::now();
-        let due: Vec<_> = {
+        let (due, claimed_force_gens): (Vec<_>, HashMap<String, u64>) = {
             let Ok(mut scheduler) = scheduler.lock() else {
                 return;
             };
             scheduler.set_interval(interval, now);
             state.runtime.multipliers.set_refresh_interval(interval);
             scheduler.retain(&accounts);
-            scheduler.due(&accounts, now).into_iter().cloned().collect()
+            let due_list: Vec<_> = scheduler.due(&accounts, now).into_iter().cloned().collect();
+            let gens = due_list
+                .iter()
+                .map(|acc| (acc.id.clone(), scheduler.force_generation(&acc.id)))
+                .collect();
+            (due_list, gens)
         };
         if due.is_empty() {
             continue;
@@ -322,7 +334,8 @@ async fn multiplier_refresh(
             let done = Instant::now();
             for (account_id, ok) in &stats.outcomes {
                 let permanent = !ok && stats.permanent_failures.contains(account_id);
-                scheduler.record_round_outcome(account_id, *ok, permanent, now, done);
+                let claimed_gen = claimed_force_gens.get(account_id).copied().unwrap_or(0);
+                scheduler.record_round_outcome(account_id, *ok, permanent, claimed_gen, now, done);
             }
             // 若还有超出单批上限的已到期账号，立刻续跑下一批，不必白等 10 秒 tick。
             drain_immediately = scheduler.has_due(&accounts, done);
@@ -345,7 +358,7 @@ fn is_persistent_sync_error(error: &anyhow::Error) -> bool {
         || text.contains("环回、内网或云元数据网段")
 }
 
-fn is_unsupported_pricing_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_unsupported_pricing_error(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("未能从上游自动获取按次价格")
 }
 
@@ -413,12 +426,13 @@ async fn model_sync(
                     || a.multiplier_mode.is_automatic()
                     || accounts_with_models.contains(&a.id))
         };
-        let due_accounts: Vec<_> = {
+        let (due_accounts, claimed_force_gens): (Vec<_>, HashMap<String, u64>) = {
             let Ok(mut schedule) = handle.schedule.lock() else {
                 return;
             };
             schedule.clamp_if_shortened(sync_interval, now);
             let mut due_list = Vec::new();
+            let mut claimed_gens = HashMap::new();
             for account in accounts.iter().filter(|a| should_sync(a)) {
                 // 从关闭切到开启 `auto_sync` 时（即使此前因自动倍率已在表里），立即同步并清旧退避。
                 let switched_on_auto_sync =
@@ -454,6 +468,10 @@ async fn model_sync(
                         now
                     });
                 if due <= now {
+                    claimed_gens.insert(
+                        account.id.clone(),
+                        schedule.force_gen.get(&account.id).copied().unwrap_or(0),
+                    );
                     due_list.push(account.clone());
                 }
             }
@@ -472,7 +490,10 @@ async fn model_sync(
             schedule
                 .was_auto_sync
                 .retain(|id, _| active.contains(id.as_str()));
-            due_list
+            schedule
+                .force_gen
+                .retain(|id, _| active.contains(id.as_str()));
+            (due_list, claimed_gens)
         };
         if due_accounts.is_empty() {
             continue;
@@ -532,13 +553,17 @@ async fn model_sync(
             let Ok(mut schedule) = handle.schedule.lock() else {
                 return;
             };
-            // 若本轮在途期间管理员再次触发了 force()（如刚更换 Key），丢弃旧请求结果，
-            // 既不把插队时刻推迟，也不给刚修复的账号误记旧失败退避。
-            if schedule
-                .next_run
-                .get(&account.id)
-                .is_some_and(|existing| *existing > now)
+            // 若本轮在途期间管理员再次触发了 force()（如刚更换 Key 或保存站点会话），
+            // 无论是否落在同一时钟刻度内，均丢弃旧请求结果并立刻唤醒循环复跑新凭据。
+            let current_gen = schedule.force_gen.get(&account.id).copied().unwrap_or(0);
+            let claimed_gen = claimed_force_gens.get(&account.id).copied().unwrap_or(0);
+            if current_gen != claimed_gen
+                || schedule
+                    .next_run
+                    .get(&account.id)
+                    .is_some_and(|existing| *existing > now)
             {
+                handle.wake.notify_one();
                 continue;
             }
             let wait = match result {
@@ -1075,12 +1100,24 @@ mod tests {
             );
         }
 
-        // force 必须立即清掉失败退避并把排期拉回当前时刻。
+        // force 必须立即清掉失败退避、推进代际号并把排期拉回当前时刻（同一时钟刻度内也成立）。
+        let gen_before = handle
+            .schedule
+            .lock()
+            .unwrap()
+            .force_gen
+            .get("broken")
+            .copied()
+            .unwrap_or(0);
         handle.force("broken");
         {
             let sched = handle.schedule.lock().unwrap();
             assert!(!sched.fail_streaks.contains_key("broken"));
             assert!(sched.next_run["broken"] <= Instant::now());
+            assert_eq!(
+                sched.force_gen.get("broken").copied().unwrap_or(0),
+                gen_before + 1
+            );
         }
     }
 }

@@ -617,8 +617,8 @@ export function Settings({
       await loadSub2Sites();
       toast.success(
         submittedRt.trim()
-          ? "已保存 Sub2API 站点会话凭据，可点击「测试连接」验证拉取并自动发现关联推理域名"
-          : "已更新 Sub2API 站点关联推理域名",
+          ? "已保存 Sub2API 站点会话凭据并触发关联启用账号同步，可点击「测试连接」验证拉取并自动发现关联推理域名"
+          : "已更新 Sub2API 站点关联推理域名并触发关联启用账号同步",
       );
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "保存 Sub2API 站点会话失败");
@@ -642,15 +642,19 @@ export function Settings({
       ) {
         setSub2AliasUrls((result.site.alias_urls ?? []).join("\n"));
       }
+      const syncHint =
+        result.triggered_accounts && result.triggered_accounts > 0
+          ? `；已触发 ${result.triggered_accounts} 个关联启用账号自动同步价格`
+          : "";
       if (result.source === "usage_fallback") {
         toast.success(
           result.models > 0
-            ? `连接正常（站方未开启模型广场，已通过账单流水反推）：识别到 ${result.models} 个模型单价`
-            : "连接正常（站方未开启模型广场；当前账单暂无可用 Token 流水，产生调用后将自动反推单价）",
+            ? `连接正常（站方未开启模型广场，已通过账单流水反推）：识别到 ${result.models} 个模型单价${syncHint}`
+            : `连接正常（站方未开启模型广场；当前账单暂无可用 Token 流水，产生调用后将自动反推单价）${syncHint}`,
         );
       } else {
         toast.success(
-          `连接正常：读取到 ${result.groups} 个分组、${result.models} 个模型（含 ${result.per_call_models} 个按次模型）`,
+          `连接正常：读取到 ${result.groups} 个分组、${result.models} 个模型（含 ${result.per_call_models} 个按次模型）${syncHint}`,
         );
       }
     } catch (cause) {
