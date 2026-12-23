@@ -185,7 +185,7 @@ pub fn spawn(state: &SharedState) {
     // 倍率刷新（轻量单请求）与模型同步（可能含分页 + 模型广场下载）各自拥有独立的
     // 按站点互斥闸门，既保证单站点不被同类任务并发冲击，又防止重量级模型同步阻塞倍率更新。
     let multiplier_gate = Arc::new(refresh::ProbeGate::new(refresh::MAX_CONCURRENT_PROBES));
-    let model_sync_gate = Arc::new(refresh::ProbeGate::new(MAX_CONCURRENT_MODEL_SYNCS));
+    let model_sync_gate = Arc::clone(&state.model_sync_gate);
     supervise("快照落盘", {
         let weak = weak.clone();
         move || snapshots(weak.clone())

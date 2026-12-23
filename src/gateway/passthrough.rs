@@ -1050,10 +1050,10 @@ fn early_error_code(status: StatusCode) -> ErrorCode {
 }
 
 async fn forward_inner(
-    forward: Forward,
+    mut forward: Forward,
     streaming: bool,
-    now_unix: i64,
-    multipliers: multiplier::View,
+    mut now_unix: i64,
+    mut multipliers: multiplier::View,
 ) -> Response {
     // 中间格式最多解析一次、每个目标协议最多发射一次（§19.4）。
     let translation = Translation::new(
@@ -1063,8 +1063,41 @@ async fn forward_inner(
     // 凭据快照在整次请求内保持不变：换 Key 只能通过显式的重试发生，配置在
     // 请求中途被改动不会让后半段跑到另一把 Key 上（§4.2.1 的不变量 A）。
     let credentials = forward.state.runtime.credentials.current();
-    let downstream = forward.state.runtime.downstream.view();
+    let mut downstream = forward.state.runtime.downstream.view();
     let pricing_hint = crate::downstream::RequestPricingHint::from_request_body(&forward.body);
+
+    let deadline = forward.started_at + forward.state.settings.get().request_timeout;
+    let queue_deadline = match forward.group.group.max_wait_secs {
+        // 0 = 跟随请求总超时。
+        0 => deadline,
+        secs => deadline.min(forward.started_at + Duration::from_secs(u64::from(secs))),
+    };
+
+    // 真实调用命中缺价（下游广场未收录该模型或上游账号缺失基准价）时，立即按需触发
+    // 单飞合并的下游/上游价格同步并重载最新配置与下游快照，而不是直接默认拒绝。
+    if !forward.chain.meta.model_less
+        && forward.chain.meta.resource_pin.is_none()
+        && forward.group.group.enforce_downstream_price
+        && downstream.snapshot().enabled
+    {
+        sync_missing_prices_for_call(
+            &forward.state,
+            &mut forward.group,
+            &forward.logical_model,
+            forward.endpoint,
+            forward.request_bytes,
+            &translation,
+            &pricing_hint,
+            &credentials,
+            &mut downstream,
+            &mut multipliers,
+            &mut now_unix,
+            streaming,
+            queue_deadline,
+        )
+        .await;
+    }
+
     let context = routing::Context {
         health: &forward.state.runtime.health,
         perf: &forward.state.runtime.perf,
@@ -1085,13 +1118,6 @@ async fn forward_inner(
         bound_credential: None,
         // 请求体大小参与软亲和的留存率：请求越大，换号重建缓存越贵（§10.3）。
         request_bytes: forward.request_bytes,
-    };
-
-    let deadline = forward.started_at + forward.state.settings.get().request_timeout;
-    let queue_deadline = match forward.group.group.max_wait_secs {
-        // 0 = 跟随请求总超时。
-        0 => deadline,
-        secs => deadline.min(forward.started_at + Duration::from_secs(u64::from(secs))),
     };
     let mut walk = Walk {
         forward: &forward,
@@ -7496,7 +7522,8 @@ fn resolve_pinned_resource_candidate(
     let (multiplier, endpoints) = eligibility.map_err(|reason| {
         let code = match reason {
             routing::Ineligible::MultiplierExceeded
-            | routing::Ineligible::DownstreamPriceExceeded(_) => ErrorCode::MultiplierExceeded,
+            | routing::Ineligible::DownstreamPriceExceeded(_)
+            | routing::Ineligible::DownstreamMissingPrice { .. } => ErrorCode::MultiplierExceeded,
             routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
             routing::Ineligible::Unsupported(_) => ErrorCode::UnsupportedParameter,
             routing::Ineligible::Unavailable(health::Unavailable::RateLimited, _) => {
@@ -7580,7 +7607,8 @@ fn plan_model_less(
                     let code = match reason {
                         routing::Ineligible::MultiplierExceeded
                         | routing::Ineligible::CallPriceExceeded(_)
-                        | routing::Ineligible::DownstreamPriceExceeded(_) => {
+                        | routing::Ineligible::DownstreamPriceExceeded(_)
+                        | routing::Ineligible::DownstreamMissingPrice { .. } => {
                             ErrorCode::MultiplierExceeded
                         }
                         routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
@@ -7662,7 +7690,146 @@ fn plan_model_less(
         cheapest_call_price,
         dearest_call_price,
         filtered: Vec::new(),
+        missing_price_sync: routing::MissingPriceSyncNeeds::default(),
     })
+}
+
+/// 真实调用进入路由前检查缺价并立即触发按需同步（最多 2 轮：首轮同步缺失的下游/上游；
+/// 若首轮补齐下游后暴露出尚未同步过价格的上游账号，再补一轮，且每侧/每账号至多尝试一次）。
+#[allow(clippy::too_many_arguments)]
+async fn sync_missing_prices_for_call(
+    state: &SharedState,
+    group: &mut Arc<GroupView>,
+    logical_model: &str,
+    endpoint: upstream::Endpoint,
+    request_bytes: usize,
+    translation: &Translation<'_>,
+    pricing_hint: &crate::downstream::RequestPricingHint,
+    credentials: &crate::credential::CredentialPool,
+    downstream: &mut crate::downstream::View,
+    multipliers: &mut multiplier::View,
+    now_unix: &mut i64,
+    streaming: bool,
+    queue_deadline: Instant,
+) {
+    let mut attempted_downstream = false;
+    let mut attempted_accounts: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for _round in 0..2 {
+        let Some(model) = group.find_model(logical_model) else {
+            return;
+        };
+        if !model.model.enabled || !model.is_exposed() {
+            return;
+        }
+        let probe_ctx = routing::Context {
+            health: &state.runtime.health,
+            perf: &state.runtime.perf,
+            multipliers,
+            downstream: Some(downstream),
+            logical_model: Some(logical_model),
+            pricing_hint: Some(pricing_hint),
+            credentials,
+            evidence: &state.runtime.evidence,
+            translation,
+            endpoint,
+            allow_degrade: group.group.allow_degrade,
+            protocol: endpoint.protocol(),
+            streaming,
+            now_unix: *now_unix,
+            now: Instant::now(),
+            bound_credential: None,
+            request_bytes,
+        };
+
+        let mut has_eligible = false;
+        let mut need_downstream = false;
+        let mut missing_up: Vec<(bool, i32, String)> = Vec::new();
+        for target in &model.targets {
+            match routing::check_eligibility_for_model(
+                group,
+                target,
+                Some(&model.model.name),
+                &probe_ctx,
+            ) {
+                Ok(_) => {
+                    has_eligible = true;
+                }
+                Err(routing::Ineligible::DownstreamMissingPrice { scope, .. }) => {
+                    if scope.needs_downstream() {
+                        need_downstream = true;
+                    }
+                    if scope.needs_upstream() {
+                        missing_up.push((
+                            target.account.is_backup,
+                            target.priority,
+                            target.account.id.clone(),
+                        ));
+                    }
+                }
+                Err(reason) if reason.is_queueable() => {
+                    has_eligible = true;
+                }
+                Err(_) => {}
+            }
+        }
+
+        missing_up.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        let mut upstream_account_ids = Vec::new();
+        for (_, _, acc_id) in missing_up {
+            if !upstream_account_ids.contains(&acc_id) {
+                upstream_account_ids.push(acc_id);
+            }
+        }
+        let all_needs = routing::MissingPriceSyncNeeds {
+            need_downstream,
+            upstream_account_ids,
+        };
+        if all_needs.is_empty() {
+            return;
+        }
+        if has_eligible {
+            // 已有其它合格目标可立即承接本次请求：不增加热路径延迟，后台顺手补齐缺价目标。
+            state.price_sync.trigger_background(state, &all_needs);
+            return;
+        }
+
+        let pending = routing::MissingPriceSyncNeeds {
+            need_downstream: all_needs.need_downstream && !attempted_downstream,
+            upstream_account_ids: all_needs
+                .upstream_account_ids
+                .into_iter()
+                .filter(|id| !attempted_accounts.contains(id))
+                .collect(),
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let wait_budget = queue_deadline.saturating_duration_since(Instant::now());
+        if wait_budget.is_zero() {
+            return;
+        }
+
+        attempted_downstream |= pending.need_downstream;
+        for id in &pending.upstream_account_ids {
+            attempted_accounts.insert(id.clone());
+        }
+
+        let outcome = state
+            .price_sync
+            .sync_missing(state, &pending, wait_budget)
+            .await;
+        if !outcome.any_progressed() {
+            return;
+        }
+        if let Some(fresh_group) = state.config.current().group_by_id(&group.group.id) {
+            *group = Arc::clone(fresh_group);
+        }
+        *downstream = state.runtime.downstream.view();
+        *multipliers = state.runtime.multipliers.view();
+        *now_unix = crate::storage::now_unix();
+    }
 }
 
 /// 从上游 JSON 响应体提取需要登记到 `upstream_resources` 的资源 ID。

@@ -16,6 +16,7 @@ pub mod gateway;
 pub mod health;
 pub mod multiplier;
 pub mod official_pricing;
+pub mod price_sync;
 pub mod profit_audit;
 pub mod protocol;
 pub mod routing;

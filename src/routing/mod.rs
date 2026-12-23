@@ -32,8 +32,13 @@ pub enum Ineligible {
     MultiplierExceeded,
     /// 有效按次单价高于分组或逻辑模型级独立按次单价上限。
     CallPriceExceeded(String),
-    /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，或严格模式下缺价/过期/绑定未命中。
+    /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，或严格模式下快照过期/绑定未命中。
     DownstreamPriceExceeded(String),
+    /// 严格模式下上游或下游缺少该模型定价（真实调用时可先触发按需同步再复核）。
+    DownstreamMissingPrice {
+        reason: String,
+        scope: crate::downstream::MissingPriceScope,
+    },
     /// 自动倍率未知且已超过宽限期（§11.4）。
     MultiplierUnknown,
     /// 这个账号**结构上**表达不了本次请求（没有可用端点，§14.3、§14.8）。
@@ -57,6 +62,7 @@ impl Ineligible {
             Self::MultiplierExceeded => "倍率超限".to_string(),
             Self::CallPriceExceeded(_) => "按次超限".to_string(),
             Self::DownstreamPriceExceeded(_) => "高于下游售价".to_string(),
+            Self::DownstreamMissingPrice { .. } => "缺少价格".to_string(),
             Self::MultiplierUnknown => "倍率未知".to_string(),
             Self::Unsupported(_) => "能力不支持".to_string(),
             Self::Unavailable(reason, key) => {
@@ -89,6 +95,9 @@ impl Ineligible {
             Self::Unsupported(detail) => format!("{}（{detail}）", self.describe()),
             Self::CallPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
             Self::DownstreamPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
+            Self::DownstreamMissingPrice { reason, .. } => {
+                format!("{}（{reason}）", self.describe())
+            }
             other => other.describe(),
         }
     }
@@ -108,6 +117,7 @@ impl Ineligible {
             Self::MultiplierExceeded
             | Self::CallPriceExceeded(_)
             | Self::DownstreamPriceExceeded(_)
+            | Self::DownstreamMissingPrice { .. }
             | Self::MultiplierUnknown => 4,
             Self::Disabled => 5,
         }
@@ -117,7 +127,8 @@ impl Ineligible {
         match self {
             Self::MultiplierExceeded
             | Self::CallPriceExceeded(_)
-            | Self::DownstreamPriceExceeded(_) => ErrorCode::MultiplierExceeded,
+            | Self::DownstreamPriceExceeded(_)
+            | Self::DownstreamMissingPrice { .. } => ErrorCode::MultiplierExceeded,
             Self::MultiplierUnknown => ErrorCode::MultiplierUnknown,
             Self::Unsupported(_) => ErrorCode::UnsupportedParameter,
             Self::Unavailable(health::Unavailable::RateLimited, _) => ErrorCode::RateLimited,
@@ -126,7 +137,7 @@ impl Ineligible {
     }
 
     /// 只有临时容量不足才允许排队等待（§13.6）。
-    fn is_queueable(&self) -> bool {
+    pub(crate) fn is_queueable(&self) -> bool {
         matches!(self, Self::Unavailable(reason, _) if reason.is_queueable())
     }
 }
@@ -134,6 +145,20 @@ impl Ineligible {
 /// 凭据摘要的短标识，只用于日志与请求记录里的归因。
 fn short_digest(digest: &str) -> &str {
     &digest[..digest.len().min(8)]
+}
+
+/// 路由评估发现的缺价同步需求（用于真实调用发生时立即按需同步上游/下游价格）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingPriceSyncNeeds {
+    pub need_downstream: bool,
+    /// 缺失上游价格且其余静态资格已通过的候选账号 ID（正常号优先、按优先级升序去重）。
+    pub upstream_account_ids: Vec<String>,
+}
+
+impl MissingPriceSyncNeeds {
+    pub fn is_empty(&self) -> bool {
+        !self.need_downstream && self.upstream_account_ids.is_empty()
+    }
 }
 
 /// 选择失败的结果，携带对外错误码与可读原因。
@@ -157,6 +182,8 @@ pub struct SelectionFailure {
     /// 固定预算——对一个已经冷却 200 秒的目标，这段盲等除了占住排队名额、
     /// 把 503 拖成超时之外什么也做不到。
     pub wait: Option<Duration>,
+    /// 若存在因缺价被拦的候选目标，记录需要按需同步的下游/上游范围。
+    pub missing_price_sync: MissingPriceSyncNeeds,
 }
 
 impl SelectionFailure {
@@ -243,6 +270,8 @@ pub struct Plan {
     pub dearest_call_price: Option<Multiplier>,
     /// 被过滤掉的目标及原因，用于请求记录的"候选过滤原因"（§24.1）。
     pub filtered: Vec<FilteredReason>,
+    /// 虽然仍有其它可用目标，但有部分候选因缺价被跳过；可供网关在后台非阻塞触发补齐同步。
+    pub missing_price_sync: MissingPriceSyncNeeds,
 }
 
 /// 一个候选被过滤掉的原因（§24.1）。
@@ -533,7 +562,15 @@ pub fn check_eligibility_for_model(
             context.now_unix,
         )
     {
-        return Err(Ineligible::DownstreamPriceExceeded(decision.reason));
+        return Err(match decision.missing_scope {
+            Some(scope) if decision.kind == crate::downstream::BlockKind::MissingPrice => {
+                Ineligible::DownstreamMissingPrice {
+                    reason: decision.reason,
+                    scope,
+                }
+            }
+            _ => Ineligible::DownstreamPriceExceeded(decision.reason),
+        });
     }
 
     // Key 级资格：账号必须至少有一把启用的 Key。先于端点与能力判定：没有可用
@@ -679,6 +716,7 @@ pub fn plan(
             message: format!("分组「{}」中不存在逻辑模型 {model_name}", group.group.name),
             filtered: Vec::new(),
             wait: None,
+            missing_price_sync: MissingPriceSyncNeeds::default(),
         });
     };
     if !model.model.enabled {
@@ -687,6 +725,7 @@ pub fn plan(
             message: format!("逻辑模型 {model_name} 已被停用"),
             filtered: Vec::new(),
             wait: None,
+            missing_price_sync: MissingPriceSyncNeeds::default(),
         });
     }
     // 账号级"隐藏原始模型"可能让一个没有任何下游模型名的目标整体不可达；
@@ -697,6 +736,7 @@ pub fn plan(
             message: format!("分组「{}」中不存在逻辑模型 {model_name}", group.group.name),
             filtered: Vec::new(),
             wait: None,
+            missing_price_sync: MissingPriceSyncNeeds::default(),
         });
     }
 
@@ -707,6 +747,8 @@ pub fn plan(
     let mut backup_unhealthy_fallbacks: Vec<(Arc<TargetView>, Multiplier, Vec<Choice>, u8)> =
         Vec::new();
     let mut reasons: Vec<Ineligible> = Vec::new();
+    let mut need_downstream_sync = false;
+    let mut missing_upstream_accounts: Vec<(bool, i32, String)> = Vec::new();
     let now_instant = tokio::time::Instant::now();
     // 最早能自己恢复的那个目标还要等多久（§13.6）。只认冷却：别的拦路者
     // 不会自己好，等多久都没用。
@@ -723,6 +765,18 @@ pub fn plan(
                 }
             }
             Err(reason) => {
+                if let Ineligible::DownstreamMissingPrice { scope, .. } = &reason {
+                    if scope.needs_downstream() {
+                        need_downstream_sync = true;
+                    }
+                    if scope.needs_upstream() {
+                        missing_upstream_accounts.push((
+                            is_backup,
+                            target.priority,
+                            target.account.id.clone(),
+                        ));
+                    }
+                }
                 if matches!(
                     reason,
                     Ineligible::Unavailable(health::Unavailable::Cooling, _)
@@ -821,13 +875,33 @@ pub fn plan(
             (normal_fb, backup_fb)
         };
 
+    // 汇总按需同步需求：正常号优先于备用号、按优先级升序去重。
+    missing_upstream_accounts.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let mut upstream_account_ids = Vec::new();
+    for (_, _, acc_id) in missing_upstream_accounts {
+        if !upstream_account_ids.contains(&acc_id) {
+            upstream_account_ids.push(acc_id);
+        }
+    }
+    let missing_price_sync = MissingPriceSyncNeeds {
+        need_downstream: need_downstream_sync,
+        upstream_account_ids,
+    };
+
     // 过滤原因在这里就合并好：`failure()` 的每一个分支都要带着它返回（§24.1）。
     // 早先只在成功路径上合并，于是"全部目标都不合格"这种最需要诊断的请求，
     // 记录里反而一个原因都没有。
     let filtered = merge_reasons(&reasons);
 
     if normal_entries.is_empty() && backup_entries.is_empty() {
-        return Err(failure(model_name, group, &reasons, wait, filtered));
+        return Err(failure(
+            model_name,
+            group,
+            &reasons,
+            wait,
+            filtered,
+            missing_price_sync,
+        ));
     }
 
     // 正常池与备用池完全隔离打分与建层：备用账号绝不进入正常账号的评分参照系，
@@ -879,6 +953,7 @@ pub fn plan(
         cheapest_call_price: bounds.cheapest_call_price,
         dearest_call_price: bounds.dearest_call_price,
         filtered,
+        missing_price_sync,
     })
 }
 
@@ -1404,6 +1479,7 @@ fn failure(
     reasons: &[Ineligible],
     wait: Option<Duration>,
     filtered: Vec<FilteredReason>,
+    missing_price_sync: MissingPriceSyncNeeds,
 ) -> SelectionFailure {
     let all =
         |predicate: fn(&Ineligible) -> bool| !reasons.is_empty() && reasons.iter().all(predicate);
@@ -1423,6 +1499,7 @@ fn failure(
             },
             filtered,
             wait: None,
+            missing_price_sync,
         };
     }
     // 倍率相关的原因最值得单独报出——它是"你的钱包在拦你"，客户端重试没有
@@ -1433,6 +1510,7 @@ fn failure(
             Ineligible::MultiplierExceeded
                 | Ineligible::CallPriceExceeded(_)
                 | Ineligible::DownstreamPriceExceeded(_)
+                | Ineligible::DownstreamMissingPrice { .. }
         )
     }) {
         let call_detail = reasons.iter().find_map(|r| match r {
@@ -1441,6 +1519,7 @@ fn failure(
         });
         let down_detail = reasons.iter().find_map(|r| match r {
             Ineligible::DownstreamPriceExceeded(detail) => Some(detail.as_str()),
+            Ineligible::DownstreamMissingPrice { reason, .. } => Some(reason.as_str()),
             _ => None,
         });
         let message = match (call_detail, down_detail) {
@@ -1460,6 +1539,7 @@ fn failure(
             message,
             filtered,
             wait: None,
+            missing_price_sync,
         };
     }
     if all(|r| {
@@ -1469,6 +1549,7 @@ fn failure(
                 | Ineligible::MultiplierExceeded
                 | Ineligible::CallPriceExceeded(_)
                 | Ineligible::DownstreamPriceExceeded(_)
+                | Ineligible::DownstreamMissingPrice { .. }
         )
     }) {
         return SelectionFailure {
@@ -1476,6 +1557,7 @@ fn failure(
             message: format!("逻辑模型 {model_name} 的所有目标倍率未知且已超过宽限期"),
             filtered,
             wait: None,
+            missing_price_sync,
         };
     }
 
@@ -1488,6 +1570,7 @@ fn failure(
             message: format!("逻辑模型 {model_name} 当前没有可用的调度目标"),
             filtered: Vec::new(),
             wait: None,
+            missing_price_sync,
         };
     };
     // 状态码：静态表达问题只有在"无一例外"时才是不可重试的 400（上面已返回）。
@@ -1507,6 +1590,7 @@ fn failure(
         // 不会自己好，但它们不挡着冷却结束后的这一次重排（§13.6）。
         wait,
         filtered,
+        missing_price_sync,
     }
 }
 
