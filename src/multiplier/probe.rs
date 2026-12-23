@@ -3351,6 +3351,43 @@ pub(crate) fn extract_sub2api_model_quote(
         return (!quote.is_empty()).then_some(quote);
     }
     if mode == PriceBillingMode::Video {
+        let video_unit = pricing
+            .get("video_pricing")
+            .and_then(|vp| vp.get("unit"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if video_unit.as_deref() == Some("per_request") {
+            let call_price_tiers = extract_sub2api_call_price_tiers(pricing);
+            let default_res = pricing
+                .get("video_pricing")
+                .and_then(|vp| vp.get("default_resolution"))
+                .and_then(serde_json::Value::as_str)
+                .map(normalize_tier_label)
+                .filter(|s| !s.is_empty());
+            let chosen_call_price = default_res
+                .as_deref()
+                .and_then(|key| call_price_tiers.get(key).copied())
+                .or(call_price)
+                .or_else(|| {
+                    if call_price_tiers.is_empty() {
+                        None
+                    } else {
+                        let cands: Vec<(Option<&str>, Multiplier)> = call_price_tiers
+                            .iter()
+                            .map(|(k, v)| (Some(k.as_str()), *v))
+                            .collect();
+                        choose_preferred_tier(&cands)
+                    }
+                });
+            let quote = ModelPriceQuote {
+                billing_mode: PriceBillingMode::PerRequest,
+                currency,
+                call_price: chosen_call_price,
+                call_price_tiers,
+                ..Default::default()
+            };
+            return (!quote.is_empty()).then_some(quote);
+        }
         let (video_per_sec, video_price_tiers) = extract_sub2api_video_pricing(pricing);
         let quote = ModelPriceQuote {
             billing_mode: PriceBillingMode::Video,
@@ -3492,6 +3529,7 @@ fn extract_sub2api_video_pricing(
                 .or_else(|| src.get("video_price"))
                 .or_else(|| src.get("unit_price"))
                 .or_else(|| src.get("price"))
+                .or_else(|| src.get("per_request_price"))
                 .and_then(parse_json_price);
         }
         if let Some(map) = src.as_object() {
@@ -3503,6 +3541,7 @@ fn extract_sub2api_video_pricing(
                             .or_else(|| item.get("price_per_second"))
                             .or_else(|| item.get("unit_price"))
                             .or_else(|| item.get("price"))
+                            .or_else(|| item.get("per_request_price"))
                             .and_then(parse_json_price);
                         let label = item
                             .get("tier_label")

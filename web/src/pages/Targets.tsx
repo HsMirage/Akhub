@@ -1106,9 +1106,46 @@ const ModelBlock = memo(function ModelBlock({
                                     .join(" · ")}
                                 </span>
                               )}
-                            {target.downstream_video_per_sec != null && (
-                              <span className="text-faint" style={{ fontSize: 10 }}>
-                                下游 {target.downstream_video_per_sec}/秒
+                            {(target.downstream_video_per_sec != null ||
+                              (target.downstream_video_price_tiers &&
+                                Object.keys(target.downstream_video_price_tiers).length > 0) ||
+                              target.downstream_call_price != null ||
+                              (target.downstream_call_price_tiers &&
+                                Object.keys(target.downstream_call_price_tiers).length > 0)) && (
+                              <span
+                                className="text-faint"
+                                style={{ fontSize: 10 }}
+                                title="已从下游 Sub2API 自动拉取的生效/参考售价"
+                              >
+                                下游{" "}
+                                {target.downstream_video_per_sec != null
+                                  ? `${target.downstream_video_per_sec}/秒${
+                                      target.downstream_video_price_tiers &&
+                                      Object.keys(target.downstream_video_price_tiers).length > 0
+                                        ? ` (${Object.entries(target.downstream_video_price_tiers)
+                                            .map(([tier, price]) => `${tier}:${price}`)
+                                            .join(" ")})`
+                                        : ""
+                                    }`
+                                  : target.downstream_video_price_tiers &&
+                                      Object.keys(target.downstream_video_price_tiers).length > 0
+                                    ? Object.entries(target.downstream_video_price_tiers)
+                                        .map(([tier, price]) => `${tier}: ${price}`)
+                                        .join(" · ")
+                                    : target.downstream_call_price != null
+                                      ? `${target.downstream_call_price}/次${
+                                          target.downstream_call_price_tiers &&
+                                          Object.keys(target.downstream_call_price_tiers).length > 0
+                                            ? ` (${Object.entries(
+                                                target.downstream_call_price_tiers,
+                                              )
+                                                .map(([tier, price]) => `${tier}:${price}`)
+                                                .join(" ")})`
+                                            : ""
+                                        }`
+                                      : Object.entries(target.downstream_call_price_tiers ?? {})
+                                          .map(([tier, price]) => `${tier}: ${price}`)
+                                          .join(" · ")}
                               </span>
                             )}
                           </div>
