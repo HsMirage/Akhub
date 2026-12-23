@@ -414,6 +414,18 @@ pub struct Forward {
 
 /// 单次尝试的失败原因，决定是否继续尝试下一个目标（§13.2、§13.3）。
 #[derive(Debug)]
+/// 记录最后一次可原样交回上游说法的拒收原料。
+///
+/// 独立保存 `client_status` 与 `upstream_status`：SSE 提交前能力拒收会对客户端返回 400，
+/// 但尝试明细与请求记录必须如实保留上游真实的 HTTP 状态（如 200）。
+struct OpaqueRecord {
+    code: ErrorCode,
+    client_status: StatusCode,
+    upstream_status: StatusCode,
+    message: String,
+    public: Option<crate::security::redact::PublicMessage>,
+}
+
 enum AttemptFailure {
     /// 廉价失败：上游未开始生成，可以切换（§13.1）。
     Switchable {
@@ -480,6 +492,7 @@ enum AttemptFailure {
     /// `AttemptFailure` 会让 `Walk` 失去 `Sync`，而后台任务要求它跨线程。
     OpaqueRejection {
         status: StatusCode,
+        upstream_status: StatusCode,
         message: String,
         public: Option<crate::security::redact::PublicMessage>,
     },
@@ -518,6 +531,14 @@ enum AttemptFailure {
     /// 处置与 `OpaqueRejection` 完全一致：上游没开始生成、没消耗 token，换一个
     /// 渠道再试几乎免费；全都不行才把上游那句原样报出去（§13.7）。
     EffortExhausted {
+        status: StatusCode,
+        message: String,
+        public: Option<crate::security::redact::PublicMessage>,
+    },
+    /// 上游反向代理返回 HTTP 413（请求体已通过网关自身上限检查，说明只是该上游的
+    /// 转发体量限制更窄，且未开始生成/未消耗 token）。不计目标健康故障，优先跨站
+    /// 重试其他候选并清理粘性绑定；若全部候选仍返回 413，则以 `request_too_large` 返回。
+    PayloadTooLarge {
         status: StatusCode,
         message: String,
         public: Option<crate::security::redact::PublicMessage>,
@@ -687,11 +708,7 @@ struct Walk<'a> {
     /// 会让整个结构失去 `Sync`，而后台任务要求它跨线程（§13.7）。
     /// 候选全部用尽时用这三样重建响应——上游那句才是真实原因，比网关自己拼一句
     /// "目标都失败了"有用得多。
-    last_opaque: Option<(
-        StatusCode,
-        String,
-        Option<crate::security::redact::PublicMessage>,
-    )>,
+    last_opaque: Option<OpaqueRecord>,
     /// 本次调用已经被明确拒绝的（账号、凭据）。别名指向不同目标时也不重复提交。
     rejected_keys: Vec<(String, String)>,
     /// 本次请求内因普通 `429` 被临时排除的（账号、凭据）。
@@ -1651,12 +1668,14 @@ async fn forward_inner(
     }
     // 候选全部用尽。换过渠道仍是"无法归因的 400"时，把上游那句原样交回——
     // 它才是真实原因，比网关拼一句"目标都失败了"有用（§13.7）。
-    if walk.last_opaque.is_some() {
+    if let Some(record) = &walk.last_opaque {
+        let error_code = (record.code == ErrorCode::RequestTooLarge).then_some(record.code);
+        let upstream_status = record.upstream_status;
         let response = walk.opaque_response();
         let status = response.status();
-        // 兜底响应里的状态码就是上游给的那个（`opaque_response` 用它重建响应），
-        // 记下来才不会让这条失败在库里看起来像"网关自己拒绝了请求"。
-        return walk.finish(None, status, None, Some(status), response);
+        // 客户端响应沿用映射后的状态码（如 SSE 音频能力拒收映射为 400），
+        // 上游真实状态码单独记录（如 HTTP 200），避免尝试/请求记录失真。
+        return walk.finish(None, status, error_code, Some(upstream_status), response);
     }
     // 否则用最后一次失败的性质决定错误码，让客户端的重试行为正确。
     let (code, message) = walk.last.clone().unwrap_or((
@@ -2660,7 +2679,11 @@ impl Walk<'_> {
                     .map(|(key, _)| key)
                     .chain(self.project_key.iter())
                 {
-                    self.forward.state.runtime.sticky.clear(key);
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
                 }
                 tracing::warn!(
                     request_id = self.forward.request_id,
@@ -2712,7 +2735,11 @@ impl Walk<'_> {
                     .map(|(key, _)| key)
                     .chain(self.project_key.iter())
                 {
-                    self.forward.state.runtime.sticky.clear(key);
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
                 }
                 tracing::warn!(
                     request_id = self.forward.request_id,
@@ -2732,11 +2759,12 @@ impl Walk<'_> {
             // 三个健康目标一起降分正是 §12.3 要避免的那类误判。
             Err(AttemptFailure::OpaqueRejection {
                 status,
+                upstream_status,
                 message,
                 public,
             }) => {
                 admission.settle(health::Outcome::Neutral, None);
-                self.telemetry.upstream_status = Some(status);
+                self.telemetry.upstream_status = Some(upstream_status);
                 self.note_attempt(candidate, started, "opaque_rejection", None, true);
                 // 无论还有没有重试预算，都先记下这一次：它是候选耗尽时的兜底说法。
                 self.last = Some((
@@ -2744,11 +2772,18 @@ impl Walk<'_> {
                     format!(
                         "账号「{}」返回 {}：{}",
                         candidate.target.account.name,
-                        status.as_u16(),
+                        upstream_status.as_u16(),
                         message
                     ),
                 ));
-                self.last_opaque = Some((status, message, public));
+                self.last_public = public.clone();
+                self.last_opaque = Some(OpaqueRecord {
+                    code: ErrorCode::UnsupportedParameter,
+                    client_status: status,
+                    upstream_status,
+                    message,
+                    public,
+                });
                 if let Some(host_key) = upstream_host_key(&candidate.target.account.base_url) {
                     self.opaque_rejected_hosts.insert(host_key);
                 }
@@ -2757,14 +2792,89 @@ impl Walk<'_> {
                         request_id = self.forward.request_id,
                         account = candidate.target.account.name,
                         retries = self.opaque_rejection_retries,
+                        upstream_status = upstream_status.as_u16(),
                         "换渠道重试后仍是无法归因的 400，如实返回"
+                    );
+                    let response = self.opaque_response();
+                    let client_status = response.status();
+                    return Attempted::Done(Flow::Done(self.finish(
+                        Some(candidate),
+                        client_status,
+                        None,
+                        Some(upstream_status),
+                        response,
+                    )));
+                }
+                self.opaque_rejection_retries += 1;
+                tracing::info!(
+                    request_id = self.forward.request_id,
+                    account = candidate.target.account.name,
+                    attempt = self.opaque_rejection_retries,
+                    upstream_status = upstream_status.as_u16(),
+                    "上游拒绝未消耗 token，换渠道重试"
+                );
+                Attempted::Done(Flow::Continue)
+            }
+            // 上游返回 413（请求已通过本网关体量上限）：属于该上游自身代理上限，
+            // 未消耗 token，不罚账号健康分，优先跨站切换并清掉粘性，避免后续大包反复撞墙。
+            Err(AttemptFailure::PayloadTooLarge {
+                status,
+                message,
+                public,
+            }) => {
+                admission.settle(health::Outcome::Neutral, None);
+                self.telemetry.upstream_status = Some(status);
+                self.note_attempt(
+                    candidate,
+                    started,
+                    "payload_too_large",
+                    Some(ErrorCode::RequestTooLarge),
+                    true,
+                );
+                self.last = Some((
+                    ErrorCode::RequestTooLarge,
+                    format!(
+                        "账号「{}」返回 {}：{}",
+                        candidate.target.account.name,
+                        status.as_u16(),
+                        message
+                    ),
+                ));
+                self.last_public = public.clone();
+                self.last_opaque = Some(OpaqueRecord {
+                    code: ErrorCode::RequestTooLarge,
+                    client_status: status,
+                    upstream_status: status,
+                    message,
+                    public,
+                });
+                if let Some(host_key) = upstream_host_key(&candidate.target.account.base_url) {
+                    self.opaque_rejected_hosts.insert(host_key);
+                }
+                for key in sticky_key
+                    .iter()
+                    .map(|(key, _)| key)
+                    .chain(self.project_key.iter())
+                {
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
+                }
+                if self.opaque_rejection_retries >= MAX_OPAQUE_REJECTION_RETRIES {
+                    tracing::warn!(
+                        request_id = self.forward.request_id,
+                        account = candidate.target.account.name,
+                        retries = self.opaque_rejection_retries,
+                        "换渠道重试后上游仍返回 413，如实返回"
                     );
                     let response = self.opaque_response();
                     let status = response.status();
                     return Attempted::Done(Flow::Done(self.finish(
                         Some(candidate),
                         status,
-                        None,
+                        Some(ErrorCode::RequestTooLarge),
                         Some(status),
                         response,
                     )));
@@ -2774,7 +2884,7 @@ impl Walk<'_> {
                     request_id = self.forward.request_id,
                     account = candidate.target.account.name,
                     attempt = self.opaque_rejection_retries,
-                    "上游 400 未消耗 token，换渠道重试"
+                    "上游返回 413 未消耗 token，清掉粘性并换渠道重试"
                 );
                 Attempted::Done(Flow::Continue)
             }
@@ -2810,7 +2920,14 @@ impl Walk<'_> {
                         message
                     ),
                 ));
-                self.last_opaque = Some((status, message.clone(), public));
+                self.last_public = public.clone();
+                self.last_opaque = Some(OpaqueRecord {
+                    code: ErrorCode::UnsupportedParameter,
+                    client_status: status,
+                    upstream_status: status,
+                    message: message.clone(),
+                    public,
+                });
                 if self.effort_exhausted_retries >= MAX_EFFORT_EXHAUSTED_RETRIES {
                     tracing::warn!(
                         request_id = self.forward.request_id,
@@ -4085,19 +4202,24 @@ impl Walk<'_> {
     fn opaque_response(&self) -> Response {
         self.recorded
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let (status, message, public) = self.last_opaque.clone().unwrap_or((
-            StatusCode::BAD_REQUEST,
-            "上游返回 400".into(),
-            None,
-        ));
-        let mut error = GatewayError::new(ErrorCode::UnsupportedParameter, &message)
+        let (code, client_status, message, public) = self
+            .last_opaque
+            .as_ref()
+            .map(|r| (r.code, r.client_status, r.message.clone(), r.public.clone()))
+            .unwrap_or((
+                ErrorCode::UnsupportedParameter,
+                StatusCode::BAD_REQUEST,
+                "上游返回 400".into(),
+                None,
+            ));
+        let mut error = GatewayError::new(code, &message)
             .with_protocol(self.forward.endpoint.protocol())
             .with_request_id(self.forward.request_id.as_str());
         if let Some(public) = public {
             error = error.with_public_message(public);
         }
         let mut response = error.into_response();
-        *response.status_mut() = status;
+        *response.status_mut() = client_status;
         response
     }
 
@@ -5107,6 +5229,16 @@ async fn commit_stream(
                     if let Some(seed) = &stream_state {
                         responses::forget_pending(&forward.chain.group_id, &seed.gateway_id);
                     }
+                    if let Some(raw_message) = failure.raw_message.as_deref() {
+                        return Err(classify_pre_commit_stream_error(
+                            forward,
+                            target,
+                            status,
+                            &redactor,
+                            failure.raw_error_data.as_deref(),
+                            raw_message,
+                        ));
+                    }
                     return Err(AttemptFailure::switchable(failure.code, failure.message)
                         .with_status(status));
                 }
@@ -5316,34 +5448,14 @@ async fn commit_stream(
                             });
                         }
                         stream::Verdict::Error(message) => {
-                            let error_data = sniffer.last_error_data();
-                            let quota_exhausted = error_data
-                                .is_some_and(is_quota_or_balance_exhausted_body)
-                                || is_quota_or_balance_exhausted_text(&message);
-                            let code = if quota_exhausted {
-                                ErrorCode::UpstreamExhausted
-                            } else {
-                                let payload = error_data.and_then(|raw| {
-                                    serde_json::from_slice::<serde_json::Value>(raw).ok()
-                                });
-                                crate::gateway::error::classify_stream_error(
-                                    payload.as_ref(),
-                                    &message,
-                                )
-                            };
-                            return Err(AttemptFailure::Switchable {
-                                code,
-                                message: format!(
-                                    "账号「{}」的流式响应报错：{message}",
-                                    target.account.name
-                                ),
-                                upstream_status: Some(status),
-                                retry_after: None,
-                                upstream_body: error_data.map(<[u8]>::to_vec),
-                                structural: false,
-                                key_invalid: false,
-                                quota_exhausted,
-                            });
+                            return Err(classify_pre_commit_stream_error(
+                                forward,
+                                target,
+                                status,
+                                &redactor,
+                                sniffer.last_error_data(),
+                                &message,
+                            ));
                         }
                     }
                 }
@@ -5548,26 +5660,14 @@ async fn commit_stream(
             }
             // 语义内容出现前的明确错误事件：还没花钱，可以换号。
             stream::Verdict::Error(message) => {
-                let error_data = sniffer.last_error_data();
-                let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
-                    || is_quota_or_balance_exhausted_text(&message);
-                let code = if quota_exhausted {
-                    ErrorCode::UpstreamExhausted
-                } else {
-                    let payload = error_data
-                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
-                    crate::gateway::error::classify_stream_error(payload.as_ref(), &message)
-                };
-                return Err(AttemptFailure::Switchable {
-                    code,
-                    message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
-                    upstream_status: Some(status),
-                    retry_after: None,
-                    upstream_body: error_data.map(<[u8]>::to_vec),
-                    structural: false,
-                    key_invalid: false,
-                    quota_exhausted,
-                });
+                return Err(classify_pre_commit_stream_error(
+                    forward,
+                    target,
+                    status,
+                    &redactor,
+                    sniffer.last_error_data(),
+                    &message,
+                ));
             }
         }
     }
@@ -6224,8 +6324,35 @@ async fn classify_upstream_error(
     {
         return Err(failure);
     }
-    let message =
-        upstream_error_message(&bytes).unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
+    let full_message = upstream_error_message_full(&bytes);
+    let message = full_message
+        .as_deref()
+        .map(|text| text.chars().take(400).collect::<String>())
+        .unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
+    // 请求已通过网关自身体量上限，上游返回 413 表明只是该上游反向代理限制更窄，
+    // 未开始生成、未消耗 token，优先换到其他站点重试。
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            request_bytes = forward.request_bytes,
+            detail = %message,
+            "上游返回 413 请求体过大，换渠道重试"
+        );
+        let public = crate::security::redact::ErrorRedactor::new(
+            &target.account.name,
+            &target.account.base_url,
+            api_key,
+        )
+        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        return Err(AttemptFailure::PayloadTooLarge {
+            status,
+            message,
+            public: Some(public),
+        });
+    }
     // 形状已经发对了却还是收到"requires adaptive thinking"，被拒的是**档位**：
     // 这是（账号，上游模型）级的事实，记下来让重试与之后的请求都换一个这个账号
     // 能接受的档位（§14.6）。
@@ -6397,6 +6524,38 @@ async fn classify_upstream_error(
             public: Some(public),
         });
     }
+    // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
+    // 不罚该渠道健康分（纯文本流量仍正常）。客户端自身损坏/超长音频已在谓词内排除。
+    // 必须放在 `is_content_filtered` 等更高优先级分类之后，避免审核拒绝绕过单次换站限制。
+    // 判定必须使用未截断的完整消息，避免截断点后的排除词被丢掉。
+    if matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) && full_message
+        .as_deref()
+        .is_some_and(is_upstream_audio_or_modality_unsupported)
+    {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %message,
+            "上游不支持该音频/模态输入，换渠道重试"
+        );
+        let public = crate::security::redact::ErrorRedactor::new(
+            &target.account.name,
+            &target.account.base_url,
+            api_key,
+        )
+        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        return Err(AttemptFailure::OpaqueRejection {
+            status,
+            upstream_status: status,
+            message,
+            public: Some(public),
+        });
+    }
     // 历史里的思考块签名只对签发它的渠道有效（§13.7 现场，2026-10-26）。
     //
     // 现场：可达鸭-ccmax（Claude Code Max 渠道）认不出别的渠道签发的 thinking，
@@ -6421,6 +6580,7 @@ async fn classify_upstream_error(
         .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
         return Err(AttemptFailure::OpaqueRejection {
             status,
+            upstream_status: status,
             message,
             public: Some(public),
         });
@@ -6451,6 +6611,7 @@ async fn classify_upstream_error(
         .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
         return Err(AttemptFailure::OpaqueRejection {
             status,
+            upstream_status: status,
             message,
             public: Some(public),
         });
@@ -6476,26 +6637,90 @@ async fn classify_upstream_error(
     Err(AttemptFailure::Terminal(Box::new(response), Some(status)))
 }
 
-/// 从上游错误体里取出可以安全转达的文本。绝不返回完整 URL、Key 或堆栈。
+/// 统一分类提交前 SSE 错误帧。
 ///
-/// 兼容 Gemini 非 SSE 流式端点返回的数组包裹错误体 `[{"error":{"message":...}}]`。
-pub(crate) fn upstream_error_message(bytes: &[u8]) -> Option<String> {
+/// 必须先消费结构化额度耗尽与安全策略/流式标准错误码（如 `cyber_policy`、
+/// `insufficient_quota`），仅在未被更明确信号归类时，才按未截断的完整消息判断是否
+/// 属于音频/多模态能力拒收（中性跨站切换）。
+fn classify_pre_commit_stream_error(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    status: StatusCode,
+    redactor: &crate::security::redact::ErrorRedactor,
+    error_data: Option<&[u8]>,
+    fallback_message: &str,
+) -> AttemptFailure {
+    let error_payload =
+        error_data.and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+    let full_message = error_data
+        .and_then(upstream_error_message_full)
+        .unwrap_or_else(|| fallback_message.to_string());
+    let classified =
+        crate::gateway::error::classify_stream_error(error_payload.as_ref(), &full_message);
+    let quota_exhausted = classified != ErrorCode::CyberPolicy
+        && (error_data.is_some_and(is_quota_or_balance_exhausted_body)
+            || is_quota_or_balance_exhausted_text(&full_message));
+    let code = if quota_exhausted {
+        ErrorCode::UpstreamExhausted
+    } else {
+        classified
+    };
+    if !quota_exhausted
+        && code == ErrorCode::UpstreamProtocolError
+        && is_upstream_audio_or_modality_unsupported(&full_message)
+    {
+        let display_message: String = full_message.chars().take(400).collect();
+        let public = redactor.payload(error_payload.as_ref().unwrap_or(&serde_json::Value::Null));
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %display_message,
+            "上游流式响应拒绝该音频/模态输入，换渠道重试"
+        );
+        return AttemptFailure::OpaqueRejection {
+            status: StatusCode::BAD_REQUEST,
+            upstream_status: status,
+            message: display_message,
+            public: Some(public),
+        };
+    }
+    let summary: String = fallback_message.chars().take(200).collect();
+    AttemptFailure::Switchable {
+        code,
+        message: format!("账号「{}」的流式响应报错：{summary}", target.account.name),
+        upstream_status: Some(status),
+        retry_after: None,
+        upstream_body: error_data.map(<[u8]>::to_vec),
+        structural: false,
+        key_invalid: false,
+        quota_exhausted,
+    }
+}
+
+/// 从上游错误体里取出未截断且已脱敏的文本，供错误分类逻辑使用。
+///
+/// 兼容 Gemini 数组包裹错误体以及 Responses 嵌套的 `/response/error/message`。
+pub(crate) fn upstream_error_message_full(bytes: &[u8]) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let root = parsed
         .as_array()
         .and_then(|arr| arr.first())
         .unwrap_or(&parsed);
     let message = root
-        .get("error")
-        .and_then(|error| error.get("message"))
+        .pointer("/error/message")
+        .or_else(|| root.pointer("/response/error/message"))
         .or_else(|| root.get("message"))
         .and_then(serde_json::Value::as_str)?;
-    Some(
-        crate::security::redact::text(message)
-            .chars()
-            .take(400)
-            .collect(),
-    )
+    Some(crate::security::redact::text(message))
+}
+
+/// 从上游错误体里取出可以安全转达的文本（截断到 400 字符）。绝不返回完整 URL、Key 或堆栈。
+///
+/// 兼容 Gemini 非 SSE 流式端点返回的数组包裹错误体 `[{"error":{"message":...}}]`。
+pub(crate) fn upstream_error_message(bytes: &[u8]) -> Option<String> {
+    upstream_error_message_full(bytes).map(|text| text.chars().take(400).collect())
 }
 
 /// 上游这个 400 是不是**无法归因**到请求本身（§13.7）。
@@ -6777,6 +7002,73 @@ fn next_opaque_aware_index(
                 .is_none_or(|key| !rejected_hosts.contains(&key))
         })
         .or(Some(0))
+}
+
+/// 判断上游报错文案是否明确表明"该渠道/路由不支持音频或多模态输入"。
+///
+/// 先排除客户端音频数据本身有误（损坏、格式不支持、超长/过短、下载失败、解码失败），
+/// 避免对换渠道也必败的请求白白重试大请求体。
+fn is_upstream_audio_or_modality_unsupported(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const CLIENT_SIDE_AUDIO_ERRORS: &[&str] = &[
+        "invalid audio",
+        "invalid_audio",
+        "audio_too_large",
+        "audio_too_short",
+        "audio is too large",
+        "audio is too short",
+        "too large",
+        "too short",
+        "missing_audio",
+        "sample rate",
+        "mime type",
+        "unsupported audio format",
+        "supported audio formats",
+        "does not support audio format",
+        "do not support audio format",
+        "audio format",
+        "for this audio format",
+        "with audio output enabled",
+        "could not download",
+        "failed to download",
+        "decode",
+        "corrupt",
+        "base64",
+        "不支持音频格式",
+        "不支持该音频格式",
+        "不支持此音频格式",
+        "音频格式不支持",
+        "无效音频",
+        "音频无效",
+        "音频损坏",
+        "音频解码",
+        "音频过长",
+        "音频过短",
+        "音频过大",
+        "采样率",
+    ];
+    if CLIENT_SIDE_AUDIO_ERRORS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    const UNSUPPORTED_PATTERNS: &[&str] = &[
+        "audio input is not supported",
+        "audio input not supported",
+        "audio inputs are not supported",
+        "input_audio is not supported",
+        "audio content is not supported",
+        "does not support audio",
+        "does not support input_audio",
+        "do not support audio",
+        "does not support multimodal",
+        "multimodal input is not supported",
+        "不支持音频",
+    ];
+    UNSUPPORTED_PATTERNS
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn is_opaque_rejection(status: StatusCode, message: &str) -> bool {
@@ -9991,5 +10283,105 @@ Content-Type: application/octet-stream\r\n\
             Some("[::1]:8080".into())
         );
         assert_eq!(upstream_host_key("   "), None);
+    }
+
+    #[test]
+    fn audio_unsupported_predicate_matches_capability_errors_and_excludes_client_errors() {
+        assert!(is_upstream_audio_or_modality_unsupported(
+            "Audio input is not supported by this model."
+        ));
+        assert!(is_upstream_audio_or_modality_unsupported(
+            "This route does not support input_audio."
+        ));
+        assert!(is_upstream_audio_or_modality_unsupported(
+            "Multimodal input is not supported."
+        ));
+        assert!(is_upstream_audio_or_modality_unsupported(
+            "当前模型不支持音频输入"
+        ));
+
+        for client_error in [
+            "invalid_audio_data",
+            "The combined audio input is too large (audio_too_large).",
+            "Audio input is not supported because it is too short",
+            "Audio input is not supported for this audio format",
+            "Audio input is not supported with audio output enabled",
+            "This model does not support audio format amr.",
+            "This model do not support audio format ogg.",
+            "Failed to download audio url",
+            "Unable to decode base64 audio payload",
+            "不支持音频格式：amr，请使用 wav",
+            "不支持该音频格式",
+            "音频损坏无法解析",
+            "音频过长",
+        ] {
+            assert!(
+                !is_upstream_audio_or_modality_unsupported(client_error),
+                "should exclude client-side error: {client_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_error_message_full_reads_nested_responses_error_without_truncating() {
+        // 使用带空格的普通英文句子，避免连续 450 字符被 `redact::text` 误判为密钥并压缩。
+        let padding = "detail text ".repeat(38);
+        assert!(padding.len() > 400);
+        let nested_payload = serde_json::to_vec(&json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {
+                    "message": format!("{padding} Audio input is not supported by this model.")
+                }
+            }
+        }))
+        .unwrap();
+        let nested_full = upstream_error_message_full(&nested_payload).unwrap();
+        assert!(is_upstream_audio_or_modality_unsupported(&nested_full));
+        assert_eq!(
+            upstream_error_message(&nested_payload)
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
+
+        let late_exclusion_payload = serde_json::to_vec(&json!({
+            "error": {
+                "message": format!("Audio input is not supported. {padding} Unsupported audio format: amr.")
+            }
+        }))
+        .unwrap();
+        let late_full = upstream_error_message_full(&late_exclusion_payload).unwrap();
+        assert!(
+            !is_upstream_audio_or_modality_unsupported(&late_full),
+            "late client-side exclusion past 400 chars must still exclude capability failover"
+        );
+        let late_does_not_support_format = serde_json::to_vec(&json!({
+            "error": {
+                "message": format!("Audio input is not supported. {padding} This model does not support audio format amr.")
+            }
+        }))
+        .unwrap();
+        let late_format_full = upstream_error_message_full(&late_does_not_support_format).unwrap();
+        assert!(
+            !is_upstream_audio_or_modality_unsupported(&late_format_full),
+            "late 'does not support audio format' past 400 chars must still exclude capability failover"
+        );
+        assert_eq!(
+            upstream_error_message(&late_exclusion_payload)
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
+    }
+
+    #[test]
+    fn content_filtered_precedes_audio_unsupported_for_mixed_http_error() {
+        let msg = "请求被内容审核拦截，当前模型不支持音频输入";
+        assert!(is_content_filtered(StatusCode::BAD_REQUEST, msg));
+        assert!(is_upstream_audio_or_modality_unsupported(msg));
     }
 }
