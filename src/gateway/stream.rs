@@ -18,8 +18,10 @@ use crate::domain::Protocol;
 ///
 /// 正常上游几百字节内就会给出第一个语义事件；缓冲上限存在只是为了防止某个
 /// 代理送来无穷无尽的注释行把内存吃光。触顶后直接放行，宁可失去切换机会也
-/// 不能失去响应。
-const MAX_SNIFF_BYTES: usize = 64 * 1024;
+/// 不能失去响应。OpenAI Responses 的 `response.created` 与 `response.in_progress`
+/// 会在首帧回显完整 `instructions`（常见 25–40 KiB），两帧叠加即可超过 64 KiB，
+/// 因此放宽到 512 KiB，避免在真正产出内容前就提前提交而错失失败切换。
+const MAX_SNIFF_BYTES: usize = 512 * 1024;
 
 /// 首字之前的心跳：为什么必须有，以及为什么它不改变切换边界（§13.4 修订）。
 ///
@@ -1909,6 +1911,27 @@ mod tests {
         }
         assert_eq!(verdict, Verdict::Semantic, "宁可失去切换机会也不能吃光内存");
         assert!(sniffer.buffer.len() <= MAX_SNIFF_BYTES + chunk.len());
+    }
+
+    #[test]
+    fn large_responses_preamble_still_detects_pre_content_failure() {
+        let mut sniffer = Sniffer::new(Protocol::OpenAiResponses);
+        let instructions = "x".repeat(48 * 1024);
+        let created = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"status\":\"in_progress\",\"instructions\":\"{instructions}\"}}}}\n\n"
+        );
+        let in_progress = format!(
+            "event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"id\":\"resp_1\",\"status\":\"in_progress\",\"instructions\":\"{instructions}\"}}}}\n\n"
+        );
+        let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"message\":\"Audio input is not supported by this model.\"}}}\n\n";
+
+        assert!(created.len() + in_progress.len() > 64 * 1024);
+        assert_eq!(sniffer.push(created.as_bytes()), Verdict::Pending);
+        assert_eq!(sniffer.push(in_progress.as_bytes()), Verdict::Pending);
+        assert_eq!(
+            sniffer.push(failed.as_bytes()),
+            Verdict::Error("Audio input is not supported by this model.".into())
+        );
     }
 
     #[test]
