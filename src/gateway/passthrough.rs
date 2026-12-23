@@ -7400,7 +7400,7 @@ fn extract_resource_id(kind: upstream::ResourceKind, body: &serde_json::Value) -
         upstream::ResourceKind::MinimaxFile => {
             pick(body.get("file_id")).or_else(|| pick(body.get("id")))
         }
-        upstream::ResourceKind::AudioTask => pick(body.get("id"))
+        upstream::ResourceKind::AudioTask | upstream::ResourceKind::Task => pick(body.get("id"))
             .or_else(|| pick(body.get("task_id")))
             .or_else(|| pick(body.get("taskId")))
             .or_else(|| pick(body.pointer("/data/id"))),

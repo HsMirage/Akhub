@@ -664,3 +664,292 @@ async fn ark_backed_videos_cancel_checks_queued_state_preserves_mapping_and_norm
         "Ark 取消成功后应保留本地定位，保证后续 GET /v1/videos/{{id}} 可查"
     );
 }
+
+#[tokio::test]
+async fn v1_tasks_pins_media_including_images_and_forwards_cancel_body() {
+    let (url_a, seen_a) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/media") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "med_aud_a", "durationMs": 3200})),
+            )
+                .into_response(),
+            ("POST", "/v1/media/import") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "med_img_a", "type": "image"})),
+            )
+                .into_response(),
+            ("POST", "/v1/tasks") => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(v["model"], "echo-seed-audio-1.5");
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"id": "jixu_task_1", "status": "queued"})),
+                )
+                    .into_response()
+            }
+            ("GET", "/v1/tasks/jixu_task_1") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "jixu_task_1", "status": "success"})),
+            )
+                .into_response(),
+            ("POST", "/v1/tasks/jixu_task_1/cancel") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "jixu_task_1", "status": "cancelled"})),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let (url_b, seen_b) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/audio/tasks/jixu_task_1") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "jixu_task_1", "source": "audio_tasks_b"})),
+            )
+                .into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        })
+        .await;
+
+    let hub = spawn_akhub().await;
+    // 刻意让媒体归属账号 A 优先级低于 B（10 vs 100），确保成功路径真正覆盖 resource_pin。
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "tasks-acct-a",
+            &url_a,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            10,
+        ),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "tasks-acct-b",
+            &url_b,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            100,
+        ),
+    )
+    .await;
+
+    let acct_a_id = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "tasks-acct-a")
+        .unwrap()
+        .id;
+    let acct_b_id = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "tasks-acct-b")
+        .unwrap()
+        .id;
+
+    // 预置属于低优先级账号 A 的音频与图片 media_asset（以及属于高优先级账号 B 的同 ID audio_task）。
+    let now = akhub::storage::now_unix();
+    for (rid, ep) in [("med_aud_a", "media_upload"), ("med_img_a", "media_import")] {
+        hub.state
+            .store
+            .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+                group_id: hub.group_id.clone(),
+                kind: "media_asset".into(),
+                resource_id: rid.into(),
+                account_id: acct_a_id.clone(),
+                target_id: String::new(),
+                key_digest: String::new(),
+                logical_model: String::new(),
+                upstream_model: String::new(),
+                protocol: "openai_chat".into(),
+                endpoint: ep.into(),
+                meta_json: None,
+                created_at: now,
+                expires_at: now + 3600,
+            })
+            .await
+            .unwrap();
+    }
+    hub.state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: hub.group_id.clone(),
+            kind: "audio_task".into(),
+            resource_id: "jixu_task_1".into(),
+            account_id: acct_b_id.clone(),
+            target_id: String::new(),
+            key_digest: String::new(),
+            logical_model: "seed-audio-1.5".into(),
+            upstream_model: "echo-seed-audio-1.5".into(),
+            protocol: "openai_chat".into(),
+            endpoint: "audio_tasks_create".into(),
+            meta_json: None,
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+
+    // 携带 data: 内联图片 URI，应被忽略而不触发 media_asset 404；真实 mediaId 应强钉到低优先级账号 A。
+    let create_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "hello world",
+            "inputs": {
+                "audios": [{"mediaId": "med_aud_a"}],
+                "images": [{"mediaId": "med_img_a"}, "data:image/png;base64,iVBORw0KGgo="]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    assert_eq!(
+        create_resp.json::<Value>().await.unwrap()["id"],
+        "jixu_task_1"
+    );
+
+    // 验证 /v1/tasks/jixu_task_1 查到账号 A，且未覆盖 /v1/audio/tasks/jixu_task_1（仍指向账号 B）。
+    let get_resp = client()
+        .get(format!("{}/v1/tasks/jixu_task_1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(get_resp.json::<Value>().await.unwrap()["status"], "success");
+
+    let audio_get_resp = client()
+        .get(format!("{}/v1/audio/tasks/jixu_task_1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audio_get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        audio_get_resp.json::<Value>().await.unwrap()["source"],
+        "audio_tasks_b"
+    );
+
+    // 取消透传测试：空体、{}、以及含非空字段的 JSON 体均应原样透传到账号 A。
+    let cancel_empty = client()
+        .post(format!("{}/v1/tasks/jixu_task_1/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_empty.status(), StatusCode::OK);
+
+    let cancel_empty_obj = client()
+        .post(format!("{}/v1/tasks/jixu_task_1/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_empty_obj.status(), StatusCode::OK);
+    assert_eq!(
+        cancel_empty_obj.json::<Value>().await.unwrap()["status"],
+        "cancelled"
+    );
+
+    let cancel_reason_body = br#"{"reason":"user_cancelled"}"#;
+    let cancel_reason = client()
+        .post(format!("{}/v1/tasks/jixu_task_1/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(cancel_reason_body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_reason.status(), StatusCode::OK);
+
+    let a_reqs = seen_a.lock().unwrap().clone();
+    assert!(
+        a_reqs
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/v1/tasks")
+    );
+    assert!(
+        a_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/tasks/jixu_task_1")
+    );
+    let cancel_bodies: Vec<&[u8]> = a_reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/tasks/jixu_task_1/cancel")
+        .map(|r| r.body.as_slice())
+        .collect();
+    assert_eq!(
+        cancel_bodies,
+        vec![
+            b"".as_slice(),
+            b"{}".as_slice(),
+            cancel_reason_body.as_slice(),
+        ]
+    );
+    // 账号 B 不应收到任何 /v1/tasks 请求（仅收到独立的 /v1/audio/tasks 查询）。
+    let b_reqs = seen_b.lock().unwrap().clone();
+    assert!(
+        b_reqs
+            .iter()
+            .all(|r| r.path == "/v1/audio/tasks/jixu_task_1")
+    );
+
+    // 跨账号混用 images mediaId -> 400
+    hub.state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: hub.group_id.clone(),
+            kind: "media_asset".into(),
+            resource_id: "med_img_b".into(),
+            account_id: acct_b_id,
+            target_id: String::new(),
+            key_digest: "digest-b".into(),
+            logical_model: String::new(),
+            upstream_model: String::new(),
+            protocol: "openai_chat".into(),
+            endpoint: "media_import".into(),
+            meta_json: None,
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+    let mismatch_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "hello",
+            "inputs": {
+                "audios": [{"mediaId": "med_aud_a"}],
+                "images": [{"mediaId": "med_img_b"}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = url_b;
+}

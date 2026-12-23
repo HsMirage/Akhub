@@ -142,6 +142,9 @@ pub fn router() -> Router<SharedState> {
             "/v1/audio/tasks/{task_id}/cancel",
             post(resources::audio_tasks_cancel),
         )
+        .route("/v1/tasks", post(tasks_create))
+        .route("/v1/tasks/{task_id}", get(resources::tasks_get))
+        .route("/v1/tasks/{task_id}/cancel", post(resources::tasks_cancel))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/audio/translations", post(audio_translations))
         .route("/v1/media", post(media_upload))
@@ -505,6 +508,15 @@ async fn audio_tasks_create(
     body: Body,
 ) -> Response {
     handle(state, headers, uri, body, Endpoint::AudioTasksCreate).await
+}
+
+async fn tasks_create(
+    state: State<SharedState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    handle(state, headers, uri, body, Endpoint::TasksCreate).await
 }
 
 async fn media_upload(
@@ -939,9 +951,11 @@ async fn handle_with_meta(
         }
     }
 
-    // `POST /v1/audio/tasks` 引用的本地/导入 mediaId 绑定上游单把 API Key：
+    // `POST /v1/audio/tasks` 与 `POST /v1/tasks` 引用的本地/导入 mediaId 绑定上游单把 API Key：
     // 必须强钉回同一 `(account_id, key_digest)`；跨账号/跨凭据混用立即拒绝。
-    if endpoint == Endpoint::AudioTasksCreate && chain.meta.resource_pin.is_none() {
+    if matches!(endpoint, Endpoint::AudioTasksCreate | Endpoint::TasksCreate)
+        && chain.meta.resource_pin.is_none()
+    {
         let media_ids = collect_audio_task_media_ids(&body);
         if !media_ids.is_empty() {
             let mut resolved_pin: Option<responses::PinnedResource> = None;
@@ -1128,7 +1142,10 @@ fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
             return false;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+        {
             return false;
         }
         if seen.insert(trimmed.to_string()) {
@@ -1149,7 +1166,7 @@ fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
             }
         }
     };
-    for pointer in ["/inputs/videos", "/inputs/audios"] {
+    for pointer in ["/inputs/videos", "/inputs/audios", "/inputs/images"] {
         if let Some(arr) = body.pointer(pointer).and_then(serde_json::Value::as_array) {
             for item in arr {
                 visit_item(item);

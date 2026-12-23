@@ -241,6 +241,7 @@ pub enum ResourceKind {
     GeminiCachedContent,
     GeminiInteraction,
     AudioTask,
+    Task,
     MediaAsset,
 }
 
@@ -261,6 +262,7 @@ impl ResourceKind {
             Self::GeminiCachedContent => "gemini_cached_content",
             Self::GeminiInteraction => "gemini_interaction",
             Self::AudioTask => "audio_task",
+            Self::Task => "task",
             Self::MediaAsset => "media_asset",
         }
     }
@@ -280,6 +282,7 @@ impl ResourceKind {
             "gemini_cached_content" => Some(Self::GeminiCachedContent),
             "gemini_interaction" => Some(Self::GeminiInteraction),
             "audio_task" => Some(Self::AudioTask),
+            "task" => Some(Self::Task),
             "media_asset" => Some(Self::MediaAsset),
             _ => None,
         }
@@ -301,6 +304,7 @@ impl ResourceKind {
             | Self::GeminiCachedContent
             | Self::GeminiInteraction
             | Self::AudioTask
+            | Self::Task
             | Self::MediaAsset => 7 * 24 * 60 * 60,
         }
     }
@@ -402,6 +406,9 @@ pub enum Endpoint {
     AudioTasksCreate,
     AudioTasksGet,
     AudioTasksCancel,
+    TasksCreate,
+    TasksGet,
+    TasksCancel,
     AudioTranscriptions,
     AudioTranslations,
     MediaUpload,
@@ -647,10 +654,18 @@ impl Endpoint {
                 records_resource: Some(ResourceKind::AudioTask),
                 ..base(Protocol::OpenAiChat)
             },
-            Self::AudioTasksGet | Self::AudioTasksCancel => EndpointSpec {
-                model_source: ModelSource::None,
+            Self::TasksCreate => EndpointSpec {
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::Task),
                 ..base(Protocol::OpenAiChat)
             },
+            Self::AudioTasksGet | Self::AudioTasksCancel | Self::TasksGet | Self::TasksCancel => {
+                EndpointSpec {
+                    model_source: ModelSource::None,
+                    ..base(Protocol::OpenAiChat)
+                }
+            }
             Self::MediaUpload => EndpointSpec {
                 accepts_multipart: true,
                 model_source: ModelSource::None,
@@ -851,6 +866,7 @@ impl Endpoint {
             Self::AudioTasksCreate | Self::AudioTasksGet | Self::AudioTasksCancel => {
                 "v1/audio/tasks"
             }
+            Self::TasksCreate | Self::TasksGet | Self::TasksCancel => "v1/tasks",
             Self::AudioTranscriptions => "v1/audio/transcriptions",
             Self::AudioTranslations => "v1/audio/translations",
             Self::MediaUpload => "v1/media",
@@ -936,6 +952,9 @@ impl Endpoint {
             Self::AudioTasksCreate => "audio_tasks_create",
             Self::AudioTasksGet => "audio_tasks_get",
             Self::AudioTasksCancel => "audio_tasks_cancel",
+            Self::TasksCreate => "tasks_create",
+            Self::TasksGet => "tasks_get",
+            Self::TasksCancel => "tasks_cancel",
             Self::AudioTranscriptions => "audio_transcriptions",
             Self::AudioTranslations => "audio_translations",
             Self::MediaUpload => "media_upload",
