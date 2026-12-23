@@ -664,3 +664,206 @@ async fn ark_backed_videos_cancel_checks_queued_state_preserves_mapping_and_norm
         "Ark 取消成功后应保留本地定位，保证后续 GET /v1/videos/{{id}} 可查"
     );
 }
+
+#[tokio::test]
+async fn v1_tasks_pins_media_including_images_and_forwards_cancel_body() {
+    let (url_a, seen_a) =
+        MockUpstream::spawn(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/media") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "med_aud_a", "durationMs": 3200})),
+            )
+                .into_response(),
+            ("POST", "/v1/media/import") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "med_img_a", "type": "image"})),
+            )
+                .into_response(),
+            ("POST", "/v1/tasks") => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(v["model"], "echo-seed-audio-1.5");
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"id": "jixu_task_1", "status": "queued"})),
+                )
+                    .into_response()
+            }
+            ("GET", "/v1/tasks/jixu_task_1") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "jixu_task_1", "status": "success"})),
+            )
+                .into_response(),
+            ("POST", "/v1/tasks/jixu_task_1/cancel") => (
+                StatusCode::OK,
+                axum::Json(json!({"id": "jixu_task_1", "status": "cancelled"})),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+
+    let (url_b, seen_b) =
+        MockUpstream::spawn(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
+
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "tasks-acct-a",
+            &url_a,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            100,
+        ),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "tasks-acct-b",
+            &url_b,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            10,
+        ),
+    )
+    .await;
+
+    let boundary = "jixu-tasks-boundary";
+    let multipart_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ref.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\nfake-mp3\r\n--{boundary}--\r\n"
+    );
+    let up_resp = client()
+        .post(format!("{}/v1/media", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+
+    let imp_resp = client()
+        .post(format!("{}/v1/media/import", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"url": "https://example.com/ref.png", "type": "image"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_resp.status(), StatusCode::OK);
+
+    let create_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "hello world",
+            "inputs": {
+                "audios": [{"mediaId": "med_aud_a"}],
+                "images": [{"mediaId": "med_img_a"}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    assert_eq!(
+        create_resp.json::<Value>().await.unwrap()["id"],
+        "jixu_task_1"
+    );
+
+    let get_resp = client()
+        .get(format!("{}/v1/tasks/jixu_task_1", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(get_resp.json::<Value>().await.unwrap()["status"], "success");
+
+    let cancel_resp = client()
+        .post(format!("{}/v1/tasks/jixu_task_1/cancel", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    assert_eq!(
+        cancel_resp.json::<Value>().await.unwrap()["status"],
+        "cancelled"
+    );
+
+    let a_reqs = seen_a.lock().unwrap().clone();
+    assert!(
+        a_reqs
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/v1/tasks")
+    );
+    assert!(
+        a_reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/tasks/jixu_task_1")
+    );
+    assert!(a_reqs.iter().any(|r| {
+        r.method == "POST" && r.path == "/v1/tasks/jixu_task_1/cancel" && r.body == b"{}"
+    }));
+    assert!(seen_b.lock().unwrap().is_empty());
+
+    // 跨账号混用 images mediaId -> 400
+    let acct_b_id = hub
+        .state
+        .store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "tasks-acct-b")
+        .unwrap()
+        .id;
+    let now = akhub::storage::now_unix();
+    hub.state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: hub.group_id.clone(),
+            kind: "media_asset".into(),
+            resource_id: "med_img_b".into(),
+            account_id: acct_b_id,
+            target_id: String::new(),
+            key_digest: "digest-b".into(),
+            logical_model: String::new(),
+            upstream_model: String::new(),
+            protocol: "openai_chat".into(),
+            endpoint: "media_import".into(),
+            meta_json: None,
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+    let mismatch_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "hello",
+            "inputs": {
+                "audios": [{"mediaId": "med_aud_a"}],
+                "images": [{"mediaId": "med_img_b"}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp.status(), StatusCode::BAD_REQUEST);
+    let _ = url_b;
+}

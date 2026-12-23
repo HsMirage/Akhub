@@ -3587,6 +3587,61 @@ pub async fn audio_tasks_cancel(
     .await
 }
 
+/// `GET /v1/tasks/{task_id}`（极序通用异步任务查询，与 `/v1/audio/tasks/{task_id}` 共用 `AudioTask` 资源表）
+pub async fn tasks_get(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::TasksGet,
+            kind: ResourceKind::AudioTask,
+            method: Method::GET,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/tasks".into(),
+            upstream_segments: vec![task_id],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: None,
+        },
+    )
+    .await
+}
+
+/// `POST /v1/tasks/{task_id}/cancel`（透传可选请求体，兼容 `{}` 与空体）
+pub async fn tasks_cancel(
+    State(state): State<SharedState>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    DirectResourceProxy::execute(
+        state,
+        ResourceRequest {
+            endpoint: Endpoint::TasksCancel,
+            kind: ResourceKind::AudioTask,
+            method: Method::POST,
+            lookup_ids: vec![task_id.clone()],
+            upstream_suffix: "v1/tasks".into(),
+            upstream_segments: vec![task_id, "cancel".into()],
+            prefer_row_path_under_v1beta: false,
+            binary_stream: false,
+            allow_query_key: false,
+            headers: &headers,
+            raw_query: uri.query(),
+            body: Some(body),
+        },
+    )
+    .await
+}
+
 /// `GET /v1/videos/{video_id}/content`（支持 `?variant=video|thumbnail|spritesheet`、Range 与 3xx 重定向）。
 pub async fn videos_content(
     State(state): State<SharedState>,
