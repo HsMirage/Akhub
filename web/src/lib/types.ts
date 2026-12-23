@@ -439,8 +439,11 @@ export interface AccountModel {
   effective_output_price?: string | null;
   effective_cache_read_price?: string | null;
   effective_cache_write_price?: string | null;
-  /** 命中的下游 Sub2API 有效售价（折后）。 */
+  /** 命中的下游 Sub2API 有效售价（折后；未启用门控时为参考展示值）。 */
   downstream_call_price?: string | null;
+  downstream_call_price_tiers?: Record<string, string>;
+  downstream_video_per_sec?: string | null;
+  downstream_video_price_tiers?: Record<string, string>;
   downstream_input_price?: string | null;
   downstream_output_price?: string | null;
   downstream_cache_read_price?: string | null;
@@ -659,6 +662,8 @@ export interface DispatchTarget {
   downstream_call_price_tiers?: Record<string, string>;
   /** 命中的下游 Sub2API 模型有效视频按秒售价（已乘下游倍率并向下取整）。 */
   downstream_video_per_sec?: string | null;
+  /** 命中的下游 Sub2API 模型视频分辨率分档有效售价（已乘下游倍率并向下取整）。 */
+  downstream_video_price_tiers?: Record<string, string>;
   /** Token 计费价格来源："manual" / "upstream"。 */
   token_price_source?: "manual" | "upstream" | null;
   /** 生效的上游 Token 基准单价（每百万 Token，未乘倍率）。 */

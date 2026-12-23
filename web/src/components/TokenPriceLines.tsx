@@ -50,6 +50,7 @@ export function TokenPriceLines({
   officialSource,
   officialMatchedModel,
   extraDownstreamNote,
+  downstreamTitle,
 }: {
   upstream: PriceQuad;
   downstream: PriceQuad;
@@ -62,8 +63,10 @@ export function TokenPriceLines({
   upstreamManual?: boolean;
   officialSource?: string | null;
   officialMatchedModel?: string | null;
-  /** 例如未获取到 Token 单价但命中按次下游价时，保留 "0.02/次" 说明。 */
+  /** 例如未获取到 Token 单价但命中按次/按秒下游价时，保留 "0.02/次" 说明。 */
   extraDownstreamNote?: string | null;
+  /** 下游价格行的悬停提示。 */
+  downstreamTitle?: string;
 }) {
   const hasUp = hasAnyPrice(upstream);
   const hasDown = hasAnyPrice(downstream) || Boolean(extraDownstreamNote);
@@ -96,7 +99,7 @@ export function TokenPriceLines({
       {hasDown && (
         <div
           className="price-line"
-          title="下游 Sub2API 折后实际卖价（USD/MTok）"
+          title={downstreamTitle ?? "下游 Sub2API 折后实际卖价（USD/MTok）"}
         >
           <span className="price-line-tag is-downstream">下游</span>
           <span className="mono price-line-val is-dim">

@@ -4407,6 +4407,8 @@ pub struct TargetDto {
     pub downstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     /// 命中的下游 Sub2API 模型有效视频按秒售价（已乘下游倍率并向下取整）。
     pub downstream_video_per_sec: Option<Multiplier>,
+    /// 命中的下游 Sub2API 模型视频分辨率分档有效售价（已乘下游倍率并向下取整）。
+    pub downstream_video_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     /// Token 计费价格来源：`"manual"` / `"upstream"` / `None`。
     pub token_price_source: Option<&'static str>,
     /// 生效的上游 Token 基准单价（每百万 Token，未乘倍率）。
@@ -4700,7 +4702,7 @@ fn target_dto(
     let cny_per_usd = down_view.snapshot().cny_per_usd;
     let downstream_sell = match (view, group_view, logical_model_name) {
         (Some(view), Some(gv), Some(model_name)) => {
-            down_view.effective_sell_quote(&gv.group, model_name, &view.target.upstream_model, now)
+            down_view.display_sell_quote(&gv.group, model_name, &view.target.upstream_model, now)
         }
         _ => None,
     };
@@ -4708,6 +4710,7 @@ fn target_dto(
         downstream_call_price,
         downstream_call_price_tiers,
         downstream_video_per_sec,
+        downstream_video_price_tiers,
         downstream_input_price,
         downstream_output_price,
         downstream_cache_read_price,
@@ -4717,6 +4720,7 @@ fn target_dto(
             sell.call_price,
             sell.call_price_tiers,
             sell.video_per_sec,
+            sell.video_price_tiers,
             sell.input_per_mtok,
             sell.output_per_mtok,
             sell.cache_read_per_mtok,
@@ -4726,6 +4730,7 @@ fn target_dto(
             None,
             std::collections::BTreeMap::new(),
             None,
+            std::collections::BTreeMap::new(),
             None,
             None,
             None,
@@ -4876,6 +4881,7 @@ fn target_dto(
         downstream_call_price,
         downstream_call_price_tiers,
         downstream_video_per_sec,
+        downstream_video_price_tiers,
         token_price_source,
         base_input_price,
         base_output_price,
@@ -5781,8 +5787,11 @@ pub struct AccountModelDto {
     pub effective_output_price: Option<Multiplier>,
     pub effective_cache_read_price: Option<Multiplier>,
     pub effective_cache_write_price: Option<Multiplier>,
-    /// 命中的下游 Sub2API 有效售价（折后）。
+    /// 命中的下游 Sub2API 有效售价（折后；未启用门控时为参考展示值）。
     pub downstream_call_price: Option<Multiplier>,
+    pub downstream_call_price_tiers: std::collections::BTreeMap<String, Multiplier>,
+    pub downstream_video_per_sec: Option<Multiplier>,
+    pub downstream_video_price_tiers: std::collections::BTreeMap<String, Multiplier>,
     pub downstream_input_price: Option<Multiplier>,
     pub downstream_output_price: Option<Multiplier>,
     pub downstream_cache_read_price: Option<Multiplier>,
@@ -5902,6 +5911,9 @@ fn account_model_dto(
 
     let (
         downstream_call_price,
+        downstream_call_price_tiers,
+        downstream_video_per_sec,
+        downstream_video_price_tiers,
         downstream_input_price,
         downstream_output_price,
         downstream_cache_read_price,
@@ -5910,16 +5922,28 @@ fn account_model_dto(
         downstream_price_reason,
     ) = if let Some(group) = group {
         let sell =
-            down_view.effective_sell_quote(group, &row.public_name, &row.upstream_model, now_unix);
-        let (d_call, d_in, d_out, d_cr, d_cw) = match sell {
+            down_view.display_sell_quote(group, &row.public_name, &row.upstream_model, now_unix);
+        let (d_call, d_call_tiers, d_vid, d_vid_tiers, d_in, d_out, d_cr, d_cw) = match sell {
             Some(s) => (
                 s.call_price,
+                s.call_price_tiers,
+                s.video_per_sec,
+                s.video_price_tiers,
                 s.input_per_mtok,
                 s.output_per_mtok,
                 s.cache_read_per_mtok,
                 s.cache_write_per_mtok,
             ),
-            None => (None, None, None, None, None),
+            None => (
+                None,
+                std::collections::BTreeMap::new(),
+                None,
+                std::collections::BTreeMap::new(),
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let (st, reason) = if down_view.snapshot().enabled && group.enforce_downstream_price {
             let synthetic = crate::config::TargetView {
@@ -5960,9 +5984,31 @@ fn account_model_dto(
         } else {
             (None, None)
         };
-        (d_call, d_in, d_out, d_cr, d_cw, st, reason)
+        (
+            d_call,
+            d_call_tiers,
+            d_vid,
+            d_vid_tiers,
+            d_in,
+            d_out,
+            d_cr,
+            d_cw,
+            st,
+            reason,
+        )
     } else {
-        (None, None, None, None, None, None, None)
+        (
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     };
 
     let official_usd =
@@ -6017,6 +6063,9 @@ fn account_model_dto(
         effective_cache_read_price,
         effective_cache_write_price,
         downstream_call_price,
+        downstream_call_price_tiers,
+        downstream_video_per_sec,
+        downstream_video_price_tiers,
         downstream_input_price,
         downstream_output_price,
         downstream_cache_read_price,
