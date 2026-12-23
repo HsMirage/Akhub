@@ -904,8 +904,20 @@ pub(crate) async fn refresh_call_prices_with_gate(
     revision: Revision,
     gate: &crate::multiplier::refresh::ProbeGate,
 ) -> Result<CallPriceSyncReport> {
+    let permit = gate.acquire(account.management_url()).await;
+    refresh_call_prices_with_permit(state, account, revision, permit).await
+}
+
+/// 持有已获取的站点许可执行按次价格同步：避免对已开始的 Sub2API `refresh_token` 轮换施加整任务超时，
+/// 在拉取及 `PendingRotation` 落库完成后、写库前释放许可。
+pub(crate) async fn refresh_call_prices_with_permit(
+    state: &SharedState,
+    account: &Account,
+    revision: Revision,
+    permit: crate::multiplier::refresh::ProbePermit,
+) -> Result<CallPriceSyncReport> {
     let (resolution, source) = {
-        let _permit = gate.acquire(account.management_url()).await;
+        let _permit = permit;
         fetch_call_price_resolution(state, account).await?
     };
     apply_call_price_resolution(state, account, revision, resolution, source).await

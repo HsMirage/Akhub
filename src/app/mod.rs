@@ -644,6 +644,12 @@ impl AppState {
         );
         let response_writer = crate::gateway::responses::StateWriter::spawn(store.clone());
 
+        let model_sync_gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
+            tasks::MAX_CONCURRENT_MODEL_SYNCS,
+        ));
+        let price_sync = Arc::new(crate::price_sync::Coordinator::new_with_site_gate(
+            &model_sync_gate,
+        ));
         let state = Arc::new(AppState {
             cipher: keys.cipher,
             key_digest: keys.key_digest,
@@ -659,10 +665,8 @@ impl AppState {
             refresh: tasks::RefreshHandle::default(),
             model_sync: tasks::ModelSyncHandle::default(),
             downstream_refresh: crate::downstream::RefreshHandle::default(),
-            model_sync_gate: Arc::new(crate::multiplier::refresh::ProbeGate::new(
-                tasks::MAX_CONCURRENT_MODEL_SYNCS,
-            )),
-            price_sync: Arc::new(crate::price_sync::Coordinator::new()),
+            model_sync_gate,
+            price_sync,
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
             cost_cache: CostCache::default(),

@@ -3332,34 +3332,58 @@ async fn queue_capacity_zero_skips_sync_wait_and_triggers_background() {
 
 #[tokio::test]
 async fn disabled_uncataloged_target_not_backfilled_and_unconfirmed_plaza_ignored() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let plaza_hits = Arc::new(AtomicUsize::new(0));
+    let confirm_group = Arc::new(AtomicBool::new(false));
+    let plaza_hits_srv = Arc::clone(&plaza_hits);
+    let confirm_group_srv = Arc::clone(&confirm_group);
     let sub2api_app = axum::Router::new().route(
         "/api/v1/model-plaza",
-        axum::routing::get(|| async move {
-            // 返回两个无精确分组名/ID 命中的分组，迫使解析器走模型重叠/多组推测回退 (group_confirmed=false)。
-            axum::Json(json!({
-                "data": {
-                    "groups": [
-                        {
-                            "id": 901,
-                            "name": "other-group-a",
-                            "rate_multiplier": 1,
-                            "models": [{
-                                "id": "shared-ambiguous-model",
-                                "pricing": { "billing_mode": "per_request", "per_request_price": 0.01 }
-                            }]
-                        },
-                        {
-                            "id": 902,
-                            "name": "other-group-b",
-                            "rate_multiplier": 1,
-                            "models": [{
-                                "id": "shared-ambiguous-model",
-                                "pricing": { "billing_mode": "per_request", "per_request_price": 0.16 }
-                            }]
-                        }
-                    ]
-                }
-            }))
+        axum::routing::get(move || {
+            let hits = Arc::clone(&plaza_hits_srv);
+            let confirmed = confirm_group_srv.load(Ordering::SeqCst);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let first_name = if confirmed {
+                    "confirmed-group"
+                } else {
+                    "other-group-a"
+                };
+                // 未确认阶段：无精确分组名/ID 命中，迫使解析器走模型重叠/多组推测回退 (group_confirmed=false)。
+                // 确认阶段：first_name 与账号 new_api_group 精确匹配 (group_confirmed=true)。
+                axum::Json(json!({
+                    "data": {
+                        "groups": [
+                            {
+                                "id": 901,
+                                "name": first_name,
+                                "rate_multiplier": 1,
+                                "models": [
+                                    {
+                                        "id": "shared-ambiguous-model",
+                                        "pricing": { "billing_mode": "per_request", "per_request_price": 0.01 }
+                                    },
+                                    {
+                                        "id": "disabled-manual-model",
+                                        "pricing": { "billing_mode": "per_request", "per_request_price": 0.02 }
+                                    }
+                                ]
+                            },
+                            {
+                                "id": 902,
+                                "name": "other-group-b",
+                                "rate_multiplier": 1,
+                                "models": [{
+                                    "id": "shared-ambiguous-model",
+                                    "pricing": { "billing_mode": "per_request", "per_request_price": 0.16 }
+                                }]
+                            }
+                        ]
+                    }
+                }))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3424,6 +3448,9 @@ async fn disabled_uncataloged_target_not_backfilled_and_unconfirmed_plaza_ignore
         .write_config(
             akhub::config::Revision::Any,
             async |tx| -> anyhow::Result<()> {
+                let mut acc = tx.account(&w_enabled.account_id).await?.unwrap();
+                acc.new_api_group = Some("confirmed-group".into());
+                tx.update_account(&acc, None).await?;
                 tx.delete_account_models(&w_enabled.account_id, &["shared-ambiguous-model".into()])
                     .await?;
                 tx.apply_config_delta(
@@ -3445,30 +3472,68 @@ async fn disabled_uncataloged_target_not_backfilled_and_unconfirmed_plaza_ignore
         .await
         .unwrap()
         .unwrap();
-    let _ = akhub::discovery::refresh_call_prices(
+    // 第一轮：分组未确认，refresh_call_prices 必须成功执行但不得写入任何猜测价或停用目标。
+    let report_unconfirmed = akhub::discovery::refresh_call_prices(
         &hub.state,
         &account,
         akhub::config::Revision::Background,
     )
-    .await;
+    .await
+    .unwrap();
+    assert!(plaza_hits.load(Ordering::SeqCst) >= 1, "广场应实际被请求");
+    assert_eq!(report_unconfirmed.updated_models, 0);
 
-    let rows = hub
+    let rows_unconfirmed = hub
         .state
         .store
         .list_account_models(&w_enabled.account_id)
         .await
         .unwrap();
     assert!(
-        !rows
+        !rows_unconfirmed
             .iter()
             .any(|r| r.upstream_model == "disabled-manual-model"),
-        "停用的无目录行目标绝不能被补价写入 account_models: {rows:?}"
+        "停用的无目录行目标绝不能被补价写入 account_models: {rows_unconfirmed:?}"
     );
     assert!(
-        !rows
+        !rows_unconfirmed.iter().any(|r| {
+            r.upstream_model == "shared-ambiguous-model"
+                && (r.upstream_call_price.is_some() || r.upstream_price.has_any_call_price())
+        }),
+        "未确认分组归属的广场回退报价绝不能被补写为确认成本: {rows_unconfirmed:?}"
+    );
+
+    // 第二轮：切换为分组精确匹配（confirmed-group），启用目标应补写确认价，停用目标仍不得写入。
+    confirm_group.store(true, Ordering::SeqCst);
+    let report_confirmed = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert!(
+        report_confirmed.updated_models >= 1,
+        "确认分组后应补写启用目标"
+    );
+
+    let rows_confirmed = hub
+        .state
+        .store
+        .list_account_models(&w_enabled.account_id)
+        .await
+        .unwrap();
+    assert!(
+        rows_confirmed.iter().any(|r| {
+            r.upstream_model == "shared-ambiguous-model"
+                && r.upstream_call_price == Some(Multiplier::parse("0.01").unwrap())
+        }),
+        "确认分组归属后应补写启用目标的确认单价: {rows_confirmed:?}"
+    );
+    assert!(
+        !rows_confirmed
             .iter()
-            .any(|r| r.upstream_model == "shared-ambiguous-model"
-                && (r.upstream_call_price.is_some() || r.upstream_price.has_any_call_price())),
-        "未确认分组归属的广场回退报价绝不能被补写为确认成本: {rows:?}"
+            .any(|r| r.upstream_model == "disabled-manual-model"),
+        "即使同账号有确认价补写，停用的无目录行目标也绝不能被写入: {rows_confirmed:?}"
     );
 }

@@ -83,14 +83,25 @@ impl Default for Coordinator {
 
 impl Coordinator {
     pub fn new() -> Self {
+        Self::build(Arc::new(crate::multiplier::refresh::ProbeGate::new(
+            MAX_CONCURRENT_ON_DEMAND_UPSTREAM,
+        )))
+    }
+
+    /// 与后台定时 `model_sync_gate` 共享单站点互斥表、隔离全局并发配额（防维护饿死且保同站点 ≤ 1）。
+    pub(crate) fn new_with_site_gate(site_gate: &crate::multiplier::refresh::ProbeGate) -> Self {
+        Self::build(Arc::new(
+            site_gate.with_shared_sites(MAX_CONCURRENT_ON_DEMAND_UPSTREAM),
+        ))
+    }
+
+    fn build(on_demand_gate: Arc<crate::multiplier::refresh::ProbeGate>) -> Self {
         Self {
             downstream: Arc::new(Mutex::new(SyncSlot::default())),
             upstream: Arc::new(Mutex::new(UpstreamSlots::default())),
             downstream_cooldown: Mutex::new(DEFAULT_DOWNSTREAM_COOLDOWN),
             upstream_cooldown: Mutex::new(DEFAULT_UPSTREAM_COOLDOWN),
-            on_demand_gate: Arc::new(crate::multiplier::refresh::ProbeGate::new(
-                MAX_CONCURRENT_ON_DEMAND_UPSTREAM,
-            )),
+            on_demand_gate,
         }
     }
 
@@ -313,52 +324,54 @@ impl Coordinator {
                 started_gen,
                 started_global_gen,
             };
-            let task = async {
-                let account = match state.store.account(&account_id).await {
-                    Ok(Some(account)) if account.enabled => account,
-                    Ok(_) => return,
-                    Err(error) => {
-                        tracing::warn!(account_id = %account_id, %error, "按需补价读取账号失败");
-                        return;
-                    }
-                };
-                match crate::discovery::refresh_call_prices_with_gate(
-                    &state,
-                    &account,
-                    Revision::Background,
-                    &gate,
-                )
-                .await
-                {
-                    Ok(report) => {
-                        tracing::info!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            source = report.source,
-                            updated = report.updated_models,
-                            priced = report.priced_models,
-                            "真实调用触发按需同步上游账号价格完成"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            account = %account.name,
-                            account_id = %account.id,
-                            %error,
-                            "真实调用触发按需同步上游账号价格失败"
-                        );
-                    }
+            let account = match state.store.account(&account_id).await {
+                Ok(Some(account)) if account.enabled => account,
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(account_id = %account_id, %error, "按需补价读取账号失败");
+                    return;
                 }
             };
-            if tokio::time::timeout(SYNC_TASK_HARD_TIMEOUT, task)
+            // 仅对闸门排队等待加超时：拿到许可后不强杀正在进行的 Sub2API refresh_token 轮换，
+            // 各底层 HTTP 请求均自带 reqwest timeout，保证轮换结果与 PendingRotation 完整落库后再释放槽位。
+            let Some(permit) = gate
+                .acquire_timeout(account.management_url(), SYNC_TASK_HARD_TIMEOUT)
                 .await
-                .is_err()
-            {
+            else {
                 tracing::warn!(
-                    account_id = %account_id,
+                    account = %account.name,
+                    account_id = %account.id,
                     timeout_secs = SYNC_TASK_HARD_TIMEOUT.as_secs(),
-                    "按需同步上游账号价格超时，已释放槽位"
+                    "按需同步上游账号等待站点闸门超时，已释放槽位"
                 );
+                return;
+            };
+            match crate::discovery::refresh_call_prices_with_permit(
+                &state,
+                &account,
+                Revision::Background,
+                permit,
+            )
+            .await
+            {
+                Ok(report) => {
+                    tracing::info!(
+                        account = %account.name,
+                        account_id = %account.id,
+                        source = report.source,
+                        updated = report.updated_models,
+                        priced = report.priced_models,
+                        "真实调用触发按需同步上游账号价格完成"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        account = %account.name,
+                        account_id = %account.id,
+                        %error,
+                        "真实调用触发按需同步上游账号价格失败"
+                    );
+                }
             }
         });
         Some(rx)
