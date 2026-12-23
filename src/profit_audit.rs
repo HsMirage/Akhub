@@ -886,9 +886,18 @@ fn evaluate_per_call_model(
         return false;
     }
 
-    let up_base_opt = ctx.target.base_call_price();
+    let default_up_opt = ctx
+        .target
+        .base_call_price()
+        .map(|(p, src)| (p, src.as_str()))
+        .or_else(|| {
+            ctx.target
+                .upstream_price
+                .call_price
+                .map(|p| (p, "upstream"))
+        });
     let up_has_any =
-        up_base_opt.is_some() || !ctx.target.upstream_price.call_price_tiers.is_empty();
+        default_up_opt.is_some() || !ctx.target.upstream_price.call_price_tiers.is_empty();
     if !up_has_any {
         let sell_hint = conservative_default_call_price(&ctx.dm.quote)
             .map(|p| format!("{}{unit}", fmt_usd_short(mul_floor(p, ctx.down_model_mult))))
@@ -927,16 +936,17 @@ fn evaluate_per_call_model(
     let mut compared_any = false;
     let mut unmatched_tier = false;
 
-    // 即使存在分档，也要独立核对保守默认售价（避免默认价倒挂被盈利分档掩盖）。
-    if let (Some(down_base), Some((up_base, src))) =
-        (conservative_default_call_price(&ctx.dm.quote), up_base_opt)
+    // 即使存在分档，也要独立核对显式默认售价（避免默认价倒挂被盈利分档掩盖，
+    // 也不使用 conservative_default_call_price 兜底成某分档以免重复告警）。
+    if let (Some(down_base), Some((up_base, cost_source))) =
+        (ctx.dm.quote.call_price, default_up_opt)
         && down_base >= Multiplier::ZERO
         && up_base > Multiplier::ZERO
     {
         compared_any = true;
         let sell = mul_floor(down_base, ctx.down_model_mult);
         let cost = up_base.mul_ceil(ctx.eff_mult);
-        evaluate_unit_pair(ctx, "", unit, sell, cost, src.as_str(), push_item);
+        evaluate_unit_pair(ctx, "", unit, sell, cost, cost_source, push_item);
     }
 
     if !ctx.dm.quote.call_price_tiers.is_empty() {
@@ -2312,70 +2322,98 @@ mod tests {
     #[test]
     fn detects_zero_sell_cache_loss_and_tiered_default_and_partial_coverage() {
         let now = 1_797_724_800;
-        let g = test_group("g1", "GPT-Standard", "1.0", true);
-        let a = test_account("a1", "acc-1", true, Some("g1"));
-        let lm_tok = test_logical_model("lm_tok", "g1", "tok-zero-cache");
-        let lm_call = test_logical_model("lm_call", "g1", "img-default-loss");
-        let lm_call_partial = test_logical_model("lm_call_partial", "g1", "img-partial-tier");
-        let lm_vid = test_logical_model("lm_vid", "g1", "vid-partial-tier");
+        let g = make_group("g1", "GPT-Standard", "1.0", true);
+        let a = Arc::new(make_account("a1", Some("g1"), "acc-1", true, "1.0", false));
 
-        let t_tok = test_target(
+        let t_tok = make_target(
             "t_tok",
             "lm_tok",
-            "a1",
+            a.clone(),
             "tok-zero-cache",
-            token_quote("1", "2", Some("0.10"), Some("0.20")),
+            true,
             None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("1", "2", Some("0.10"), Some("0.20")),
         );
         let mut up_call_tiers = BTreeMap::new();
         up_call_tiers.insert("1k".into(), m("0.04"));
-        let t_call = test_target(
+        let t_call = make_target(
             "t_call",
             "lm_call",
-            "a1",
+            a.clone(),
             "img-default-loss",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
             ModelPriceQuote {
                 billing_mode: PriceBillingMode::Image,
                 call_price: Some(m("0.04")),
                 call_price_tiers: up_call_tiers.clone(),
                 ..ModelPriceQuote::default()
             },
-            None,
         );
-        let t_call_partial = test_target(
+        let t_call_partial = make_target(
             "t_call_partial",
             "lm_call_partial",
-            "a1",
+            a.clone(),
             "img-partial-tier",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
             ModelPriceQuote {
                 billing_mode: PriceBillingMode::Image,
                 call_price_tiers: up_call_tiers,
                 ..ModelPriceQuote::default()
             },
-            None,
         );
         let mut up_vid_tiers = BTreeMap::new();
         up_vid_tiers.insert("720p".into(), m("0.5"));
-        let t_vid = test_target(
+        let t_vid = make_target(
             "t_vid",
             "lm_vid",
-            "a1",
+            a.clone(),
             "vid-partial-tier",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
             ModelPriceQuote {
                 billing_mode: PriceBillingMode::Video,
                 video_price_tiers: up_vid_tiers,
                 ..ModelPriceQuote::default()
             },
-            None,
         );
 
-        let config = RuntimeConfig::build(
-            1,
-            vec![g],
-            vec![lm_tok, lm_call, lm_call_partial, lm_vid],
-            vec![t_tok, t_call, t_call_partial, t_vid],
-            vec![a.clone()],
+        let mut models = HashMap::new();
+        models.insert(
+            "tok-zero-cache".into(),
+            make_model_view("lm_tok", "g1", "tok-zero-cache", true, vec![t_tok]),
         );
+        models.insert(
+            "img-default-loss".into(),
+            make_model_view("lm_call", "g1", "img-default-loss", true, vec![t_call]),
+        );
+        models.insert(
+            "img-partial-tier".into(),
+            make_model_view(
+                "lm_call_partial",
+                "g1",
+                "img-partial-tier",
+                true,
+                vec![t_call_partial],
+            ),
+        );
+        models.insert(
+            "vid-partial-tier".into(),
+            make_model_view("lm_vid", "g1", "vid-partial-tier", true, vec![t_vid]),
+        );
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
 
         let mut down_call_tiers = BTreeMap::new();
         down_call_tiers.insert("1k".into(), m("0.10"));
@@ -2385,6 +2423,7 @@ mod tests {
         down_vid_tiers.insert("1080p".into(), m("2.0"));
 
         let dg = down_group(
+            1,
             "GPT-Standard",
             "1.0",
             vec![
