@@ -29,6 +29,7 @@
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../lib/api";
+import { TokenPriceLines } from "./TokenPriceLines";
 import { computeEffectiveCallPrice, validateOptionalCallPrice } from "../lib/format";
 import type {
   Account,
@@ -1875,65 +1876,71 @@ const ModelRow = memo(function ModelRow({
             row.manual_output_price != null ||
             row.manual_cache_read_price != null ||
             row.manual_cache_write_price != null ? (
-            <div className="stack" style={{ gap: 2 }}>
-              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                <span className="mono cell-strong" style={{ fontSize: 12 }}>
-                  入 ${row.effective_input_price ?? "—"} / 出 ${row.effective_output_price ?? "—"}
-                </span>
-                {(row.manual_input_price != null ||
-                  row.manual_output_price != null ||
-                  row.manual_cache_read_price != null ||
-                  row.manual_cache_write_price != null) && <Badge tone="info">手动</Badge>}
-              </div>
-              {(row.effective_cache_read_price != null || row.effective_cache_write_price != null) && (
-                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                  {[
-                    row.effective_cache_read_price != null
-                      ? `缓读 $${row.effective_cache_read_price}`
-                      : null,
-                    row.effective_cache_write_price != null
-                      ? `缓写 $${row.effective_cache_write_price}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-              )}
-              <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                基准 {row.manual_input_price ?? row.upstream_input_price ?? "—"}/
-                {row.manual_output_price ?? row.upstream_output_price ?? "—"} × {accountMultiplier}
-              </span>
-              {(() => {
-                const down = formatDownstreamPriceSummary(row, "token");
-                return down ? (
-                  <span
-                    className="text-faint mono"
-                    style={{ fontSize: 10.5 }}
-                    title={downstreamPriceTitle(row)}
-                  >
-                    下游 {down}
-                  </span>
-                ) : null;
+            <TokenPriceLines
+              upstream={{
+                input: row.effective_input_price,
+                output: row.effective_output_price,
+                cacheRead: row.effective_cache_read_price,
+                cacheWrite: row.effective_cache_write_price,
+              }}
+              downstream={{
+                input: row.downstream_input_price,
+                output: row.downstream_output_price,
+                cacheRead: row.downstream_cache_read_price,
+                cacheWrite: row.downstream_cache_write_price,
+              }}
+              official={{
+                input: row.official_input_price,
+                output: row.official_output_price,
+                cacheRead: row.official_cache_read_price,
+                cacheWrite: row.official_cache_write_price,
+              }}
+              upstreamFallback="未获取到单价"
+              upstreamTitle={(() => {
+                const rawUpCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+                const upCur = rawUpCur || "USD";
+                const inCur = row.manual_input_price != null ? "USD" : upCur;
+                const outCur = row.manual_output_price != null ? "USD" : upCur;
+                const inVal = row.manual_input_price ?? row.upstream_input_price ?? "—";
+                const outVal = row.manual_output_price ?? row.upstream_output_price ?? "—";
+                const usedNonUsd =
+                  (row.manual_input_price == null && row.upstream_input_price != null && upCur !== "USD") ||
+                  (row.manual_output_price == null && row.upstream_output_price != null && upCur !== "USD");
+                const fxNote = usedNonUsd ? ` · 上游 ${upCur} 按下游汇率折算为 USD` : "";
+                return `上游折后实付（USD/MTok）· 基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
               })()}
-            </div>
+              upstreamManual={
+                row.manual_input_price != null ||
+                row.manual_output_price != null ||
+                row.manual_cache_read_price != null ||
+                row.manual_cache_write_price != null
+              }
+              officialSource={row.official_price_source}
+              officialMatchedModel={row.official_matched_model}
+              downstreamTitle={downstreamPriceTitle(row)}
+              extraDownstreamNote={formatDownstreamPriceSummary(row, "token")}
+            />
           ) : (
-            <div className="stack" style={{ gap: 2 }}>
-              <span className="text-faint" style={{ fontSize: 12 }}>
-                未获取到单价
-              </span>
-              {(() => {
-                const down = formatDownstreamPriceSummary(row, "call");
-                return down ? (
-                  <span
-                    className="text-faint mono"
-                    style={{ fontSize: 10.5 }}
-                    title={downstreamPriceTitle(row)}
-                  >
-                    下游 {down}
-                  </span>
-                ) : null;
-              })()}
-            </div>
+            <TokenPriceLines
+              upstream={{}}
+              downstream={{
+                input: row.downstream_input_price,
+                output: row.downstream_output_price,
+                cacheRead: row.downstream_cache_read_price,
+                cacheWrite: row.downstream_cache_write_price,
+              }}
+              official={{
+                input: row.official_input_price,
+                output: row.official_output_price,
+                cacheRead: row.official_cache_read_price,
+                cacheWrite: row.official_cache_write_price,
+              }}
+              upstreamFallback="未获取到单价"
+              officialSource={row.official_price_source}
+              officialMatchedModel={row.official_matched_model}
+              downstreamTitle={downstreamPriceTitle(row)}
+              extraDownstreamNote={formatDownstreamPriceSummary(row, "call")}
+            />
           )}
         </td>
         <td>

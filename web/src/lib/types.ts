@@ -448,6 +448,13 @@ export interface AccountModel {
   downstream_output_price?: string | null;
   downstream_cache_read_price?: string | null;
   downstream_cache_write_price?: string | null;
+  /** 官方基准价（USD/MTok，来自 models.dev 或内置国模锚点）。 */
+  official_input_price?: string | null;
+  official_output_price?: string | null;
+  official_cache_read_price?: string | null;
+  official_cache_write_price?: string | null;
+  official_price_source?: string | null;
+  official_matched_model?: string | null;
   /** 下游定价门控评估状态："missing_price" / "price_exceeded" / "ok"。 */
   downstream_price_status?: "missing_price" | "price_exceeded" | "ok" | null;
   /** 下游定价门控拦截原因。 */
@@ -674,6 +681,13 @@ export interface DispatchTarget {
   downstream_output_price?: string | null;
   downstream_cache_read_price?: string | null;
   downstream_cache_write_price?: string | null;
+  /** 官方基准价（USD/MTok，来自 models.dev 或内置国模锚点）。 */
+  official_input_price?: string | null;
+  official_output_price?: string | null;
+  official_cache_read_price?: string | null;
+  official_cache_write_price?: string | null;
+  official_price_source?: string | null;
+  official_matched_model?: string | null;
   /** 模型级媒体端点能力覆盖（null 表示继承账号级）。 */
   media_capabilities?: MediaCapability[] | null;
   /** 生效的媒体端点能力集合（模型级优先于账号级）。 */
@@ -1446,4 +1460,70 @@ export interface UpdateOutcome {
   need_restart: boolean;
   can_restart: boolean;
   restart_command: string;
+}
+
+export type ProfitAuditKind =
+  | "loss"
+  | "unpriced"
+  | "cache_loss"
+  | "guardrail"
+  | "thin_margin"
+  | "blind_spot";
+
+export type ProfitAuditSeverity = "danger" | "orange" | "warn" | "neutral";
+
+export type ProfitAuditActionKind =
+  | "stop_loss_model"
+  | "disable_account"
+  | "open_account_models"
+  | "open_account"
+  | "open_groups"
+  | "open_settings"
+  | "none";
+
+export interface ProfitAuditCounts {
+  loss_count: number;
+  unpriced_count: number;
+  cache_loss_count: number;
+  guardrail_count: number;
+  thin_margin_count: number;
+  blind_spot_count: number;
+  groups_checked: number;
+  accounts_checked: number;
+  active_models_checked: number;
+}
+
+export interface ProfitAuditFinding {
+  id: string;
+  kind: ProfitAuditKind;
+  severity: ProfitAuditSeverity;
+  badge: string;
+  group_id: string;
+  group_name: string;
+  model_name: string;
+  upstream_model: string;
+  account_id: string;
+  account_name: string;
+  account_auto_sync: boolean;
+  target_id: string;
+  sell_display: string;
+  cost_display: string;
+  margin_pct: number | null;
+  cost_source: "manual" | "upstream" | "multiplier" | "config";
+  action_kind: ProfitAuditActionKind;
+  short_tip: string;
+}
+
+export interface ProfitAuditReport {
+  generated_at: number;
+  health_status: "healthy" | "warning" | "critical";
+  downstream_enabled: boolean;
+  downstream_configured: boolean;
+  downstream_stale: boolean;
+  downstream_refreshed_at: number | null;
+  downstream_last_error: string | null;
+  cny_per_usd: string;
+  thin_margin_threshold_pct: number;
+  counts: ProfitAuditCounts;
+  items: ProfitAuditFinding[];
 }

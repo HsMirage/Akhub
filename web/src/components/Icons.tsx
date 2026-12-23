@@ -255,3 +255,9 @@ export const IconChevronsUpDown = (p: IconProps) => (
     <path d="m7 9 5-5 5 5M7 15l5 5 5-5" />
   </Icon>
 );
+
+export const IconShield = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+  </Icon>
+);

@@ -1,6 +1,7 @@
 /** 路由定义。集中在这里，侧栏与页面切换共用同一份真相。 */
 export const ROUTES = [
   "overview",
+  "profit",
   "groups",
   "accounts",
   "targets",
@@ -13,6 +14,7 @@ export type Route = (typeof ROUTES)[number];
 
 export const ROUTE_META: Record<Route, { title: string; subtitle: string }> = {
   overview: { title: "概览", subtitle: "配置状态与近期流量" },
+  profit: { title: "盈利总览", subtitle: "已启用账号的亏本、漏定价与风控体检" },
   groups: { title: "分组", subtitle: "调度硬边界，每组一把下游 Key" },
   accounts: { title: "上游账号", subtitle: "凭据、模型命名与限制" },
   targets: { title: "调度视图", subtitle: "按模型查看账号评分、可用性与速度" },

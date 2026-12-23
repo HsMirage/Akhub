@@ -20,6 +20,7 @@ import type {
   MediaCapability,
   Overview,
   Page,
+  ProfitAuditReport,
   RequestFilters,
   RequestPage,
   Settings,
@@ -627,4 +628,12 @@ export const api = {
   updateDownstreamPricing: (values: DownstreamPricingPatch) =>
     put<DownstreamPricing>("/downstream-pricing", values),
   refreshDownstreamPricing: () => post<DownstreamPricing>("/downstream-pricing/refresh"),
+  /** 盈利总览体检（仅统计已启用且已分配分组的账号）。 */
+  profitAudit: (thinMarginPct?: number) => {
+    const query =
+      thinMarginPct !== undefined && Number.isFinite(thinMarginPct)
+        ? `?thin_margin_pct=${encodeURIComponent(String(thinMarginPct))}`
+        : "";
+    return request<ProfitAuditReport>(`/profit-audit${query}`);
+  },
 };

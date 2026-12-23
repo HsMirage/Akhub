@@ -207,6 +207,10 @@ pub fn spawn(state: &SharedState) {
         let handle = state.downstream_refresh.clone();
         move || downstream_pricing_refresh(weak.clone(), handle.clone())
     });
+    supervise("官方价格同步", {
+        let weak = weak.clone();
+        move || official_pricing_refresh(weak.clone())
+    });
     supervise("过期清理", move || cleanup(weak.clone()));
 }
 
@@ -857,6 +861,47 @@ where
         tracing::info!(removed = total, has_backlog = hit_cap, "已清理{what}");
     }
     hit_cap
+}
+
+/// 定期同步 `models.dev` 官方基准价目录（失败保留旧快照与内置兜底）。
+async fn official_pricing_refresh(state: Weak<AppState>) {
+    let raw_url = std::env::var("AKHUB_OFFICIAL_PRICING_URL").unwrap_or_default();
+    let trimmed = raw_url.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "off" | "disabled" | "none"
+    ) {
+        return;
+    }
+    let url = if trimmed.is_empty() {
+        crate::official_pricing::DEFAULT_MODELS_DEV_URL.to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    loop {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let wait = match state
+            .runtime
+            .official_pricing
+            .fetch_and_update(&state.upstream, &url)
+            .await
+        {
+            Ok(count) => {
+                tracing::info!(models = count, "已同步官方基准价目录");
+                Duration::from_secs(6 * 3600)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "同步官方基准价目录失败，保留现有缓存与内置兜底");
+                Duration::from_secs(15 * 60)
+            }
+        };
+        drop(state);
+        tokio::time::sleep(wait).await;
+    }
 }
 
 #[cfg(test)]
