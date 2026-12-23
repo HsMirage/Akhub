@@ -1615,6 +1615,10 @@ function AccountDrawer({
 }) {
   const toast = useToast();
   const editing = account !== null;
+  // 仅用于展示只读的自动识别分组状态，不覆盖表单草稿。
+  const liveAccount = account
+    ? (data.accounts.find((item) => item.id === account.id) ?? account)
+    : null;
 
   const [isBackupTouched, setIsBackupTouched] = useState(false);
   const [mediaCapabilitiesTouched, setMediaCapabilitiesTouched] = useState(false);
@@ -2351,13 +2355,13 @@ function AccountDrawer({
               </Field>
             </div>
             <p className="text-faint" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
-              {account?.multiplier_mode === "new_api" && account.multiplier_group
-                ? `当前自动识别分组：「${account.multiplier_group}」（${
-                    account.multiplier_group_source === "token"
+              {liveAccount?.multiplier_mode === "new_api" && liveAccount.multiplier_group
+                ? `当前自动识别分组：「${liveAccount.multiplier_group}」（${
+                    liveAccount.multiplier_group_source === "token"
                       ? "Key 绑定分组"
-                      : account.multiplier_group_source === "user"
+                      : liveAccount.multiplier_group_source === "user"
                         ? "用户默认分组"
-                        : account.multiplier_group_source === "highest_fallback"
+                        : liveAccount.multiplier_group_source === "highest_fallback"
                           ? "未识别到具体分组，按最高档保守估算"
                           : "自动识别"
                   }）；修改 Key 或定时刷新时会自动更新。`

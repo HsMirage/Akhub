@@ -1672,33 +1672,47 @@ async fn sub2api_probe_results_drive_the_multiplier_gate() {
 
 #[tokio::test]
 async fn new_api_probe_uses_the_groups_endpoint_with_both_credentials() {
-    let upstream = FakeUpstream::spawn().await;
+    let vip_upstream = FakeUpstream::spawn().await;
+    let unknown_upstream = FakeUpstream::spawn().await;
     let akhub = spawn_akhub().await;
     wire_target(
         &akhub,
-        TargetSpec::new("vip", &upstream.base_url, CHAT, MODEL, MODEL, 50)
+        TargetSpec::new("vip", &vip_upstream.base_url, CHAT, MODEL, MODEL, 50)
             .multiplier(MultiplierMode::NewApi, "1")
-            .new_api("tok-123", "42", Some("vip")),
+            .new_api("tok-123", "42", None),
     )
     .await;
     wire_target(
         &akhub,
-        TargetSpec::new("unknown-group", &upstream.base_url, CHAT, MODEL, MODEL, 50)
-            .multiplier(MultiplierMode::NewApi, "1")
-            .new_api("tok-456", "43", None),
+        TargetSpec::new(
+            "unknown-group",
+            &unknown_upstream.base_url,
+            CHAT,
+            MODEL,
+            MODEL,
+            50,
+        )
+        .multiplier(MultiplierMode::NewApi, "1")
+        .new_api("tok-456", "43", None),
     )
     .await;
     let accounts = akhub.state.store.list_accounts().await.unwrap();
     let context = refresh_context(&akhub);
     let now = akhub::storage::now_unix();
 
-    upstream.set_groups(Some(json!({
+    let groups_body = json!({
         "success": true,
         "data": {
             "default": {"ratio": 1, "desc": "默认"},
             "vip": {"ratio": 0.3, "desc": "VIP"},
         },
+    });
+    vip_upstream.set_groups(Some(groups_body.clone()));
+    vip_upstream.set_token_search(Some(json!({
+        "success": true,
+        "data": {"items": [{"id": 7, "group": "vip"}]}
     })));
+    unknown_upstream.set_groups(Some(groups_body));
     let stats = refresh::run_round(&context, &accounts.iter().collect::<Vec<_>>(), now).await;
     assert_eq!(stats.failed, 0);
 
@@ -1713,7 +1727,7 @@ async fn new_api_probe_uses_the_groups_endpoint_with_both_credentials() {
         Multiplier::ONE
     );
 
-    let probes: Vec<_> = upstream
+    let vip_probes: Vec<_> = vip_upstream
         .seen
         .lock()
         .unwrap()
@@ -1721,16 +1735,25 @@ async fn new_api_probe_uses_the_groups_endpoint_with_both_credentials() {
         .filter(|seen| seen.path == "/api/user/self/groups")
         .cloned()
         .collect();
-    assert_eq!(probes.len(), 2);
-    let vip = probes
-        .iter()
-        .find(|p| p.headers["new-api-user"] == "42")
-        .unwrap();
+    assert_eq!(vip_probes.len(), 1);
+    assert_eq!(vip_probes[0].headers["new-api-user"], "42");
     // 访问令牌直接放在 Authorization 里，不是推理用的 sk-xxx（§11.2）。
-    assert_eq!(vip.headers["authorization"], "tok-123");
+    assert_eq!(vip_probes[0].headers["authorization"], "tok-123");
+
+    let unknown_probes: Vec<_> = unknown_upstream
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.path == "/api/user/self/groups")
+        .cloned()
+        .collect();
+    assert_eq!(unknown_probes.len(), 1);
+    assert_eq!(unknown_probes[0].headers["new-api-user"], "43");
 
     // 令牌过期：探针失败，进入宽限期，错误原因可见但不含凭据。
-    upstream.set_groups(Some(json!({"success": false, "message": "unauthorized"})));
+    vip_upstream.set_groups(Some(json!({"success": false, "message": "unauthorized"})));
+    unknown_upstream.set_groups(Some(json!({"success": false, "message": "unauthorized"})));
     let stats = refresh::run_round(&context, &accounts.iter().collect::<Vec<_>>(), now).await;
     assert_eq!(stats.failed, 2);
     let view = akhub.state.runtime.multipliers.view();
@@ -1766,7 +1789,7 @@ async fn probe_endpoints_do_not_inherit_the_inference_version_segment() {
         &akhub,
         TargetSpec::new("带版本段-NewAPI", &base_url, CHAT, MODEL, MODEL, 50)
             .multiplier(MultiplierMode::NewApi, "1")
-            .new_api("tok-123", "42", Some("vip")),
+            .new_api("tok-123", "42", None),
     )
     .await;
     let accounts = akhub.state.store.list_accounts().await.unwrap();

@@ -326,6 +326,45 @@ async fn an_unresolvable_group_stays_conservative() {
     );
 }
 
+/// 令牌查询失败或返回空列表时，不得回退到可能偏低的用户默认分组，必须走最高档保守估算。
+#[tokio::test]
+async fn token_search_failure_uses_highest_fallback_instead_of_user_default() {
+    let upstream = FakeUpstream::spawn().await;
+    upstream.set_groups(Some(ccmax_groups()));
+    // 令牌接口失败（例如上游限流/503），但用户默认分组是更便宜的 ccmax (0.85)。
+    upstream.set_token_search(Some(json!({"success": false, "message": "令牌搜索被限流"})));
+    upstream.set_user_self(Some(json!({
+        "success": true,
+        "message": "",
+        "data": {"id": 42, "username": "u", "group": "ccmax"}
+    })));
+
+    let (base, client, _akhub) = spawn_with_akhub().await;
+    setup_admin(&base, &client).await;
+    let group_id = create_group(&base, &client).await;
+    let id = create_new_api_account(&base, &client, &upstream, &group_id).await;
+
+    let (status, payload) = refresh(&base, &client, &id).await;
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(
+        payload["effective_multiplier"], "1",
+        "令牌查询失败时不得用偏低的用户默认分组 0.85 替代最高档 1.0：{payload}"
+    );
+
+    // 未在搜索结果中确认到目标令牌（items 为空）同样不得回退用户默认分组。
+    upstream.set_token_search(Some(json!({
+        "success": true,
+        "message": "",
+        "data": {"items": []}
+    })));
+    let (status, payload) = refresh(&base, &client, &id).await;
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(
+        payload["effective_multiplier"], "1",
+        "令牌查询结果为空时不得用偏低的用户默认分组 0.85：{payload}"
+    );
+}
+
 /// 分组归属要能在账号列表里看到，管理员才说得清"这个数凭什么可信"。
 #[tokio::test]
 async fn the_account_reports_which_group_the_ratio_came_from() {

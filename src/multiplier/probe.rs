@@ -578,15 +578,24 @@ async fn resolve_new_api_group(
 ) -> Option<(String, GroupSource)> {
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         match new_api_key_group(client, base_url, access_token, user_id, key, allow_private).await {
-            Ok(Some(group)) if !group.trim().is_empty() => {
+            Ok(TokenGroupLookup::Bound(group)) => {
                 return Some((group, GroupSource::Token));
             }
-            // 令牌没绑分组是**正常状态**：relay 此时用用户分组。
-            Ok(_) => {}
-            Err(error) => tracing::debug!(
-                %error,
-                "查不到 New API 令牌分组，改用用户默认分组"
-            ),
+            // 明确确认目标令牌未绑分组时，relay 才使用用户默认分组。
+            Ok(TokenGroupLookup::Unbound) => {}
+            // 没查到目标令牌或查询失败时，绝不回退到可能偏低的用户默认分组：
+            // 退回最高档保守估算，避免把实际高倍率令牌误估成低倍率。
+            Ok(TokenGroupLookup::Unknown) => {
+                tracing::debug!("未在 New API 令牌列表中确认到该 Key，退回按最高档保守估算");
+                return None;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "查不到 New API 令牌分组，退回按最高档保守估算"
+                );
+                return None;
+            }
         }
     }
     match new_api_user_group(client, base_url, access_token, user_id, allow_private).await {
@@ -597,6 +606,17 @@ async fn resolve_new_api_group(
             None
         }
     }
+}
+
+/// 令牌查询的三态结果，严格区分"确认未绑定分组"与"未找到/查询未知"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenGroupLookup {
+    /// 目标令牌显式绑定了非空分组。
+    Bound(String),
+    /// 已在令牌列表中确认目标令牌存在，但其分组为空（此时由用户默认分组接管）。
+    Unbound,
+    /// 未能确认目标令牌是否存在（例如返回空列表）。
+    Unknown,
 }
 
 /// 拉取并校验 `/api/user/self/groups` 的原始分组表。
@@ -663,7 +683,7 @@ pub async fn new_api_key_group(
     user_id: &str,
     api_key: &str,
     allow_private: bool,
-) -> Result<Option<String>> {
+) -> Result<TokenGroupLookup> {
     let mut url = probe_url(base_url, "api/token/search")?;
     url.query_pairs_mut().append_pair("token", api_key.trim());
     url_guard::assert_resolvable(&url, allow_private).await?;
@@ -699,14 +719,17 @@ pub async fn new_api_key_group(
     let mut seen_without_group = false;
     for item in items {
         match item.get("group").and_then(serde_json::Value::as_str) {
-            Some(group) if !group.trim().is_empty() => return Ok(Some(group.to_string())),
+            Some(group) if !group.trim().is_empty() => {
+                return Ok(TokenGroupLookup::Bound(group.to_string()));
+            }
             _ => seen_without_group = true,
         }
     }
     if seen_without_group {
-        return Ok(None);
+        Ok(TokenGroupLookup::Unbound)
+    } else {
+        Ok(TokenGroupLookup::Unknown)
     }
-    Ok(None)
 }
 
 /// 查用户的默认分组（`GET /api/user/self` 的 `data.group`）。

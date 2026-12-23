@@ -1425,10 +1425,16 @@ async fn fetch_sub2api_plaza_with_hints(
         .view()
         .get(&account.id)
         .and_then(|entry| entry.group.clone());
+    // Sub2API 的 `Reading.group` 恒为 None：账单提示未返回分组时，保留历史兼容提示
+    // 以免已有 Sub2API 账号在模型广场同名不同价分组间选错低价。
+    let legacy_sub2api_group = (account.multiplier_mode == MultiplierMode::Sub2Api)
+        .then_some(account.new_api_group.as_deref())
+        .flatten();
     let group_name = billing_hint
         .as_ref()
         .and_then(|h| h.group_name.as_deref())
-        .or(detected_group.as_deref());
+        .or(detected_group.as_deref())
+        .or(legacy_sub2api_group);
     let hint = probe::Sub2ApiPlazaHint {
         rate_hint,
         group_id: billing_hint.as_ref().and_then(|h| h.group_id),
