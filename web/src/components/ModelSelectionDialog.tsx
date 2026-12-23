@@ -1896,7 +1896,19 @@ const ModelRow = memo(function ModelRow({
                 cacheWrite: row.official_cache_write_price,
               }}
               upstreamFallback="未获取到单价"
-              upstreamTitle={`上游折后实付（USD/MTok）· 基准 ${row.manual_input_price ?? row.upstream_input_price ?? "—"}/${row.manual_output_price ?? row.upstream_output_price ?? "—"} × ${accountMultiplier}`}
+              upstreamTitle={(() => {
+                const rawUpCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+                const upCur = rawUpCur || "USD";
+                const inCur = row.manual_input_price != null ? "USD" : upCur;
+                const outCur = row.manual_output_price != null ? "USD" : upCur;
+                const inVal = row.manual_input_price ?? row.upstream_input_price ?? "—";
+                const outVal = row.manual_output_price ?? row.upstream_output_price ?? "—";
+                const usedNonUsd =
+                  (row.manual_input_price == null && row.upstream_input_price != null && upCur !== "USD") ||
+                  (row.manual_output_price == null && row.upstream_output_price != null && upCur !== "USD");
+                const fxNote = usedNonUsd ? ` · 上游 ${upCur} 按下游汇率折算为 USD` : "";
+                return `上游折后实付（USD/MTok）· 基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
+              })()}
               upstreamManual={
                 row.manual_input_price != null ||
                 row.manual_output_price != null ||

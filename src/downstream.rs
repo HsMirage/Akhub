@@ -625,6 +625,12 @@ impl View {
         }
     }
 
+    pub(crate) fn from_snapshot(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot: Arc::new(snapshot),
+        }
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }

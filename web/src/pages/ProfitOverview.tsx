@@ -141,6 +141,8 @@ export function ProfitOverview({
   const [acting, setActing] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
+  const thinThresholdRef = useRef(thinThreshold);
+  thinThresholdRef.current = thinThreshold;
   const hasReportRef = useRef(false);
   hasReportRef.current = report !== null;
   const userPickedFilterRef = useRef(false);
@@ -226,7 +228,7 @@ export function ProfitOverview({
     try {
       await api.refreshDownstreamPricing();
       toast.success("下游定价快照已刷新");
-      await load(thinThreshold);
+      await load(thinThresholdRef.current);
       refreshSoon();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "刷新下游定价失败");
@@ -261,9 +263,21 @@ export function ProfitOverview({
         toast.success(`已停用账号「${confirmItem.account_name}」`);
       }
       setConfirmItem(null);
-      await load(thinThreshold);
+      await load(thinThresholdRef.current);
       refreshSoon();
     } catch (cause) {
+      if (cause instanceof ApiError && cause.configConflict) {
+        try {
+          await api.accountModels(confirmItem.account_id);
+        } catch {
+          // 忽略辅助刷新失败，统一通过提示与全局刷新引导用户核对
+        }
+        setConfirmItem(null);
+        await load(thinThresholdRef.current);
+        refreshSoon();
+        toast.error("配置已被其他会话修改，已刷新最新状态，请核对后重试");
+        return;
+      }
       const msg =
         cause instanceof ApiError
           ? cause.message

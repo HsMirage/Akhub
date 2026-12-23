@@ -198,6 +198,7 @@ pub fn evaluate(
         });
     }
 
+    let down_view = downstream::View::from_snapshot(downstream_snap.clone());
     let has_downstream_groups = !downstream_snap.groups.is_empty();
 
     // 3. 逐分组体检（仅纳入至少含 1 个已启用账号的分组）。
@@ -367,7 +368,14 @@ pub fn evaluate(
                 let Some(dg) = dg else {
                     continue;
                 };
-                if !eff.status.is_usable() {
+                let target_limit = down_view.effective_multiplier_limit_for_target(
+                    group,
+                    target,
+                    logical_name,
+                    now_unix,
+                );
+                let target_eff = multipliers.effective(acc, target_limit, now_unix);
+                if !target_eff.status.is_usable() {
                     continue;
                 }
                 let dm = dg
@@ -393,7 +401,11 @@ pub fn evaluate(
                         account_auto_sync: acc.auto_sync,
                         target_id: target.target.id.clone(),
                         sell_display: "未定价".into(),
-                        cost_display: format_upstream_cost_hint(target, eff.value, cny_per_usd),
+                        cost_display: format_upstream_cost_hint(
+                            target,
+                            target_eff.value,
+                            cny_per_usd,
+                        ),
                         margin_pct: None,
                         cost_source: upstream_cost_source_hint(target),
                         action_kind: "open_account_models",
@@ -411,7 +423,7 @@ pub fn evaluate(
                     logical_name,
                     target,
                     acc,
-                    eff_mult: eff.value,
+                    eff_mult: target_eff.value,
                     dm,
                     down_model_mult,
                     cny_per_usd,
@@ -760,7 +772,7 @@ fn evaluate_token_model(
         let (Some(s), Some((up_base, up_cur, is_manual))) = (sell_opt, up_opt) else {
             continue;
         };
-        if s <= Multiplier::ZERO || up_base <= Multiplier::ZERO {
+        if s < Multiplier::ZERO || up_base <= Multiplier::ZERO {
             continue;
         }
         let Some(c) = convert_cost_to_usd(up_base.mul_ceil(ctx.eff_mult), up_cur, ctx.cny_per_usd)
@@ -913,6 +925,20 @@ fn evaluate_per_call_model(
         .upstream_call_price
         .or(ctx.target.upstream_price.call_price);
     let mut compared_any = false;
+    let mut unmatched_tier = false;
+
+    // 即使存在分档，也要独立核对保守默认售价（避免默认价倒挂被盈利分档掩盖）。
+    if let (Some(down_base), Some((up_base, src))) =
+        (conservative_default_call_price(&ctx.dm.quote), up_base_opt)
+        && down_base >= Multiplier::ZERO
+        && up_base > Multiplier::ZERO
+    {
+        compared_any = true;
+        let sell = mul_floor(down_base, ctx.down_model_mult);
+        let cost = up_base.mul_ceil(ctx.eff_mult);
+        evaluate_unit_pair(ctx, "", unit, sell, cost, src.as_str(), push_item);
+    }
+
     if !ctx.dm.quote.call_price_tiers.is_empty() {
         for (tier, &down_base) in &ctx.dm.quote.call_price_tiers {
             if down_base < Multiplier::ZERO {
@@ -925,9 +951,11 @@ fn evaluate_per_call_model(
             } else if let Some(def) = upstream_default_base {
                 (def, "upstream")
             } else {
+                unmatched_tier = true;
                 continue;
             };
             if up_base <= Multiplier::ZERO {
+                unmatched_tier = true;
                 continue;
             }
             compared_any = true;
@@ -935,21 +963,12 @@ fn evaluate_per_call_model(
             let cost = up_base.mul_ceil(ctx.eff_mult);
             evaluate_unit_pair(ctx, tier, unit, sell, cost, cost_source, push_item);
         }
-    } else if let (Some(down_base), Some((up_base, src))) =
-        (conservative_default_call_price(&ctx.dm.quote), up_base_opt)
-        && down_base >= Multiplier::ZERO
-        && up_base > Multiplier::ZERO
-    {
-        compared_any = true;
-        let sell = mul_floor(down_base, ctx.down_model_mult);
-        let cost = up_base.mul_ceil(ctx.eff_mult);
-        evaluate_unit_pair(ctx, "", unit, sell, cost, src.as_str(), push_item);
     }
 
-    if !compared_any {
+    if !compared_any || unmatched_tier {
         push_tier_mismatch(ctx, "call", push_item);
     }
-    compared_any
+    compared_any && !unmatched_tier
 }
 
 fn evaluate_video_model(
@@ -1024,6 +1043,21 @@ fn evaluate_video_model(
     }
 
     let mut compared_any = false;
+    let mut unmatched_tier = false;
+
+    // 即使存在视频分档，也要独立核对默认按秒售价（避免默认价倒挂被盈利分档掩盖）。
+    if let (Some(down_base), Some(up_base)) = (
+        ctx.dm.quote.video_per_sec,
+        ctx.target.upstream_price.video_per_sec,
+    ) && down_base >= Multiplier::ZERO
+        && up_base > Multiplier::ZERO
+    {
+        compared_any = true;
+        let sell = mul_floor(down_base, ctx.down_model_mult);
+        let cost = up_base.mul_ceil(ctx.eff_mult);
+        evaluate_unit_pair(ctx, "", unit, sell, cost, "upstream", push_item);
+    }
+
     if !ctx.dm.quote.video_price_tiers.is_empty() {
         for (tier, &down_base) in &ctx.dm.quote.video_price_tiers {
             if down_base < Multiplier::ZERO {
@@ -1037,9 +1071,11 @@ fn evaluate_video_model(
                 .copied()
                 .or(ctx.target.upstream_price.video_per_sec)
             else {
+                unmatched_tier = true;
                 continue;
             };
             if up_base <= Multiplier::ZERO {
+                unmatched_tier = true;
                 continue;
             }
             compared_any = true;
@@ -1047,22 +1083,12 @@ fn evaluate_video_model(
             let cost = up_base.mul_ceil(ctx.eff_mult);
             evaluate_unit_pair(ctx, tier, unit, sell, cost, "upstream", push_item);
         }
-    } else if let (Some(down_base), Some(up_base)) = (
-        ctx.dm.quote.video_per_sec,
-        ctx.target.upstream_price.video_per_sec,
-    ) && down_base >= Multiplier::ZERO
-        && up_base > Multiplier::ZERO
-    {
-        compared_any = true;
-        let sell = mul_floor(down_base, ctx.down_model_mult);
-        let cost = up_base.mul_ceil(ctx.eff_mult);
-        evaluate_unit_pair(ctx, "", unit, sell, cost, "upstream", push_item);
     }
 
-    if !compared_any {
+    if !compared_any || unmatched_tier {
         push_tier_mismatch(ctx, "vid", push_item);
     }
-    compared_any
+    compared_any && !unmatched_tier
 }
 
 fn push_tier_mismatch(
@@ -2281,5 +2307,165 @@ mod tests {
             .unwrap();
         assert_eq!(zero_loss.badge, "亏本倒挂");
         assert_eq!(zero_loss.margin_pct, None);
+    }
+
+    #[test]
+    fn detects_zero_sell_cache_loss_and_tiered_default_and_partial_coverage() {
+        let now = 1_797_724_800;
+        let g = test_group("g1", "GPT-Standard", "1.0", true);
+        let a = test_account("a1", "acc-1", true, Some("g1"));
+        let lm_tok = test_logical_model("lm_tok", "g1", "tok-zero-cache");
+        let lm_call = test_logical_model("lm_call", "g1", "img-default-loss");
+        let lm_call_partial = test_logical_model("lm_call_partial", "g1", "img-partial-tier");
+        let lm_vid = test_logical_model("lm_vid", "g1", "vid-partial-tier");
+
+        let t_tok = test_target(
+            "t_tok",
+            "lm_tok",
+            "a1",
+            "tok-zero-cache",
+            token_quote("1", "2", Some("0.10"), Some("0.20")),
+            None,
+        );
+        let mut up_call_tiers = BTreeMap::new();
+        up_call_tiers.insert("1k".into(), m("0.04"));
+        let t_call = test_target(
+            "t_call",
+            "lm_call",
+            "a1",
+            "img-default-loss",
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.04")),
+                call_price_tiers: up_call_tiers.clone(),
+                ..ModelPriceQuote::default()
+            },
+            None,
+        );
+        let t_call_partial = test_target(
+            "t_call_partial",
+            "lm_call_partial",
+            "a1",
+            "img-partial-tier",
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price_tiers: up_call_tiers,
+                ..ModelPriceQuote::default()
+            },
+            None,
+        );
+        let mut up_vid_tiers = BTreeMap::new();
+        up_vid_tiers.insert("720p".into(), m("0.5"));
+        let t_vid = test_target(
+            "t_vid",
+            "lm_vid",
+            "a1",
+            "vid-partial-tier",
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_price_tiers: up_vid_tiers,
+                ..ModelPriceQuote::default()
+            },
+            None,
+        );
+
+        let config = RuntimeConfig::build(
+            1,
+            vec![g],
+            vec![lm_tok, lm_call, lm_call_partial, lm_vid],
+            vec![t_tok, t_call, t_call_partial, t_vid],
+            vec![a.clone()],
+        );
+
+        let mut down_call_tiers = BTreeMap::new();
+        down_call_tiers.insert("1k".into(), m("0.10"));
+        down_call_tiers.insert("4k".into(), m("0.20"));
+        let mut down_vid_tiers = BTreeMap::new();
+        down_vid_tiers.insert("720p".into(), m("1.0"));
+        down_vid_tiers.insert("1080p".into(), m("2.0"));
+
+        let dg = down_group(
+            "GPT-Standard",
+            "1.0",
+            vec![
+                (
+                    "tok-zero-cache",
+                    token_quote("5", "10", Some("0"), Some("0")),
+                ),
+                (
+                    "img-default-loss",
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Image,
+                        call_price: Some(m("0.01")),
+                        call_price_tiers: down_call_tiers.clone(),
+                        ..ModelPriceQuote::default()
+                    },
+                ),
+                (
+                    "img-partial-tier",
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Image,
+                        call_price_tiers: down_call_tiers,
+                        ..ModelPriceQuote::default()
+                    },
+                ),
+                (
+                    "vid-partial-tier",
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Video,
+                        video_price_tiers: down_vid_tiers,
+                        ..ModelPriceQuote::default()
+                    },
+                ),
+            ],
+        );
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(&cfg, vec![dg], now);
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[(*a).clone()],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_tok" && i.badge == "缓读倒挂"),
+            "零缓存读售价对正成本应报缓读倒挂"
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_tok" && i.badge == "缓写倒挂"),
+            "零缓存写售价对正成本应报缓写倒挂"
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_call" && i.kind == "loss"),
+            "存在盈利分档时仍应检出默认按次售价倒挂"
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_call_partial" && i.badge == "档位未对齐"),
+            "按次模型下游 4k 无上游对应档位与默认价匹配时应提示档位未对齐"
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_vid" && i.badge == "档位未对齐"),
+            "视频模型部分分档缺失时仍应提示档位未对齐"
+        );
     }
 }
