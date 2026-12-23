@@ -233,6 +233,10 @@ async fn the_refresh_button_returns_a_real_probe_result() {
 #[tokio::test]
 async fn a_site_credential_lets_accounts_skip_their_own_token() {
     let upstream = FakeUpstream::spawn().await;
+    upstream.set_token_search(Some(json!({
+        "success": true,
+        "data": {"items": [{"id": 7, "group": "gpt-boom"}]}
+    })));
     upstream.set_groups(Some(json!({
         "success": true,
         "data": {"gpt-boom": {"ratio": 0.1, "desc": "特价"}}
@@ -267,7 +271,6 @@ async fn a_site_credential_lets_accounts_skip_their_own_token() {
                 "keys": [{"api_key": "sk-abc"}],
                 "preferred_protocol": "openai_chat",
                 "multiplier_mode": "new_api",
-                "new_api_group": "gpt-boom",
                 "allow_private_network": true
             })),
     )

@@ -1419,10 +1419,16 @@ async fn fetch_sub2api_plaza_with_hints(
     if rate_hint.is_none() {
         rate_hint = billing_hint.as_ref().and_then(|h| h.rate_multiplier);
     }
+    let detected_group = state
+        .runtime
+        .multipliers
+        .view()
+        .get(&account.id)
+        .and_then(|entry| entry.group.clone());
     let group_name = billing_hint
         .as_ref()
         .and_then(|h| h.group_name.as_deref())
-        .or(account.new_api_group.as_deref());
+        .or(detected_group.as_deref());
     let hint = probe::Sub2ApiPlazaHint {
         rate_hint,
         group_id: billing_hint.as_ref().and_then(|h| h.group_id),

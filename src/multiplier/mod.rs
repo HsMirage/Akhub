@@ -316,7 +316,7 @@ impl Registry {
                     Entry::manual(account, now)
                 } else {
                     // 来源改过之后旧快照与旧条目都不再可信，按未刷新处理。
-                    // 地址或分组变更与旧快照删除在同一事务。内存里的旧读数仍须核对来源。
+                    // 地址或来源变更与旧快照删除在同一事务。内存里的旧读数仍须核对来源。
                     let row = persisted
                         .get(account.id.as_str())
                         .filter(|row| row.source == account.multiplier_mode);
@@ -324,40 +324,19 @@ impl Registry {
                         entry.source == account.multiplier_mode
                             && entry.source_url == account.management_url()
                     });
-                    // 管理员显式切换了 New API 分组时，旧分组的倍率与快照立刻作废，
-                    // 避免在下一轮探测完成前继续把旧分组倍率当成 Known 使用。
-                    let configured_group = (account.multiplier_mode == MultiplierMode::NewApi)
-                        .then(|| {
-                            account
-                                .new_api_group
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|group| !group.is_empty())
-                        })
-                        .flatten();
-                    let live_group_mismatch = configured_group.is_some_and(|configured| {
-                        live.and_then(|entry| entry.group.as_deref())
-                            .is_some_and(|seen| seen != configured)
-                    });
-                    if live_group_mismatch {
-                        Entry::pending(account, now)
-                    } else {
-                        match (row, live) {
-                            (Some(row), Some(live))
-                                if live.refreshed_at > row.refreshed_at
-                                    || (live.refreshed_at == row.refreshed_at
-                                        && (live.stale_since == row.stale_since
-                                            || (live.stale_since.is_none()
-                                                && row.stale_since.is_some()))) =>
-                            {
-                                live.clone()
-                            }
-                            (None, Some(live)) => live.clone(),
-                            (Some(row), _) => {
-                                restored(row, account.management_url(), interval, now)
-                            }
-                            (None, None) => Entry::pending(account, now),
+                    match (row, live) {
+                        (Some(row), Some(live))
+                            if live.refreshed_at > row.refreshed_at
+                                || (live.refreshed_at == row.refreshed_at
+                                    && (live.stale_since == row.stale_since
+                                        || (live.stale_since.is_none()
+                                            && row.stale_since.is_some()))) =>
+                        {
+                            live.clone()
                         }
+                        (None, Some(live)) => live.clone(),
+                        (Some(row), _) => restored(row, account.management_url(), interval, now),
+                        (None, None) => Entry::pending(account, now),
                     }
                 };
                 entries.insert(account.id.clone(), entry);
@@ -891,10 +870,10 @@ mod tests {
     }
 
     #[test]
-    fn switching_new_api_group_invalidates_the_previous_groups_cached_multiplier() {
+    fn seed_preserves_auto_detected_new_api_group_when_source_is_unchanged() {
         let registry = Registry::new();
         let mut account = account(MultiplierMode::NewApi, "1");
-        account.new_api_group = Some("group_a".into());
+        account.new_api_group = Some("legacy_group".into());
         let now = 100_000;
         registry.put(
             "acc",
@@ -907,20 +886,30 @@ mod tests {
                 stale_since: None,
                 last_error: None,
                 peak: None,
-                group: Some("group_a".into()),
-                group_source: Some(probe::GroupSource::Configured),
+                group: Some("auto_group".into()),
+                group_source: Some(probe::GroupSource::Token),
             },
         );
         let row = known_row(MultiplierMode::NewApi, now);
 
-        // 管理员把账号切换到 group_b：旧 group_a 的 0.5x 不能继续被当作 Known 使用。
-        account.new_api_group = Some("group_b".into());
-        registry.seed(std::slice::from_ref(&account), &[row], now);
-        let effective = registry.view().effective(&account, Multiplier::ONE, now);
-        assert_eq!(
-            effective.status,
-            Status::Unknown,
-            "切换分组后旧缓存应作废并等待重新探测"
+        // 历史列 new_api_group 不再使自动识别的实时分组与倍率缓存失效。
+        registry.seed(
+            std::slice::from_ref(&account),
+            std::slice::from_ref(&row),
+            now,
         );
+        let effective = registry.view().effective(&account, Multiplier::ONE, now);
+        assert_eq!(effective.status, Status::Known);
+        assert_eq!(effective.value, multiplier("0.5"));
+        assert_eq!(
+            registry.view().get("acc").and_then(|e| e.group.as_deref()),
+            Some("auto_group")
+        );
+
+        // 管理地址变更后（数据库旧快照已同步清理）会作废内存旧缓存，等待新站点探测。
+        account.management_url = Some("https://other.example".into());
+        registry.seed(std::slice::from_ref(&account), &[], now);
+        let effective = registry.view().effective(&account, Multiplier::ONE, now);
+        assert_eq!(effective.status, Status::Unknown);
     }
 }

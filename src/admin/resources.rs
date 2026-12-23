@@ -1433,7 +1433,7 @@ fn account_dto_in_context(
         .map(crate::multiplier::probe::GroupSource::as_str);
     let multiplier_note = match (account.multiplier_mode, multiplier_group_source) {
         (MultiplierMode::NewApi, Some("highest_fallback")) => Some(
-            "未能确认这把 Key 的分组归属，暂按可用分组的最高倍率保守估算；可在账号上直接指定分组",
+            "未能确认这把 Key 的分组归属，暂按可用分组的最高倍率保守估算（将在后续自动刷新时重试识别）",
         ),
         (MultiplierMode::NewApi, Some("token")) => Some("倍率取自这把 Key 在 New API 上绑定的分组"),
         (MultiplierMode::NewApi, Some("user")) => {
@@ -1514,7 +1514,7 @@ fn account_dto_in_context(
         multiplier_stale_for: effective.stale_for,
         multiplier_error: last_error,
         new_api_user_id: account.new_api_user_id.clone(),
-        new_api_group: account.new_api_group.clone(),
+        new_api_group: None,
         multiplier_note,
         multiplier_group,
         multiplier_group_source,
@@ -1890,7 +1890,8 @@ pub async fn create_account(
         multiplier_mode: mode,
         manual_multiplier: payload.manual_multiplier.unwrap_or(Multiplier::ONE),
         new_api_user_id: trimmed(payload.new_api_user_id),
-        new_api_group: trimmed(payload.new_api_group),
+        // 分组已改为按 Key 自动识别并随定时刷新自动更新，忽略入参中的历史字段。
+        new_api_group: None,
         limits: validate_limits(payload.limits)?,
         allow_private_network: allow_private,
         enabled: payload.enabled.unwrap_or(true),
@@ -1936,7 +1937,6 @@ struct SyncPatchFlags {
     multiplier_mode: bool,
     manual_multiplier: bool,
     new_api_user_id: bool,
-    new_api_group: bool,
     limits: bool,
     auto_sync: bool,
     hide_original: bool,
@@ -2189,9 +2189,6 @@ async fn sync_same_name_in_tx(
         if flags.manual_multiplier {
             peer.manual_multiplier = source.manual_multiplier;
         }
-        if flags.new_api_group {
-            peer.new_api_group = source.new_api_group.clone();
-        }
         if flags.limits {
             peer.limits = source.limits;
         }
@@ -2347,7 +2344,6 @@ pub async fn update_account(
         multiplier_mode: patch.multiplier_mode.is_some(),
         manual_multiplier: patch.manual_multiplier.is_some(),
         new_api_user_id: patch.new_api_user_id.is_some(),
-        new_api_group: patch.new_api_group.is_some(),
         limits: patch.limits.is_some(),
         auto_sync: patch.auto_sync.is_some(),
         hide_original: patch.hide_original.is_some(),
@@ -2443,12 +2439,13 @@ pub async fn update_account(
     if let Some(multiplier) = patch.manual_multiplier {
         account.manual_multiplier = multiplier;
     }
-    // 空串就是清空：New API 分组回到"自动"，用户 ID 回到继承站点级（§6.4）。
+    // 空串就是清空：用户 ID 回到继承站点级（§6.4）。
     if let Some(user_id) = patch.new_api_user_id {
         account.new_api_user_id = trimmed(Some(user_id));
     }
-    if let Some(group) = patch.new_api_group {
-        account.new_api_group = trimmed(Some(group));
+    // 分组改为完全自动识别，不再接受手动固定分组。
+    if account.multiplier_mode == MultiplierMode::NewApi || patch.new_api_group.is_some() {
+        account.new_api_group = None;
     }
     if let Some(limits) = patch.limits {
         account.limits = validate_limits(limits)?;
@@ -2594,7 +2591,6 @@ pub async fn update_account(
         || sync_flags.management_url
         || sync_flags.preferred_protocol
         || sync_flags.adaptive_protocol
-        || sync_flags.new_api_group
         || sync_flags.multiplier_mode;
     if should_kick_models {
         kick_model_sync(&state, &account);
@@ -2613,7 +2609,6 @@ pub async fn update_account(
             || sync_flags.management_url
             || sync_flags.preferred_protocol
             || sync_flags.adaptive_protocol
-            || sync_flags.new_api_group
             || sync_flags.multiplier_mode
         {
             kick_model_sync(&state, &peer.account);
@@ -2770,7 +2765,6 @@ async fn detect_account_source(
     let probed_base_url = account.management_url().to_string();
     let probed_allow_private_network = account.allow_private_network;
     let probed_new_api_user_id = account.new_api_user_id.clone();
-    let probed_new_api_group = account.new_api_group.clone();
     let detected_mode = detected.mode();
     let updated_account = state
         .write_config(revision, async |tx| -> AdminResult<Account> {
@@ -2782,7 +2776,6 @@ async fn detect_account_source(
             if latest.management_url() != probed_base_url
                 || latest.allow_private_network != probed_allow_private_network
                 || latest.new_api_user_id != probed_new_api_user_id
-                || latest.new_api_group != probed_new_api_group
             {
                 return Err(AdminError::new(
                     StatusCode::CONFLICT,
@@ -3140,197 +3133,6 @@ pub async fn sync_all_account_models(
         "errors": failed,
         "notice": notice,
     })))
-}
-
-/// 列出该账号可用的 New API 分组与倍率（§6.4 的"分组"下拉框）。
-///
-/// 解密访问令牌只在本进程内使用，绝不回吐；返回按倍率升序，最便宜的排前面。
-pub async fn account_multiplier_groups(
-    State(state): State<SharedState>,
-    _: Admin,
-    Path(id): Path<String>,
-) -> AdminResult<Json<Value>> {
-    let account = find_account(&state, &id).await?;
-    if account.multiplier_mode != MultiplierMode::NewApi {
-        return Err(AdminError::bad_request("只有 New API 自动倍率需要选择分组"));
-    }
-    // 账号凭据优先，其次站点级凭据（§6.4）。
-    let context = crate::multiplier::refresh::Context {
-        store: state.store.clone(),
-        cipher: state.cipher.clone(),
-        upstream: state.upstream.clone(),
-        registry: std::sync::Arc::clone(&state.runtime.multipliers),
-    };
-    let Some((token, user_id)) =
-        crate::multiplier::refresh::new_api_credentials(&context, &account)
-            .await
-            .map_err(AdminError::internal)?
-    else {
-        return Err(AdminError::bad_request(
-            "还缺少 New API 访问令牌与用户 ID：可在本账号填写，或在设置页按站点配置一次",
-        ));
-    };
-
-    let groups = crate::multiplier::probe::new_api_groups(
-        &state.upstream,
-        account.management_url(),
-        &token,
-        &user_id,
-        account.allow_private_network,
-    )
-    .await
-    .map_err(|error| {
-        AdminError::new(
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "拉取分组失败：{}",
-                crate::security::redact::text(&error.to_string())
-            ),
-        )
-    })?;
-    Ok(Json(json!({
-        "groups": groups
-            .iter()
-            .map(|group| json!({
-                "name": group.name,
-                "ratio": group.ratio,
-                "description": group.description,
-            }))
-            .collect::<Vec<_>>()
-    })))
-}
-
-/// 无状态预览：**不落库**地按给定凭据拉取 New API 分组，并解析出这把 Key 的档位。
-///
-/// 存在的理由是一个很具体的体验缺陷：账号必须先保存、再点开，才能拉分组。新建时
-/// 下拉框是禁用的（还没有账号 ID），于是 `new_api_group` 只能留空，后台就退回
-/// "可用分组最高档"的保守估算——现场症状是倍率显示 1X，而实际是 0.85x。
-///
-/// 这里让表单在**保存之前**就能把凭据发过来验证一次，顺带把分组与倍率一起带回去。
-/// 凭据只用于这一次请求，绝不写库、绝不进日志。
-pub async fn preview_new_api_groups(
-    State(state): State<SharedState>,
-    _: Admin,
-    Json(payload): Json<NewApiPreviewPayload>,
-) -> AdminResult<Json<Value>> {
-    let api_url = validate_base_url(&payload.base_url, payload.allow_private_network)?;
-    let base_url = validate_management_url(payload.management_url, payload.allow_private_network)?
-        .unwrap_or(api_url);
-    let context = crate::multiplier::refresh::Context {
-        store: state.store.clone(),
-        cipher: state.cipher.clone(),
-        upstream: state.upstream.clone(),
-        registry: std::sync::Arc::clone(&state.runtime.multipliers),
-    };
-
-    // 凭据来源与正式探测完全一致：表单里现填的优先，其次站点级凭据（§6.4）。
-    // 表单里可能只填了其中一项（比如令牌已存过、这次只想改用户 ID），所以
-    // 两项分别回落到已保存的值，而不是要求管理员再抄一遍。
-    let stored = context
-        .store
-        .new_api_site(&base_url)
-        .await
-        .map_err(AdminError::internal)?;
-    let token = match trimmed(payload.access_token) {
-        Some(token) => token,
-        None => match stored.as_ref() {
-            Some((_, sealed)) => decrypt_new_api_token(&state, sealed)?,
-            None => {
-                return Err(AdminError::bad_request(
-                    "请先填写 New API 访问令牌（个人设置页生成），或在设置页按站点配置一次",
-                ));
-            }
-        },
-    };
-    let user_id = trimmed(payload.user_id).or_else(|| stored.map(|(user_id, _)| user_id));
-    let Some(user_id) = user_id.filter(|id| !id.trim().is_empty()) else {
-        return Err(AdminError::bad_request(
-            "请先填写 New API 用户 ID（New-Api-User 请求头）",
-        ));
-    };
-
-    let groups = crate::multiplier::probe::new_api_groups(
-        &state.upstream,
-        &base_url,
-        &token,
-        &user_id,
-        payload.allow_private_network,
-    )
-    .await
-    .map_err(|error| {
-        AdminError::new(
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "拉取分组失败：{}",
-                crate::security::redact::text(&error.to_string())
-            ),
-        )
-    })?;
-
-    // 顺手解析出这把 Key 实际落在哪一档。解析失败不算错误——分组表已经拿到了，
-    // 管理员照样能手动选；只是"自动选中"这一步做不了。
-    let resolved = match crate::multiplier::probe::resolve_group_for_preview(
-        &state.upstream,
-        &base_url,
-        &token,
-        &user_id,
-        payload.api_key.as_deref(),
-        payload.allow_private_network,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            tracing::debug!(%error, "预览时未能解析 New API 分组归属，交由管理员手选");
-            None
-        }
-    };
-
-    let resolved_group = resolved.as_ref().map(|(name, _)| name.clone());
-    let resolved_ratio = resolved_group.as_ref().and_then(|name| {
-        groups
-            .iter()
-            .find(|group| &group.name == name)
-            .map(|group| group.ratio)
-    });
-
-    Ok(Json(json!({
-        "groups": groups
-            .iter()
-            .map(|group| json!({
-                "name": group.name,
-                "ratio": group.ratio,
-                "description": group.description,
-            }))
-            .collect::<Vec<_>>(),
-        "resolved_group": resolved_group,
-        "resolved_ratio": resolved_ratio,
-        "resolved_source": resolved.as_ref().map(|(_, source)| source.as_str()),
-    })))
-}
-
-/// 无状态预览的入参。
-#[derive(Deserialize)]
-pub struct NewApiPreviewPayload {
-    pub base_url: String,
-    /// 留空则管理地址跟随 API 地址。
-    pub management_url: Option<String>,
-    /// 留空则使用该管理地址已保存的站点令牌。
-    pub access_token: Option<String>,
-    pub user_id: Option<String>,
-    /// Key 池的第一把（或表单里现填的 Key），用于反查它绑定的分组。
-    pub api_key: Option<String>,
-    #[serde(default)]
-    pub allow_private_network: bool,
-}
-
-fn decrypt_new_api_token(state: &SharedState, sealed: &[u8]) -> AdminResult<String> {
-    let plaintext = state
-        .cipher
-        .open(sealed)
-        .map_err(|error| AdminError::internal(anyhow::anyhow!("{error}")))?;
-    String::from_utf8(plaintext.to_vec())
-        .map_err(|error| AdminError::internal(anyhow::anyhow!("{error}")))
 }
 
 // ------------------------------------------------- New API 站点级凭据（§6.4）
@@ -6770,7 +6572,7 @@ pub async fn copy_account(
         multiplier_mode: account.multiplier_mode,
         manual_multiplier: account.manual_multiplier,
         new_api_user_id: account.new_api_user_id.clone(),
-        new_api_group: account.new_api_group.clone(),
+        new_api_group: None,
         limits: account.limits,
         allow_private_network: account.allow_private_network,
         enabled: false,

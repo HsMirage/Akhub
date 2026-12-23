@@ -113,9 +113,8 @@ try {
   await form.getByLabel("倍率来源", { exact: true }).selectOption("new_api");
   await form.getByLabel("访问令牌", { exact: true }).fill("temporary-management-token");
   await form.getByLabel("用户 ID", { exact: true }).fill("42");
-  await form.getByRole("button", { name: "拉取分组", exact: true }).click();
-  await form.locator('select option[value="review"]').waitFor({ state: "attached" });
-  assert.equal(await form.getByLabel("分组名", { exact: true }).inputValue(), "review");
+  await form.getByText(/自动识别所属 New API 分组与倍率/).waitFor();
+  assert.equal(await form.getByRole("button", { name: "拉取分组", exact: true }).count(), 0);
   const split = await saveEdit(form);
   assert.equal(split.base_url, account.base_url);
   assert.equal(split.management_url, site);
@@ -124,8 +123,7 @@ try {
   await accountRow.getByTitle(`管理地址 · ${site}`).waitFor();
   await edit();
   assert.equal(await address.inputValue(), site);
-  await form.getByRole("button", { name: "拉取分组", exact: true }).click();
-  await form.locator('select option[value="review"]').waitFor({ state: "attached" });
+  await form.getByText(/当前自动识别分组：「review」/).waitFor();
   assert(adminPaths.includes("/api/user/self/groups"));
   assert(!modelPaths.some((path) => path.startsWith("/api/")));
   assert(!adminPaths.some((path) => path.startsWith("/v1/")));

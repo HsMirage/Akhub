@@ -10,7 +10,6 @@ import type {
   Limits,
   MediaCapability,
   MultiplierMode,
-  NewApiPreviewResult,
   Protocol,
 } from "../lib/types";
 import {
@@ -1543,8 +1542,15 @@ function MultiplierCell({
         )}
       </div>
       <div className="row" style={{ gap: 6 }}>
-        <span className="text-faint" style={{ fontSize: 11.5 }}>
+        <span
+          className="text-faint"
+          style={{ fontSize: 11.5 }}
+          title={account.multiplier_note ?? undefined}
+        >
           {MULTIPLIER_MODE_LABELS[account.multiplier_mode]}
+          {account.multiplier_mode === "new_api" &&
+            account.multiplier_group &&
+            ` · 分组 ${account.multiplier_group}`}
           {account.calibration !== "1" && ` · 校准 ×${account.calibration}`}
           {(account.call_price_models ?? 0) > 0 &&
             ` · ${account.call_price_models} 个按次`}
@@ -1610,75 +1616,6 @@ function AccountDrawer({
   const toast = useToast();
   const editing = account !== null;
 
-  // New API 分组下拉：点「拉取分组」时现场拉一次，不缓存过期数据。
-  const [groups, setGroups] = useState<{ name: string; ratio: string; description: string | null }[]>(
-    [],
-  );
-  const [groupsLoading, setGroupsLoading] = useState(false);
-  /** 上一次拉取时自动解析出的分组归属，用于在表单里说清"凭什么选中它"。 */
-  const [resolvedGroup, setResolvedGroup] = useState<{
-    name: string;
-    ratio: string | null;
-    source: string | null;
-  } | null>(null);
-
-  // 已保存的令牌只在对应管理地址使用。新站点在保存前可用新填令牌或该站点自身的凭据预览。
-  const previewGeneration = useRef(0);
-  const loadGroups = async () => {
-    const generation = ++previewGeneration.current;
-    setGroupsLoading(true);
-    try {
-      const keyDraft = keyDrafts.find((draft) => draft.api_key.trim())?.api_key.trim();
-      const result = account && !managementChanged && account.multiplier_mode === "new_api" &&
-          !form.new_api_token.trim() && (hasAccountToken || !keyDraft) && form.new_api_user_id === (account.new_api_user_id ?? "")
-        ? await api.multiplierGroups(account.id)
-        : await api.previewNewApiGroups({
-            base_url: form.base_url.trim(),
-            management_url: form.management_url.trim() || undefined,
-            access_token: form.new_api_token.trim() || undefined,
-            user_id: form.new_api_user_id.trim() || undefined,
-            api_key: keyDraft || undefined,
-            allow_private_network: form.allow_private_network,
-          });
-      if (generation !== previewGeneration.current) return;
-      setGroups(result.groups);
-      // 账号级接口只回分组表；无状态预览还会回"这把 Key 落在哪一档"。
-      const resolved: NewApiPreviewResult | null =
-        "resolved_group" in result ? (result as NewApiPreviewResult) : null;
-      setResolvedGroup(
-        resolved?.resolved_group
-          ? {
-              name: resolved.resolved_group,
-              ratio: resolved.resolved_ratio,
-              source: resolved.resolved_source,
-            }
-          : null,
-      );
-
-      if (result.groups.length === 0) {
-        toast.error("这个账号下没有可用分组");
-        return;
-      }
-      // 已经选过分组就不覆盖管理员的选择；只在空着的时候自动填。
-      const auto: string | null =
-        resolved?.resolved_group ?? (result.groups.length === 1 ? result.groups[0]!.name : null);
-      if (!form.new_api_group && auto) {
-        set("new_api_group", auto);
-        const ratio =
-          resolved?.resolved_ratio ?? result.groups.find((group) => group.name === auto)?.ratio;
-        toast.success(`已识别这把 Key 的分组为「${auto}」${ratio ? `（倍率 ${ratio}）` : ""}，已自动选中`);
-      } else if (resolved?.resolved_group) {
-        toast.success(`拉到 ${result.groups.length} 个分组；这把 Key 实际落在「${resolved.resolved_group}」`);
-      } else {
-        toast.success(`拉到 ${result.groups.length} 个分组，从下拉框里选一个`);
-      }
-    } catch (cause) {
-      if (generation === previewGeneration.current) toast.error(cause instanceof Error ? cause.message : "拉取分组失败");
-    } finally {
-      if (generation === previewGeneration.current) setGroupsLoading(false);
-    }
-  };
-
   const [isBackupTouched, setIsBackupTouched] = useState(false);
   const [mediaCapabilitiesTouched, setMediaCapabilitiesTouched] = useState(false);
   const [form, setForm] = useState({
@@ -1701,7 +1638,6 @@ function AccountDrawer({
     calibration: account?.calibration ?? "1",
     new_api_token: "",
     new_api_user_id: account?.new_api_user_id ?? "",
-    new_api_group: account?.new_api_group ?? "",
     rpm: account?.limits.rpm?.toString() ?? "",
     tpm: account?.limits.tpm?.toString() ?? "",
     max_concurrency: account?.limits.max_concurrency?.toString() ?? "",
@@ -1843,12 +1779,6 @@ function AccountDrawer({
   const managementAddress = form.management_url.trim() || form.base_url.trim();
   const managementChanged = Boolean(account &&
     normalizeSite(managementAddress) !== normalizeSite(account.management_url ?? account.base_url));
-  useEffect(() => {
-    previewGeneration.current++;
-    setGroups([]);
-    setResolvedGroup(null);
-    setGroupsLoading(false);
-  }, [managementAddress, form.new_api_user_id, form.new_api_token, form.multiplier_mode, keyDrafts]);
   const siteCredential = sites.find(
     (site) => normalizeSite(site.base_url) === normalizeSite(managementAddress),
   );
@@ -1860,8 +1790,6 @@ function AccountDrawer({
       !hasAccountToken,
   );
 
-  const needsSaveForPreview = Boolean(account && hasAccountToken && !form.new_api_token.trim() &&
-    (managementChanged || form.new_api_user_id !== (account.new_api_user_id ?? "") || account.multiplier_mode !== "new_api"));
   const needsNewApiToken =
     form.multiplier_mode === "new_api" &&
     !form.new_api_token.trim() &&
@@ -2047,10 +1975,8 @@ function AccountDrawer({
       multiplier_mode: form.multiplier_mode,
       manual_multiplier: form.manual_multiplier.trim() || "1",
       calibration: form.calibration.trim(),
-      // 空串就是清空：分组回到"自动识别"，用户 ID 回到继承站点级。写成
-      // undefined 会被后端读成"不改"，清不掉。
+      // 空串就是清空：用户 ID 回到继承站点级。写成 undefined 会被后端读成"不改"，清不掉。
       new_api_user_id: form.new_api_user_id.trim(),
-      new_api_group: form.new_api_group.trim(),
       limits,
       allow_private_network: form.allow_private_network,
       auto_sync: form.auto_sync,
@@ -2424,66 +2350,19 @@ function AccountDrawer({
                 )}
               </Field>
             </div>
-            <Field
-              label="分组名"
-              hint={needsSaveForPreview
-                ? "使用现有令牌时，请先保存管理配置再拉取分组。也可以填写新令牌直接预览。"
-                : "留空时自动识别这把 Key 的分组，点「拉取分组」可查看倍率。"}
-            >
-              {(id) => (
-                <div className="row" style={{ gap: 8 }}>
-                  {groups.length > 0 ? (
-                    <select
-                      id={id}
-                      className="select mono"
-                      value={form.new_api_group}
-                      onChange={(e) => set("new_api_group", e.target.value)}
-                    >
-                      <option value="">（留空：自动识别这把 Key 的分组）</option>
-                      {groups.map((group) => (
-                        <option key={group.name} value={group.name}>
-                          {group.name} · {group.ratio}
-                          {group.description ? ` · ${group.description}` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      id={id}
-                      className="input mono"
-                      value={form.new_api_group}
-                      onChange={(e) => set("new_api_group", e.target.value)}
-                      placeholder="default"
-                    />
-                  )}
-                  <Button
-                    variant="ghost"
-                    type="button"
-                    onClick={() => void loadGroups()}
-                    // 新建时也能拉：走无状态预览接口，不再要求"先保存再点开"。
-                    // 只要求"要么填了用户 ID、要么这个站点已配站点凭据"。
-                    disabled={groupsLoading || needsSaveForPreview || !managementAddress || (!form.new_api_user_id.trim() && !siteCredential)}
-                  >
-                    {groupsLoading && <span className="spinner" aria-hidden="true" />}
-                    {groupsLoading ? "拉取中…" : "拉取分组"}
-                  </Button>
-                </div>
-              )}
-            </Field>
-            {resolvedGroup && (
-              // 把"凭什么自动选中它"说清楚：分组名 + 来源 + 倍率。管理员据此判断
-              // 该不该信这个数，而不是只能看到一个来路不明的下拉框默认值。
-              <p className="text-faint" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
-                已识别：这把 Key 实际落在「{resolvedGroup.name}」
-                {resolvedGroup.ratio ? `，倍率 ${resolvedGroup.ratio}` : ""}
-                {resolvedGroup.source === "token"
-                  ? "（来自 Key 自身绑定的分组）"
-                  : resolvedGroup.source === "user"
-                    ? "（Key 未绑定分组，取自默认分组）"
-                    : ""}
-                。保存后后台按同一口径取倍率。
-              </p>
-            )}
+            <p className="text-faint" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
+              {account?.multiplier_mode === "new_api" && account.multiplier_group
+                ? `当前自动识别分组：「${account.multiplier_group}」（${
+                    account.multiplier_group_source === "token"
+                      ? "Key 绑定分组"
+                      : account.multiplier_group_source === "user"
+                        ? "用户默认分组"
+                        : account.multiplier_group_source === "highest_fallback"
+                          ? "未识别到具体分组，按最高档保守估算"
+                          : "自动识别"
+                  }）；修改 Key 或定时刷新时会自动更新。`
+                : "保存后将按当前 Key 自动识别所属 New API 分组与倍率，并随定时刷新自动更新（与 Sub2API 一致）。"}
+            </p>
           </>
         )}
 

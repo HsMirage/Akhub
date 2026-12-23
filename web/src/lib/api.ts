@@ -29,9 +29,6 @@ import type {
   StorageMaintenanceAction,
   StorageMaintenanceResponse,
   StorageStatsResponse,
-  NewApiGroupOption,
-  NewApiPreviewInput,
-  NewApiPreviewResult,
   NewApiSite,
   Sub2ApiSite,
   Sub2ApiSiteTestResult,
@@ -181,7 +178,7 @@ async function sendOnce<T>(
   // 后台版本检查、记录查询和调度评分不能替正在编辑的旧表单确认版本。
   // 概览随配置整批拉取。目录对话框则在冲突后显式重读自己的编辑基线。
   const readsConfig = path === "/overview" || /^\/accounts\/[^/]+\/models$/.test(path);
-  if ((method !== "GET" && path !== "/new-api/preview-groups") || readsConfig) {
+  if (method !== "GET" || readsConfig) {
     const parsed = Number(response.headers.get(CONFIG_VERSION_HEADER));
     // 允许重启后版本重置，但不能让在途旧响应倒退已保存的版本。
     if (Number.isSafeInteger(parsed) && parsed > 0 &&
@@ -241,7 +238,6 @@ export interface AccountInput {
   manual_multiplier?: string;
   new_api_token?: string;
   new_api_user_id?: string;
-  new_api_group?: string;
   limits?: Limits;
   allow_private_network?: boolean;
   enabled?: boolean;
@@ -372,17 +368,6 @@ export const api = {
     post<BatchMultiplierRefreshResult>("/accounts/refresh-multipliers"),
   /** 批量同步所有已启用且开启自动同步账号的上游模型（§16.2）。 */
   syncAllModels: () => post<BatchModelSyncResult>("/accounts/sync-models"),
-  /** 拉取该账号可用的 New API 分组（只读，不落库）。 */
-  multiplierGroups: (id: string) =>
-    request<{ groups: NewApiGroupOption[] }>(`/accounts/${id}/multiplier-groups`),
-  /**
-   * 保存**之前**按表单里的凭据预览 New API 分组（只读，不落库）。
-   *
-   * 新建账号时还没有账号 ID，账号级的 `multiplierGroups` 用不了；这个无状态
-   * 接口让表单当场就能验证凭据、把分组和倍率一起带回来，不必"先存再点开"。
-   */
-  previewNewApiGroups: (input: NewApiPreviewInput) =>
-    post<NewApiPreviewResult>("/new-api/preview-groups", input),
   /** 一键独立复制：停用状态的「名称 - 副本」，Key 重新加密（§6.4）。 */
   copyAccount: (id: string) => post<Account>(`/accounts/${id}/copy`),
   /**

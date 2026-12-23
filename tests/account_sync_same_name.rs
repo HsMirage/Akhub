@@ -522,7 +522,6 @@ async fn sync_new_api_token_and_reconciles_peer_targets() {
         "multiplier_mode": "new_api",
         "new_api_token": "newapi-secret-token",
         "new_api_user_id": "42",
-        "new_api_group": "vip",
         "auto_sync": true,
         "hide_original": true,
         "sync_same_name": true
@@ -536,7 +535,6 @@ async fn sync_new_api_token_and_reconciles_peer_targets() {
     assert_eq!(after2["multiplier_mode"], "new_api");
     assert_eq!(after2["has_new_api_token"], true);
     assert_eq!(after2["new_api_user_id"], "42");
-    assert_eq!(after2["new_api_group"], "vip");
     assert_eq!(after2["auto_sync"], true);
     assert_eq!(after2["hide_original"], true);
 
