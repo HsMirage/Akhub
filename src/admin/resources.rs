@@ -5852,6 +5852,7 @@ fn account_current_multiplier(state: &SharedState, account: &Account) -> Multipl
         .value
 }
 
+#[allow(clippy::too_many_arguments)]
 fn account_model_dto(
     account: &Account,
     group: Option<&Group>,

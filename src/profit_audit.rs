@@ -1367,6 +1367,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_target(
         id: &str,
         model_id: &str,
