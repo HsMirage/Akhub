@@ -609,6 +609,45 @@ pub fn check_eligibility_for_model(
     Ok((effective.value, choices))
 }
 
+/// 检查目标在忽略价格门控时是否具备发请求资格（有可用 Key、支持当前端点、且健康检查通过或仅临时可排队），
+/// 用于避免无 Key / 端点不兼容 / 熔断的目标在普通推理请求上触发无意义的按需补价。
+pub(crate) fn is_target_callable_ignoring_price(
+    target: &TargetView,
+    context: &Context<'_>,
+) -> bool {
+    let Ok(key) = resolve_key(context, target, context.bound_credential.as_deref()) else {
+        return false;
+    };
+    if endpoints::choices_with_media(
+        &target.account,
+        target.effective_media_capabilities(),
+        context.endpoint,
+        context.translation,
+        context.evidence,
+        context.allow_degrade,
+        context.now,
+        &[],
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let limits = health::AdmissionLimits {
+        account: target.account.limits,
+        key: key.limits,
+        target: target.target.limits,
+    };
+    let caller = health::Caller {
+        account_id: &target.account.id,
+        key_id: Some(key.credential_digest.as_str()),
+        target_id: &target.target.id,
+    };
+    match context.health.check(caller, limits) {
+        Ok(()) => true,
+        Err(reason) => reason.is_queueable(),
+    }
+}
+
 /// 只有真正归因于某把凭据的状态才附带 Key 摘要；目标级冷却（`Cooling`）按目标隔离，
 /// 不误标为 Key 冷却，同时让同模型的多个冷却目标能正常聚合成 `冷却中×N`。
 fn key_scope_digest(reason: health::Unavailable, digest: &str) -> Option<String> {

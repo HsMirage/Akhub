@@ -1170,8 +1170,9 @@ fn evaluate_snapshot(
                     }
                 }
             }
-            (compared > 0 && inverted == compared)
-                .then(|| BlockDecision::new(BlockKind::PriceExceeded, first_reason.unwrap_or_default()))
+            (compared > 0 && inverted == compared).then(|| {
+                BlockDecision::new(BlockKind::PriceExceeded, first_reason.unwrap_or_default())
+            })
         };
 
         if let Some(req_hint) = hint {
@@ -1557,7 +1558,9 @@ fn target_has_any_upstream_price(target: &TargetView) -> bool {
     target.manual_call_price.is_some()
         || target.manual_token_prices.is_any_set()
         || target.upstream_call_price.is_some()
-        || !target.upstream_price.is_empty()
+        || target.upstream_price.has_token_prices()
+        || target.upstream_price.has_any_call_price()
+        || target.upstream_price.has_any_video_price()
 }
 
 fn effective_upstream_billing_mode(target: &TargetView) -> PriceBillingMode {
@@ -1768,11 +1771,12 @@ fn implied_safe_multiplier_limit(
     None
 }
 
-/// 进程级下游定价快照注册表（带配置代次防止过期刷新覆盖新决策）。
+/// 进程级下游定价快照注册表（带配置代次防止过期刷新覆盖新决策，并串行化刷新避免同源退序）。
 pub struct Registry {
     current: ArcSwap<Snapshot>,
     generation: std::sync::atomic::AtomicU64,
     commit_lock: Mutex<()>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for Registry {
@@ -1787,6 +1791,7 @@ impl Registry {
             current: ArcSwap::from_pointee(Snapshot::disabled()),
             generation: std::sync::atomic::AtomicU64::new(0),
             commit_lock: Mutex::new(()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2123,13 +2128,14 @@ pub async fn save_config(
     Ok(())
 }
 
-/// 立即拉取下游 Sub2API 分组倍率与模型价格并更新注册表（提交前校验代次避免旧结果覆盖新配置）。
+/// 立即拉取下游 Sub2API 分组倍率与模型价格并更新注册表（串行化拉取与校验代次，避免并发刷新乱序覆盖）。
 pub async fn refresh_once(
     store: &Store,
     cipher: &Cipher,
     upstream: &UpstreamClient,
     registry: &Registry,
 ) -> Result<usize> {
+    let _refresh_guard = registry.refresh_lock.lock().await;
     let start_gen = registry.generation();
     let (cfg, token) = load_config(store, cipher).await?;
     if !cfg.enabled {
@@ -4431,5 +4437,48 @@ mod tests {
         assert_eq!(vid_req.call_price, Some(m("7.8")));
         assert_eq!(vid_req.call_price_tiers.get("480p"), Some(&m("5")));
         assert_eq!(vid_req.call_price_tiers.get("720p"), Some(&m("7.8")));
+    }
+
+    #[test]
+    fn billing_mode_without_numeric_prices_counts_as_missing_both() {
+        let now = 1_800_000_000i64;
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".to_string(),
+            fail_closed_on_missing_price: true,
+            fail_closed_on_stale: false,
+            ..Config::default()
+        };
+        let dg = DownstreamGroup {
+            id: 1,
+            name: "G".to_string(),
+            platform: String::new(),
+            rate_multiplier: m("1"),
+            peak: None,
+            image_rate_independent: false,
+            image_rate_multiplier: None,
+            video_rate_independent: false,
+            video_rate_multiplier: None,
+            tool_rate_independent: false,
+            tool_rate_multiplier: None,
+            models: HashMap::new(),
+        };
+        let reg = Registry::new();
+        reg.replace_success(&cfg, vec![dg], now);
+
+        let mut group = test_group("G", "1");
+        group.enforce_downstream_price = true;
+        let quote_only_mode = ModelPriceQuote {
+            billing_mode: PriceBillingMode::Image,
+            ..ModelPriceQuote::default()
+        };
+        let target = test_target("t1", "gpt-image-empty", None, quote_only_mode);
+        assert!(!target_has_any_upstream_price(&target));
+        let decision = reg
+            .view()
+            .evaluate_target_detailed(&group, &target, "gpt-image-empty", m("1"), None, now)
+            .expect("下游缺模型且上游仅有 billing_mode 无单价时应拦截");
+        assert_eq!(decision.kind, BlockKind::MissingPrice);
+        assert_eq!(decision.missing_scope, Some(MissingPriceScope::Both));
     }
 }

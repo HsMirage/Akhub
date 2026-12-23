@@ -1125,13 +1125,33 @@ pub(crate) fn parse_price_tiers_json(
 /// - `lookup(m) == Some(Some(p))`：明确为按次计费，基准单价为 `p`（尚未乘账号有效倍率）；
 /// - `lookup(m) == Some(None)`：明确在定价表中按倍率/Token 计费，不是按次模型；
 /// - `lookup(m) == None`：该模型未出现在站点定价表中。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PricingCatalog {
     exact: std::collections::HashMap<String, (Option<Multiplier>, Option<ModelPriceQuote>)>,
     prefixes: Vec<(String, Option<Multiplier>, Option<ModelPriceQuote>)>,
+    /// 该目录是否来自权威或已确认归属的分组匹配（而非模型重叠/多组推测回退）。
+    group_confirmed: bool,
+}
+
+impl Default for PricingCatalog {
+    fn default() -> Self {
+        Self {
+            exact: std::collections::HashMap::new(),
+            prefixes: Vec::new(),
+            group_confirmed: true,
+        }
+    }
 }
 
 impl PricingCatalog {
+    pub(crate) fn set_group_confirmed(&mut self, confirmed: bool) {
+        self.group_confirmed = confirmed;
+    }
+
+    pub(crate) fn is_group_confirmed(&self) -> bool {
+        self.group_confirmed
+    }
+
     pub fn insert_rule(&mut self, raw_name: &str, call_price: Option<Multiplier>) {
         self.insert_rule_with_quote(raw_name, call_price, None);
     }
@@ -2638,8 +2658,9 @@ pub(crate) fn parse_sub2api_plaza_body(
             }
         }
 
-        if let Some((winner, _)) = best_group {
+        if let Some((winner, score)) = best_group {
             let mut catalog = PricingCatalog::default();
+            catalog.set_group_confirmed(score.id_matched || score.group_name_matched);
             for (id, price, quote) in &winner.models {
                 catalog.insert_rule_with_quote(id, *price, quote.clone());
             }
@@ -2684,6 +2705,7 @@ pub(crate) fn parse_sub2api_plaza_body(
     }
 
     let mut catalog = PricingCatalog::default();
+    catalog.set_group_confirmed(false);
     for (id, (_, price, quote)) in best {
         catalog.insert_rule_with_quote(&id, price, quote);
     }

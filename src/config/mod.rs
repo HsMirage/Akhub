@@ -411,6 +411,14 @@ impl ConfigService {
     /// 旧的"这种从未存在过的配置。
     pub async fn reload(&self) -> Result<Arc<RuntimeConfig>> {
         let _switch = self.switch.lock().await;
+        self.reload_unlocked().await
+    }
+
+    pub(crate) async fn lock_switch(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.switch.lock().await
+    }
+
+    pub(crate) async fn reload_unlocked(&self) -> Result<Arc<RuntimeConfig>> {
         let mut tx = self.store.begin_config().await?;
         let candidate = assemble(&mut tx, false).await?;
         let revision = tx.revision().await?;
@@ -515,6 +523,21 @@ impl AppState {
             tracing::error!(error = %format!("{error:#}"), "配置已保存，但同步运行时状态失败");
         }
         Ok(value)
+    }
+
+    /// 与 `write_config` / `reload_config` 串行化读取同代分组与凭据池，
+    /// 保证热路径重载后不会把旧 Key 池配给新目标地址。
+    pub async fn load_consistent_group_and_credentials(
+        &self,
+        group_id: &str,
+    ) -> (
+        Option<Arc<GroupView>>,
+        Arc<crate::credential::CredentialPool>,
+    ) {
+        let _switch = self.config.switch.lock().await;
+        let group = self.config.current().group_by_id(group_id).map(Arc::clone);
+        let credentials = Arc::clone(&*self.runtime.credentials.current());
+        (group, credentials)
     }
 
     async fn after_config_switch(&self, config: &RuntimeConfig) -> Result<()> {

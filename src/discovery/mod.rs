@@ -1034,8 +1034,11 @@ async fn apply_call_price_resolution(
                 };
 
             for row in &catalog {
-                let (next_upstream, next_quote) =
-                    resolve_for_model(&row.upstream_model, row.upstream_call_price, &row.upstream_price);
+                let (next_upstream, next_quote) = resolve_for_model(
+                    &row.upstream_model,
+                    row.upstream_call_price,
+                    &row.upstream_price,
+                );
                 if next_upstream.is_some()
                     || next_quote.has_any_call_price()
                     || next_quote.has_any_video_price()
@@ -1051,12 +1054,17 @@ async fn apply_call_price_resolution(
                 }
             }
 
-            // 手动创建的调度目标可能尚未进入 `account_models` 目录；若本次拉到了有效报价，
-            // 补写入对应目录行，确保 `TargetView.upstream_price` 立刻可见且不改动既有调度目标。
+            // 仅对已启用且尚无 `account_models` 目录行的调度目标，使用**权威/分组已确认**的报价补写；
+            // 严禁扫描停用目标，严禁把模糊广场回退当成确认成本；若本次至少有一条新目标拿到确认价，
+            // 同时为该账号其余尚无目录行的启用目标补建空价目录行，避免后续启动核对将它们误删。
             let targets = tx.list_targets().await?;
             let missing_target_models: Vec<(String, String)> = targets
                 .into_iter()
-                .filter(|t| t.account_id == account.id && !seen_models.contains(&t.upstream_model))
+                .filter(|t| {
+                    t.enabled
+                        && t.account_id == account.id
+                        && !seen_models.contains(&t.upstream_model)
+                })
                 .map(|t| (t.logical_model_id, t.upstream_model))
                 .collect();
             if !missing_target_models.is_empty() {
@@ -1068,38 +1076,89 @@ async fn apply_call_price_resolution(
                     .collect();
                 let empty_quote = crate::multiplier::probe::ModelPriceQuote::default();
                 let discovered_at = now_unix();
+                let resolve_confirmed_for_new = |upstream_model: &str| match &resolution {
+                    PricingResolution::ModelCatalog(_) => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::SiteCatalog(site) if site.is_group_confirmed() => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::SiteCatalog(_) => (None, empty_quote.clone()),
+                    PricingResolution::Combined { site, .. } if site.is_group_confirmed() => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::Combined { models, .. } => {
+                        let next_upstream =
+                            models.get(upstream_model).and_then(|(price, _)| *price);
+                        let next_quote = match models.get(upstream_model) {
+                            Some((_, Some(q))) => {
+                                let mut next = q.clone();
+                                if next.call_price.is_none() {
+                                    next.call_price = next_upstream;
+                                }
+                                next
+                            }
+                            _ => crate::multiplier::probe::ModelPriceQuote {
+                                call_price: next_upstream,
+                                ..Default::default()
+                            },
+                        };
+                        (next_upstream, next_quote)
+                    }
+                };
+                let mut staged = Vec::with_capacity(missing_target_models.len());
+                let mut any_confirmed_price = false;
+                let mut staged_seen = std::collections::HashSet::new();
                 for (lm_id, upstream_model) in missing_target_models {
-                    if !seen_models.insert(upstream_model.clone()) {
+                    if !staged_seen.insert(upstream_model.clone()) {
                         continue;
                     }
-                    let (next_upstream, next_quote) =
-                        resolve_for_model(&upstream_model, None, &empty_quote);
-                    if next_upstream.is_none() && next_quote.is_empty() {
-                        continue;
-                    }
-                    if next_upstream.is_some()
+                    let (next_upstream, next_quote) = resolve_confirmed_for_new(&upstream_model);
+                    let has_price = next_upstream.is_some()
+                        || next_quote.has_token_prices()
                         || next_quote.has_any_call_price()
-                        || next_quote.has_any_video_price()
-                    {
-                        priced_models += 1;
+                        || next_quote.has_any_video_price();
+                    if has_price {
+                        any_confirmed_price = true;
                     }
                     let public_name = logical_names
                         .get(&lm_id)
                         .cloned()
                         .unwrap_or_else(|| upstream_model.clone());
-                    writes.push(AccountModelRow {
+                    staged.push((
                         upstream_model,
                         public_name,
-                        selected: true,
-                        excluded: false,
-                        missing: false,
-                        upstream_call_price: next_upstream,
-                        manual_call_price: None,
-                        manual_token_prices: Default::default(),
-                        media_capabilities: None,
-                        upstream_price: next_quote,
-                        discovered_at,
-                    });
+                        next_upstream,
+                        next_quote,
+                        has_price,
+                    ));
+                }
+                if any_confirmed_price {
+                    for (upstream_model, public_name, next_upstream, next_quote, has_price) in
+                        staged
+                    {
+                        seen_models.insert(upstream_model.clone());
+                        if has_price
+                            && (next_upstream.is_some()
+                                || next_quote.has_any_call_price()
+                                || next_quote.has_any_video_price())
+                        {
+                            priced_models += 1;
+                        }
+                        writes.push(AccountModelRow {
+                            upstream_model,
+                            public_name,
+                            selected: true,
+                            excluded: false,
+                            missing: false,
+                            upstream_call_price: next_upstream,
+                            manual_call_price: None,
+                            manual_token_prices: Default::default(),
+                            media_capabilities: None,
+                            upstream_price: next_quote,
+                            discovered_at,
+                        });
+                    }
                 }
             }
             if !writes.is_empty() {
@@ -1178,8 +1237,10 @@ async fn fetch_call_price_resolution(
                 .await
                 .unwrap_or_default();
             let mut account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
-            if account_models.is_empty() {
-                account_models = target_hint_models_for_account(state, &account.id);
+            for model in target_hint_models_for_account(state, &account.id) {
+                if !account_models.contains(&model) {
+                    account_models.push(model);
+                }
             }
 
             if let Ok((cat, _, _)) =
@@ -1337,8 +1398,10 @@ async fn fetch_call_price_resolution(
                 .await
                 .unwrap_or_default();
             let mut account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
-            if account_models.is_empty() {
-                account_models = target_hint_models_for_account(state, &account.id);
+            for model in target_hint_models_for_account(state, &account.id) {
+                if !account_models.contains(&model) {
+                    account_models.push(model);
+                }
             }
             match fetch_sub2api_plaza_with_hints(
                 state,

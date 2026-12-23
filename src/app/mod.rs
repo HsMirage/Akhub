@@ -678,11 +678,12 @@ impl AppState {
     ///
     /// Key 池必须一起重建：管理员刚改了凭据，热路径不能还拿着旧的那把。
     pub async fn reload_config(&self) -> Result<()> {
+        let _switch = self.config.lock_switch().await;
         // 恢复备份会换掉分组 Key 的 pepper；先换 pepper 再换配置快照，
         // 新快照里的摘要才对得上（§23.5）。
         self.key_digest
             .replace(crate::security::keyring::load_pepper(&self.store, &self.cipher).await?);
-        let config = self.config.reload().await?;
+        let config = self.config.reload_unlocked().await?;
         self.reload_credentials().await?;
         self.runtime.retain(&config);
         self.reseed_multipliers().await

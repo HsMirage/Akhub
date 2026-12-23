@@ -3370,7 +3370,7 @@ pub async fn save_sub2api_site(
             ));
         };
         state.price_sync.clear_all_upstream_cooldowns();
-    let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
+        let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
         audit(&state, &admin, "save_sub2api_site", &base_url).await;
         return Ok(Json(json!(summary)));
     };
