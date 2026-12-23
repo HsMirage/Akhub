@@ -433,10 +433,7 @@ async fn find_matching_sub2api_site(
     let records = state.store.list_sub2api_site_records().await?;
     for rec in records {
         let matched = rec.alias_urls.iter().any(|alias| {
-            alias.eq_ignore_ascii_case(&normalized_target)
-                || apex_key
-                    .as_deref()
-                    .is_some_and(|apex| alias.eq_ignore_ascii_case(apex))
+            alias == &normalized_target || apex_key.as_deref().is_some_and(|apex| alias == apex)
         });
         if matched {
             return Ok(Some(rec));
@@ -1025,6 +1022,36 @@ mod tests {
             locks
                 .get_pending("https://sub2api.example.com/Proxy")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn alias_matching_preserves_path_case_and_never_matches_wrong_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+
+        let panel = "https://panel.example.com";
+        let sealed = state.cipher.seal(b"rt_case_test").unwrap();
+        let aliases = vec!["https://edge.example.org/Proxy".to_string()];
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(panel, &sealed, None, None, Some(&aliases))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let matched = find_matching_sub2api_site(&state, "https://EDGE.EXAMPLE.ORG/Proxy/v1")
+            .await
+            .unwrap();
+        assert_eq!(matched.as_ref().map(|r| r.base_url.as_str()), Some(panel));
+
+        let wrong_case = find_matching_sub2api_site(&state, "https://edge.example.org/proxy/v1")
+            .await
+            .unwrap();
+        assert!(
+            wrong_case.is_none(),
+            "URL 路径大小写不同不得误命中另一站点别名"
         );
     }
 }

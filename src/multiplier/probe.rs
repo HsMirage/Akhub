@@ -1401,7 +1401,13 @@ async fn fetch_new_api_pricing_endpoint(
             // 安全边界：当推理子域（如 api.example.top）的 /api/pricing 返回 404/405/非 JSON 时，
             // 仅以匿名方式尝试主域公开定价（如 example.top/api/pricing），绝不向派生主域发送任何令牌或 Key。
             let fallbackable = is_not_found_error(&primary_err)
-                || primary_err.chain().any(|c| c.is::<NotThisApi>());
+                || primary_err.chain().any(|c| {
+                    c.is::<NotThisApi>()
+                        || c.downcast_ref::<crate::upstream::UpstreamError>()
+                            .is_some_and(|e| {
+                                matches!(e, crate::upstream::UpstreamError::NotJson(_))
+                            })
+                });
             if fallbackable && let Some(apex_origin) = derive_apex_origin(base_url) {
                 let primary_url = probe_url(base_url, "api/pricing").ok();
                 let apex_url = probe_url(&apex_origin, "api/pricing").ok();
@@ -1855,10 +1861,12 @@ pub(crate) fn parse_sub2api_public_aliases(body: &[u8], site_base_url: &str) -> 
         .into_iter()
         .filter(|raw| {
             let trimmed = raw.trim();
+            // 与备份恢复端 `validate_restorable` 保持完全一致的准入规则（拒绝含内嵌凭据/非法协议等 URL）。
             !trimmed.is_empty()
-                && reqwest::Url::parse(trimmed).ok().is_some_and(|u| {
-                    matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
-                })
+                && matches!(
+                    url_guard::validate_base_url(trimmed),
+                    Ok(_) | Err(url_guard::UrlGuardError::BlockedAddress(_))
+                )
         })
         .collect();
     crate::storage::config::normalize_sub2api_aliases(site_base_url, &valid)
@@ -1867,7 +1875,7 @@ pub(crate) fn parse_sub2api_public_aliases(body: &[u8], site_base_url: &str) -> 
 /// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）从 Sub2API `GET /api/v1/usage` 反推已结算 Token 模型的真实基础单价。
 ///
 /// 用于关闭了 `/api/v1/model-plaza`（返回 404）的 Sub2API 站点。
-/// 最多拉取 3 页（每页 100 条），命中全部目标模型或无更多页时提前结束。
+/// 最多拉取 3 页（每页 100 条），仅在不足一页或已达总条数时提前结束，确保不漏掉后页同分组/更大 Token 的优选样本。
 pub async fn sub2api_usage_prices_with_bearer(
     client: &UpstreamClient,
     site_base_url: &str,
@@ -1877,13 +1885,6 @@ pub async fn sub2api_usage_prices_with_bearer(
 ) -> Result<(PricingCatalog, usize)> {
     const MAX_PAGES: usize = 3;
     const PAGE_SIZE: usize = 100;
-
-    let wanted: std::collections::HashSet<String> = hint
-        .account_models
-        .iter()
-        .map(|m| m.trim().to_ascii_lowercase())
-        .filter(|m| !m.is_empty())
-        .collect();
 
     let mut all_items: Vec<serde_json::Value> = Vec::new();
     for page in 1..=MAX_PAGES {
@@ -1934,13 +1935,6 @@ pub async fn sub2api_usage_prices_with_bearer(
             .unwrap_or(0) as usize;
         if fetched < PAGE_SIZE || (total > 0 && page * PAGE_SIZE >= total) {
             break;
-        }
-        if !wanted.is_empty() {
-            let preview = parse_sub2api_usage_items(&all_items, hint);
-            let covered = wanted.iter().all(|m| preview.lookup_quote(m).is_some());
-            if covered {
-                break;
-            }
         }
     }
 
@@ -2120,19 +2114,27 @@ pub(crate) fn parse_sub2api_usage_items(
             continue;
         }
         // 标准 Sub2API 中四维费用之和等于未乘倍率的 total_cost；兼容少数魔改把折后价写入分项的情况。
-        let scale =
-            if total_cost > 0.0 && (sum_dims - total_cost).abs() <= (total_cost * 0.02).max(1e-6) {
-                1.0
-            } else if actual_cost > 0.0
-                && rate_mult > 0.0
-                && (sum_dims - actual_cost).abs() <= (actual_cost * 0.02).max(1e-6)
-            {
-                1.0 / rate_mult
-            } else if total_cost == 0.0 && actual_cost == 0.0 {
+        // 当 rate_multiplier != 1 时，使用紧密相对容差区分两种口径；若小额样本同时命中两种口径（存在歧义），跳过该样本。
+        let within_tol = |target: f64| (sum_dims - target).abs() <= (target * 0.02).max(1e-9);
+        let scale = if total_cost == 0.0 && actual_cost == 0.0 {
+            1.0
+        } else if (rate_mult - 1.0).abs() <= 1e-6 {
+            let matches_total = total_cost > 0.0 && within_tol(total_cost);
+            let matches_actual = actual_cost > 0.0 && within_tol(actual_cost);
+            if matches_total || matches_actual {
                 1.0
             } else {
                 continue;
-            };
+            }
+        } else {
+            let matches_total = total_cost > 0.0 && within_tol(total_cost);
+            let matches_actual = actual_cost > 0.0 && rate_mult > 0.0 && within_tol(actual_cost);
+            match (matches_total, matches_actual) {
+                (true, false) => 1.0,
+                (false, true) => 1.0 / rate_mult,
+                _ => continue,
+            }
+        };
 
         let group_matched = match (
             hint.group_id,
@@ -3684,8 +3686,10 @@ pub(crate) fn parse_fixed_billing_expr(expr: &str) -> Option<Multiplier> {
 ///
 /// 遇 `fixed(...)` 等按次计费调用返回 `None`（由 `parse_fixed_billing_expr` 负责）。
 pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<ModelPriceQuote> {
+    const MAX_EXPR_TOKENS: usize = 2048;
+
     let tokens = tokenize_billing_expr(expr)?;
-    if tokens.is_empty() {
+    if tokens.is_empty() || tokens.len() > MAX_EXPR_TOKENS {
         return None;
     }
     if tokens.iter().any(|tok| {
@@ -3703,50 +3707,119 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
         (m >= Multiplier::ZERO && m.raw() <= 10_000 * crate::domain::fixed::SCALE).then_some(m)
     };
 
+    fn strip_balanced_outer_parens(mut slice: &[ExprTok]) -> Option<&[ExprTok]> {
+        loop {
+            if slice.len() >= 2
+                && matches!(slice.first(), Some(ExprTok::Punct('(')))
+                && matches!(slice.last(), Some(ExprTok::Punct(')')))
+            {
+                let mut depth = 0usize;
+                let mut wraps_entire = true;
+                for (idx, tok) in slice.iter().enumerate() {
+                    match tok {
+                        ExprTok::Punct('(') => depth += 1,
+                        ExprTok::Punct(')') => {
+                            if depth == 0 {
+                                return None;
+                            }
+                            depth -= 1;
+                            if depth == 0 && idx + 1 < slice.len() {
+                                wraps_entire = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                if wraps_entire {
+                    slice = &slice[1..slice.len() - 1];
+                    continue;
+                }
+            }
+            return Some(slice);
+        }
+    }
+
+    fn add_dim(slot: &mut Option<Multiplier>, delta: Multiplier) -> Option<()> {
+        let prev = slot.map(Multiplier::raw).unwrap_or(0);
+        let next = prev.checked_add(delta.raw())?;
+        if next > 10_000 * crate::domain::fixed::SCALE {
+            return None;
+        }
+        *slot = Some(Multiplier::from_raw(next));
+        Some(())
+    }
+
+    /// 严格解析纯线性 Token 计费和式：`term ('+' term)*`，每个 term 必须为 `var * num` 或 `num * var`
+    /// （允许项或整体外层包平衡括号）。遇到整体乘除、减法、未知变量或函数调用一律返回 `None`，
+    /// 同维度重复项执行有界累加，绝不静默跳过或覆盖。
     fn parse_linear_token_terms(
         slice: &[ExprTok],
         parse_num: &dyn Fn(&str) -> Option<Multiplier>,
     ) -> Option<ModelPriceQuote> {
+        let slice = strip_balanced_outer_parens(slice)?;
+        if slice.is_empty() {
+            return None;
+        }
+
         let mut input: Option<Multiplier> = None;
         let mut output: Option<Multiplier> = None;
         let mut cache_read: Option<Multiplier> = None;
         let mut cache_write: Option<Multiplier> = None;
         let mut cache_write_1h: Option<Multiplier> = None;
 
-        let mut i = 0usize;
-        while i < slice.len() {
-            // 识别 `<ident> * <num>` 或 `<num> * <ident>`
-            let pair = if let (
-                Some(ExprTok::Ident(var)),
-                Some(ExprTok::Punct('*')),
-                Some(ExprTok::Num(num)),
-            ) = (slice.get(i), slice.get(i + 1), slice.get(i + 2))
-            {
-                Some((var.as_str(), num.as_str()))
-            } else if let (
-                Some(ExprTok::Num(num)),
-                Some(ExprTok::Punct('*')),
-                Some(ExprTok::Ident(var)),
-            ) = (slice.get(i), slice.get(i + 1), slice.get(i + 2))
-            {
-                Some((var.as_str(), num.as_str()))
-            } else {
-                None
-            };
-            if let Some((var, num)) = pair {
-                let price = parse_num(num)?;
-                match var.to_ascii_lowercase().as_str() {
-                    "p" | "prompt" | "input" => input = Some(price),
-                    "c" | "completion" | "output" => output = Some(price),
-                    "cr" | "cache_read" => cache_read = Some(price),
-                    "cc" | "cc5m" | "cache_creation" | "cache_write" => cache_write = Some(price),
-                    "cc1h" | "cache_creation_1h" => cache_write_1h = Some(price),
-                    _ => {}
+        let mut term_start = 0usize;
+        let mut depth = 0usize;
+        let mut terms: Vec<&[ExprTok]> = Vec::new();
+        for (idx, tok) in slice.iter().enumerate() {
+            match tok {
+                ExprTok::Punct('(') => depth += 1,
+                ExprTok::Punct(')') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
                 }
-                i += 3;
-                continue;
+                ExprTok::Punct('+') if depth == 0 => {
+                    if idx == term_start {
+                        return None;
+                    }
+                    terms.push(&slice[term_start..idx]);
+                    term_start = idx + 1;
+                }
+                _ => {}
             }
-            i += 1;
+        }
+        if depth != 0 || term_start >= slice.len() {
+            return None;
+        }
+        terms.push(&slice[term_start..]);
+
+        for raw_term in terms {
+            let term = strip_balanced_outer_parens(raw_term)?;
+            let (var, num) = match term {
+                [ExprTok::Ident(var), ExprTok::Punct('*'), ExprTok::Num(num)]
+                | [ExprTok::Num(num), ExprTok::Punct('*'), ExprTok::Ident(var)] => {
+                    (var.as_str(), num.as_str())
+                }
+                _ => return None,
+            };
+            let price = parse_num(num)?;
+            match var.to_ascii_lowercase().as_str() {
+                "p" | "prompt" | "input" => add_dim(&mut input, price)?,
+                "c" | "completion" | "output" => add_dim(&mut output, price)?,
+                "cr" | "cache_read" => add_dim(&mut cache_read, price)?,
+                "cc" | "cc5m" | "cache_creation" | "cache_write" => {
+                    add_dim(&mut cache_write, price)?
+                }
+                "cc1h" | "cache_creation_1h" => add_dim(&mut cache_write_1h, price)?,
+                // 扩展长缓存写入（12h）不覆盖 5m/1h 基准缓存写价，但属于合法 Token 计费项。
+                "cc12h" | "cache_creation_12h" => {}
+                _ => return None,
+            }
         }
 
         if input.is_none() && output.is_none() {
@@ -3764,16 +3837,19 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
         })
     }
 
-    // 提取所有 `tier("label", <expr>)` 档位
+    // 单次线性扫描提取所有 `tier("label", <expr>)` 档位；遇到未闭合 `tier(` 或不可解析档位立即放弃。
     let mut tiers: Vec<(String, ModelPriceQuote)> = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         if let ExprTok::Ident(ident) = &tokens[i]
             && ident.eq_ignore_ascii_case("tier")
             && matches!(tokens.get(i + 1), Some(ExprTok::Punct('(')))
-            && let Some(ExprTok::Str(label)) = tokens.get(i + 2)
-            && matches!(tokens.get(i + 3), Some(ExprTok::Punct(',')))
         {
+            let (Some(ExprTok::Str(label)), Some(ExprTok::Punct(','))) =
+                (tokens.get(i + 2), tokens.get(i + 3))
+            else {
+                return None;
+            };
             let body_start = i + 4;
             let mut depth = 1usize;
             let mut j = body_start;
@@ -3787,13 +3863,13 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
                     j += 1;
                 }
             }
-            if depth == 0 {
-                if let Some(quote) = parse_linear_token_terms(&tokens[body_start..j], &parse_num) {
-                    tiers.push((label.clone(), quote));
-                }
-                i = j + 1;
-                continue;
+            if depth != 0 {
+                return None;
             }
+            let quote = parse_linear_token_terms(&tokens[body_start..j], &parse_num)?;
+            tiers.push((label.clone(), quote));
+            i = j + 1;
+            continue;
         }
         i += 1;
     }
@@ -3806,7 +3882,7 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
     }
 
     // 1. 若同时存在 peak 与 off_peak 档位，按 Asia/Shanghai 工作日/小时条件选择当前生效档；
-    //    无法确认时段条件时保守取 peak 档，避免低估成本。
+    //    无法完整确认时段条件时保守取 peak 档，避免低估成本。
     let peak_idx = tiers
         .iter()
         .position(|(label, _)| label.trim().eq_ignore_ascii_case("peak"));
@@ -3815,12 +3891,7 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
         l == "off_peak" || l == "offpeak" || l == "off-peak"
     });
     if let (Some(p_i), Some(o_i)) = (peak_idx, off_peak_idx) {
-        let lower_expr = expr.to_ascii_lowercase();
-        let is_peak_now = if lower_expr.contains("asia/shanghai") {
-            eval_shanghai_peak_predicate(&lower_expr, now_unix).unwrap_or(true)
-        } else {
-            true
-        };
+        let is_peak_now = eval_shanghai_peak_predicate(&tokens, now_unix).unwrap_or(true);
         return Some(tiers.swap_remove(if is_peak_now { p_i } else { o_i }).1);
     }
 
@@ -3835,63 +3906,162 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
     Some(tiers.remove(0).1)
 }
 
-/// 评估常见的 `Asia/Shanghai` 工作日与小时范围高峰谓词；遇不认识的结构返回 `None` 交由调用方保守回退。
-fn eval_shanghai_peak_predicate(lower_expr: &str, now_unix: i64) -> Option<bool> {
+/// 严格评估三元表达式 `?` 之前的 `Asia/Shanghai` 高峰布尔谓词。
+///
+/// 仅当整个条件表达式被完整识别且全部消耗时返回 `Some(bool)`；任何未知函数、非 `Asia/Shanghai`
+/// 时区、未闭合括号或未识别操作符一律返回 `None`，交由调用方保守回退到 `peak` 档。
+fn eval_shanghai_peak_predicate(tokens: &[ExprTok], now_unix: i64) -> Option<bool> {
+    let q_pos = tokens
+        .iter()
+        .position(|t| matches!(t, ExprTok::Punct('?')))?;
+    let cond = &tokens[..q_pos];
+    if cond.is_empty() {
+        return None;
+    }
+
     let shanghai_secs = now_unix.saturating_add(8 * 3600);
     let dt = time::OffsetDateTime::from_unix_timestamp(shanghai_secs).ok()?;
     let weekday = dt.weekday().number_from_monday() as i64; // 1=Mon..7=Sun
     let hour = dt.hour() as i64;
 
-    // 检查是否限定工作日 Mon..Fri（`weekday(...) >= 1 && weekday(...) <= 5` 或 `isWeekday(...)`）
-    if lower_expr.contains("weekday") {
-        let is_mon_fri_rule = lower_expr.contains("isweekday(")
-            || (lower_expr.contains(">= 1") && lower_expr.contains("<= 5"));
-        if !is_mon_fri_rule {
-            return None;
+    struct PredParser<'a> {
+        tokens: &'a [ExprTok],
+        pos: usize,
+        weekday: i64,
+        hour: i64,
+    }
+
+    impl<'a> PredParser<'a> {
+        fn parse_or(&mut self) -> Option<bool> {
+            let mut acc = self.parse_and()?;
+            while matches!(
+                (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)),
+                (Some(ExprTok::Punct('|')), Some(ExprTok::Punct('|')))
+            ) {
+                self.pos += 2;
+                let rhs = self.parse_and()?;
+                acc = acc || rhs;
+            }
+            Some(acc)
         }
-        if !(1..=5).contains(&weekday) {
-            return Some(false);
+
+        fn parse_and(&mut self) -> Option<bool> {
+            let mut acc = self.parse_atom()?;
+            while matches!(
+                (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)),
+                (Some(ExprTok::Punct('&')), Some(ExprTok::Punct('&')))
+            ) {
+                self.pos += 2;
+                let rhs = self.parse_atom()?;
+                acc = acc && rhs;
+            }
+            Some(acc)
+        }
+
+        fn parse_shanghai_call(&mut self, func_name: &str) -> Option<()> {
+            let ExprTok::Ident(ident) = self.tokens.get(self.pos)? else {
+                return None;
+            };
+            if !ident.eq_ignore_ascii_case(func_name) {
+                return None;
+            }
+            if !matches!(self.tokens.get(self.pos + 1), Some(ExprTok::Punct('('))) {
+                return None;
+            }
+            let ExprTok::Str(tz) = self.tokens.get(self.pos + 2)? else {
+                return None;
+            };
+            if !tz.trim().eq_ignore_ascii_case("Asia/Shanghai") {
+                return None;
+            }
+            if !matches!(self.tokens.get(self.pos + 3), Some(ExprTok::Punct(')'))) {
+                return None;
+            }
+            self.pos += 4;
+            Some(())
+        }
+
+        fn parse_cmp_int(&mut self, lhs: i64) -> Option<bool> {
+            let op = match (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)) {
+                (Some(ExprTok::Punct('>')), Some(ExprTok::Punct('='))) => {
+                    self.pos += 2;
+                    ">="
+                }
+                (Some(ExprTok::Punct('<')), Some(ExprTok::Punct('='))) => {
+                    self.pos += 2;
+                    "<="
+                }
+                (Some(ExprTok::Punct('=')), Some(ExprTok::Punct('='))) => {
+                    self.pos += 2;
+                    "=="
+                }
+                (Some(ExprTok::Punct('!')), Some(ExprTok::Punct('='))) => {
+                    self.pos += 2;
+                    "!="
+                }
+                (Some(ExprTok::Punct('>')), _) => {
+                    self.pos += 1;
+                    ">"
+                }
+                (Some(ExprTok::Punct('<')), _) => {
+                    self.pos += 1;
+                    "<"
+                }
+                _ => return None,
+            };
+            let ExprTok::Num(num_str) = self.tokens.get(self.pos)? else {
+                return None;
+            };
+            let rhs = num_str.parse::<i64>().ok()?;
+            self.pos += 1;
+            Some(match op {
+                ">=" => lhs >= rhs,
+                "<=" => lhs <= rhs,
+                "==" => lhs == rhs,
+                "!=" => lhs != rhs,
+                ">" => lhs > rhs,
+                "<" => lhs < rhs,
+                _ => return None,
+            })
+        }
+
+        fn parse_atom(&mut self) -> Option<bool> {
+            if matches!(self.tokens.get(self.pos), Some(ExprTok::Punct('('))) {
+                self.pos += 1;
+                let inner = self.parse_or()?;
+                if !matches!(self.tokens.get(self.pos), Some(ExprTok::Punct(')'))) {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(inner);
+            }
+            let ExprTok::Ident(ident) = self.tokens.get(self.pos)? else {
+                return None;
+            };
+            if ident.eq_ignore_ascii_case("isweekday") {
+                self.parse_shanghai_call("isweekday")?;
+                return Some((1..=5).contains(&self.weekday));
+            }
+            if ident.eq_ignore_ascii_case("weekday") {
+                self.parse_shanghai_call("weekday")?;
+                return self.parse_cmp_int(self.weekday);
+            }
+            if ident.eq_ignore_ascii_case("hour") {
+                self.parse_shanghai_call("hour")?;
+                return self.parse_cmp_int(self.hour);
+            }
+            None
         }
     }
 
-    // 解析所有 `hour("asia/shanghai") >= A && hour("asia/shanghai") < B` 区间
-    let mut intervals: Vec<(i64, i64)> = Vec::new();
-    let mut rest = lower_expr;
-    while let Some(pos) = rest.find("hour(") {
-        let after = &rest[pos + 5..];
-        let Some(ge_pos) = after.find(">=") else {
-            break;
-        };
-        let after_ge = after[ge_pos + 2..].trim_start();
-        let start_digits: String = after_ge
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        let Some(lt_pos) = after_ge.find('<') else {
-            break;
-        };
-        let is_le = after_ge[lt_pos..].starts_with("<=");
-        let after_lt = after_ge[lt_pos + if is_le { 2 } else { 1 }..].trim_start();
-        let end_digits: String = after_lt
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let (Ok(start_h), Ok(end_h)) = (start_digits.parse::<i64>(), end_digits.parse::<i64>()) {
-            let exclusive_end = if is_le { end_h + 1 } else { end_h };
-            intervals.push((start_h, exclusive_end));
-            rest = after_lt;
-        } else {
-            break;
-        }
-    }
-    if intervals.is_empty() {
-        return None;
-    }
-    Some(
-        intervals
-            .into_iter()
-            .any(|(start_h, end_h)| hour >= start_h && hour < end_h),
-    )
+    let mut parser = PredParser {
+        tokens: cond,
+        pos: 0,
+        weekday,
+        hour,
+    };
+    let result = parser.parse_or()?;
+    (parser.pos == cond.len()).then_some(result)
 }
 
 fn is_non_call_usage_ident(raw: &str) -> bool {
@@ -5668,12 +5838,26 @@ mod tests {
         assert_eq!(simple.cache_write_per_mtok, None);
 
         // 2. 上下文分档（0_272k vs 272k）+ cc1h/cc12h 回退到 cache_write
-        let ctx_expr = r#"tier("0_272k", p <= 272000, p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125 + cc12h * 5) ?? tier("272k", p > 272000, p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25)"#;
+        let ctx_expr = r#"((len <= 272000)) ? (tier("0_272k", p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125 + cc12h * 5)) : (tier("272k", p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25))"#;
         let ctx_q = parse_token_billing_expr_at(ctx_expr, 1_766_300_400).expect("ctx tier");
         assert_eq!(ctx_q.input_per_mtok, Some(multiplier("2.5")));
         assert_eq!(ctx_q.output_per_mtok, Some(multiplier("15")));
         assert_eq!(ctx_q.cache_read_per_mtok, Some(multiplier("0.25")));
         assert_eq!(ctx_q.cache_write_per_mtok, Some(multiplier("3.125")));
+
+        // 2b. 同一维度多项累加 + 整体乘数/未支持运算返回 None + 未闭合 tier( 快速返回 None
+        let dup_dim =
+            parse_token_billing_expr_at(r#"tier("base", p * 1 + p * 2 + c * 8)"#, 1_766_300_400)
+                .expect("duplicate dim should accumulate");
+        assert_eq!(dup_dim.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(dup_dim.output_per_mtok, Some(multiplier("8")));
+        assert!(
+            parse_token_billing_expr_at(r#"tier("base", (p * 2 + c * 8) * 2)"#, 1_766_300_400)
+                .is_none(),
+            "带整体乘数的非线性表达不得低估返回 2/8"
+        );
+        let many_unclosed = r#"tier("a", p * 1 "#.repeat(64);
+        assert!(parse_token_billing_expr_at(&many_unclosed, 1_766_300_400).is_none());
 
         // 3. Asia/Shanghai 工作日峰值/非峰值分档（匹配常见双高峰段三元写法）
         let peak_expr = r#"weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", p * 1.2 + c * 4.8 + cr * 0.24 + cc * 1.5) : tier("off_peak", p * 0.6 + c * 2.4 + cr * 0.12 + cc * 0.75)"#;
@@ -5715,6 +5899,27 @@ mod tests {
         let q_unknown =
             parse_token_billing_expr_at(unknown_tz_expr, mon_off).expect("unknown tz conservative");
         assert_eq!(q_unknown.input_per_mtok, Some(multiplier("2")));
+
+        // 含单边上界 `|| hour("Asia/Shanghai") >= 22`：23:00 CST 必须识别为 peak，不可因局部解析误判 off_peak
+        let late_peak_expr = r#"(hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18) || hour("Asia/Shanghai") >= 22 ? tier("peak", p * 3 + c * 12) : tier("off_peak", p * 1 + c * 4)"#;
+        let q_late_peak =
+            parse_token_billing_expr_at(late_peak_expr, mon_off).expect("23:00 CST should be peak");
+        assert_eq!(q_late_peak.input_per_mtok, Some(multiplier("3")));
+        let mon_20 = time::OffsetDateTime::parse(
+            "2026-12-21T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp();
+        let q_late_off = parse_token_billing_expr_at(late_peak_expr, mon_20)
+            .expect("20:00 CST should be off_peak");
+        assert_eq!(q_late_off.input_per_mtok, Some(multiplier("1")));
+
+        // 含未知子谓词时必须整体返回 None 触发保守 peak 回退，不得返回 off_peak
+        let partial_unknown = r#"(hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18) || holiday("Asia/Shanghai") ? tier("peak", p * 3 + c * 12) : tier("off_peak", p * 1 + c * 4)"#;
+        let q_partial = parse_token_billing_expr_at(partial_unknown, mon_20)
+            .expect("partial unknown must conservatively pick peak");
+        assert_eq!(q_partial.input_per_mtok, Some(multiplier("3")));
 
         // 4. 固定按次表达式不应误识别为 Token 单价
         assert!(parse_token_billing_expr_at("fixed(0.05)", mon_peak).is_none());
@@ -5845,6 +6050,30 @@ mod tests {
                 "actual_cost": 0.3,
                 "rate_multiplier": 0.5
             }),
+            // 小额乘后分项样本：不能因宽松绝对容差误判为 scale=1（0.0025/0.025），必须准确还原为 0.005/0.05
+            json!({
+                "model": "tiny-post-mult",
+                "group_id": 12,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "input_cost": 0.00000025,
+                "output_cost": 0.00000025,
+                "total_cost": 0.000001,
+                "actual_cost": 0.0000005,
+                "rate_multiplier": 0.5
+            }),
+            // 极小歧义样本（同时落在 total_cost 与 actual_cost 容差内）：必须跳过，不得猜测 scale=1
+            json!({
+                "model": "tiny-ambiguous",
+                "group_id": 12,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "input_cost": 0.00000000025,
+                "output_cost": 0.00000000025,
+                "total_cost": 0.000000001,
+                "actual_cost": 0.0000000005,
+                "rate_multiplier": 0.5
+            }),
         ];
 
         let hint = Sub2ApiPlazaHint {
@@ -5870,6 +6099,13 @@ mod tests {
         assert_eq!(ds.input_per_mtok, Some(multiplier("2")));
         assert_eq!(ds.output_per_mtok, Some(multiplier("8")));
 
+        let tiny = catalog
+            .lookup_quote("tiny-post-mult")
+            .expect("tiny-post-mult quote");
+        assert_eq!(tiny.input_per_mtok, Some(multiplier("0.005")));
+        assert_eq!(tiny.output_per_mtok, Some(multiplier("0.05")));
+        assert!(catalog.lookup_quote("tiny-ambiguous").is_none());
+
         assert!(catalog.lookup_quote("should-skip-inflight").is_none());
         assert!(catalog.lookup_quote("should-skip-long-ctx").is_none());
         assert!(catalog.lookup_quote("should-skip-image").is_none());
@@ -5885,7 +6121,9 @@ mod tests {
                 "custom_endpoints": [
                     {"name": "推理主域", "endpoint": "https://edge.example.top/"},
                     {"name": "重复项", "endpoint": "HTTPS://EDGE.EXAMPLE.TOP/v1"},
-                    {"name": "子域", "endpoint": "https://api.panel.example.com"}
+                    {"name": "子域", "endpoint": "https://api.panel.example.com"},
+                    {"name": "含内嵌凭据必须被拒", "endpoint": "https://user:pass@evil.example.com"},
+                    {"name": "非法协议必须被拒", "endpoint": "ftp://bad.example.com"}
                 ]
             }
         });

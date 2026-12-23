@@ -1069,7 +1069,7 @@ async fn new_api_tiered_expr_pricing_syncs_token_prices_end_to_end() {
                             "model_ratio": 37.5,
                             "completion_ratio": 1,
                             "billing_mode": "tiered_expr",
-                            "billing_expr": r#"tier("0_272k", p <= 272000, p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125) ?? tier("272k", p > 272000, p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25)"#
+                            "billing_expr": r#"((len <= 272000)) ? (tier("0_272k", p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125)) : (tier("272k", p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25))"#
                         }
                     ]
                 }))

@@ -1776,7 +1776,7 @@ impl Store {
                 let alias_urls: Vec<String> = row
                     .try_get::<Option<String>, _>("alias_urls")?
                     .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                    .map(|list| crate::storage::config::normalize_sub2api_aliases(&base_url, &list))
+                    .map(|list| crate::storage::config::canonical_sub2api_aliases(&base_url, &list))
                     .unwrap_or_default();
                 Ok(serde_json::json!({
                     "base_url": base_url,
@@ -2160,12 +2160,12 @@ impl Store {
                         .collect()
                 })
                 .unwrap_or_default();
-            let normalized_aliases =
-                crate::storage::config::normalize_sub2api_aliases(&base_url, &alias_urls_raw);
-            let encoded_aliases = if normalized_aliases.is_empty() {
+            let canonical_aliases =
+                crate::storage::config::canonical_sub2api_aliases(&base_url, &alias_urls_raw);
+            let encoded_aliases = if canonical_aliases.is_empty() {
                 None
             } else {
-                serde_json::to_string(&normalized_aliases).ok()
+                serde_json::to_string(&canonical_aliases).ok()
             };
             next_site_gen = next_site_gen.saturating_add(1);
             sqlx::query(

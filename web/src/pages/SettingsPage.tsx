@@ -389,6 +389,7 @@ export function Settings({
   const [sub2RefreshToken, setSub2RefreshToken] = useState("");
   const [sub2AccessToken, setSub2AccessToken] = useState("");
   const [sub2AliasUrls, setSub2AliasUrls] = useState("");
+  const [sub2AliasUrlsDirty, setSub2AliasUrlsDirty] = useState(false);
   const [sub2Saving, setSub2Saving] = useState(false);
   const [testingSub2Site, setTestingSub2Site] = useState<string | null>(null);
   const [deletingSub2Site, setDeletingSub2Site] = useState<string | null>(null);
@@ -591,16 +592,21 @@ export function Settings({
     const submittedRt = sub2RefreshToken;
     const submittedAt = sub2AccessToken;
     const submittedAliases = parseSub2AliasUrls(sub2AliasUrls);
+    // 仅当管理员主动编辑过别名输入框，或仅更新别名（留空 refresh_token）时才提交 alias_urls，
+    // 避免未编辑的空表单覆盖「测试连接」刚自动发现的关联域名。
+    const aliasesToSend =
+      sub2AliasUrlsDirty || !submittedRt.trim() ? submittedAliases : undefined;
     setSub2Saving(true);
     try {
       await api.saveSub2ApiSite(
         submittedUrl.trim(),
         submittedRt.trim() || undefined,
         submittedAt.trim() || undefined,
-        submittedAliases,
+        aliasesToSend,
       );
       setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
       setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
+      setSub2AliasUrlsDirty(false);
       await loadSub2Sites();
       toast.success(
         submittedRt.trim()
@@ -619,6 +625,12 @@ export function Settings({
     try {
       const result = await api.testSub2ApiSite(baseUrl);
       await loadSub2Sites();
+      if (
+        !sub2AliasUrlsDirty &&
+        normalizedSub2InputKey === result.site.base_url
+      ) {
+        setSub2AliasUrls((result.site.alias_urls ?? []).join("\n"));
+      }
       if (result.source === "usage_fallback") {
         toast.success(
           result.models > 0
@@ -1447,6 +1459,7 @@ export function Settings({
                                 setSub2RefreshToken("");
                                 setSub2AccessToken("");
                                 setSub2AliasUrls((site.alias_urls ?? []).join("\n"));
+                                setSub2AliasUrlsDirty(false);
                               }}
                             >
                               更新
@@ -1538,7 +1551,10 @@ export function Settings({
                     rows={2}
                     disabled={sub2Saving}
                     value={sub2AliasUrls}
-                    onChange={(event) => setSub2AliasUrls(event.target.value)}
+                    onChange={(event) => {
+                      setSub2AliasUrls(event.target.value);
+                      setSub2AliasUrlsDirty(true);
+                    }}
                     placeholder="例如：https://api-proxy.example.net"
                   />
                 )}

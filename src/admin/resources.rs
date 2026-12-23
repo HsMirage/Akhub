@@ -3341,6 +3341,14 @@ pub async fn save_sub2api_site(
 
     let validated_aliases: Option<Vec<String>> = match payload.alias_urls {
         Some(raw_aliases) => {
+            // 若更新已有站点，前端会回传已规范化别名键（如 `/proxy/v1`），已命中的键不再二次剥离 `/v1`。
+            let existing_aliases: std::collections::HashSet<String> = state
+                .store
+                .sub2api_site(&base_url)
+                .await
+                .map_err(AdminError::internal)?
+                .map(|rec| rec.alias_urls.into_iter().collect())
+                .unwrap_or_default();
             let mut cleaned = Vec::with_capacity(raw_aliases.len());
             for raw_alias in raw_aliases {
                 let trimmed_alias = raw_alias.trim();
@@ -3357,9 +3365,16 @@ pub async fn save_sub2api_site(
                         "关联推理域名 {trimmed_alias} 不可用：{error}"
                     )));
                 }
-                cleaned.push(trimmed_alias.to_string());
+                let canonical = crate::storage::config::canonical_sub2api_site_key(trimmed_alias);
+                if existing_aliases.contains(&canonical) {
+                    cleaned.push(canonical);
+                } else {
+                    cleaned.push(crate::storage::config::normalize_sub2api_site(
+                        trimmed_alias,
+                    ));
+                }
             }
-            Some(crate::storage::config::normalize_sub2api_aliases(
+            Some(crate::storage::config::canonical_sub2api_aliases(
                 &base_url, &cleaned,
             ))
         }

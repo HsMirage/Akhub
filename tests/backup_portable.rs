@@ -328,11 +328,14 @@ async fn sub2api_site_alias_urls_roundtrip_legacy_default_and_reject_invalid() {
         .unwrap();
     add_group(&src, "主力").await;
     let sealed_rt = src.cipher.seal(b"rt_alias_test").unwrap();
-    let aliases = vec![
-        "HTTPS://API-Edge.Example.NET/v1/".to_string(),
-        "https://panel.example.com".to_string(), // 与主站点相同，归一化时自动去重移除
-        "https://proxy.example.org/".to_string(),
-    ];
+    let aliases = akhub::storage::config::normalize_sub2api_aliases(
+        "https://panel.example.com",
+        &[
+            "HTTPS://API-Edge.Example.NET/v1/".to_string(),
+            "https://panel.example.com".to_string(), // 与主站点相同，归一化时自动去重移除
+            "https://proxy.example.org/Proxy/v1/v1".to_string(), // 仅入口剥离一次 -> /Proxy/v1，后续存储与备份不得二次剥离
+        ],
+    );
     let mut tx = src.store.begin_config().await.unwrap();
     tx.upsert_sub2api_site(
         "https://panel.example.com",
@@ -366,7 +369,7 @@ async fn sub2api_site_alias_urls_roundtrip_legacy_default_and_reject_invalid() {
         restored.alias_urls,
         vec![
             "https://api-edge.example.net".to_string(),
-            "https://proxy.example.org".to_string(),
+            "https://proxy.example.org/Proxy/v1".to_string(),
         ]
     );
 
