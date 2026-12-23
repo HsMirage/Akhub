@@ -800,7 +800,7 @@ impl View {
         Some(mul_floor(down_base, down_mult))
     }
 
-    /// 查询下游 Sub2API 在当前模型下的有效售价与分档售价摘要（已乘对应倍率并向下取整）。
+    /// 查询下游 Sub2API 在当前模型下的有效售价与分档售价摘要（仅在全局与分组门控均开启时返回，用于门控/限价语义）。
     pub fn effective_sell_quote(
         &self,
         group: &Group,
@@ -808,8 +808,33 @@ impl View {
         upstream_model: &str,
         now_unix: i64,
     ) -> Option<DownstreamSellSummary> {
+        self.sell_quote_inner(group, logical_model_name, upstream_model, now_unix, true)
+    }
+
+    /// 查询下游 Sub2API 在当前模型下的参考售价摘要（只要存在已同步快照且命中分组/模型即返回，供管理台只读展示）。
+    pub fn display_sell_quote(
+        &self,
+        group: &Group,
+        logical_model_name: &str,
+        upstream_model: &str,
+        now_unix: i64,
+    ) -> Option<DownstreamSellSummary> {
+        self.sell_quote_inner(group, logical_model_name, upstream_model, now_unix, false)
+    }
+
+    fn sell_quote_inner(
+        &self,
+        group: &Group,
+        logical_model_name: &str,
+        upstream_model: &str,
+        now_unix: i64,
+        require_enforced: bool,
+    ) -> Option<DownstreamSellSummary> {
         let snap = &self.snapshot;
-        if !snap.enabled || !group.enforce_downstream_price || snap.groups.is_empty() {
+        if snap.groups.is_empty() {
+            return None;
+        }
+        if require_enforced && (!snap.enabled || !group.enforce_downstream_price) {
             return None;
         }
         let dg = snap.match_group(group)?;
@@ -4213,5 +4238,106 @@ mod tests {
             .expect("非严格模式下核心报价不完整时，已知超价维度仍必须拦截");
         assert_eq!(decision.kind, BlockKind::PriceExceeded);
         assert!(decision.reason.contains("输入价"), "{}", decision.reason);
+    }
+
+    #[test]
+    fn display_sell_quote_returns_reference_prices_when_gating_is_disabled() {
+        let now = 1_797_724_800;
+        let empty_reg = Registry::new();
+        let mut group = test_group("GPT-Standard", "0.30");
+        group.enforce_downstream_price = false;
+        assert!(
+            empty_reg
+                .view()
+                .display_sell_quote(&group, "gpt-6", "gpt-6", now)
+                .is_none()
+        );
+
+        let reg = Registry::new();
+        let cfg_disabled = Config {
+            enabled: false,
+            base_url: "https://down.example.com".into(),
+            ..Config::default()
+        };
+        let body = serde_json::to_vec(&json!({
+            "data": {
+                "groups": [
+                    {
+                        "id": 71,
+                        "name": "GPT-Standard",
+                        "platform": "composite",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {
+                                "id": "gpt-6",
+                                "pricing": {
+                                    "billing_mode": "token",
+                                    "input_price": 2.0,
+                                    "output_price": 8.0
+                                }
+                            },
+                            {
+                                "id": "img-model",
+                                "pricing": {
+                                    "billing_mode": "image",
+                                    "intervals": [
+                                        { "tier_label": "1K", "per_request_price": 0.05 },
+                                        { "tier_label": "2K", "per_request_price": 0.08 }
+                                    ]
+                                }
+                            },
+                            {
+                                "id": "vid-model",
+                                "pricing": {
+                                    "billing_mode": "video",
+                                    "intervals": [
+                                        { "tier_label": "480p", "per_request_price": 0.35 },
+                                        { "tier_label": "720p", "per_request_price": 0.65 }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let parsed = parse_sub2api_downstream_plaza(&body).unwrap();
+        reg.replace_success(&cfg_disabled, parsed, now);
+
+        // 门控关闭时，effective_sell_quote 与 evaluate_target_detailed 必须仍为 None。
+        assert!(
+            reg.view()
+                .effective_sell_quote(&group, "gpt-6", "gpt-6", now)
+                .is_none()
+        );
+        let dummy_target = test_target("t", "gpt-6", None, ModelPriceQuote::default());
+        assert!(
+            reg.view()
+                .evaluate_target_detailed(&group, &dummy_target, "gpt-6", m("10"), None, now)
+                .is_none()
+        );
+
+        // display_sell_quote 应返回参考下游价（覆盖 Token / 图片 / 视频及分档）。
+        let tok = reg
+            .view()
+            .display_sell_quote(&group, "gpt-6", "gpt-6", now)
+            .expect("应返回 Token 参考售价");
+        assert_eq!(tok.input_per_mtok, Some(m("2")));
+        assert_eq!(tok.output_per_mtok, Some(m("8")));
+
+        let img = reg
+            .view()
+            .display_sell_quote(&group, "img-model", "img-model", now)
+            .expect("应返回按次图片参考售价");
+        assert_eq!(img.call_price, Some(m("0.05")));
+        assert_eq!(img.call_price_tiers.get("2k"), Some(&m("0.08")));
+
+        let vid = reg
+            .view()
+            .display_sell_quote(&group, "vid-model", "vid-model", now)
+            .expect("应返回视频参考售价");
+        assert_eq!(vid.video_per_sec, Some(m("0.35")));
+        assert_eq!(vid.video_price_tiers.get("720p"), Some(&m("0.65")));
     }
 }
