@@ -106,6 +106,7 @@ async fn a_v25_database_upgrades_without_losing_configuration() {
     assert!(has_column("account_models", "upstream_video_price").await);
     assert!(has_column("account_models", "upstream_video_price_tiers").await);
     assert!(has_column("sub2api_sites", "generation").await);
+    assert!(has_column("sub2api_sites", "alias_urls").await);
     let gone: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master
           WHERE name IN ('account_aliases', 'performance_buckets', 'idx_buckets_time')",

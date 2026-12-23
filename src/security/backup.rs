@@ -216,6 +216,19 @@ pub fn validate_restorable(data: &BackupData) -> Result<()> {
                 bail!("备份里的 Sub2API 站点 {raw} 不可用：{error}");
             }
         }
+        if let Some(aliases) = site.get("alias_urls").and_then(Value::as_array) {
+            for alias in aliases.iter().filter_map(Value::as_str) {
+                let alias_trimmed = alias.trim();
+                if alias_trimmed.is_empty() {
+                    continue;
+                }
+                if let Err(error) = validate_base_url(alias_trimmed)
+                    && !matches!(error, UrlGuardError::BlockedAddress(_))
+                {
+                    bail!("备份里的 Sub2API 关联域名 {alias_trimmed} 不可用：{error}");
+                }
+            }
+        }
     }
     Ok(())
 }

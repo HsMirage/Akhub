@@ -3282,9 +3282,12 @@ pub async fn delete_new_api_site(
 pub struct Sub2ApiSitePayload {
     pub base_url: String,
     /// 从上游 Sub2API 网页登录后复制的 `refresh_token`（或新版个人密钥 `uak_...`）。
+    /// 对已存在站点且提供了 `alias_urls` 时可留空，表示仅更新关联推理域名而不触碰令牌。
     pub refresh_token: Option<String>,
     /// 可选：一并粘贴当前 `auth_token`（JWT），未过期前可直接复用，无需首次立刻刷新。
     pub access_token: Option<String>,
+    /// 可选：关联推理域名列表（如面板域名与独立 API 域不同）。缺省时保留既有值。
+    pub alias_urls: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -3336,20 +3339,87 @@ pub async fn save_sub2api_site(
     // 更新已有站点时前端会回传已规范化键（如 `/proxy/v1`），优先精确匹配避免二次剥离 `/v1`。
     let base_url = resolve_existing_sub2api_site_key(&state, raw_url).await?;
 
+    let validated_aliases: Option<Vec<String>> = match payload.alias_urls {
+        Some(raw_aliases) => {
+            // 若更新已有站点，前端会回传已规范化别名键（如 `/proxy/v1`），已命中的键不再二次剥离 `/v1`。
+            let existing_aliases: std::collections::HashSet<String> = state
+                .store
+                .sub2api_site(&base_url)
+                .await
+                .map_err(AdminError::internal)?
+                .map(|rec| rec.alias_urls.into_iter().collect())
+                .unwrap_or_default();
+            let mut cleaned = Vec::with_capacity(raw_aliases.len());
+            for raw_alias in raw_aliases {
+                let trimmed_alias = raw_alias.trim();
+                if trimmed_alias.is_empty() {
+                    continue;
+                }
+                if let Err(error) = crate::security::url_guard::validate_base_url(trimmed_alias)
+                    && !matches!(
+                        error,
+                        crate::security::url_guard::UrlGuardError::BlockedAddress(_)
+                    )
+                {
+                    return Err(AdminError::bad_request(format!(
+                        "关联推理域名 {trimmed_alias} 不可用：{error}"
+                    )));
+                }
+                let canonical = crate::storage::config::canonical_sub2api_site_key(trimmed_alias);
+                if existing_aliases.contains(&canonical) {
+                    cleaned.push(canonical);
+                } else {
+                    cleaned.push(crate::storage::config::normalize_sub2api_site(
+                        trimmed_alias,
+                    ));
+                }
+            }
+            Some(crate::storage::config::canonical_sub2api_aliases(
+                &base_url, &cleaned,
+            ))
+        }
+        None => None,
+    };
+
     let refresh_token = payload
         .refresh_token
         .as_deref()
         .map(crate::multiplier::sub2api_session::sanitize_pasted_token)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AdminError::bad_request("必须提供 Sub2API refresh_token（或个人密钥 uak_...）")
-        })?;
+        .filter(|s| !s.is_empty());
 
     let access_token = payload
         .access_token
         .as_deref()
         .map(crate::multiplier::sub2api_session::sanitize_pasted_token)
         .filter(|s| !s.is_empty());
+
+    let Some(refresh_token) = refresh_token else {
+        if access_token.is_some() {
+            return Err(AdminError::bad_request(
+                "更新 Access Token 时必须同时提供 Sub2API refresh_token（或个人密钥 uak_...）",
+            ));
+        }
+        let Some(aliases) = validated_aliases else {
+            return Err(AdminError::bad_request(
+                "必须提供 Sub2API refresh_token（或个人密钥 uak_...）",
+            ));
+        };
+        let updated = state
+            .write_config(admin.revision, async |tx| {
+                tx.update_sub2api_site_aliases(&base_url, &aliases)
+                    .await
+                    .map_err(AdminError::internal)
+            })
+            .await?;
+        let Some(summary) = updated else {
+            return Err(AdminError::bad_request(
+                "首次配置必须提供 Sub2API refresh_token（或个人密钥 uak_...）",
+            ));
+        };
+        audit(&state, &admin, "save_sub2api_site", &base_url).await;
+        return Ok(Json(json!(summary)));
+    };
+
     let access_expires_at = access_token
         .as_deref()
         .and_then(crate::multiplier::sub2api_session::decode_jwt_exp);
@@ -3367,6 +3437,7 @@ pub async fn save_sub2api_site(
                 &sealed_rt,
                 sealed_at.as_deref(),
                 access_expires_at,
+                validated_aliases.as_deref(),
             )
             .await
             .map_err(AdminError::internal)
@@ -3417,10 +3488,24 @@ pub async fn test_sub2api_site(
                 .list_accounts()
                 .await
                 .map_err(AdminError::internal)?;
+            let site_record = state
+                .store
+                .sub2api_site(&base_url)
+                .await
+                .map_err(AdminError::internal)?;
             accounts.iter().any(|acc| {
-                acc.allow_private_network
-                    && crate::storage::config::normalize_sub2api_site(acc.management_url())
-                        == base_url
+                if !acc.allow_private_network {
+                    return false;
+                }
+                let acc_key = crate::storage::config::normalize_sub2api_site(acc.management_url());
+                acc_key == base_url
+                    || crate::multiplier::probe::derive_apex_origin(&acc_key)
+                        .map(|o| crate::storage::config::normalize_sub2api_site(&o))
+                        .as_deref()
+                        == Some(base_url.as_str())
+                    || site_record
+                        .as_ref()
+                        .is_some_and(|rec| rec.alias_urls.iter().any(|alias| alias == &acc_key))
             })
         }
     };
@@ -3435,6 +3520,7 @@ pub async fn test_sub2api_site(
                 "groups": stats.groups,
                 "models": stats.models,
                 "per_call_models": stats.per_call_models,
+                "source": stats.source,
             })))
         }
         Err(error) => {

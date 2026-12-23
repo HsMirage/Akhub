@@ -1392,6 +1392,51 @@ async fn fetch_new_api_pricing_endpoint(
     api_key: Option<&str>,
     allow_private: bool,
 ) -> Result<PricingCatalog> {
+    let primary_res =
+        fetch_new_api_pricing_single_url(client, base_url, credentials, api_key, allow_private)
+            .await;
+    match primary_res {
+        Ok(catalog) => Ok(catalog),
+        Err(primary_err) => {
+            // 安全边界：当推理子域（如 api.example.top）的 /api/pricing 返回 404/405/非 JSON 时，
+            // 仅以匿名方式尝试主域公开定价（如 example.top/api/pricing），绝不向派生主域发送任何令牌或 Key。
+            let fallbackable = is_not_found_error(&primary_err)
+                || primary_err.chain().any(|c| {
+                    c.is::<NotThisApi>()
+                        || c.downcast_ref::<crate::upstream::UpstreamError>()
+                            .is_some_and(|e| {
+                                matches!(e, crate::upstream::UpstreamError::NotJson(_))
+                            })
+                });
+            if fallbackable && let Some(apex_origin) = derive_apex_origin(base_url) {
+                let primary_url = probe_url(base_url, "api/pricing").ok();
+                let apex_url = probe_url(&apex_origin, "api/pricing").ok();
+                if let (Some(p_url), Some(a_url)) = (primary_url, apex_url)
+                    && !a_url.as_str().eq_ignore_ascii_case(p_url.as_str())
+                    && let Ok(catalog) = fetch_new_api_pricing_single_url(
+                        client,
+                        &apex_origin,
+                        None,
+                        None,
+                        allow_private,
+                    )
+                    .await
+                {
+                    return Ok(catalog);
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+async fn fetch_new_api_pricing_single_url(
+    client: &UpstreamClient,
+    base_url: &str,
+    credentials: Option<(&str, &str)>,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<PricingCatalog> {
     let url = probe_url(base_url, "api/pricing")?;
     url_guard::assert_resolvable(&url, allow_private).await?;
     let endpoint = url.to_string();
@@ -1424,6 +1469,14 @@ async fn fetch_new_api_pricing_endpoint(
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("New API 定价接口请求失败")))
+}
+
+pub(crate) fn is_not_found_error(error: &anyhow::Error) -> bool {
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HttpStatus>())
+        .map(|s| s.0);
+    matches!(status, Some(404 | 405))
 }
 
 async fn fetch_new_api_ratio_config(
@@ -1614,13 +1667,30 @@ pub struct Sub2ApiBillingHint {
     pub rate_multiplier: Option<Multiplier>,
 }
 
-pub async fn sub2api_billing_hint(
+#[derive(Debug, Deserialize)]
+struct Sub2ApiKeyInfoGroup {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    primary: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Sub2ApiKeyInfoResponse {
+    #[serde(default)]
+    groups: Vec<Sub2ApiKeyInfoGroup>,
+}
+
+/// 最佳努力探测 Sub2API `GET /v1/sub2api/key` 获取 Key 绑定的精准 `group_id` 与 `group_name`。
+async fn sub2api_key_group_hint(
     client: &UpstreamClient,
     base_url: &str,
     api_key: &str,
     allow_private: bool,
-) -> Option<Sub2ApiBillingHint> {
-    let url = probe_url(base_url, "v1/sub2api/billing").ok()?;
+) -> Option<(Option<i64>, Option<String>)> {
+    let url = probe_url(base_url, "v1/sub2api/key").ok()?;
     url_guard::assert_resolvable(&url, allow_private)
         .await
         .ok()?;
@@ -1634,21 +1704,82 @@ pub async fn sub2api_billing_hint(
         .await
         .ok()?;
     let body = read_json_body(&endpoint, response).await.ok()?;
-    let billing: Sub2ApiBilling = serde_json::from_slice(&body).ok()?;
-    let group_id = billing
-        .group_id
-        .or_else(|| billing.group.as_ref().and_then(|g| g.id));
-    let group_name = billing
-        .group_name
+    let info: Sub2ApiKeyInfoResponse = serde_json::from_slice(&body).ok()?;
+    let target = info
+        .groups
+        .iter()
+        .find(|g| g.primary)
+        .or_else(|| (info.groups.len() == 1).then(|| &info.groups[0]))?;
+    let name = target
+        .name
         .as_deref()
-        .or_else(|| billing.group.as_ref().and_then(|g| g.name.as_deref()))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let rate_multiplier = billing
-        .group_rate_multiplier
-        .as_ref()
-        .or_else(|| billing.effective())
-        .and_then(parse_json_price);
+    if target.id.is_none() && name.is_none() {
+        return None;
+    }
+    Some((target.id, name))
+}
+
+pub async fn sub2api_billing_hint(
+    client: &UpstreamClient,
+    base_url: &str,
+    api_key: &str,
+    allow_private: bool,
+) -> Option<Sub2ApiBillingHint> {
+    let mut group_id = None;
+    let mut group_name = None;
+    let mut rate_multiplier = None;
+
+    if let Ok(url) = probe_url(base_url, "v1/sub2api/billing")
+        && url_guard::assert_resolvable(&url, allow_private)
+            .await
+            .is_ok()
+    {
+        let endpoint = url.to_string();
+        if let Ok(response) = client
+            .http_for(allow_private)
+            .get(url)
+            .bearer_auth(api_key)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            && let Ok(body) = read_json_body(&endpoint, response).await
+            && let Ok(billing) = serde_json::from_slice::<Sub2ApiBilling>(&body)
+        {
+            group_id = billing
+                .group_id
+                .or_else(|| billing.group.as_ref().and_then(|g| g.id));
+            group_name = billing
+                .group_name
+                .as_deref()
+                .or_else(|| billing.group.as_ref().and_then(|g| g.name.as_deref()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            rate_multiplier = billing
+                .group_rate_multiplier
+                .as_ref()
+                .or_else(|| billing.effective())
+                .and_then(parse_json_price);
+        }
+    }
+
+    // 标准 Sub2API 的 `/v1/sub2api/billing` 不携带分组 ID/名称；补查 `/v1/sub2api/key` 锁定精准分组。
+    if (group_id.is_none() || group_name.is_none())
+        && let Some((key_gid, key_gname)) =
+            sub2api_key_group_hint(client, base_url, api_key, allow_private).await
+    {
+        if group_id.is_none() {
+            group_id = key_gid;
+        }
+        if group_name.is_none() {
+            group_name = key_gname;
+        }
+    }
+
+    if group_id.is_none() && group_name.is_none() && rate_multiplier.is_none() {
+        return None;
+    }
     Some(Sub2ApiBillingHint {
         group_id,
         group_name,
@@ -1666,10 +1797,10 @@ pub struct Sub2ApiPlazaHint<'a> {
     pub account_models: &'a [String],
 }
 
-/// 由子域 `base_url` 推导主域公开模型广场 URL（例如 `https://vip.example.com` → `https://example.com/api/v1/model-plaza`）。
+/// 由子域 `base_url` 推导主域 origin（例如 `https://vip.example.com` → `https://example.com`）。
 ///
 /// 跳过 IP 字面量、少于 3 段标签的域名、`nip.io` / `sslip.io` 与常见多级公共后缀的根域。
-pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
+pub(crate) fn derive_apex_origin(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(trimmed).ok()?;
     let scheme = url.scheme();
@@ -1717,15 +1848,471 @@ pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
         tail2
     };
     let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    reqwest::Url::parse(&format!("{scheme}://{apex}{port_part}/api/v1/model-plaza")).ok()
+    Some(format!("{scheme}://{apex}{port_part}"))
 }
 
-/// Sub2API 模型广场测试探测统计（供管理台「测试连接」反馈分组/模型/按次模型数量）。
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+/// 由子域 `base_url` 推导主域公开模型广场 URL（例如 `https://vip.example.com` → `https://example.com/api/v1/model-plaza`）。
+pub(crate) fn derive_apex_plaza_url(base_url: &str) -> Option<reqwest::Url> {
+    let origin = derive_apex_origin(base_url)?;
+    reqwest::Url::parse(&format!("{origin}/api/v1/model-plaza")).ok()
+}
+
+/// Sub2API 模型广场/账单测试探测统计（供管理台「测试连接」反馈分组/模型/按次模型数量及数据来源）。
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Sub2ApiPlazaProbeStats {
     pub groups: usize,
     pub models: usize,
     pub per_call_models: usize,
+    /// 数据来源：`"model_plaza"` 或 `"usage_fallback"`（站点关闭模型广场时从账单流水反推）。
+    pub source: &'static str,
+}
+
+impl Default for Sub2ApiPlazaProbeStats {
+    fn default() -> Self {
+        Self {
+            groups: 0,
+            models: 0,
+            per_call_models: 0,
+            source: "model_plaza",
+        }
+    }
+}
+
+/// 从 Sub2API `/api/v1/settings/public` 自动发现关联推理域名（`api_base_url` + `custom_endpoints[].endpoint`）。
+///
+/// 匿名、尽力而为、受 SSRF 校验保护；失败时静默返回空列表，不阻塞站点保存或测试。
+pub async fn fetch_sub2api_public_aliases(
+    client: &UpstreamClient,
+    site_base_url: &str,
+    allow_private: bool,
+) -> Vec<String> {
+    let Ok(url) = site_endpoint_url(site_base_url, "api/v1/settings/public") else {
+        return Vec::new();
+    };
+    if url_guard::assert_resolvable(&url, allow_private)
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let endpoint = url.to_string();
+    let Ok(response) = client
+        .http_for(allow_private)
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(body) = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await else {
+        return Vec::new();
+    };
+    parse_sub2api_public_aliases(&body, site_base_url)
+}
+
+pub(crate) fn parse_sub2api_public_aliases(body: &[u8], site_base_url: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let data = value.get("data").unwrap_or(&value);
+    let mut raw_urls = Vec::new();
+    if let Some(api_base) = data.get("api_base_url").and_then(serde_json::Value::as_str) {
+        raw_urls.push(api_base.to_string());
+    }
+    if let Some(endpoints) = data
+        .get("custom_endpoints")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in endpoints {
+            if let Some(ep) = item
+                .get("endpoint")
+                .or_else(|| item.get("url"))
+                .and_then(serde_json::Value::as_str)
+            {
+                raw_urls.push(ep.to_string());
+            }
+        }
+    }
+    let valid: Vec<String> = raw_urls
+        .into_iter()
+        .filter(|raw| {
+            let trimmed = raw.trim();
+            // 与备份恢复端 `validate_restorable` 保持完全一致的准入规则（拒绝含内嵌凭据/非法协议等 URL）。
+            !trimmed.is_empty()
+                && matches!(
+                    url_guard::validate_base_url(trimmed),
+                    Ok(_) | Err(url_guard::UrlGuardError::BlockedAddress(_))
+                )
+        })
+        .collect();
+    crate::storage::config::normalize_sub2api_aliases(site_base_url, &valid)
+}
+
+/// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）从 Sub2API `GET /api/v1/usage` 反推已结算 Token 模型的真实基础单价。
+///
+/// 用于关闭了 `/api/v1/model-plaza`（返回 404）的 Sub2API 站点。
+/// 最多拉取 3 页（每页 100 条），仅在不足一页或已达总条数时提前结束，确保不漏掉后页同分组/更大 Token 的优选样本。
+pub async fn sub2api_usage_prices_with_bearer(
+    client: &UpstreamClient,
+    site_base_url: &str,
+    bearer_token: &str,
+    hint: &Sub2ApiPlazaHint<'_>,
+    allow_private: bool,
+) -> Result<(PricingCatalog, usize)> {
+    const MAX_PAGES: usize = 3;
+    const PAGE_SIZE: usize = 100;
+
+    let mut all_items: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let mut url = site_endpoint_url(site_base_url, "api/v1/usage")?;
+        url.query_pairs_mut()
+            .append_pair("page", &page.to_string())
+            .append_pair("page_size", &PAGE_SIZE.to_string());
+        crate::multiplier::sub2api_session::validate_site_transport(&url, Some(allow_private))?;
+        url_guard::assert_resolvable(&url, allow_private).await?;
+        let endpoint = url.to_string();
+        let response = client
+            .http_for(allow_private)
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .bearer_auth(bearer_token.trim())
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{}", crate::security::redact::text(&error.to_string()))
+            })
+            .context("Sub2API 账单流水接口请求失败")?;
+        let body = read_json_body_capped(&endpoint, response, MAX_PRICING_BODY).await?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).context("Sub2API /api/v1/usage 响应不是合法 JSON")?;
+        if let Some(code) = value.get("code") {
+            let ok = code.as_i64() == Some(0) || code.as_str() == Some("0");
+            if !ok {
+                let msg = value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("上游拒绝访问账单流水");
+                bail!("Sub2API /api/v1/usage 返回业务错误：{msg}");
+            }
+        }
+        let data = value.get("data").unwrap_or(&value);
+        let items = data
+            .get("items")
+            .or_else(|| data.get("logs"))
+            .or_else(|| data.get("records"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("Sub2API /api/v1/usage 缺少 items 数组"))?;
+        let fetched = items.len();
+        all_items.extend(items.iter().cloned());
+        let total = data
+            .get("total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        if fetched < PAGE_SIZE || (total > 0 && page * PAGE_SIZE >= total) {
+            break;
+        }
+    }
+
+    let catalog = parse_sub2api_usage_items(&all_items, hint);
+    let model_count = catalog.exact.len();
+    Ok((catalog, model_count))
+}
+
+/// 从 Sub2API `/api/v1/usage` 流水条目反推每个模型的四维 Token 基础单价（USD/MTok，未乘倍率）。
+pub(crate) fn parse_sub2api_usage_items(
+    items: &[serde_json::Value],
+    hint: &Sub2ApiPlazaHint<'_>,
+) -> PricingCatalog {
+    #[derive(Clone, Copy)]
+    struct DimObs {
+        group_matched: bool,
+        tokens: u64,
+        price_per_mtok: f64,
+    }
+    #[derive(Default)]
+    struct ModelObs {
+        original_name: String,
+        input: Option<DimObs>,
+        output: Option<DimObs>,
+        cache_read: Option<DimObs>,
+        cache_write: Option<DimObs>,
+    }
+
+    fn record_dim(slot: &mut Option<DimObs>, cand: DimObs) {
+        let replace = match slot {
+            None => true,
+            Some(prev) => {
+                (cand.group_matched && !prev.group_matched)
+                    || (cand.group_matched == prev.group_matched && cand.tokens > prev.tokens)
+            }
+        };
+        if replace {
+            *slot = Some(cand);
+        }
+    }
+
+    fn snap_mtok_price(per_mtok: f64) -> Option<Multiplier> {
+        if !per_mtok.is_finite() || per_mtok <= 0.0 || per_mtok > 10_000.0 {
+            return None;
+        }
+        // 若接近 4 位小数（如 2.9999998 -> 3.0，0.1250001 -> 0.125，3.7499999 -> 3.75），吸附到干净价；
+        // 否则按微单位向上取整，保守不低估成本。
+        let rounded_4 = (per_mtok * 10_000.0).round() / 10_000.0;
+        let chosen = if rounded_4 > 0.0 && ((per_mtok - rounded_4).abs() / rounded_4) <= 1e-3 {
+            rounded_4
+        } else {
+            (per_mtok * (crate::domain::fixed::SCALE as f64)).ceil()
+                / (crate::domain::fixed::SCALE as f64)
+        };
+        let raw = (chosen * (crate::domain::fixed::SCALE as f64)).round() as i64;
+        (raw > 0).then(|| Multiplier::from_raw(raw))
+    }
+
+    let mut by_model: std::collections::HashMap<String, ModelObs> =
+        std::collections::HashMap::new();
+    for item in items {
+        // 跳过在途、长上下文溢价、自定义缓存 TTL、非默认档位与图片/按次计费记录。
+        if item
+            .get("inflight")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("long_context_billing_applied")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            || item
+                .get("cache_ttl_overridden")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(bm) = item.get("billing_mode").and_then(serde_json::Value::as_str) {
+            let b = bm.trim().to_ascii_lowercase();
+            if !b.is_empty() && b != "token" {
+                continue;
+            }
+        }
+        if item
+            .get("image_count")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+            > 0
+            || item
+                .get("image_input_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                > 0
+            || item
+                .get("image_output_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                > 0
+        {
+            continue;
+        }
+        if let Some(tier) = item.get("service_tier").and_then(serde_json::Value::as_str) {
+            let t = tier.trim().to_ascii_lowercase();
+            if !t.is_empty() && t != "standard" && t != "default" {
+                continue;
+            }
+        }
+        if let Some(stm) = item
+            .get("service_tier_multiplier")
+            .and_then(serde_json::Value::as_f64)
+            && (stm - 1.0).abs() > 1e-6
+        {
+            continue;
+        }
+
+        let Some(model_name) = item
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let in_tok = item
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let out_tok = item
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cr_tok = item
+            .get("cache_read_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cc_tok = item
+            .get("cache_creation_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cc1h_tok = item
+            .get("cache_creation_1h_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let in_cost = item
+            .get("input_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let out_cost = item
+            .get("output_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let cr_cost = item
+            .get("cache_read_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let cc_cost = item
+            .get("cache_creation_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let total_cost = item
+            .get("total_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let actual_cost = item
+            .get("actual_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let rate_mult = item
+            .get("rate_multiplier")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+
+        let sum_dims = in_cost + out_cost + cr_cost + cc_cost;
+        if sum_dims <= 0.0 {
+            continue;
+        }
+        // 标准 Sub2API 中四维费用之和等于未乘倍率的 total_cost；兼容少数魔改把折后价写入分项的情况。
+        // 当 rate_multiplier != 1 时，使用紧密相对容差区分两种口径；若小额样本同时命中两种口径（存在歧义），跳过该样本。
+        let within_tol = |target: f64| (sum_dims - target).abs() <= (target * 0.02).max(1e-9);
+        let scale = if total_cost == 0.0 && actual_cost == 0.0 {
+            1.0
+        } else if (rate_mult - 1.0).abs() <= 1e-6 {
+            let matches_total = total_cost > 0.0 && within_tol(total_cost);
+            let matches_actual = actual_cost > 0.0 && within_tol(actual_cost);
+            if matches_total || matches_actual {
+                1.0
+            } else {
+                continue;
+            }
+        } else {
+            let matches_total = total_cost > 0.0 && within_tol(total_cost);
+            let matches_actual = actual_cost > 0.0 && rate_mult > 0.0 && within_tol(actual_cost);
+            match (matches_total, matches_actual) {
+                (true, false) => 1.0,
+                (false, true) => 1.0 / rate_mult,
+                _ => continue,
+            }
+        };
+
+        let group_matched = match (
+            hint.group_id,
+            item.get("group_id").and_then(serde_json::Value::as_i64),
+        ) {
+            (Some(want), Some(got)) => want == got,
+            _ => false,
+        };
+
+        let entry = by_model
+            .entry(model_name.to_string())
+            .or_insert_with(|| ModelObs {
+                original_name: model_name.to_string(),
+                ..Default::default()
+            });
+        if in_tok >= 10 && in_cost > 0.0 {
+            let candidate = (in_cost * scale / (in_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.input,
+                    DimObs {
+                        group_matched,
+                        tokens: in_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
+        }
+        if out_tok >= 10 && out_cost > 0.0 {
+            let candidate = (out_cost * scale / (out_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.output,
+                    DimObs {
+                        group_matched,
+                        tokens: out_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
+        }
+        if cr_tok >= 10 && cr_cost > 0.0 {
+            let candidate = (cr_cost * scale / (cr_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.cache_read,
+                    DimObs {
+                        group_matched,
+                        tokens: cr_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
+        }
+        // 仅当未混合 1h 缓存写入时才反推标准 5m 缓存写单价。
+        if cc_tok >= 10 && cc1h_tok == 0 && cc_cost > 0.0 {
+            let candidate = (cc_cost * scale / (cc_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.cache_write,
+                    DimObs {
+                        group_matched,
+                        tokens: cc_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut catalog = PricingCatalog::default();
+    for obs in by_model.into_values() {
+        let input = obs.input.and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let output = obs.output.and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let cache_read = obs
+            .cache_read
+            .and_then(|d| snap_mtok_price(d.price_per_mtok));
+        let cache_write = obs
+            .cache_write
+            .and_then(|d| snap_mtok_price(d.price_per_mtok));
+        if input.is_none() && output.is_none() {
+            continue;
+        }
+        catalog.insert_rule_with_quote(
+            &obs.original_name,
+            None,
+            Some(ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                call_price: None,
+                input_per_mtok: input,
+                output_per_mtok: output,
+                cache_read_per_mtok: cache_read,
+                cache_write_per_mtok: cache_write,
+                ..Default::default()
+            }),
+        );
+    }
+
+    catalog
 }
 
 /// 携带用户会话 JWT（或个人静态接口密钥 `uak_`）请求 Sub2API `/api/v1/model-plaza`。
@@ -1792,6 +2379,7 @@ pub async fn sub2api_plaza_stats_with_bearer(
         groups: valid_groups,
         models: unique_models.len(),
         per_call_models: unique_per_call.len(),
+        source: "model_plaza",
     })
 }
 
@@ -2056,9 +2644,10 @@ pub(crate) fn parse_sub2api_plaza_body(
             id_matched: bool,
             group_name_matched: bool,
             rate_matched: bool,
+            no_negation_conflict: bool,
+            name_score: usize,
             model_overlap: usize,
             jaccard_permille: usize,
-            name_score: usize,
         }
 
         let mut best_group: Option<(&PlazaGroupParsed, PlazaGroupScore)> = None;
@@ -2087,7 +2676,7 @@ pub(crate) fn parse_sub2api_plaza_body(
                 0
             };
             let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
-            let name_score = score_plaza_group_against_account_name(
+            let (name_score, negation_conflict) = score_plaza_group_against_account_name(
                 group,
                 &clean_gname,
                 account_name_lower.as_deref(),
@@ -2097,9 +2686,10 @@ pub(crate) fn parse_sub2api_plaza_body(
                 id_matched,
                 group_name_matched,
                 rate_matched,
+                no_negation_conflict: !negation_conflict,
+                name_score,
                 model_overlap,
                 jaccard_permille,
-                name_score,
             };
             if best_group
                 .as_ref()
@@ -2251,29 +2841,108 @@ fn extract_account_name_price_hints(name: &str) -> Vec<(Multiplier, bool)> {
     out
 }
 
+/// 在文本中检查关键词 `kw` 是否以肯定形式或否定形式（同分句有限窗口内出现 `不`/`非`/`无`/`禁`/`免`）出现。
+///
+/// 窗口最多向前查看 4 个字符，遇标点/分隔符即截断，从而同时识别 `非超分`、`不超分`、`不支持超分` 等写法，
+/// 而不受前一个分句（如 `无附加倍率，支持超分`）影响。
+fn keyword_polarity_in_text(haystack: &str, kw: &str) -> (bool, bool) {
+    let mut has_positive = false;
+    let mut has_negated = false;
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(kw) {
+        let idx = offset + rel;
+        let mut negated = false;
+        for ch in haystack[..idx].chars().rev().take(4) {
+            if matches!(
+                ch,
+                '，' | ','
+                    | '。'
+                    | '.'
+                    | '；'
+                    | ';'
+                    | '：'
+                    | ':'
+                    | '（'
+                    | '('
+                    | '）'
+                    | ')'
+                    | '【'
+                    | '】'
+                    | '['
+                    | ']'
+                    | '·'
+                    | '|'
+                    | '/'
+                    | '-'
+                    | '\n'
+            ) {
+                break;
+            }
+            if matches!(ch, '不' | '非' | '无' | '禁' | '免') {
+                negated = true;
+                break;
+            }
+        }
+        if negated {
+            has_negated = true;
+        } else {
+            has_positive = true;
+        }
+        offset = idx + kw.len();
+    }
+    (has_positive, has_negated)
+}
+
+/// 从字符串中提取所有去重后的 2 字中文特征词（跳过通用泛词与带否定前缀的组合）。
+fn extract_distinctive_cjk_bigrams(text: &str) -> std::collections::BTreeSet<String> {
+    const GENERIC_CJK: &[&str] = &[
+        "生图", "图像", "视频", "模型", "分组", "账号", "渠道", "备用", "接口", "代理", "官方",
+        "稳定", "专用", "高速", "全网", "统一", "支持", "按次", "按张", "按量", "倍率", "附加",
+        "质量", "高质", "高清", "签名", "新模", "出图", "直出", "尺寸", "默认", "通用", "普通",
+        "标准", "推荐", "首选", "批量", "全分", "分辨", "辨率", "无附", "加倍", "性价", "价比",
+        "多模", "模态", "秒计", "计费",
+    ];
+    let mut out = std::collections::BTreeSet::new();
+    let chars: Vec<char> = text.chars().collect();
+    for pair in chars.windows(2) {
+        if is_cjk(pair[0]) && is_cjk(pair[1]) {
+            if matches!(pair[0], '不' | '非' | '无') {
+                continue;
+            }
+            let bigram: String = pair.iter().collect();
+            if !GENERIC_CJK.contains(&bigram.as_str()) {
+                out.insert(bigram);
+            }
+        }
+    }
+    out
+}
+
 fn score_plaza_group_against_account_name(
     group: &PlazaGroupParsed,
     clean_gname: &str,
     account_name_lower: Option<&str>,
     account_prices: &[(Multiplier, bool)],
-) -> usize {
+) -> (usize, bool) {
     let Some(acc_lower) = account_name_lower else {
-        return 0;
+        return (0, false);
     };
     let mut score = 0usize;
+    let mut negation_conflict = false;
+    let desc_lower = group.description.to_ascii_lowercase();
 
     // 1. 完整分组名子串命中（如 `gpt-image-不超分` ⊂ `api.78ai.me-gpt-image-不超分-0.006/张`）。
     if clean_gname.chars().count() >= 3 && acc_lower.contains(clean_gname) {
         score += 2000 + clean_gname.len();
     }
 
-    // 2. 分组名特征词命中（如 `酒馆`、`adobe`、`不超分`、`原生max`）。
+    // 2. 分组名中的非泛型 ASCII/字母数字特征词命中（如 `4k`、`1k`、`adobe`、`c2pa`、`kiro`）。
     const GENERIC_TOKENS: &[&str] = &[
         "gpt", "image", "gemini", "claude", "openai", "grok", "deepseek", "api", "pro", "ultra",
-        "max", "mini", "flash", "video",
+        "max", "mini", "flash", "video", "ai", "v1", "v2", "model", "models",
     ];
-    for part in clean_gname.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
-        if part.chars().count() < 2 || GENERIC_TOKENS.contains(&part) {
+    for part in clean_gname.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.len() < 2 || GENERIC_TOKENS.contains(&part) {
             continue;
         }
         if acc_lower.contains(part) {
@@ -2281,11 +2950,39 @@ fn score_plaza_group_against_account_name(
         }
     }
 
-    // 3. 账号名中的显式单价命中分组内模型的按次基准单价或分组描述（精确区分 0.006/张 vs 0.003/张）。
+    // 3. 否定词感知的中文特征双字词匹配（如 `超分` vs `非超分`/`不超分`、`原生`、`酒馆`、`香蕉`）。
+    //    在账号名中出现的特征词若与分组名/描述同极性命中加分；若极性相反（如账号要 `超分` 而分组写 `非超分`）标记冲突。
+    let acc_cjk = extract_distinctive_cjk_bigrams(acc_lower);
+    let mut matched_cjk_in_name = 0usize;
+    let mut matched_cjk_in_desc = 0usize;
+    for kw in &acc_cjk {
+        let (acc_pos, acc_neg) = keyword_polarity_in_text(acc_lower, kw);
+        let (name_pos, name_neg) = keyword_polarity_in_text(clean_gname, kw);
+        let (desc_pos, desc_neg) = keyword_polarity_in_text(&desc_lower, kw);
+
+        let group_pos = name_pos || desc_pos;
+        let group_neg = name_neg || desc_neg;
+        if !group_pos && !group_neg {
+            continue;
+        }
+        let same_polarity_in_name = (acc_pos && name_pos) || (acc_neg && name_neg);
+        let same_polarity_in_desc = (acc_pos && desc_pos) || (acc_neg && desc_neg);
+        if same_polarity_in_name {
+            matched_cjk_in_name += 1;
+        } else if same_polarity_in_desc {
+            matched_cjk_in_desc += 1;
+        } else if (acc_pos && !acc_neg && group_neg && !group_pos)
+            || (acc_neg && !acc_pos && group_pos && !group_neg)
+        {
+            negation_conflict = true;
+        }
+    }
+    score += matched_cjk_in_name.min(3) * 200 + matched_cjk_in_desc.min(3) * 80;
+
+    // 4. 账号名中的显式单价命中分组内模型的按次基准单价或分组描述（精确区分 0.006/张 vs 0.003/张）。
     if !account_prices.is_empty() {
         let mut exact_price_hit = false;
         let mut shorthand_price_hit = false;
-        let desc_lower = group.description.to_ascii_lowercase();
         for &(hint_price, is_exact_decimal) in account_prices {
             let model_hit = group.models.iter().any(|(_, p, _)| *p == Some(hint_price));
             let desc_hit = desc_lower.contains(&hint_price.to_string());
@@ -2304,7 +3001,7 @@ fn score_plaza_group_against_account_name(
         }
     }
 
-    score
+    (score, negation_conflict)
 }
 
 /// 从 Sub2API 的 `pricing` / `per_request_pricing` 结构中提取按次基准单价。
@@ -2906,7 +3603,12 @@ pub(crate) fn extract_new_api_item_quote(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("tiered_expr"));
     if is_tiered_expr {
-        return None;
+        let expr = item
+            .get("billing_expr")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return parse_token_billing_expr(expr);
     }
     let two = Multiplier::from_raw(2 * crate::domain::fixed::SCALE);
     let model_ratio = item
@@ -3173,6 +3875,353 @@ pub(crate) fn parse_fixed_billing_expr(expr: &str) -> Option<Multiplier> {
         .map(|(label, p)| (label.as_deref(), *p))
         .collect();
     choose_preferred_tier(&borrowed)
+}
+
+/// 解析 New API `tiered_expr` 中的 Token 计费表达式。
+///
+/// 支持：
+/// - 单档基础表达式：`tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 4 + cc1h * 8)`
+/// - 上下文长度分档：`((len <= 272000)) ? (tier("0_272k", ...)) : (tier("272k", ...))`（仅对明确识别的
+///   上下文长度条件选取短上下文标准档）
+/// - 时段/未知动态条件分档：由于同步结果作为静态单价快照缓存，避免跨峰谷边界（如 08:59→09:00）
+///   出现过期低价，一律对两个分支执行**逐维保守上界**合并（`input/output/cache_read/cache_write` 各取较大值）。
+///
+/// 遇 `fixed(...)` 等按次计费调用或 `tier(...) * 2` 等外侧运算返回 `None`。
+pub(crate) fn parse_token_billing_expr(expr: &str) -> Option<ModelPriceQuote> {
+    const MAX_EXPR_TOKENS: usize = 2048;
+
+    let tokens = tokenize_billing_expr(expr)?;
+    if tokens.is_empty() || tokens.len() > MAX_EXPR_TOKENS {
+        return None;
+    }
+    if tokens.iter().any(|tok| {
+        matches!(
+            tok,
+            ExprTok::Ident(ident) if ident.eq_ignore_ascii_case("fixed")
+        )
+    }) {
+        return None;
+    }
+
+    let parse_num = |num: &str| -> Option<Multiplier> {
+        let normalized = normalize_decimal(num).ok()?;
+        let m = Multiplier::parse(&normalized).ok()?;
+        (m >= Multiplier::ZERO && m.raw() <= 10_000 * crate::domain::fixed::SCALE).then_some(m)
+    };
+
+    fn strip_balanced_outer_parens(mut slice: &[ExprTok]) -> Option<&[ExprTok]> {
+        loop {
+            if slice.len() >= 2
+                && matches!(slice.first(), Some(ExprTok::Punct('(')))
+                && matches!(slice.last(), Some(ExprTok::Punct(')')))
+            {
+                let mut depth = 0usize;
+                let mut wraps_entire = true;
+                for (idx, tok) in slice.iter().enumerate() {
+                    match tok {
+                        ExprTok::Punct('(') => depth += 1,
+                        ExprTok::Punct(')') => {
+                            if depth == 0 {
+                                return None;
+                            }
+                            depth -= 1;
+                            if depth == 0 && idx + 1 < slice.len() {
+                                wraps_entire = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                if wraps_entire {
+                    slice = &slice[1..slice.len() - 1];
+                    continue;
+                }
+            }
+            return Some(slice);
+        }
+    }
+
+    fn add_dim(slot: &mut Option<Multiplier>, delta: Multiplier) -> Option<()> {
+        let prev = slot.map(Multiplier::raw).unwrap_or(0);
+        let next = prev.checked_add(delta.raw())?;
+        if next > 10_000 * crate::domain::fixed::SCALE {
+            return None;
+        }
+        *slot = Some(Multiplier::from_raw(next));
+        Some(())
+    }
+
+    fn max_opt_price(a: Option<Multiplier>, b: Option<Multiplier>) -> Option<Multiplier> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn merge_conservative_upper_bound(a: &ModelPriceQuote, b: &ModelPriceQuote) -> ModelPriceQuote {
+        ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: a.currency.clone().or_else(|| b.currency.clone()),
+            call_price: None,
+            input_per_mtok: max_opt_price(a.input_per_mtok, b.input_per_mtok),
+            output_per_mtok: max_opt_price(a.output_per_mtok, b.output_per_mtok),
+            cache_read_per_mtok: max_opt_price(a.cache_read_per_mtok, b.cache_read_per_mtok),
+            cache_write_per_mtok: max_opt_price(a.cache_write_per_mtok, b.cache_write_per_mtok),
+            ..Default::default()
+        }
+    }
+
+    /// 仅当条件切片 `cond` 明确是单变量上下文长度阈值比较（如 `len <= 272000`、`p > 272000`）时，
+    /// 返回 `Some(short_context_is_true_branch)`；其余时段/动态/未知条件一律返回 `None`。
+    fn match_context_length_condition(cond: &[ExprTok]) -> Option<bool> {
+        let slice = strip_balanced_outer_parens(cond)?;
+        let (var, op, num) = match slice {
+            [
+                ExprTok::Ident(v),
+                ExprTok::Punct('<'),
+                ExprTok::Punct('='),
+                ExprTok::Num(n),
+            ] => (v.as_str(), "<=", n.as_str()),
+            [
+                ExprTok::Ident(v),
+                ExprTok::Punct('>'),
+                ExprTok::Punct('='),
+                ExprTok::Num(n),
+            ] => (v.as_str(), ">=", n.as_str()),
+            [ExprTok::Ident(v), ExprTok::Punct('<'), ExprTok::Num(n)] => {
+                (v.as_str(), "<", n.as_str())
+            }
+            [ExprTok::Ident(v), ExprTok::Punct('>'), ExprTok::Num(n)] => {
+                (v.as_str(), ">", n.as_str())
+            }
+            _ => return None,
+        };
+        if !matches!(
+            var.to_ascii_lowercase().as_str(),
+            "len"
+                | "p"
+                | "prompt"
+                | "input"
+                | "tokens"
+                | "context"
+                | "input_tokens"
+                | "prompt_tokens"
+        ) {
+            return None;
+        }
+        let _threshold = num.parse::<f64>().ok().filter(|v| *v > 0.0)?;
+        Some(matches!(op, "<" | "<="))
+    }
+
+    /// 严格解析纯线性 Token 计费和式：`term ('+' term)*`，每个 term 必须为 `var * num` 或 `num * var`
+    /// （允许项或整体外层包平衡括号）。遇到整体乘除、减法、未知变量或函数调用一律返回 `None`，
+    /// 同维度重复项执行有界累加，绝不静默跳过或覆盖。
+    fn parse_linear_token_terms(
+        slice: &[ExprTok],
+        parse_num: &dyn Fn(&str) -> Option<Multiplier>,
+    ) -> Option<ModelPriceQuote> {
+        let slice = strip_balanced_outer_parens(slice)?;
+        if slice.is_empty() {
+            return None;
+        }
+
+        let mut input: Option<Multiplier> = None;
+        let mut output: Option<Multiplier> = None;
+        let mut cache_read: Option<Multiplier> = None;
+        let mut cache_write: Option<Multiplier> = None;
+        let mut cache_write_1h: Option<Multiplier> = None;
+
+        let mut term_start = 0usize;
+        let mut depth = 0usize;
+        let mut terms: Vec<&[ExprTok]> = Vec::new();
+        for (idx, tok) in slice.iter().enumerate() {
+            match tok {
+                ExprTok::Punct('(') => depth += 1,
+                ExprTok::Punct(')') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                ExprTok::Punct('+') if depth == 0 => {
+                    if idx == term_start {
+                        return None;
+                    }
+                    terms.push(&slice[term_start..idx]);
+                    term_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 || term_start >= slice.len() {
+            return None;
+        }
+        terms.push(&slice[term_start..]);
+
+        for raw_term in terms {
+            let term = strip_balanced_outer_parens(raw_term)?;
+            let (var, num) = match term {
+                [ExprTok::Ident(var), ExprTok::Punct('*'), ExprTok::Num(num)]
+                | [ExprTok::Num(num), ExprTok::Punct('*'), ExprTok::Ident(var)] => {
+                    (var.as_str(), num.as_str())
+                }
+                _ => return None,
+            };
+            let price = parse_num(num)?;
+            match var.to_ascii_lowercase().as_str() {
+                "p" | "prompt" | "input" => add_dim(&mut input, price)?,
+                "c" | "completion" | "output" => add_dim(&mut output, price)?,
+                "cr" | "cache_read" => add_dim(&mut cache_read, price)?,
+                "cc" | "cc5m" | "cache_creation" | "cache_write" => {
+                    add_dim(&mut cache_write, price)?
+                }
+                "cc1h" | "cache_creation_1h" => add_dim(&mut cache_write_1h, price)?,
+                // 扩展长缓存写入（12h）不覆盖 5m/1h 基准缓存写价，但属于合法 Token 计费项。
+                "cc12h" | "cache_creation_12h" => {}
+                _ => return None,
+            }
+        }
+
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        Some(ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: Some("USD".into()),
+            call_price: None,
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cache_read,
+            cache_write_per_mtok: cache_write.or(cache_write_1h),
+            ..Default::default()
+        })
+    }
+
+    /// 解析完整表达式节点（绝不忽略 `tier(...)` 外侧的乘除或额外运算）：
+    /// - 顶层三元条件分档 `cond ? true_branch : false_branch`（可嵌套）；
+    /// - 单个完整 `tier("label", linear_sum)`；
+    /// - 直接线性求和 `p * 4 + c * 20 + ...`。
+    fn parse_token_expr_node(
+        slice: &[ExprTok],
+        parse_num: &dyn Fn(&str) -> Option<Multiplier>,
+    ) -> Option<ModelPriceQuote> {
+        let slice = strip_balanced_outer_parens(slice)?;
+        if slice.is_empty() {
+            return None;
+        }
+
+        // 查找顶层三元 `?` 与匹配的 `:`。
+        let mut depth = 0usize;
+        let mut q_pos: Option<usize> = None;
+        for (idx, tok) in slice.iter().enumerate() {
+            match tok {
+                ExprTok::Punct('(') => depth += 1,
+                ExprTok::Punct(')') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                ExprTok::Punct('?') if depth == 0 => {
+                    q_pos = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(q_idx) = q_pos {
+            let mut paren_depth = 0usize;
+            let mut ternary_depth = 0usize;
+            let mut colon_pos: Option<usize> = None;
+            for (idx, tok) in slice.iter().enumerate().skip(q_idx + 1) {
+                match tok {
+                    ExprTok::Punct('(') => paren_depth += 1,
+                    ExprTok::Punct(')') => {
+                        if paren_depth == 0 {
+                            return None;
+                        }
+                        paren_depth -= 1;
+                    }
+                    ExprTok::Punct('?') if paren_depth == 0 => ternary_depth += 1,
+                    ExprTok::Punct(':') if paren_depth == 0 => {
+                        if ternary_depth == 0 {
+                            colon_pos = Some(idx);
+                            break;
+                        }
+                        ternary_depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            let c_idx = colon_pos?;
+            let cond = &slice[..q_idx];
+            let true_slice = &slice[q_idx + 1..c_idx];
+            let false_slice = &slice[c_idx + 1..];
+            if cond.is_empty() || true_slice.is_empty() || false_slice.is_empty() {
+                return None;
+            }
+
+            let true_quote = parse_token_expr_node(true_slice, parse_num)?;
+            let false_quote = parse_token_expr_node(false_slice, parse_num)?;
+
+            // 仅对明确识别的上下文长度条件选短上下文标准档；
+            // 所有时段条件（可能跨峰谷切换）或其他未知条件一律逐维取保守上界，绝不低估成本。
+            if let Some(short_is_true) = match_context_length_condition(cond) {
+                return Some(if short_is_true {
+                    true_quote
+                } else {
+                    false_quote
+                });
+            }
+            return Some(merge_conservative_upper_bound(&true_quote, &false_quote));
+        }
+
+        // 单个完整 `tier("label", <linear_sum>)`：必须精确消耗整个切片，拒绝 `tier(...) * 2` 等外侧运算。
+        if let (
+            Some(ExprTok::Ident(ident)),
+            Some(ExprTok::Punct('(')),
+            Some(ExprTok::Str(_)),
+            Some(ExprTok::Punct(',')),
+            Some(ExprTok::Punct(')')),
+        ) = (
+            slice.first(),
+            slice.get(1),
+            slice.get(2),
+            slice.get(3),
+            slice.last(),
+        ) && ident.eq_ignore_ascii_case("tier")
+        {
+            let mut paren = 0usize;
+            for (idx, tok) in slice.iter().enumerate().skip(1) {
+                match tok {
+                    ExprTok::Punct('(') => paren += 1,
+                    ExprTok::Punct(')') => {
+                        if paren == 0 {
+                            return None;
+                        }
+                        paren -= 1;
+                        if paren == 0 && idx + 1 < slice.len() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if paren != 0 {
+                return None;
+            }
+            return parse_linear_token_terms(&slice[4..slice.len() - 1], parse_num);
+        }
+
+        parse_linear_token_terms(slice, parse_num)
+    }
+
+    parse_token_expr_node(&tokens, &parse_num)
 }
 
 fn is_non_call_usage_ident(raw: &str) -> bool {
@@ -4932,5 +5981,462 @@ mod tests {
             }
         });
         assert!(parse_jixu_openapi_pricing(empty_catalog.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn parse_token_billing_expr_handles_tiered_context_peak_and_fixed() {
+        // 1. 简单单档 base 表达式
+        let simple = parse_token_billing_expr(r#"tier("base", p * 2.5 + c * 15 + cr * 0.25)"#)
+            .expect("simple tier");
+        assert_eq!(simple.billing_mode, PriceBillingMode::Token);
+        assert_eq!(simple.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(simple.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(simple.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(simple.cache_write_per_mtok, None);
+
+        // 2. 上下文分档（len <= 272000 与反转写法 len > 272000）+ cc1h/cc12h 回退到 cache_write
+        let ctx_expr = r#"((len <= 272000)) ? (tier("0_272k", p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125 + cc12h * 5)) : (tier("272k", p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25))"#;
+        let ctx_q = parse_token_billing_expr(ctx_expr).expect("ctx tier");
+        assert_eq!(ctx_q.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(ctx_q.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(ctx_q.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(ctx_q.cache_write_per_mtok, Some(multiplier("3.125")));
+
+        let ctx_rev =
+            r#"(len > 272000) ? tier("272k", p * 5 + c * 22.5) : tier("0_272k", p * 2.5 + c * 15)"#;
+        let ctx_rev_q = parse_token_billing_expr(ctx_rev).expect("reversed ctx tier");
+        assert_eq!(ctx_rev_q.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(ctx_rev_q.output_per_mtok, Some(multiplier("15")));
+
+        // 2b. 同一维度多项累加 + 整体乘数/未支持运算返回 None + 未闭合 tier( 快速返回 None
+        let dup_dim = parse_token_billing_expr(r#"tier("base", p * 1 + p * 2 + c * 8)"#)
+            .expect("duplicate dim should accumulate");
+        assert_eq!(dup_dim.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(dup_dim.output_per_mtok, Some(multiplier("8")));
+        assert!(
+            parse_token_billing_expr(r#"tier("base", (p * 2 + c * 8) * 2)"#).is_none(),
+            "带整体乘数的非线性表达不得低估返回 2/8"
+        );
+        assert!(
+            parse_token_billing_expr(r#"tier("base", p * 2 + c * 8) * 2"#).is_none(),
+            "tier(...) 外侧带乘数不得忽略外侧运算返回 2/8"
+        );
+        assert!(
+            parse_token_billing_expr(r#"(tier("base", p * 2 + c * 8)) * 2"#).is_none(),
+            "括号包裹 tier(...) 外侧带乘数不得忽略"
+        );
+        let many_unclosed = r#"tier("a", p * 1 "#.repeat(64);
+        assert!(parse_token_billing_expr(&many_unclosed).is_none());
+
+        // 3. 时段分档、交叉价差与未知条件：静态同步一律逐维取保守上界，杜绝跨峰谷边界低估成本
+        let peak_expr = r#"weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", p * 1.2 + c * 4.8 + cr * 0.24 + cc * 1.5) : tier("off_peak", p * 0.6 + c * 2.4 + cr * 0.12 + cc * 0.75)"#;
+        let q_peak = parse_token_billing_expr(peak_expr).expect("peak conservative bound");
+        assert_eq!(q_peak.input_per_mtok, Some(multiplier("1.2")));
+        assert_eq!(q_peak.output_per_mtok, Some(multiplier("4.8")));
+        assert_eq!(q_peak.cache_read_per_mtok, Some(multiplier("0.24")));
+        assert_eq!(q_peak.cache_write_per_mtok, Some(multiplier("1.5")));
+
+        // 交叉价格分支：逐维取 max(2,1)=2, max(4,8)=8, max(0.3,0.1)=0.3, max(0.5,1.2)=1.2
+        let crossed_expr = r#"minute("Asia/Shanghai") < 30 ? tier("a", p * 2 + c * 4 + cr * 0.3 + cc * 0.5) : tier("b", p * 1 + c * 8 + cr * 0.1 + cc * 1.2)"#;
+        let q_cross = parse_token_billing_expr(crossed_expr).expect("crossed dim upper bound");
+        assert_eq!(q_cross.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(q_cross.output_per_mtok, Some(multiplier("8")));
+        assert_eq!(q_cross.cache_read_per_mtok, Some(multiplier("0.3")));
+        assert_eq!(q_cross.cache_write_per_mtok, Some(multiplier("1.2")));
+
+        // 未识别布尔条件（如 is_peak）：绝不当作上下文条件选低价真分支，必须逐维保守取上界
+        let unknown_cond =
+            r#"is_peak ? tier("off_peak", p * 1 + c * 4) : tier("peak", p * 2 + c * 8)"#;
+        let q_unknown = parse_token_billing_expr(unknown_cond).expect("unknown cond upper bound");
+        assert_eq!(q_unknown.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(q_unknown.output_per_mtok, Some(multiplier("8")));
+
+        // 4. 固定按次表达式不应误识别为 Token 单价
+        assert!(parse_token_billing_expr("fixed(0.05)").is_none());
+
+        // 5. 完整 New API /api/pricing 中 tiered_expr 优先于占位 model_ratio: 37.5
+        let pricing_body = json!({
+            "success": true,
+            "data": [
+                {
+                    "model_name": "gpt-5.4",
+                    "quota_type": 0,
+                    "model_ratio": 37.5,
+                    "completion_ratio": 1,
+                    "billing_mode": "tiered_expr",
+                    "billing_expr": ctx_expr
+                }
+            ]
+        });
+        let catalog = parse_new_api_pricing_body(pricing_body.to_string().as_bytes()).unwrap();
+        let quote = catalog.lookup_quote("gpt-5.4").expect("gpt-5.4 quote");
+        assert_eq!(quote.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(quote.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(quote.cache_read_per_mtok, Some(multiplier("0.25")));
+        assert_eq!(quote.cache_write_per_mtok, Some(multiplier("3.125")));
+    }
+
+    #[test]
+    fn parse_sub2api_usage_items_extracts_base_prices_and_filters_outliers() {
+        let items = vec![
+            // 标准 Sub2API 预乘前日志（group_id=12 命中 hint），精确反推 3 / 15 / 0.3 / 3.75
+            json!({
+                "model": "claude-sonnet-4-6",
+                "group_id": 12,
+                "billing_mode": "token",
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_read_tokens": 50_000,
+                "cache_creation_tokens": 4_000,
+                "cache_creation_5m_tokens": 4_000,
+                "cache_creation_1h_tokens": 0,
+                "input_cost": 0.029999998,
+                "output_cost": 0.03,
+                "cache_read_cost": 0.015,
+                "cache_creation_cost": 0.015,
+                "total_cost": 0.089999998,
+                "actual_cost": 0.044999999,
+                "rate_multiplier": 0.5,
+                "service_tier_multiplier": 1.0,
+                "inflight": false,
+                "long_context_billing_applied": false,
+                "cache_ttl_overridden": false,
+                "image_count": 0
+            }),
+            // 不同 group_id 的更大数据量记录，不应覆盖同 group_id 的样本
+            json!({
+                "model": "claude-sonnet-4-6",
+                "group_id": 99,
+                "billing_mode": "token",
+                "input_tokens": 500_000,
+                "output_tokens": 100_000,
+                "input_cost": 5.0,
+                "output_cost": 2.5,
+                "total_cost": 7.5,
+                "actual_cost": 7.5,
+                "rate_multiplier": 1.0
+            }),
+            // 含 1h 缓存写入的记录：允许采集 input/output，但不应污染 5m cache_write
+            json!({
+                "model": "claude-opus-4-6",
+                "group_id": 12,
+                "input_tokens": 20_000,
+                "output_tokens": 5_000,
+                "cache_creation_tokens": 10_000,
+                "cache_creation_1h_tokens": 10_000,
+                "input_cost": 0.1,
+                "output_cost": 0.125,
+                "cache_creation_cost": 0.1,
+                "total_cost": 0.325,
+                "actual_cost": 0.325,
+                "rate_multiplier": 1.0
+            }),
+            // 各类异常记录必须跳过：inflight / long_context / image / service_tier!=1 / per_request
+            json!({
+                "model": "should-skip-inflight",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "inflight": true
+            }),
+            json!({
+                "model": "should-skip-long-ctx",
+                "input_tokens": 300_000,
+                "input_cost": 3.0,
+                "total_cost": 3.0,
+                "actual_cost": 3.0,
+                "rate_multiplier": 1.0,
+                "long_context_billing_applied": true
+            }),
+            json!({
+                "model": "should-skip-image",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "image_count": 1
+            }),
+            json!({
+                "model": "should-skip-priority",
+                "input_tokens": 10_000,
+                "input_cost": 0.05,
+                "total_cost": 0.05,
+                "actual_cost": 0.05,
+                "rate_multiplier": 1.0,
+                "service_tier_multiplier": 2.0
+            }),
+            // 二开站点（分项成本已是乘后 actual_cost）：按 rate_multiplier=0.5 还原基础单价 2 / 8
+            json!({
+                "model": "deepseek-v3.2",
+                "group_id": 12,
+                "input_tokens": 100_000,
+                "output_tokens": 50_000,
+                "input_cost": 0.1,
+                "output_cost": 0.2,
+                "total_cost": 0.6,
+                "actual_cost": 0.3,
+                "rate_multiplier": 0.5
+            }),
+            // 小额乘后分项样本：不能因宽松绝对容差误判为 scale=1（0.0025/0.025），必须准确还原为 0.005/0.05
+            json!({
+                "model": "tiny-post-mult",
+                "group_id": 12,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "input_cost": 0.00000025,
+                "output_cost": 0.00000025,
+                "total_cost": 0.000001,
+                "actual_cost": 0.0000005,
+                "rate_multiplier": 0.5
+            }),
+            // 极小歧义样本（同时落在 total_cost 与 actual_cost 容差内）：必须跳过，不得猜测 scale=1
+            json!({
+                "model": "tiny-ambiguous",
+                "group_id": 12,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "input_cost": 0.00000000025,
+                "output_cost": 0.00000000025,
+                "total_cost": 0.000000001,
+                "actual_cost": 0.0000000005,
+                "rate_multiplier": 0.5
+            }),
+            // 大小写不同的模型 ID 必须分开聚合，互不覆盖
+            json!({
+                "model": "Model-A",
+                "group_id": 12,
+                "input_tokens": 1_000,
+                "input_cost": 0.003,
+                "total_cost": 0.003,
+                "actual_cost": 0.003,
+                "rate_multiplier": 1.0
+            }),
+            json!({
+                "model": "model-a",
+                "group_id": 12,
+                "input_tokens": 2_000,
+                "input_cost": 0.012,
+                "total_cost": 0.012,
+                "actual_cost": 0.012,
+                "rate_multiplier": 1.0
+            }),
+            // 先有有效小样本（3 USD/MTok），后有更大 Token 但超限异常样本（20000 USD/MTok）：不得被异常样本覆盖丢弃
+            json!({
+                "model": "valid-before-outlier",
+                "group_id": 12,
+                "input_tokens": 1_000,
+                "input_cost": 0.003,
+                "total_cost": 0.003,
+                "actual_cost": 0.003,
+                "rate_multiplier": 1.0
+            }),
+            json!({
+                "model": "valid-before-outlier",
+                "group_id": 12,
+                "input_tokens": 2_000,
+                "input_cost": 40.0,
+                "total_cost": 40.0,
+                "actual_cost": 40.0,
+                "rate_multiplier": 1.0
+            }),
+        ];
+
+        let hint = Sub2ApiPlazaHint {
+            group_id: Some(12),
+            ..Default::default()
+        };
+        let catalog = parse_sub2api_usage_items(&items, &hint);
+
+        let sonnet = catalog
+            .lookup_quote("claude-sonnet-4-6")
+            .expect("sonnet quote");
+        assert_eq!(sonnet.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(sonnet.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(sonnet.cache_read_per_mtok, Some(multiplier("0.3")));
+        assert_eq!(sonnet.cache_write_per_mtok, Some(multiplier("3.75")));
+
+        let opus = catalog.lookup_quote("claude-opus-4-6").expect("opus quote");
+        assert_eq!(opus.input_per_mtok, Some(multiplier("5")));
+        assert_eq!(opus.output_per_mtok, Some(multiplier("25")));
+        assert_eq!(opus.cache_write_per_mtok, None);
+
+        let ds = catalog.lookup_quote("deepseek-v3.2").expect("ds quote");
+        assert_eq!(ds.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(ds.output_per_mtok, Some(multiplier("8")));
+
+        let tiny = catalog
+            .lookup_quote("tiny-post-mult")
+            .expect("tiny-post-mult quote");
+        assert_eq!(tiny.input_per_mtok, Some(multiplier("0.005")));
+        assert_eq!(tiny.output_per_mtok, Some(multiplier("0.05")));
+        assert!(catalog.lookup_quote("tiny-ambiguous").is_none());
+
+        assert!(catalog.lookup_quote("should-skip-inflight").is_none());
+        assert!(catalog.lookup_quote("should-skip-long-ctx").is_none());
+        assert!(catalog.lookup_quote("should-skip-image").is_none());
+        assert!(catalog.lookup_quote("should-skip-priority").is_none());
+        let preserved = catalog
+            .lookup_quote("valid-before-outlier")
+            .expect("outlier must not overwrite earlier valid sample");
+        assert_eq!(preserved.input_per_mtok, Some(multiplier("3")));
+
+        assert_eq!(
+            catalog.lookup_quote("Model-A").unwrap().input_per_mtok,
+            Some(multiplier("3"))
+        );
+        assert_eq!(
+            catalog.lookup_quote("model-a").unwrap().input_per_mtok,
+            Some(multiplier("6"))
+        );
+    }
+
+    #[test]
+    fn plaza_group_disambiguation_handles_cjk_keywords_and_negation() {
+        let plaza_body = serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "groups": [
+                    {
+                        "id": 363,
+                        "name": "AI 图像新模【多源】",
+                        "description": "多源生图按张明价（1×无附加倍率）：GPT-Image-2/2.5/2.6 0.06/张",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.06}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.06}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.06}}
+                        ]
+                    },
+                    {
+                        "id": 373,
+                        "name": "GPT 原生生图【4K · C2PA 签名】",
+                        "description": "OpenAI 原生尺寸直出生图（带 C2PA 官方签名，非超分，1×无附加倍率，统一 0.03/张）",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-1", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.03}}
+                        ]
+                    },
+                    {
+                        "id": 113,
+                        "name": "image 1K(高质量超分",
+                        "description": "GPT Image 高质量超分生图（1×无附加倍率，1K/2K/4K 统一 0.012/张）",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.012}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.012}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.012}}
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let selected_models = vec![
+            "gpt-image-1".to_string(),
+            "gpt-image-2".to_string(),
+            "gpt-image-2.5-flare".to_string(),
+            "gpt-image-2.6-flare".to_string(),
+        ];
+
+        // 账号名为「超分生图」：即使 Group 373 多了 1 个 gpt-image-1 重合，也必须命中 Group 113（0.012）而非标明“非超分”的 Group 373（0.03）。
+        let upscaled = parse_sub2api_plaza_body(
+            &plaza_body,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("relay-超分生图"),
+                account_models: &selected_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            upscaled.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.012")))
+        );
+        assert_eq!(
+            upscaled.lookup("gpt-image-2.5-flare"),
+            Some(Some(multiplier("0.012")))
+        );
+
+        // 账号名为「image原生 2/4k」：命中 Group 373（0.03）。
+        let native_4k = parse_sub2api_plaza_body(
+            &plaza_body,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("relay-image原生 2/4k"),
+                account_models: &selected_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            native_4k.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.03")))
+        );
+        assert_eq!(
+            native_4k.lookup("gpt-image-1"),
+            Some(Some(multiplier("0.03")))
+        );
+
+        // 窗口否定词测试：「支持原生，不支持超分」不得被误判为肯定命中「超分」
+        assert_eq!(
+            keyword_polarity_in_text("支持原生，不支持超分", "超分"),
+            (false, true)
+        );
+        assert_eq!(
+            keyword_polarity_in_text("支持原生，不支持超分", "原生"),
+            (true, false)
+        );
+        assert_eq!(
+            keyword_polarity_in_text("1×无附加倍率，支持超分", "超分"),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn parse_sub2api_public_aliases_and_apex_origin() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "api_base_url": "https://panel.example.com/",
+                "custom_endpoints": [
+                    {"name": "推理主域", "endpoint": "https://edge.example.top/"},
+                    {"name": "重复项", "endpoint": "HTTPS://EDGE.EXAMPLE.TOP/v1"},
+                    {"name": "子域", "endpoint": "https://api.panel.example.com"},
+                    {"name": "含内嵌凭据必须被拒", "endpoint": "https://user:pass@evil.example.com"},
+                    {"name": "非法协议必须被拒", "endpoint": "ftp://bad.example.com"}
+                ]
+            }
+        });
+        let aliases =
+            parse_sub2api_public_aliases(body.to_string().as_bytes(), "https://panel.example.com");
+        assert_eq!(
+            aliases,
+            vec![
+                "https://api.panel.example.com".to_string(),
+                "https://edge.example.top".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            derive_apex_origin("https://api.example.top/v1"),
+            Some("https://example.top".to_string())
+        );
+        assert_eq!(
+            derive_apex_origin("https://api.example.com"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(derive_apex_origin("https://example.top"), None);
+        assert_eq!(derive_apex_origin("http://127.0.0.1:8080"), None);
+        assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(404))));
+        assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(405))));
+        assert!(!is_not_found_error(&anyhow::Error::new(HttpStatus(401))));
     }
 }

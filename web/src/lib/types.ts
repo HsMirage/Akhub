@@ -984,15 +984,17 @@ export interface Sub2ApiSite {
   access_expires_at: number | null;
   last_refreshed_at: number | null;
   last_error: string | null;
+  alias_urls?: string[];
   updated_at: number;
 }
 
-/** 测试 Sub2API 站点会话凭据并返回模型广场拉取统计的结果。 */
+/** 测试 Sub2API 站点会话凭据并返回模型广场或账单流水反推统计的结果。 */
 export interface Sub2ApiSiteTestResult {
   site: Sub2ApiSite;
   groups: number;
   models: number;
   per_call_models: number;
+  source?: "model_plaza" | "usage_fallback";
 }
 
 /** 同步执行倍率探测后的结果。 */

@@ -521,6 +521,7 @@ CREATE TABLE IF NOT EXISTS sub2api_sites (
     generation           INTEGER NOT NULL DEFAULT 1,
     last_refreshed_at    INTEGER,
     last_error           TEXT,
+    alias_urls           TEXT,
     updated_at           INTEGER NOT NULL
 );
 

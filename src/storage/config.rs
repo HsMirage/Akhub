@@ -121,6 +121,8 @@ pub struct Sub2ApiSiteRecord {
     pub generation: i64,
     pub last_refreshed_at: Option<i64>,
     pub last_error: Option<String>,
+    /// 关联的推理域名/别名地址列表（已规范化，绝不向这些地址发送站点会话令牌）。
+    pub alias_urls: Vec<String>,
     pub updated_at: i64,
 }
 
@@ -133,7 +135,58 @@ pub struct Sub2ApiSiteSummary {
     pub access_expires_at: Option<i64>,
     pub last_refreshed_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub alias_urls: Vec<String>,
     pub updated_at: i64,
+}
+
+/// 规范化并去重原始外部输入的 Sub2API 关联推理域名列表（最多剥离一次末尾 `/v1` / `/v1beta`，
+/// 保留路径大小写，并自动剔除空串与站点自身 `base_url`）。
+///
+/// 仅用于原始外部输入入口（如首次保存表单或公开接口发现）；已规范化持久键的编码/读取/备份往返
+/// 请使用 [`canonical_sub2api_aliases`] 以避免对 `/proxy/v1` 等路径二次剥离。
+pub fn normalize_sub2api_aliases(site_base_url: &str, raw_aliases: &[String]) -> Vec<String> {
+    let self_key = canonical_sub2api_site_key(site_base_url);
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in raw_aliases {
+        let norm = normalize_sub2api_site(raw);
+        if norm.is_empty() || norm == self_key {
+            continue;
+        }
+        seen.insert(norm);
+    }
+    seen.into_iter().collect()
+}
+
+/// 去重并轻量规范化已处于规范键形态的 Sub2API 关联推理域名列表（保留路径大小写，绝不剥离 `/v1`）。
+pub fn canonical_sub2api_aliases(site_base_url: &str, canonical_aliases: &[String]) -> Vec<String> {
+    let self_key = canonical_sub2api_site_key(site_base_url);
+    let mut seen = std::collections::BTreeSet::new();
+    for item in canonical_aliases {
+        let key = canonical_sub2api_site_key(item);
+        if key.is_empty() || key == self_key {
+            continue;
+        }
+        seen.insert(key);
+    }
+    seen.into_iter().collect()
+}
+
+fn parse_alias_urls_col(raw: Option<String>, site_base_url: &str) -> Vec<String> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let parsed: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+    canonical_sub2api_aliases(site_base_url, &parsed)
+}
+
+fn encode_alias_urls_col(site_base_url: &str, aliases: &[String]) -> Option<String> {
+    let canonical = canonical_sub2api_aliases(site_base_url, aliases);
+    if canonical.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&canonical).ok()
+    }
 }
 
 /// 跨删除/重建/备份恢复保持单调递增的 Sub2API 站点代次序列键（永不随备份回退）。
@@ -394,14 +447,18 @@ async fn read_new_api_site<'e>(
 }
 
 fn row_to_sub2api_site(row: &sqlx::sqlite::SqliteRow) -> Result<Sub2ApiSiteRecord> {
+    let base_url: String = row.try_get("base_url")?;
+    let alias_raw: Option<String> = row.try_get("alias_urls")?;
+    let alias_urls = parse_alias_urls_col(alias_raw, &base_url);
     Ok(Sub2ApiSiteRecord {
-        base_url: row.try_get("base_url")?,
+        base_url,
         sealed_refresh_token: row.try_get("sealed_refresh_token")?,
         sealed_access_token: row.try_get("sealed_access_token")?,
         access_expires_at: row.try_get("access_expires_at")?,
         generation: row.try_get("generation")?,
         last_refreshed_at: row.try_get("last_refreshed_at")?,
         last_error: row.try_get("last_error")?,
+        alias_urls,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -413,7 +470,7 @@ async fn read_sub2api_site<'e>(
     let key = canonical_sub2api_site_key(base_url);
     let row = sqlx::query(
         "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
-                generation, last_refreshed_at, last_error, updated_at
+                generation, last_refreshed_at, last_error, alias_urls, updated_at
          FROM sub2api_sites WHERE base_url = ?",
     )
     .bind(&key)
@@ -534,6 +591,19 @@ impl Store {
         read_sub2api_site(self.pool(), base_url).await
     }
 
+    /// 读取全部 Sub2API 站点级登录会话完整记录（供跨域名别名匹配使用）。
+    pub async fn list_sub2api_site_records(&self) -> Result<Vec<Sub2ApiSiteRecord>> {
+        let rows = sqlx::query(
+            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                    generation, last_refreshed_at, last_error, alias_urls, updated_at
+             FROM sub2api_sites
+             ORDER BY base_url",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(row_to_sub2api_site).collect()
+    }
+
     /// 列出已配置的 Sub2API 站点级登录会话摘要（绝不回吐令牌）。
     pub async fn list_sub2api_sites(&self) -> Result<Vec<Sub2ApiSiteSummary>> {
         let rows = sqlx::query(
@@ -543,6 +613,7 @@ impl Store {
                     access_expires_at,
                     last_refreshed_at,
                     last_error,
+                    alias_urls,
                     updated_at
              FROM sub2api_sites
              ORDER BY base_url",
@@ -551,17 +622,65 @@ impl Store {
         .await?;
         rows.iter()
             .map(|row| {
+                let base_url: String = row.try_get("base_url")?;
+                let alias_raw: Option<String> = row.try_get("alias_urls")?;
+                let alias_urls = parse_alias_urls_col(alias_raw, &base_url);
                 Ok(Sub2ApiSiteSummary {
-                    base_url: row.try_get("base_url")?,
+                    base_url,
                     has_refresh_token: row.try_get::<i64, _>("has_refresh_token")? != 0,
                     has_access_token: row.try_get::<i64, _>("has_access_token")? != 0,
                     access_expires_at: row.try_get("access_expires_at")?,
                     last_refreshed_at: row.try_get("last_refreshed_at")?,
                     last_error: row.try_get("last_error")?,
+                    alias_urls,
                     updated_at: row.try_get("updated_at")?,
                 })
             })
             .collect()
+    }
+
+    /// 在单个 `BEGIN IMMEDIATE` 事务内按 `generation` CAS 原子合并写入自动发现的关联推理域名：
+    /// 绝不覆盖管理员并发重建的新站点，也避免与并发 `update_sub2api_site_aliases` 交错丢失修改。
+    /// 调用方传入的 `discovered` 应已完成入口规范化。
+    pub async fn merge_sub2api_site_aliases_cas(
+        &self,
+        base_url: &str,
+        expected_generation: i64,
+        discovered: &[String],
+    ) -> Result<bool> {
+        if discovered.is_empty() {
+            return Ok(false);
+        }
+        let key = canonical_sub2api_site_key(base_url);
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let Some(current) = read_sub2api_site(&mut *tx, &key).await? else {
+            return Ok(false);
+        };
+        if current.generation != expected_generation {
+            return Ok(false);
+        }
+        let mut merged = current.alias_urls.clone();
+        merged.extend(discovered.iter().cloned());
+        let canonical = canonical_sub2api_aliases(&current.base_url, &merged);
+        if canonical == current.alias_urls {
+            return Ok(false);
+        }
+        let encoded = encode_alias_urls_col(&current.base_url, &canonical);
+        let affected = sqlx::query(
+            "UPDATE sub2api_sites
+             SET alias_urls = ?,
+                 updated_at = ?
+             WHERE base_url = ? AND generation = ?",
+        )
+        .bind(encoded)
+        .bind(now_unix())
+        .bind(&key)
+        .bind(expected_generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
     }
 
     /// 自动续期成功后按 `generation` CAS 回写轮换后的 `refresh_token` 与 `access_token`。
@@ -1464,22 +1583,36 @@ impl ConfigTx {
 
     /// 写入或覆盖 Sub2API 站点级会话凭据，并分配跨删除单调递增的 `generation` 使在途旧刷新失效。
     /// 调用方传入的 `base_url` 应为已通过 `normalize_sub2api_site` 或精确查找规范化后的站点键。
+    /// `alias_urls` 为 `None` 时在更新已有站点时保留既有 `alias_urls`；为 `Some` 时归一化覆盖。
     pub async fn upsert_sub2api_site(
         &mut self,
         base_url: &str,
         sealed_refresh_token: &[u8],
         sealed_access_token: Option<&[u8]>,
         access_expires_at: Option<i64>,
+        alias_urls: Option<&[String]>,
     ) -> Result<(Sub2ApiSiteSummary, i64)> {
         let key = canonical_sub2api_site_key(base_url);
+        let canonical_aliases = match alias_urls {
+            Some(list) => canonical_sub2api_aliases(&key, list),
+            None => {
+                let existing_raw: Option<Option<String>> =
+                    sqlx::query_scalar("SELECT alias_urls FROM sub2api_sites WHERE base_url = ?")
+                        .bind(&key)
+                        .fetch_optional(self.conn())
+                        .await?;
+                parse_alias_urls_col(existing_raw.flatten(), &key)
+            }
+        };
+        let encoded_aliases = encode_alias_urls_col(&key, &canonical_aliases);
         let now = now_unix();
         let next_gen = next_sub2api_site_generation(self.conn()).await?;
         sqlx::query(
             "INSERT INTO sub2api_sites (
                 base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
-                generation, last_refreshed_at, last_error, updated_at
+                generation, last_refreshed_at, last_error, alias_urls, updated_at
              )
-             VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)
+             VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?)
              ON CONFLICT(base_url) DO UPDATE SET
                 sealed_refresh_token = excluded.sealed_refresh_token,
                 sealed_access_token  = excluded.sealed_access_token,
@@ -1487,6 +1620,7 @@ impl ConfigTx {
                 generation           = excluded.generation,
                 last_refreshed_at    = NULL,
                 last_error           = NULL,
+                alias_urls           = excluded.alias_urls,
                 updated_at           = excluded.updated_at",
         )
         .bind(&key)
@@ -1494,6 +1628,7 @@ impl ConfigTx {
         .bind(sealed_access_token)
         .bind(access_expires_at)
         .bind(next_gen)
+        .bind(encoded_aliases)
         .bind(now)
         .execute(self.conn())
         .await?;
@@ -1505,10 +1640,62 @@ impl ConfigTx {
                 access_expires_at,
                 last_refreshed_at: None,
                 last_error: None,
+                alias_urls: canonical_aliases,
                 updated_at: now,
             },
             next_gen,
         ))
+    }
+
+    /// 仅更新已存在 Sub2API 站点的关联推理域名（`alias_urls`），不动令牌与 `generation`，
+    /// 避免与后台并发 `refresh_token` 轮换竞态。站点不存在时返回 `Ok(None)`。
+    pub async fn update_sub2api_site_aliases(
+        &mut self,
+        base_url: &str,
+        alias_urls: &[String],
+    ) -> Result<Option<Sub2ApiSiteSummary>> {
+        let key = canonical_sub2api_site_key(base_url);
+        let canonical_aliases = canonical_sub2api_aliases(&key, alias_urls);
+        let encoded_aliases = encode_alias_urls_col(&key, &canonical_aliases);
+        let now = now_unix();
+        let affected = sqlx::query(
+            "UPDATE sub2api_sites SET alias_urls = ?, updated_at = ? WHERE base_url = ?",
+        )
+        .bind(encoded_aliases)
+        .bind(now)
+        .bind(&key)
+        .execute(self.conn())
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT base_url, sealed_refresh_token, sealed_access_token, access_expires_at,
+                    generation, last_refreshed_at, last_error, alias_urls, updated_at
+             FROM sub2api_sites
+             WHERE base_url = ?",
+        )
+        .bind(&key)
+        .fetch_optional(self.conn())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rec = row_to_sub2api_site(&row)?;
+        Ok(Some(Sub2ApiSiteSummary {
+            base_url: rec.base_url,
+            has_refresh_token: !rec.sealed_refresh_token.is_empty(),
+            has_access_token: rec
+                .sealed_access_token
+                .as_deref()
+                .is_some_and(|b| !b.is_empty()),
+            access_expires_at: rec.access_expires_at,
+            last_refreshed_at: rec.last_refreshed_at,
+            last_error: rec.last_error,
+            alias_urls: rec.alias_urls,
+            updated_at: rec.updated_at,
+        }))
     }
 
     /// 删除 Sub2API 站点级会话凭据，并返回被删除记录的 `generation`（未命中返回 `None`）。
@@ -1723,7 +1910,7 @@ mod sub2api_site_tests {
         let store = Store::new(pool);
 
         let mut tx = store.begin_config().await.unwrap();
-        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt1", None, None)
+        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt1", None, None, None)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -1741,7 +1928,7 @@ mod sub2api_site_tests {
         tx.commit().await.unwrap();
 
         let mut tx = store.begin_config().await.unwrap();
-        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt2", None, None)
+        tx.upsert_sub2api_site("https://example.com/Proxy", b"rt2", None, None, None)
             .await
             .unwrap();
         tx.commit().await.unwrap();

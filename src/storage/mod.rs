@@ -55,7 +55,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 ///
 /// v36：`account_models` 新增手动 Token 基准单价覆盖列 `manual_input_price` / `manual_output_price` /
 /// `manual_cache_read_price` / `manual_cache_write_price`（USD/MTok 定点 10^6，未乘账号倍率）。
-pub const SCHEMA_VERSION: i64 = 36;
+///
+/// v37：`sub2api_sites` 新增 `alias_urls` 列（JSON 数组），保存自动发现或管理员显式关联的推理域名
+/// （如 `edge.example.top → panel.example.cc`、`api.example.com → example.com`），供账号拉价时复用同一站点会话。
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// 能直接升级到 [`SCHEMA_VERSION`] 的最老版本。
 const OLDEST_UPGRADABLE: i64 = 25;
@@ -212,6 +215,9 @@ async fn prepare_schema(pool: &SqlitePool) -> Result<()> {
             }
             if version < 36 {
                 migrate_v35_to_v36(pool).await?;
+            }
+            if version < 37 {
+                migrate_v36_to_v37(pool).await?;
             }
         }
         Some(_) => {}
@@ -877,6 +883,31 @@ async fn migrate_v35_to_v36(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// v36 → v37：`sub2api_sites` 新增 `alias_urls` 列（JSON 字符串数组），用于关联不同主域的推理端点。
+async fn migrate_v36_to_v37(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("开始 v37 迁移事务失败")?;
+
+    let cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('sub2api_sites')")
+            .fetch_all(&mut *tx)
+            .await
+            .context("读取 sub2api_sites 列清单失败")?;
+    if !cols.iter().any(|name| name == "alias_urls") {
+        sqlx::query("ALTER TABLE sub2api_sites ADD COLUMN alias_urls TEXT")
+            .execute(&mut *tx)
+            .await
+            .context("v37 迁移新增 sub2api_sites.alias_urls 失败")?;
+    }
+
+    write_schema_version_of(&mut tx, 37).await?;
+    tx.commit().await.context("提交 v37 迁移失败")?;
+    tracing::info!("数据库结构已从 v36 升级到 v37");
+    Ok(())
+}
+
 /// 打开一个仅存在于内存中的数据库，供测试使用。
 pub async fn open_in_memory() -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
@@ -1160,5 +1191,66 @@ mod tests {
                 "account_models 缺少列 {expected}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn migrate_v36_to_v37_adds_sub2api_alias_urls_idempotently() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap());
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO app_settings (key, value, updated_at) VALUES ('schema_version', '36', 0);
+            CREATE TABLE sub2api_sites (
+                base_url TEXT PRIMARY KEY,
+                sealed_refresh_token BLOB NOT NULL,
+                sealed_access_token BLOB,
+                access_expires_at INTEGER,
+                generation INTEGER NOT NULL DEFAULT 1,
+                last_refreshed_at INTEGER,
+                last_error TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO sub2api_sites (base_url, sealed_refresh_token, updated_at)
+            VALUES ('https://panel.example.com', X'0102', 100);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_v36_to_v37(&pool).await.unwrap();
+        // 幂等重跑一次不应报错。
+        migrate_v36_to_v37(&pool).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "37");
+
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sub2api_sites')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "alias_urls"),
+            "sub2api_sites 缺少列 alias_urls"
+        );
+        let preserved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sub2api_sites WHERE base_url = 'https://panel.example.com'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(preserved, 1);
     }
 }

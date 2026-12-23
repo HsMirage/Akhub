@@ -760,3 +760,392 @@ async fn sub2api_site_rejects_public_http_and_keeps_generation_monotonic_on_rest
         "备份恢复后 `/proxy/v1` 站点键必须完整保留"
     );
 }
+
+/// 端到端验证：
+/// 1. 面板域名（`panel_url`）未开启模型广场（`/api/v1/model-plaza` 返回 404），且推理域名（`inference_url`）
+///    是完全不同的主机/端口（模拟面板域与独立推理域分离的 Sub2API 站点）；
+/// 2. `POST /admin/api/sub2api-sites/test` 自动回退 `/api/v1/usage` 账单反推返回 `source: "usage_fallback"`，
+///    同时通过 `/api/v1/settings/public` 的 `custom_endpoints` 自动发现并持久化 `alias_urls`；
+/// 3. 仅更新 `alias_urls`（不传 `refresh_token`）时保持 `generation` 与已有令牌不变，避免与轮换竞态；
+/// 4. 指向推理域名的账号同步价格时自动复用面板站点会话从 `/api/v1/usage` 反推 Token 单价，
+///    且绝不向推理域名发送面板会话令牌。
+#[tokio::test]
+async fn sub2api_usage_fallback_and_cross_domain_alias_sync_end_to_end() {
+    let (akhub, client) = spawn_admin().await;
+    let group_id = akhub.group_id.clone();
+
+    // 1. 先起推理域名 Mock（不暴露模型广场，并严格断言绝不收到面板 JWT）。
+    let leaked_session_token = Arc::new(AtomicUsize::new(0));
+    let leaked_flag = leaked_session_token.clone();
+    let inference_app = Router::new()
+        .route(
+            "/v1/sub2api/billing",
+            get(|| async {
+                Json(json!({
+                    "object": "sub2api.key_billing",
+                    "schema_version": 1,
+                    "billing_scope": "token",
+                    "group_id": 7,
+                    "group_name": "Claude标准",
+                    "effective_rate_multiplier": 0.5,
+                    "observed_at": "2026-12-22T12:00:00Z"
+                }))
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "claude-sonnet-4-6", "object": "model"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/model-plaza",
+            get(move |headers: HeaderMap| {
+                let leaked_flag = leaked_flag.clone();
+                async move {
+                    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+                        && auth.contains("jwt_panel_")
+                    {
+                        leaked_flag.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (StatusCode::NOT_FOUND, Json(json!({"message": "not found"})))
+                }
+            }),
+        );
+    let inf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inference_url = format!("http://{}", inf_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(inf_listener, inference_app).await;
+    });
+
+    // 2. 起面板域名 Mock：model-plaza 404，/api/v1/settings/public 公布 custom_endpoints，/api/v1/usage 返回账单。
+    let usage_calls = Arc::new(AtomicUsize::new(0));
+    let usage_calls_ref = usage_calls.clone();
+    let inf_url_for_public = inference_url.clone();
+    let panel_app = Router::new()
+        .route(
+            "/api/v1/settings/public",
+            get(move || {
+                let ep = inf_url_for_public.clone();
+                async move {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "model_plaza_enabled": false,
+                            "custom_endpoints": [
+                                {"name": "推理入口", "endpoint": format!("{ep}/")}
+                            ]
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/auth/refresh",
+            post(|Json(body): Json<Value>| async move {
+                let rt = body["refresh_token"].as_str().unwrap_or("");
+                if rt != "rt_panel_init" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"code": "INVALID_REFRESH_TOKEN"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "access_token": "jwt_panel_active",
+                            "refresh_token": "rt_panel_rotated",
+                            "expires_in": 3600
+                        }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/model-plaza",
+            get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"code": "MODEL_PLAZA_DISABLED", "message": "disabled"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/usage",
+            get(move |headers: HeaderMap| {
+                let usage_calls_ref = usage_calls_ref.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer jwt_panel_active" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": "UNAUTHORIZED"})),
+                        );
+                    }
+                    usage_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "code": 0,
+                            "data": {
+                                "items": [
+                                    {
+                                        "model": "claude-sonnet-4-6",
+                                        "group_id": 7,
+                                        "billing_mode": "token",
+                                        "input_tokens": 10_000,
+                                        "output_tokens": 2_000,
+                                        "cache_read_tokens": 40_000,
+                                        "cache_creation_tokens": 4_000,
+                                        "input_cost": 0.03,
+                                        "output_cost": 0.03,
+                                        "cache_read_cost": 0.012,
+                                        "cache_creation_cost": 0.015,
+                                        "total_cost": 0.087,
+                                        "actual_cost": 0.0435,
+                                        "rate_multiplier": 0.5,
+                                        "service_tier_multiplier": 1.0,
+                                        "inflight": false,
+                                        "long_context_billing_applied": false,
+                                        "cache_ttl_overridden": false,
+                                        "image_count": 0
+                                    }
+                                ],
+                                "total": 1
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+    let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let panel_url = format!("http://{}", panel_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(panel_listener, panel_app).await;
+    });
+
+    // 3. 保存面板站点会话（不手填 alias_urls），再点击测试连接。
+    let save_res = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": panel_url,
+            "refresh_token": "rt_panel_init"
+        }),
+    )
+    .await;
+    assert_eq!(save_res.status(), 200);
+
+    let test_res = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites/test", akhub.base_url),
+        json!({
+            "base_url": panel_url,
+            "allow_private_network": true
+        }),
+    )
+    .await;
+    assert_eq!(test_res.status(), 200);
+    let test_body: Value = test_res.json().await.unwrap();
+    assert_eq!(test_body["source"], "usage_fallback");
+    assert_eq!(test_body["models"], 1);
+    let discovered_aliases: Vec<String> = test_body["site"]["alias_urls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        discovered_aliases,
+        vec![inference_url.clone()],
+        "测试连接必须自动发现 custom_endpoints 关联推理域名"
+    );
+
+    // 4. 仅更新 alias_urls（留空 refresh_token）时不得推进 generation 或破坏既有令牌。
+    let gen_before = akhub
+        .state
+        .store
+        .sub2api_site(&panel_url)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    let patch_alias = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", akhub.base_url),
+        json!({
+            "base_url": panel_url,
+            "alias_urls": [inference_url, "https://extra-edge.example.net/v1"]
+        }),
+    )
+    .await;
+    assert_eq!(patch_alias.status(), 200);
+    let gen_after = akhub
+        .state
+        .store
+        .sub2api_site(&panel_url)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    assert_eq!(gen_before, gen_after);
+
+    // 5. 账号指向推理域名（inference_url），刷新价格应通过别名命中 panel_url 会话并反推出四维 Token 单价。
+    let acc_id =
+        create_sub2api_account(&client, &akhub, &group_id, "跨域名账号", &inference_url).await;
+    let sync_res = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh-call-prices",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        sync_res.status(),
+        200,
+        "账单反推同步失败: {}",
+        sync_res.text().await.unwrap()
+    );
+    let sync_body: Value = sync_res.json().await.unwrap();
+    let row = sync_body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "claude-sonnet-4-6")
+        .expect("claude-sonnet-4-6 row");
+    assert_eq!(row["upstream_input_price"], "3");
+    assert_eq!(row["upstream_output_price"], "15");
+    assert_eq!(row["upstream_cache_read_price"], "0.3");
+    assert_eq!(row["upstream_cache_write_price"], "3.75");
+    assert!(usage_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        leaked_session_token.load(Ordering::SeqCst),
+        0,
+        "面板会话 JWT 绝不能被发送到推理别名域名"
+    );
+}
+
+/// 端到端验证：New API `billing_mode: "tiered_expr"` 表达式定价通过模型单价刷新正确落库，
+/// 不被占位 `model_ratio: 37.5` 污染。
+#[tokio::test]
+async fn new_api_tiered_expr_pricing_syncs_token_prices_end_to_end() {
+    let (akhub, client) = spawn_admin().await;
+    let group_id = akhub.group_id.clone();
+
+    let new_api_app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "gpt-5.4", "object": "model"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/pricing",
+            get(|| async {
+                Json(json!({
+                    "success": true,
+                    "data": [
+                        {
+                            "model_name": "gpt-5.4",
+                            "quota_type": 0,
+                            "model_ratio": 37.5,
+                            "completion_ratio": 1,
+                            "billing_mode": "tiered_expr",
+                            "billing_expr": r#"((len <= 272000)) ? (tier("0_272k", p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125)) : (tier("272k", p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25))"#
+                        }
+                    ]
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, new_api_app).await;
+    });
+
+    let create_res = admin_post(
+        &client,
+        format!("{}/admin/api/accounts", akhub.base_url),
+        json!({
+            "group_id": group_id,
+            "name": "tiered-expr-newapi",
+            "base_url": new_api_url,
+            "keys": [{"api_key": "sk-newapi-1"}],
+            "preferred_protocol": "openai_chat",
+            "adaptive_protocol": true,
+            "multiplier_mode": "new_api",
+            "new_api_group": "default",
+            "new_api_user_id": "1",
+            "new_api_token": "tok-newapi-1",
+            "allow_private_network": true,
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        create_res.status(),
+        201,
+        "创建 new_api 账号失败: {}",
+        create_res.text().await.unwrap()
+    );
+    let acc_id = create_res.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let discover = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(discover.status(), 200);
+
+    let sync_res = admin_post(
+        &client,
+        format!(
+            "{}/admin/api/accounts/{acc_id}/models/refresh-call-prices",
+            akhub.base_url
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        sync_res.status(),
+        200,
+        "New API tiered_expr 价格同步失败: {}",
+        sync_res.text().await.unwrap()
+    );
+    let sync_body: Value = sync_res.json().await.unwrap();
+    let row = sync_body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["upstream_model"] == "gpt-5.4")
+        .expect("gpt-5.4 row");
+    assert_eq!(row["upstream_input_price"], "2.5");
+    assert_eq!(row["upstream_output_price"], "15");
+    assert_eq!(row["upstream_cache_read_price"], "0.25");
+    assert_eq!(row["upstream_cache_write_price"], "3.125");
+}

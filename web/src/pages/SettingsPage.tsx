@@ -383,16 +383,19 @@ export function Settings({
     }
   };
 
-  // Sub2API 站点级登录会话凭据：用于开启「模型广场需登录」的上游自动续期拉取按次/Token 价格。
+  // Sub2API 站点级登录会话凭据：用于开启「模型广场需登录」或关闭模型广场的上游自动续期同步单价。
   const [sub2Sites, setSub2Sites] = useState<Sub2ApiSite[]>([]);
   const [sub2BaseUrl, setSub2BaseUrl] = useState("");
   const [sub2RefreshToken, setSub2RefreshToken] = useState("");
   const [sub2AccessToken, setSub2AccessToken] = useState("");
+  const [sub2AliasUrls, setSub2AliasUrls] = useState("");
+  const [sub2AliasUrlsDirty, setSub2AliasUrlsDirty] = useState(false);
   const [sub2Saving, setSub2Saving] = useState(false);
   const [testingSub2Site, setTestingSub2Site] = useState<string | null>(null);
   const [deletingSub2Site, setDeletingSub2Site] = useState<string | null>(null);
   const [confirmSub2Site, setConfirmSub2Site] = useState<Sub2ApiSite | null>(null);
   const sub2SitesSeqRef = useRef(0);
+  const sub2FormRef = useRef({ baseUrl: "", aliasDirty: false, editSeq: 0 });
 
   const loadSub2Sites = async () => {
     const seq = ++sub2SitesSeqRef.current;
@@ -572,23 +575,51 @@ export function Settings({
     }
   };
 
+  const parseSub2AliasUrls = (raw: string): string[] =>
+    raw
+      .split(/[\s,;，；]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+  const normalizedSub2InputKey = sub2BaseUrl.trim().replace(/\/+$/, "");
+  const editingExistingSub2Site =
+    normalizedSub2InputKey !== "" &&
+    sub2Sites.some((site) => site.base_url === normalizedSub2InputKey);
+
   const saveSub2Site = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (sub2Saving) return;
+    if (sub2Saving || testingSub2Site !== null) return;
     const submittedUrl = sub2BaseUrl;
     const submittedRt = sub2RefreshToken;
     const submittedAt = sub2AccessToken;
+    const submittedAliases = parseSub2AliasUrls(sub2AliasUrls);
+    // 仅当管理员主动编辑过别名输入框时才提交 alias_urls，避免未编辑的空表单覆盖自动发现或已保存别名。
+    if (!submittedRt.trim() && !sub2AliasUrlsDirty) return;
+    const aliasesToSend = sub2AliasUrlsDirty ? submittedAliases : undefined;
     setSub2Saving(true);
     try {
-      await api.saveSub2ApiSite(
+      const saved = await api.saveSub2ApiSite(
         submittedUrl.trim(),
-        submittedRt.trim(),
+        submittedRt.trim() || undefined,
         submittedAt.trim() || undefined,
+        aliasesToSend,
       );
+      setSub2BaseUrl(saved.base_url);
+      setSub2AliasUrls((saved.alias_urls ?? []).join("\n"));
       setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
       setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
+      setSub2AliasUrlsDirty(false);
+      sub2FormRef.current = {
+        baseUrl: saved.base_url,
+        aliasDirty: false,
+        editSeq: sub2FormRef.current.editSeq,
+      };
       await loadSub2Sites();
-      toast.success("已保存 Sub2API 站点会话凭据，可点击「测试连接」验证模型广场拉取");
+      toast.success(
+        submittedRt.trim()
+          ? "已保存 Sub2API 站点会话凭据，可点击「测试连接」验证拉取并自动发现关联推理域名"
+          : "已更新 Sub2API 站点关联推理域名",
+      );
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "保存 Sub2API 站点会话失败");
     } finally {
@@ -597,13 +628,31 @@ export function Settings({
   };
 
   const testSub2Site = async (baseUrl: string) => {
+    if (sub2Saving || testingSub2Site !== null) return;
     setTestingSub2Site(baseUrl);
+    const startSeq = sub2FormRef.current.editSeq;
     try {
       const result = await api.testSub2ApiSite(baseUrl);
       await loadSub2Sites();
-      toast.success(
-        `连接正常：读取到 ${result.groups} 个分组、${result.models} 个模型（含 ${result.per_call_models} 个按次模型）`,
-      );
+      const formNow = sub2FormRef.current;
+      if (
+        formNow.editSeq === startSeq &&
+        !formNow.aliasDirty &&
+        formNow.baseUrl === result.site.base_url
+      ) {
+        setSub2AliasUrls((result.site.alias_urls ?? []).join("\n"));
+      }
+      if (result.source === "usage_fallback") {
+        toast.success(
+          result.models > 0
+            ? `连接正常（站方未开启模型广场，已通过账单流水反推）：识别到 ${result.models} 个模型单价`
+            : "连接正常（站方未开启模型广场；当前账单暂无可用 Token 流水，产生调用后将自动反推单价）",
+        );
+      } else {
+        toast.success(
+          `连接正常：读取到 ${result.groups} 个分组、${result.models} 个模型（含 ${result.per_call_models} 个按次模型）`,
+        );
+      }
     } catch (cause) {
       await loadSub2Sites();
       toast.error(cause instanceof Error ? cause.message : "测试 Sub2API 站点会话失败");
@@ -1338,7 +1387,7 @@ export function Settings({
         <header className="section-head">
           <h2 className="section-title">Sub2API 站点会话凭据</h2>
           <span className="section-desc">
-            供开启「登录后才可查看模型广场」的 Sub2API 上游自动拉取按次/Token 价格，并通过{" "}
+            供开启「登录后才可查看模型广场」或关闭模型广场（自动回退账单流水反推）的 Sub2API 上游自动同步按次/Token 单价，并通过{" "}
             <code>/api/v1/auth/refresh</code> 自动续期。
           </span>
         </header>
@@ -1347,7 +1396,7 @@ export function Settings({
             <span>
               获取方式：在浏览器<b>无痕窗口</b>登录上游 Sub2API → 打开开发者工具（F12）→ Application /
               Local Storage → 复制 <code>refresh_token</code> 粘贴到下方，保存后<b>直接关闭无痕窗口（不要点退出登录）</b>，避免与日常浏览器互相轮换顶失效。新版站点若支持个人静态密钥{" "}
-              <code>uak_...</code> 也可直接填入。
+              <code>uak_...</code> 也可直接填入；若站方面板域名与 API 推理域名不同，点击「测试连接」会自动发现站方公开的关联域名。
             </span>
           </div>
 
@@ -1366,7 +1415,7 @@ export function Settings({
                 {sub2Sites.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="text-faint">
-                      还没有配置 Sub2API 站点会话；公开模型广场无需配置，仅在上游强制登录时使用。
+                      还没有配置 Sub2API 站点会话；公开模型广场无需配置，仅在上游强制登录或关闭模型广场时使用。
                     </td>
                   </tr>
                 ) : (
@@ -1375,7 +1424,17 @@ export function Settings({
                       ts ? new Date(ts * 1000).toLocaleString() : "—";
                     return (
                       <tr key={site.base_url}>
-                        <td className="mono cell-strong">{site.base_url}</td>
+                        <td className="mono cell-strong">
+                          <div>{site.base_url}</div>
+                          {site.alias_urls && site.alias_urls.length > 0 && (
+                            <div
+                              className="text-faint"
+                              style={{ fontSize: 12, fontWeight: 400, marginTop: 2 }}
+                            >
+                              关联域名：{site.alias_urls.join("、")}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           {site.last_error ? (
                             <div className="stack" style={{ gap: 4 }}>
@@ -1397,7 +1456,7 @@ export function Settings({
                             <Button
                               variant="secondary"
                               size="sm"
-                              disabled={testingSub2Site === site.base_url}
+                              disabled={testingSub2Site !== null || sub2Saving}
                               onClick={() => void testSub2Site(site.base_url)}
                             >
                               {testingSub2Site === site.base_url ? "测试中…" : "测试连接"}
@@ -1410,6 +1469,13 @@ export function Settings({
                                 setSub2BaseUrl(site.base_url);
                                 setSub2RefreshToken("");
                                 setSub2AccessToken("");
+                                setSub2AliasUrls((site.alias_urls ?? []).join("\n"));
+                                setSub2AliasUrlsDirty(false);
+                                sub2FormRef.current = {
+                                  baseUrl: site.base_url,
+                                  aliasDirty: false,
+                                  editSeq: sub2FormRef.current.editSeq + 1,
+                                };
                               }}
                             >
                               更新
@@ -1434,21 +1500,33 @@ export function Settings({
 
           <form className="form-grid" onSubmit={saveSub2Site}>
             <div className="form-row-2">
-              <Field label="管理地址" hint="填写上游 Sub2API 站点地址（自动剥离末尾 /v1）">
+              <Field label="管理地址" hint="填写上游 Sub2API 面板地址（自动剥离末尾 /v1）">
                 {(id) => (
                   <input
                     id={id}
                     className="input mono"
                     disabled={sub2Saving}
                     value={sub2BaseUrl}
-                    onChange={(event) => setSub2BaseUrl(event.target.value)}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setSub2BaseUrl(next);
+                      sub2FormRef.current = {
+                        baseUrl: next.trim().replace(/\/+$/, ""),
+                        aliasDirty: sub2FormRef.current.aliasDirty,
+                        editSeq: sub2FormRef.current.editSeq + 1,
+                      };
+                    }}
                     placeholder="https://sub2api.example.com"
                   />
                 )}
               </Field>
               <Field
                 label="Refresh Token（或 uak_ 密钥）"
-                hint="经主密钥加密保存；续期后新令牌自动轮换写回，不会明文回显。"
+                hint={
+                  editingExistingSub2Site
+                    ? "留空则仅更新关联推理域名，保持现有令牌不变；填写新值将覆盖并重新验证。"
+                    : "经主密钥加密保存；续期后新令牌自动轮换写回，不会明文回显。"
+                }
               >
                 {(id) => (
                   <input
@@ -1459,33 +1537,68 @@ export function Settings({
                     disabled={sub2Saving}
                     value={sub2RefreshToken}
                     onChange={(event) => setSub2RefreshToken(event.target.value)}
-                    placeholder="粘贴 localStorage 中的 refresh_token"
+                    placeholder={
+                      editingExistingSub2Site
+                        ? "留空保持现有令牌不变"
+                        : "粘贴 localStorage 中的 refresh_token"
+                    }
                   />
                 )}
               </Field>
             </div>
-            <Field
-              label="当前 Access Token（可选）"
-              hint="可选：同时粘贴 auth_token（JWT），在到期前可直接复用；留空则在首次拉取时自动通过 refresh_token 换取。"
-            >
-              {(id) => (
-                <input
-                  id={id}
-                  className="input mono"
-                  type="password"
-                  autoComplete="off"
-                  disabled={sub2Saving}
-                  value={sub2AccessToken}
-                  onChange={(event) => setSub2AccessToken(event.target.value)}
-                  placeholder="可选：留空即自动刷新获取"
-                />
-              )}
-            </Field>
+            <div className="form-row-2">
+              <Field
+                label="当前 Access Token（可选）"
+                hint="可选：同时粘贴 auth_token（JWT），在到期前可直接复用；留空则在首次拉取时自动通过 refresh_token 换取。"
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    className="input mono"
+                    type="password"
+                    autoComplete="off"
+                    disabled={sub2Saving}
+                    value={sub2AccessToken}
+                    onChange={(event) => setSub2AccessToken(event.target.value)}
+                    placeholder="可选：留空即自动刷新获取"
+                  />
+                )}
+              </Field>
+              <Field
+                label="关联推理域名（可选）"
+                hint="面板域名与 API 推理域名不同（跨主域）时可填多个，逗号或换行分隔；点击「测试连接」也会自动发现。"
+              >
+                {(id) => (
+                  <textarea
+                    id={id}
+                    className="input mono"
+                    rows={2}
+                    disabled={sub2Saving}
+                    value={sub2AliasUrls}
+                    onChange={(event) => {
+                      setSub2AliasUrls(event.target.value);
+                      setSub2AliasUrlsDirty(true);
+                      sub2FormRef.current = {
+                        ...sub2FormRef.current,
+                        aliasDirty: true,
+                        editSeq: sub2FormRef.current.editSeq + 1,
+                      };
+                    }}
+                    placeholder="例如：https://api-proxy.example.net"
+                  />
+                )}
+              </Field>
+            </div>
             <div className="row" style={{ justifyContent: "flex-end" }}>
               <Button
                 type="submit"
                 variant="primary"
-                disabled={sub2Saving || !sub2BaseUrl.trim() || !sub2RefreshToken.trim()}
+                disabled={
+                  sub2Saving ||
+                  testingSub2Site !== null ||
+                  !sub2BaseUrl.trim() ||
+                  (!sub2RefreshToken.trim() && !(editingExistingSub2Site && sub2AliasUrlsDirty))
+                }
               >
                 {sub2Saving && <span className="spinner" aria-hidden="true" />}
                 {sub2Saving ? "保存中…" : "保存 Sub2API 会话"}
