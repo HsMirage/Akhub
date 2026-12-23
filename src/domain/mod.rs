@@ -457,7 +457,6 @@ impl Account {
         self.management_url() == other.management_url()
             && self.multiplier_mode == other.multiplier_mode
             && self.new_api_user_id == other.new_api_user_id
-            && self.new_api_group == other.new_api_group
     }
 
     /// 由手动倍率算出的有效倍率。

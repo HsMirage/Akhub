@@ -1092,7 +1092,6 @@ async fn new_api_tiered_expr_pricing_syncs_token_prices_end_to_end() {
             "preferred_protocol": "openai_chat",
             "adaptive_protocol": true,
             "multiplier_mode": "new_api",
-            "new_api_group": "default",
             "new_api_user_id": "1",
             "new_api_token": "tok-newapi-1",
             "allow_private_network": true,

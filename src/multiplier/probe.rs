@@ -46,8 +46,6 @@ pub struct Reading {
 /// 所以必须把"这个倍率代表哪个分组"一并记下来，后台才能说清它可不可信。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupSource {
-    /// 管理员在账号上显式填的分组：以它为准，拿不到就报错。
-    Configured,
     /// 这把 Key 自己在 New API 上绑定的分组（`/api/token/search`）。
     Token,
     /// 令牌没绑分组时，用户的默认分组（`/api/user/self`）。
@@ -59,7 +57,6 @@ pub enum GroupSource {
 impl GroupSource {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Configured => "configured",
             Self::Token => "token",
             Self::User => "user",
             Self::HighestFallback => "highest_fallback",
@@ -69,7 +66,6 @@ impl GroupSource {
     /// 人话说明，直接进后台提示语。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Configured => "账号上填写的分组",
             Self::Token => "这把 Key 在 New API 上绑定的分组",
             Self::User => "该用户在 New API 上的默认分组",
             Self::HighestFallback => "可用分组中的最高档（保守估算，可能高于真实档位）",
@@ -311,7 +307,6 @@ pub async fn detect(
             base_url,
             token,
             user_id,
-            None,
             Some(api_key),
             allow_private,
         )
@@ -503,44 +498,30 @@ struct NewApiGroups {
     data: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
-/// 调用 `GET /api/user/self/groups` 取倍率，并**先问清楚这把 Key 属于哪个分组**。
+/// 调用 `GET /api/user/self/groups` 取倍率，并每次**自动识别这把 Key 所属的分组**。
 ///
 /// 必须用分组接口而不是 `/api/pricing` 或 `/api/ratio_config`：后两者返回的是
 /// 全站倍率表，回答不了"我这把 Key 属于哪一档"（§11.2）。
 ///
-/// **分组解析顺序**（这是本函数与旧版最大的区别）：
+/// **分组自动解析顺序**（每次刷新都会重新核对，与 Sub2API 自动更新口径一致）：
 ///
-/// 1. 账号上显式填的 `group`：管理员说了算，取不到就报错，绝不静默换一个档位；
-/// 2. 这把 Key 自己在 New API 上绑定的分组（`/api/token/search`）；
-/// 3. 用户的默认分组（`/api/user/self`）；
-/// 4. 以上都问不出来，才退回"可用分组的最高档"。
+/// 1. 这把 Key 自己在 New API 上绑定的分组（`/api/token/search`）；
+/// 2. 用户的默认分组（`/api/user/self`）；
+/// 3. 以上都问不出来，才退回"可用分组的最高档"保守估算。
 ///
-/// 前两步都不能省。New API 的 relay 计费按 **令牌分组** 走：令牌绑了分组时它
-/// 覆盖用户默认分组；而分组接口返回的倍率矩阵是按 **用户分组** 算的。旧版直接
-/// 拿整个矩阵取 `max()`，于是"令牌绑在 ccmax（0.85）"的账号会被算成该用户可用
-/// 分组里的最高档——现场症状就是倍率显示 1X 而实际是 0.85x。
+/// New API 的 relay 计费按 **令牌分组** 走：令牌绑了分组时它覆盖用户默认分组；
+/// 而分组接口返回的倍率矩阵是按 **用户分组** 算的。
 pub async fn new_api(
     client: &UpstreamClient,
     base_url: &str,
     access_token: &str,
     user_id: &str,
-    group: Option<&str>,
     api_key: Option<&str>,
     allow_private: bool,
 ) -> Result<Reading> {
     let data = fetch_new_api_groups(client, base_url, access_token, user_id, allow_private).await?;
 
-    // 显式配置优先：管理员填了分组就只认它。
-    if let Some(name) = group.filter(|name| !name.trim().is_empty()) {
-        let raw = data
-            .get(name)
-            .with_context(|| format!("New API 上不存在分组「{name}」，或这把 Key 无权使用"))?;
-        let multiplier =
-            group_ratio(raw).with_context(|| format!("New API 分组「{name}」的倍率非法"))?;
-        return Ok(reading(multiplier, name, GroupSource::Configured));
-    }
-
-    // 没填分组：问出这把 Key 实际落在哪一档。两步查询都是**尽力而为**——
+    // 自动问出这把 Key 实际落在哪一档。两步查询都是**尽力而为**——
     // 老版本 New API 可能没有这些路由，站点也可能限流；问不出来就降级，
     // 绝不让一次倍率刷新整体失败（拿不到准确档位 ≠ 拿不到倍率）。
     if let Some((name, source)) = resolve_new_api_group(
@@ -587,28 +568,6 @@ fn reading(multiplier: Multiplier, group: &str, source: GroupSource) -> Reading 
 ///
 /// 两个接口都要"访问令牌 + `New-Api-User`"这一对凭据。任何一步失败都只是
 /// **这一次问不出来**，返回 `None` 让调用方走保守兜底，而不是让倍率刷新失败。
-///
-/// 后台的"预览"动作也走这里：让表单在保存前就能显示"这把 Key 落在哪一档"，
-/// 与保存之后每轮刷新用的判定口径完全一致。
-pub async fn resolve_group_for_preview(
-    client: &UpstreamClient,
-    base_url: &str,
-    access_token: &str,
-    user_id: &str,
-    api_key: Option<&str>,
-    allow_private: bool,
-) -> Result<Option<(String, GroupSource)>> {
-    Ok(resolve_new_api_group(
-        client,
-        base_url,
-        access_token,
-        user_id,
-        api_key,
-        allow_private,
-    )
-    .await)
-}
-
 async fn resolve_new_api_group(
     client: &UpstreamClient,
     base_url: &str,
@@ -619,15 +578,24 @@ async fn resolve_new_api_group(
 ) -> Option<(String, GroupSource)> {
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         match new_api_key_group(client, base_url, access_token, user_id, key, allow_private).await {
-            Ok(Some(group)) if !group.trim().is_empty() => {
+            Ok(TokenGroupLookup::Bound(group)) => {
                 return Some((group, GroupSource::Token));
             }
-            // 令牌没绑分组是**正常状态**：relay 此时用用户分组。
-            Ok(_) => {}
-            Err(error) => tracing::debug!(
-                %error,
-                "查不到 New API 令牌分组，改用用户默认分组"
-            ),
+            // 明确确认目标令牌未绑分组时，relay 才使用用户默认分组。
+            Ok(TokenGroupLookup::Unbound) => {}
+            // 没查到目标令牌或查询失败时，绝不回退到可能偏低的用户默认分组：
+            // 退回最高档保守估算，避免把实际高倍率令牌误估成低倍率。
+            Ok(TokenGroupLookup::Unknown) => {
+                tracing::debug!("未在 New API 令牌列表中确认到该 Key，退回按最高档保守估算");
+                return None;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "查不到 New API 令牌分组，退回按最高档保守估算"
+                );
+                return None;
+            }
         }
     }
     match new_api_user_group(client, base_url, access_token, user_id, allow_private).await {
@@ -640,47 +608,15 @@ async fn resolve_new_api_group(
     }
 }
 
-/// 一个可选的 New API 分组。
+/// 令牌查询的三态结果，严格区分"确认未绑定分组"与"未找到/查询未知"。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewApiGroup {
-    pub name: String,
-    pub ratio: Multiplier,
-    pub description: Option<String>,
-}
-
-/// 列出该访问令牌可用的分组与倍率，供后台在下拉框里选择（§6.4）。
-///
-/// 按倍率升序返回，让最便宜的分组排在最前面。
-pub async fn new_api_groups(
-    client: &UpstreamClient,
-    base_url: &str,
-    access_token: &str,
-    user_id: &str,
-    allow_private: bool,
-) -> Result<Vec<NewApiGroup>> {
-    let data = fetch_new_api_groups(client, base_url, access_token, user_id, allow_private).await?;
-    let mut groups: Vec<NewApiGroup> = data
-        .iter()
-        .filter_map(|(name, raw)| {
-            group_ratio(raw).ok().map(|ratio| NewApiGroup {
-                name: name.clone(),
-                ratio,
-                description: raw
-                    .get("desc")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-            })
-        })
-        .collect();
-    groups.sort_by(|left, right| {
-        left.ratio
-            .cmp(&right.ratio)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    if groups.is_empty() {
-        bail!("New API 返回的分组中没有一个带合法倍率");
-    }
-    Ok(groups)
+pub enum TokenGroupLookup {
+    /// 目标令牌显式绑定了非空分组。
+    Bound(String),
+    /// 已在令牌列表中确认目标令牌存在，但其分组为空（此时由用户默认分组接管）。
+    Unbound,
+    /// 未能确认目标令牌是否存在（例如返回空列表）。
+    Unknown,
 }
 
 /// 拉取并校验 `/api/user/self/groups` 的原始分组表。
@@ -747,7 +683,7 @@ pub async fn new_api_key_group(
     user_id: &str,
     api_key: &str,
     allow_private: bool,
-) -> Result<Option<String>> {
+) -> Result<TokenGroupLookup> {
     let mut url = probe_url(base_url, "api/token/search")?;
     url.query_pairs_mut().append_pair("token", api_key.trim());
     url_guard::assert_resolvable(&url, allow_private).await?;
@@ -783,14 +719,17 @@ pub async fn new_api_key_group(
     let mut seen_without_group = false;
     for item in items {
         match item.get("group").and_then(serde_json::Value::as_str) {
-            Some(group) if !group.trim().is_empty() => return Ok(Some(group.to_string())),
+            Some(group) if !group.trim().is_empty() => {
+                return Ok(TokenGroupLookup::Bound(group.to_string()));
+            }
             _ => seen_without_group = true,
         }
     }
     if seen_without_group {
-        return Ok(None);
+        Ok(TokenGroupLookup::Unbound)
+    } else {
+        Ok(TokenGroupLookup::Unknown)
     }
-    Ok(None)
 }
 
 /// 查用户的默认分组（`GET /api/user/self` 的 `data.group`）。
@@ -4907,7 +4846,6 @@ mod tests {
     /// 分组来源的文案要能直接进后台提示语。
     #[test]
     fn group_sources_have_stable_wire_names() {
-        assert_eq!(GroupSource::Configured.as_str(), "configured");
         assert_eq!(GroupSource::Token.as_str(), "token");
         assert_eq!(GroupSource::User.as_str(), "user");
         assert_eq!(GroupSource::HighestFallback.as_str(), "highest_fallback");

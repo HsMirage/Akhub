@@ -7,13 +7,12 @@
 //!   用户的默认分组（`middleware/auth.go` 的 TokenAuth）。
 //! * 而 `/api/user/self/groups` 返回的倍率矩阵是按 **用户分组** 算的。
 //!
-//! 旧实现拿到整张矩阵后直接取 `max()`，于是"令牌绑在 ccmax（0.85）"的账号会被
-//! 算成该用户可用分组里的最高档（1.0）。这个文件锁死修正后的解析链与它的降级行为：
+//! 本文件锁死自动识别与自动更新解析链（与 Sub2API 一致，不再提供手动固定分组与「拉取分组」）：
 //!
-//! 1. 账号上显式填的分组永远优先，取不到就报错，绝不静默换一档；
-//! 2. 没填就查令牌自己的分组；
-//! 3. 令牌没绑分组（正常状态）才用用户默认分组；
-//! 4. 两步都问不出来，才退回"最高档"保守估算——宁可估高，不能估低。
+//! 1. 自动查令牌自己绑定的分组（`/api/token/search`），并随每次刷新自动更新；
+//! 2. 令牌没绑分组（正常状态）才用用户默认分组（`/api/user/self`）；
+//! 3. 两步都问不出来，才退回"最高档"保守估算——宁可估高，不能估低。
+//! 4. 历史入参 `new_api_group` 会被忽略；原「拉取分组」与「预览分组」接口已移除（404）。
 
 mod common;
 
@@ -207,39 +206,101 @@ async fn an_unbound_token_falls_back_to_the_users_default_group() {
     assert_eq!(payload["effective_multiplier"], "0.85", "{payload}");
 }
 
-/// 显式填了分组就只认它：即使令牌绑的是别的分组，也不许"帮忙"改档。
+/// 即使传入或数据库残留历史 `new_api_group` 字段，刷新也应自动识别实时分组，
+/// 且当上游令牌分组变更时自动更新分组与倍率；已删除的拉取/预览分组接口返回 404。
 #[tokio::test]
-async fn an_explicit_group_wins_over_what_the_token_says() {
+async fn new_api_group_auto_detects_and_auto_updates_on_change() {
     let upstream = FakeUpstream::spawn().await;
     upstream.set_groups(Some(ccmax_groups()));
-    // 令牌说自己绑的是 default(1.0)，但管理员在账号上填了 ccmax。
+    // 令牌实际绑定 ccmax（0.85）。
     upstream.set_token_search(Some(json!({
         "success": true,
-        "data": {"items": [{"id": 7, "group": "default"}]}
+        "data": {"items": [{"id": 7, "group": "ccmax"}]}
     })));
 
-    let (base, client, _akhub) = spawn_with_akhub().await;
+    let (base, client, akhub) = spawn_with_akhub().await;
     setup_admin(&base, &client).await;
     let group_id = create_group(&base, &client).await;
     let id = create_new_api_account(&base, &client, &upstream, &group_id).await;
-    write(
+
+    // 1) 传入历史字段 new_api_group 应被忽略并清空，刷新仍按 Key 实际分组识别为 ccmax (0.85)。
+    let patched: Value = write(
         &client,
         reqwest::Method::PATCH,
         format!("{base}/admin/api/accounts/{id}"),
     )
-    .json(&json!({"new_api_group": "ccmax"}))
+    .json(&json!({"new_api_group": "default"}))
     .send()
     .await
+    .unwrap()
+    .json()
+    .await
     .unwrap();
+    assert!(patched["new_api_group"].is_null(), "{patched}");
+    let stored = akhub.state.store.account(&id).await.unwrap().unwrap();
+    assert_eq!(stored.new_api_group, None);
 
     let (status, payload) = refresh(&base, &client, &id).await;
     assert_eq!(status, 200, "{payload}");
     assert_eq!(payload["effective_multiplier"], "0.85", "{payload}");
-    // 显式分组下根本不该去问令牌归属：问了也没有意义。
-    let seen = upstream.seen.lock().unwrap();
+
+    // 2) 上游把这把 Key 的分组改为 default（1.0），下次刷新应自动更新为 default (1.0)。
+    upstream.set_token_search(Some(json!({
+        "success": true,
+        "data": {"items": [{"id": 7, "group": "default"}]}
+    })));
+    let (status, payload) = refresh(&base, &client, &id).await;
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(payload["effective_multiplier"], "1", "{payload}");
+
+    let list: Value = client
+        .get(format!("{base}/admin/api/accounts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let account = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["id"] == id.as_str())
+        .expect("账号应当在列表里");
+    assert_eq!(account["multiplier_group"], "default", "{account}");
+    assert_eq!(account["multiplier_group_source"], "token", "{account}");
+    assert_eq!(account["effective_multiplier"], "1", "{account}");
+
+    // 3) 移除的拉取/预览分组接口不再注册（POST 返回 405；未知 GET 回落到管理端 SPA HTML 而非 JSON API）。
+    let preview_resp = write(
+        &client,
+        reqwest::Method::POST,
+        format!("{base}/admin/api/new-api/preview-groups"),
+    )
+    .json(&json!({"base_url": upstream.base_url, "allow_private_network": true}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        preview_resp.status(),
+        405,
+        "removed POST preview-groups should be rejected with 405"
+    );
+    let list_groups_resp = client
+        .get(format!("{base}/admin/api/accounts/{id}/multiplier-groups"))
+        .send()
+        .await
+        .unwrap();
+    let ct = list_groups_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     assert!(
-        !seen.iter().any(|seen| seen.path == "/api/token/search"),
-        "显式填了分组就不该再查令牌归属"
+        list_groups_resp.status() == 404 || ct.contains("text/html"),
+        "removed GET multiplier-groups must not return JSON API, got status={} content-type={ct}",
+        list_groups_resp.status()
     );
 }
 
@@ -262,6 +323,45 @@ async fn an_unresolvable_group_stays_conservative() {
     assert_eq!(
         payload["effective_multiplier"], "1",
         "解析不出档位就按最高档保守估算：{payload}"
+    );
+}
+
+/// 令牌查询失败或返回空列表时，不得回退到可能偏低的用户默认分组，必须走最高档保守估算。
+#[tokio::test]
+async fn token_search_failure_uses_highest_fallback_instead_of_user_default() {
+    let upstream = FakeUpstream::spawn().await;
+    upstream.set_groups(Some(ccmax_groups()));
+    // 令牌接口失败（例如上游限流/503），但用户默认分组是更便宜的 ccmax (0.85)。
+    upstream.set_token_search(Some(json!({"success": false, "message": "令牌搜索被限流"})));
+    upstream.set_user_self(Some(json!({
+        "success": true,
+        "message": "",
+        "data": {"id": 42, "username": "u", "group": "ccmax"}
+    })));
+
+    let (base, client, _akhub) = spawn_with_akhub().await;
+    setup_admin(&base, &client).await;
+    let group_id = create_group(&base, &client).await;
+    let id = create_new_api_account(&base, &client, &upstream, &group_id).await;
+
+    let (status, payload) = refresh(&base, &client, &id).await;
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(
+        payload["effective_multiplier"], "1",
+        "令牌查询失败时不得用偏低的用户默认分组 0.85 替代最高档 1.0：{payload}"
+    );
+
+    // 未在搜索结果中确认到目标令牌（items 为空）同样不得回退用户默认分组。
+    upstream.set_token_search(Some(json!({
+        "success": true,
+        "message": "",
+        "data": {"items": []}
+    })));
+    let (status, payload) = refresh(&base, &client, &id).await;
+    assert_eq!(status, 200, "{payload}");
+    assert_eq!(
+        payload["effective_multiplier"], "1",
+        "令牌查询结果为空时不得用偏低的用户默认分组 0.85：{payload}"
     );
 }
 
@@ -301,84 +401,6 @@ async fn the_account_reports_which_group_the_ratio_came_from() {
         account["effective_multiplier"], "0.85",
         "列表上的数必须与刷新结果一致：{account}"
     );
-}
-
-/// 保存前就能预览：新建账号时不必"先存再点开"才能看到分组与倍率。
-///
-/// 这是用户报告的体验问题——第一次填 New API 时表单拿不到分组，保存后才对。
-#[tokio::test]
-async fn groups_can_be_previewed_before_the_account_exists() {
-    let upstream = FakeUpstream::spawn().await;
-    upstream.set_groups(Some(ccmax_groups()));
-    upstream.set_token_search(Some(json!({
-        "success": true,
-        "data": {"items": [{"id": 7, "group": "ccmax"}]}
-    })));
-
-    let (base, client, _akhub) = spawn_with_akhub().await;
-    setup_admin(&base, &client).await;
-
-    let response = write(
-        &client,
-        reqwest::Method::POST,
-        format!("{base}/admin/api/new-api/preview-groups"),
-    )
-    .json(&json!({
-        "base_url": upstream.base_url,
-        "access_token": "tok-绝密",
-        "user_id": "42",
-        "api_key": "sk-ccmax-key",
-        "allow_private_network": true,
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), 200);
-    let payload: Value = response.json().await.unwrap();
-
-    let groups = payload["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 2, "{payload}");
-    // 按倍率升序：最便宜的排前面。
-    assert_eq!(groups[0]["name"], "ccmax");
-    assert_eq!(groups[0]["ratio"], "0.85");
-    // 关键：预览阶段就把"这把 Key 落在哪一档"解析出来了。
-    assert_eq!(payload["resolved_group"], "ccmax", "{payload}");
-    assert_eq!(payload["resolved_ratio"], "0.85", "{payload}");
-    assert_eq!(payload["resolved_source"], "token", "{payload}");
-    // 凭据只用于这一次请求，绝不回吐。
-    assert!(
-        !payload.to_string().contains("tok-绝密"),
-        "预览响应绝不能回吐访问令牌：{payload}"
-    );
-}
-
-/// 预览接口对缺凭据要给可读的 400，而不是拿空令牌去打一次注定 401 的请求。
-#[tokio::test]
-async fn previewing_without_credentials_is_a_readable_error() {
-    let upstream = FakeUpstream::spawn().await;
-    upstream.set_groups(Some(ccmax_groups()));
-
-    let (base, client, _akhub) = spawn_with_akhub().await;
-    setup_admin(&base, &client).await;
-
-    let response = write(
-        &client,
-        reqwest::Method::POST,
-        format!("{base}/admin/api/new-api/preview-groups"),
-    )
-    .json(&json!({
-        "base_url": upstream.base_url,
-        "user_id": "42",
-        "allow_private_network": true,
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), 400);
-    let payload: Value = response.json().await.unwrap();
-    let message = payload["error"].as_str().unwrap_or_default();
-    assert!(message.contains("访问令牌"), "{payload}");
-    assert_eq!(upstream.requests(), 0, "缺凭据必须在发请求之前就拦下");
 }
 
 /// **现场复现**：用 2026-10-12 从 newaicxy.xyz（用户报告的那台上游）实测抓到的
@@ -424,47 +446,6 @@ async fn the_live_ccmax_group_table_yields_0_85() {
     );
 }
 
-/// 站点级凭据能顶替账号级令牌（§6.4）：预览接口也要认这条路。
-#[tokio::test]
-async fn previewing_accepts_site_level_credentials() {
-    let upstream = FakeUpstream::spawn().await;
-    upstream.set_groups(Some(ccmax_groups()));
-
-    let (base, client, _akhub) = spawn_with_akhub().await;
-    setup_admin(&base, &client).await;
-    // 先按站点配一次凭据。
-    write(
-        &client,
-        reqwest::Method::POST,
-        format!("{base}/admin/api/new-api-sites"),
-    )
-    .json(&json!({
-        "base_url": upstream.base_url,
-        "user_id": "42",
-        "access_token": "tok-site"
-    }))
-    .send()
-    .await
-    .unwrap();
-
-    // 预览时不再传令牌，应当自动用站点凭据。
-    let response = write(
-        &client,
-        reqwest::Method::POST,
-        format!("{base}/admin/api/new-api/preview-groups"),
-    )
-    .json(&json!({
-        "base_url": upstream.base_url,
-        "allow_private_network": true,
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), 200);
-    let payload: Value = response.json().await.unwrap();
-    assert_eq!(payload["groups"].as_array().unwrap().len(), 2, "{payload}");
-}
-
 /// 两台独立站点分别接收模型请求与管理查询，两个地址不得混用。
 #[tokio::test]
 async fn separate_management_site_handles_groups_tokens_and_prices_only() {
@@ -492,11 +473,6 @@ async fn separate_management_site_handles_groups_tokens_and_prices_only() {
         .await
         .unwrap();
     assert_eq!(saved.status(), 200);
-    let preview: Value = post("new-api/preview-groups").json(&json!({
-        "base_url":api.base_url,"management_url":site.base_url,"api_key":"sk-test-split","allow_private_network":true
-    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(preview["resolved_group"], "ccmax");
-    assert_eq!(preview["resolved_ratio"], "0.85");
     let created: Value = post("accounts").json(&json!({
         "name":"split", "group_id":group_id,"base_url":api.base_url,"management_url":format!("{}/",site.base_url),
         "keys":[{"api_key":"sk-test-split"}],"preferred_protocol":"openai_chat","multiplier_mode":"new_api","allow_private_network":true
@@ -505,17 +481,6 @@ async fn separate_management_site_handles_groups_tokens_and_prices_only() {
     assert_eq!(created["base_url"], api.base_url);
     assert_eq!(created["uses_site_credentials"], true);
     let id = created["id"].as_str().unwrap();
-    let groups: Value = client
-        .get(format!("{base}/admin/api/accounts/{id}/multiplier-groups"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(groups["groups"][0]["name"], "ccmax");
     let (status, reading) = refresh(&base, &client, id).await;
     assert_eq!(status, 200, "{reading}");
     assert_eq!(reading["effective_multiplier"], "0.85");

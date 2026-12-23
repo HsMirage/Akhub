@@ -569,7 +569,6 @@ async fn probe_account(context: &Context, account: &Account) -> Result<probe::Re
                     account.management_url(),
                     &token,
                     &user_id,
-                    account.new_api_group.as_deref(),
                     Some(first_key.as_str()),
                     account.allow_private_network,
                 )

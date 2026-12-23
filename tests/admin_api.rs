@@ -781,7 +781,6 @@ async fn phase_two_account_fields_are_validated_and_never_leak_the_token() {
         "manual_multiplier": "0.5",
         "new_api_token": "tok-绝密",
         "new_api_user_id": "42",
-        "new_api_group": "vip",
         "limits": {"rpm": 600, "tpm": null, "max_concurrency": 4},
     }))
     .send()

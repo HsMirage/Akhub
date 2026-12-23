@@ -314,15 +314,6 @@ pub fn router() -> Router<SharedState> {
             "/admin/api/accounts/{id}/detect-multiplier-source",
             post(r::detect_account_multiplier_source),
         )
-        .route(
-            "/admin/api/accounts/{id}/multiplier-groups",
-            get(r::account_multiplier_groups),
-        )
-        // 无状态预览：新建账号时也能在保存前拉分组、看清这把 Key 的档位。
-        .route(
-            "/admin/api/new-api/preview-groups",
-            post(r::preview_new_api_groups),
-        )
         .route("/admin/api/accounts/{id}/copy", post(r::copy_account))
         .route("/admin/api/accounts/{id}/test", post(r::test_account))
         // 一键清除账号级与旗下全部 Key/目标的熔断故障。

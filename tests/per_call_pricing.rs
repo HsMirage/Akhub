@@ -155,7 +155,6 @@ async fn sub2api_and_new_api_per_call_pricing_end_to_end_comparison() {
             "manual_multiplier": "0.5",
             "new_api_token": "na-access-token",
             "new_api_user_id": "42",
-            "new_api_group": "vip",
             "allow_private_network": true,
         }),
     )
