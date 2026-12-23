@@ -445,6 +445,13 @@ export interface AccountModel {
   downstream_output_price?: string | null;
   downstream_cache_read_price?: string | null;
   downstream_cache_write_price?: string | null;
+  /** 官方基准价（USD/MTok，来自 models.dev 或内置国模锚点）。 */
+  official_input_price?: string | null;
+  official_output_price?: string | null;
+  official_cache_read_price?: string | null;
+  official_cache_write_price?: string | null;
+  official_price_source?: string | null;
+  official_matched_model?: string | null;
   /** 下游定价门控评估状态："missing_price" / "price_exceeded" / "ok"。 */
   downstream_price_status?: "missing_price" | "price_exceeded" | "ok" | null;
   /** 下游定价门控拦截原因。 */
@@ -669,6 +676,13 @@ export interface DispatchTarget {
   downstream_output_price?: string | null;
   downstream_cache_read_price?: string | null;
   downstream_cache_write_price?: string | null;
+  /** 官方基准价（USD/MTok，来自 models.dev 或内置国模锚点）。 */
+  official_input_price?: string | null;
+  official_output_price?: string | null;
+  official_cache_read_price?: string | null;
+  official_cache_write_price?: string | null;
+  official_price_source?: string | null;
+  official_matched_model?: string | null;
   /** 模型级媒体端点能力覆盖（null 表示继承账号级）。 */
   media_capabilities?: MediaCapability[] | null;
   /** 生效的媒体端点能力集合（模型级优先于账号级）。 */

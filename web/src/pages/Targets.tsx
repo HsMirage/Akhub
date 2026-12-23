@@ -19,6 +19,7 @@ import type {
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
 import { formatLimits, validateOptionalCallPrice } from "../lib/format";
 import { formatMediaCapabilitiesTitle } from "../components/MediaCapabilitiesEditor";
+import { TokenPriceLines } from "../components/TokenPriceLines";
 import type { Data } from "../lib/store";
 import { useRouteParams } from "../lib/store";
 import type { Route } from "../routes";
@@ -1113,72 +1114,57 @@ const ModelBlock = memo(function ModelBlock({
                             )}
                           </div>
                         ) : target.effective_input_price != null ||
-                          target.effective_output_price != null ? (
-                          <div className="stack" style={{ gap: 2 }}>
-                            <span
-                              className="cell-strong"
-                              title={`上游折后实付价（USD/MTok）：入 $${target.effective_input_price ?? "—"} / 出 $${target.effective_output_price ?? "—"}${
-                                target.effective_cache_read_price != null
-                                  ? ` / 缓读 $${target.effective_cache_read_price}`
-                                  : ""
-                              }${
-                                target.effective_cache_write_price != null
-                                  ? ` / 缓写 $${target.effective_cache_write_price}`
-                                  : ""
-                              }`}
-                            >
-                              入 ${target.effective_input_price ?? "—"} / 出 $
-                              {target.effective_output_price ?? "—"}
-                            </span>
-                            {(target.effective_cache_read_price != null ||
-                              target.effective_cache_write_price != null) && (
-                              <span className="text-faint" style={{ fontSize: 10 }}>
-                                {[
-                                  target.effective_cache_read_price != null
-                                    ? `缓读 $${target.effective_cache_read_price}`
-                                    : null,
-                                  target.effective_cache_write_price != null
-                                    ? `缓写 $${target.effective_cache_write_price}`
-                                    : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ")}
-                              </span>
-                            )}
-                            <span className="text-faint" style={{ fontSize: 10.5 }}>
-                              基准 {target.base_input_price ?? "—"}/{target.base_output_price ?? "—"} ×{" "}
-                              {account?.effective_multiplier ?? "1"}
-                              {target.token_price_source === "manual" ? " · 手动" : " · API"}
-                            </span>
-                            {(target.downstream_input_price != null ||
-                              target.downstream_output_price != null) && (
-                              <span
-                                className="text-faint"
-                                style={{ fontSize: 10 }}
-                                title="已从下游 Sub2API 自动拉取并对比的折后售价（USD/MTok）"
-                              >
-                                下游 入 ${target.downstream_input_price ?? "—"} / 出 $
-                                {target.downstream_output_price ?? "—"}
-                                {target.downstream_cache_read_price != null
-                                  ? ` · 缓读 $${target.downstream_cache_read_price}`
-                                  : ""}
-                                {target.downstream_cache_write_price != null
-                                  ? ` · 缓写 $${target.downstream_cache_write_price}`
-                                  : ""}
-                              </span>
-                            )}
-                          </div>
+                          target.effective_output_price != null ||
+                          target.effective_cache_read_price != null ||
+                          target.effective_cache_write_price != null ? (
+                          <TokenPriceLines
+                            upstream={{
+                              input: target.effective_input_price,
+                              output: target.effective_output_price,
+                              cacheRead: target.effective_cache_read_price,
+                              cacheWrite: target.effective_cache_write_price,
+                            }}
+                            downstream={{
+                              input: target.downstream_input_price,
+                              output: target.downstream_output_price,
+                              cacheRead: target.downstream_cache_read_price,
+                              cacheWrite: target.downstream_cache_write_price,
+                            }}
+                            official={{
+                              input: target.official_input_price,
+                              output: target.official_output_price,
+                              cacheRead: target.official_cache_read_price,
+                              cacheWrite: target.official_cache_write_price,
+                            }}
+                            upstreamFallback={account?.effective_multiplier ?? "—"}
+                            upstreamTitle={`上游折后实付（USD/MTok）· 基准 ${target.base_input_price ?? "—"}/${target.base_output_price ?? "—"} × ${account?.effective_multiplier ?? "1"}${target.token_price_source === "manual" ? " · 手动" : " · API"}`}
+                            upstreamManual={target.token_price_source === "manual"}
+                            officialSource={target.official_price_source}
+                            officialMatchedModel={target.official_matched_model}
+                          />
                         ) : (
-                          <div className="stack" style={{ gap: 2 }}>
-                            <span>{account?.effective_multiplier ?? "—"}</span>
-                            {(target.downstream_input_price != null ||
-                              target.downstream_output_price != null) && (
-                              <span className="text-faint" style={{ fontSize: 10 }}>
-                                下游 入 ${target.downstream_input_price ?? "—"} / 出 $
-                                {target.downstream_output_price ?? "—"}
-                              </span>
-                            )}
-                          </div>
+                          <TokenPriceLines
+                            upstream={{}}
+                            downstream={{
+                              input: target.downstream_input_price,
+                              output: target.downstream_output_price,
+                              cacheRead: target.downstream_cache_read_price,
+                              cacheWrite: target.downstream_cache_write_price,
+                            }}
+                            official={{
+                              input: target.official_input_price,
+                              output: target.official_output_price,
+                              cacheRead: target.official_cache_read_price,
+                              cacheWrite: target.official_cache_write_price,
+                            }}
+                            upstreamFallback={
+                              account?.effective_multiplier
+                                ? `倍率 ${account.effective_multiplier}x`
+                                : "—"
+                            }
+                            officialSource={target.official_price_source}
+                            officialMatchedModel={target.official_matched_model}
+                          />
                         )}
                       </td>
                       <td>

@@ -4424,6 +4424,13 @@ pub struct TargetDto {
     pub downstream_output_price: Option<Multiplier>,
     pub downstream_cache_read_price: Option<Multiplier>,
     pub downstream_cache_write_price: Option<Multiplier>,
+    /// 官方基准价（USD/MTok，来自 `models.dev` 或内置国模锚点）。
+    pub official_input_price: Option<Multiplier>,
+    pub official_output_price: Option<Multiplier>,
+    pub official_cache_read_price: Option<Multiplier>,
+    pub official_cache_write_price: Option<Multiplier>,
+    pub official_price_source: Option<&'static str>,
+    pub official_matched_model: Option<String>,
     /// 模型级媒体端点能力覆盖（`null` 表示继承账号级配置）。
     pub media_capabilities: Option<MediaCapabilities>,
     /// 生效的媒体端点能力集合（模型级优先于账号级）。
@@ -4774,6 +4781,35 @@ fn target_dto(
         _ => (None, None, None, None, None, None, None, None, None),
     };
 
+    let official_usd = match logical_model_name {
+        Some(name) => state
+            .runtime
+            .official_pricing
+            .lookup_usd(&[name, &target.upstream_model], cny_per_usd),
+        None => state
+            .runtime
+            .official_pricing
+            .lookup_usd(&[&target.upstream_model], cny_per_usd),
+    };
+    let (
+        official_input_price,
+        official_output_price,
+        official_cache_read_price,
+        official_cache_write_price,
+        official_price_source,
+        official_matched_model,
+    ) = match official_usd {
+        Some(o) => (
+            o.input_per_mtok,
+            o.output_per_mtok,
+            o.cache_read_per_mtok,
+            o.cache_write_per_mtok,
+            Some(o.source),
+            Some(o.matched_model),
+        ),
+        None => (None, None, None, None, None, None),
+    };
+
     TargetDto {
         id: target.id.clone(),
         logical_model_id: target.logical_model_id.clone(),
@@ -4853,6 +4889,12 @@ fn target_dto(
         downstream_output_price,
         downstream_cache_read_price,
         downstream_cache_write_price,
+        official_input_price,
+        official_output_price,
+        official_cache_read_price,
+        official_cache_write_price,
+        official_price_source,
+        official_matched_model,
         media_capabilities: view.and_then(|v| v.media_capabilities.clone()),
         effective_media_capabilities: view.and_then(|v| v.effective_media_capabilities().cloned()),
     }
@@ -5745,6 +5787,13 @@ pub struct AccountModelDto {
     pub downstream_output_price: Option<Multiplier>,
     pub downstream_cache_read_price: Option<Multiplier>,
     pub downstream_cache_write_price: Option<Multiplier>,
+    /// 官方基准价（USD/MTok，来自 `models.dev` 或内置国模锚点）。
+    pub official_input_price: Option<Multiplier>,
+    pub official_output_price: Option<Multiplier>,
+    pub official_cache_read_price: Option<Multiplier>,
+    pub official_cache_write_price: Option<Multiplier>,
+    pub official_price_source: Option<&'static str>,
+    pub official_matched_model: Option<String>,
     /// 下游定价门控评估状态：`"missing_price"` / `"price_exceeded"` / `"ok"` / `None`。
     pub downstream_price_status: Option<&'static str>,
     /// 若被下游门控拦截（缺价严格停调或超下游售价），返回可读原因。
@@ -5807,6 +5856,7 @@ fn account_model_dto(
     account: &Account,
     group: Option<&Group>,
     down_view: &crate::downstream::View,
+    official_pricing: &crate::official_pricing::Registry,
     row: &crate::storage::store::AccountModelRow,
     is_new: bool,
     effective_multiplier: Multiplier,
@@ -5914,6 +5964,27 @@ fn account_model_dto(
         (None, None, None, None, None, None, None)
     };
 
+    let official_usd =
+        official_pricing.lookup_usd(&[&row.public_name, &row.upstream_model], cny_per_usd);
+    let (
+        official_input_price,
+        official_output_price,
+        official_cache_read_price,
+        official_cache_write_price,
+        official_price_source,
+        official_matched_model,
+    ) = match official_usd {
+        Some(o) => (
+            o.input_per_mtok,
+            o.output_per_mtok,
+            o.cache_read_per_mtok,
+            o.cache_write_per_mtok,
+            Some(o.source),
+            Some(o.matched_model),
+        ),
+        None => (None, None, None, None, None, None),
+    };
+
     AccountModelDto {
         upstream_model: row.upstream_model.clone(),
         public_name: row.public_name.clone(),
@@ -5949,6 +6020,12 @@ fn account_model_dto(
         downstream_output_price,
         downstream_cache_read_price,
         downstream_cache_write_price,
+        official_input_price,
+        official_output_price,
+        official_cache_read_price,
+        official_cache_write_price,
+        official_price_source,
+        official_matched_model,
         downstream_price_status,
         downstream_price_reason,
         upstream_call_price_tiers: row.upstream_price.call_price_tiers.clone(),
@@ -5995,7 +6072,16 @@ async fn account_models_json(
     Ok(Json(
         rows.iter()
             .map(|row| {
-                account_model_dto(&account, group, &down_view, row, false, eff_mult, now_unix)
+                account_model_dto(
+                    &account,
+                    group,
+                    &down_view,
+                    &state.runtime.official_pricing,
+                    row,
+                    false,
+                    eff_mult,
+                    now_unix,
+                )
             })
             .collect(),
     ))
@@ -6051,6 +6137,7 @@ pub async fn refresh_account_models(
                     &account,
                     group,
                     &down_view,
+                    &state.runtime.official_pricing,
                     &entry.row,
                     entry.is_new,
                     eff_mult,

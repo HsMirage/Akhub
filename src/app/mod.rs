@@ -296,6 +296,8 @@ pub struct Runtime {
     pub sub2api_sessions: multiplier::sub2api_session::SiteLocks,
     /// 下游 Sub2API 分组倍率与模型价格快照。
     pub downstream: Arc<crate::downstream::Registry>,
+    /// 官方基准价目录（`models.dev` + 内置国模锚点兜底）。
+    pub official_pricing: Arc<crate::official_pricing::Registry>,
     /// 分组级排队总容量。
     pub queues: queue::GroupQueues,
     /// 端点成功记录：供协议选择排序使用（§14.3）。
@@ -335,6 +337,7 @@ impl Default for Runtime {
             multipliers: Default::default(),
             sub2api_sessions: Default::default(),
             downstream: Default::default(),
+            official_pricing: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),
             credentials: CredentialService::default(),

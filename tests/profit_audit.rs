@@ -262,3 +262,71 @@ async fn profit_audit_api_requires_auth_filters_disabled_and_respects_threshold(
     let body2: Value = resp2.json().await.unwrap();
     assert_eq!(body2["counts"]["thin_margin_count"], 1);
 }
+
+#[tokio::test]
+async fn account_models_and_targets_expose_official_prices() {
+    let (akhub, client) = spawn_admin_hub().await;
+    let up = FakeUpstream::spawn().await;
+    let wired = wire_target(
+        &akhub,
+        TargetSpec::new(
+            "官方价测试号",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "deepseek-v4.1-flash-1214",
+            "deepseek-v4.1-flash-1214",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.5"),
+    )
+    .await;
+    set_model_quote(
+        &akhub,
+        &wired.account_id,
+        "deepseek-v4.1-flash-1214",
+        "0.2",
+        "0.8",
+    )
+    .await;
+
+    // 1) /admin/api/accounts/{id}/models
+    let models_resp = client
+        .get(format!(
+            "{}/admin/api/accounts/{}/models",
+            akhub.base_url, wired.account_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), 200);
+    let models: Value = models_resp.json().await.unwrap();
+    let row = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["upstream_model"] == "deepseek-v4.1-flash-1214")
+        .unwrap();
+    assert_eq!(row["official_price_source"], "builtin_domestic");
+    assert_eq!(row["official_matched_model"], "deepseek-v4.1-flash");
+    assert_eq!(row["official_input_price"], "0.2778");
+    assert_eq!(row["official_output_price"], "1.1111");
+
+    // 2) /admin/api/targets
+    let targets_resp = client
+        .get(format!("{}/admin/api/targets", akhub.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(targets_resp.status(), 200);
+    let targets_body: Value = targets_resp.json().await.unwrap();
+    let tgt = targets_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == wired.target_id)
+        .unwrap();
+    assert_eq!(tgt["official_price_source"], "builtin_domestic");
+    assert_eq!(tgt["official_matched_model"], "deepseek-v4.1-flash");
+    assert_eq!(tgt["official_input_price"], "0.2778");
+    assert_eq!(tgt["official_output_price"], "1.1111");
+}

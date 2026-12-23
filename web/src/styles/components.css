@@ -6215,3 +6215,71 @@ table.data.profit-table .num-r {
     border-bottom: none;
   }
 }
+
+/* ---------- 模型列表三行价格对齐（上游 / 下游 / 官方） ---------- */
+
+.price-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.price-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+.price-line-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 17px;
+  border-radius: var(--radius-xs);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.price-line-tag.is-upstream {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.price-line-tag.is-downstream {
+  background: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.price-line-tag.is-official {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-faint);
+}
+
+.price-line-val {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-line-val.is-strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.price-line-val.is-dim {
+  color: var(--text-dim);
+}
+
+.price-line-val.is-faint,
+.price-line-val.is-muted {
+  color: var(--text-faint);
+}
