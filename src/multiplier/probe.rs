@@ -2222,11 +2222,12 @@ pub(crate) fn parse_sub2api_usage_items(
             _ => false,
         };
 
-        let key = model_name.to_ascii_lowercase();
-        let entry = by_model.entry(key).or_insert_with(|| ModelObs {
-            original_name: model_name.to_string(),
-            ..Default::default()
-        });
+        let entry = by_model
+            .entry(model_name.to_string())
+            .or_insert_with(|| ModelObs {
+                original_name: model_name.to_string(),
+                ..Default::default()
+            });
         if in_tok >= 10 && in_cost > 0.0 {
             let candidate = (in_cost * scale / (in_tok as f64)) * 1_000_000.0;
             if snap_mtok_price(candidate).is_some() {
@@ -2840,15 +2841,49 @@ fn extract_account_name_price_hints(name: &str) -> Vec<(Multiplier, bool)> {
     out
 }
 
-/// 在文本中检查关键词 `kw` 是否以肯定形式或否定形式（紧邻前导 `不`/`非`/`无`）出现。
+/// 在文本中检查关键词 `kw` 是否以肯定形式或否定形式（同分句有限窗口内出现 `不`/`非`/`无`/`禁`/`免`）出现。
+///
+/// 窗口最多向前查看 4 个字符，遇标点/分隔符即截断，从而同时识别 `非超分`、`不超分`、`不支持超分` 等写法，
+/// 而不受前一个分句（如 `无附加倍率，支持超分`）影响。
 fn keyword_polarity_in_text(haystack: &str, kw: &str) -> (bool, bool) {
     let mut has_positive = false;
     let mut has_negated = false;
     let mut offset = 0;
     while let Some(rel) = haystack[offset..].find(kw) {
         let idx = offset + rel;
-        let prev_char = haystack[..idx].chars().next_back();
-        if matches!(prev_char, Some('不' | '非' | '无')) {
+        let mut negated = false;
+        for ch in haystack[..idx].chars().rev().take(4) {
+            if matches!(
+                ch,
+                '，' | ','
+                    | '。'
+                    | '.'
+                    | '；'
+                    | ';'
+                    | '：'
+                    | ':'
+                    | '（'
+                    | '('
+                    | '）'
+                    | ')'
+                    | '【'
+                    | '】'
+                    | '['
+                    | ']'
+                    | '·'
+                    | '|'
+                    | '/'
+                    | '-'
+                    | '\n'
+            ) {
+                break;
+            }
+            if matches!(ch, '不' | '非' | '无' | '禁' | '免') {
+                negated = true;
+                break;
+            }
+        }
+        if negated {
             has_negated = true;
         } else {
             has_positive = true;
@@ -3573,7 +3608,7 @@ pub(crate) fn extract_new_api_item_quote(
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        return parse_token_billing_expr_at(expr, crate::storage::now_unix());
+        return parse_token_billing_expr(expr);
     }
     let two = Multiplier::from_raw(2 * crate::domain::fixed::SCALE);
     let model_ratio = item
@@ -3846,11 +3881,13 @@ pub(crate) fn parse_fixed_billing_expr(expr: &str) -> Option<Multiplier> {
 ///
 /// 支持：
 /// - 单档基础表达式：`tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 4 + cc1h * 8)`
-/// - 上下文长度分档：`((len <= 272000)) ? (tier("0_272k", ...)) : (tier("272k", ...))`
-/// - 工作日峰谷时段分档：`weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", ...) : tier("off_peak", ...)`
+/// - 上下文长度分档：`((len <= 272000)) ? (tier("0_272k", ...)) : (tier("272k", ...))`（仅对明确识别的
+///   上下文长度条件选取短上下文标准档）
+/// - 时段/未知动态条件分档：由于同步结果作为静态单价快照缓存，避免跨峰谷边界（如 08:59→09:00）
+///   出现过期低价，一律对两个分支执行**逐维保守上界**合并（`input/output/cache_read/cache_write` 各取较大值）。
 ///
-/// 遇 `fixed(...)` 等按次计费调用返回 `None`（由 `parse_fixed_billing_expr` 负责）。
-pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<ModelPriceQuote> {
+/// 遇 `fixed(...)` 等按次计费调用或 `tier(...) * 2` 等外侧运算返回 `None`。
+pub(crate) fn parse_token_billing_expr(expr: &str) -> Option<ModelPriceQuote> {
     const MAX_EXPR_TOKENS: usize = 2048;
 
     let tokens = tokenize_billing_expr(expr)?;
@@ -3916,6 +3953,69 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
         }
         *slot = Some(Multiplier::from_raw(next));
         Some(())
+    }
+
+    fn max_opt_price(a: Option<Multiplier>, b: Option<Multiplier>) -> Option<Multiplier> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn merge_conservative_upper_bound(a: &ModelPriceQuote, b: &ModelPriceQuote) -> ModelPriceQuote {
+        ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: a.currency.clone().or_else(|| b.currency.clone()),
+            call_price: None,
+            input_per_mtok: max_opt_price(a.input_per_mtok, b.input_per_mtok),
+            output_per_mtok: max_opt_price(a.output_per_mtok, b.output_per_mtok),
+            cache_read_per_mtok: max_opt_price(a.cache_read_per_mtok, b.cache_read_per_mtok),
+            cache_write_per_mtok: max_opt_price(a.cache_write_per_mtok, b.cache_write_per_mtok),
+            ..Default::default()
+        }
+    }
+
+    /// 仅当条件切片 `cond` 明确是单变量上下文长度阈值比较（如 `len <= 272000`、`p > 272000`）时，
+    /// 返回 `Some(short_context_is_true_branch)`；其余时段/动态/未知条件一律返回 `None`。
+    fn match_context_length_condition(cond: &[ExprTok]) -> Option<bool> {
+        let slice = strip_balanced_outer_parens(cond)?;
+        let (var, op, num) = match slice {
+            [
+                ExprTok::Ident(v),
+                ExprTok::Punct('<'),
+                ExprTok::Punct('='),
+                ExprTok::Num(n),
+            ] => (v.as_str(), "<=", n.as_str()),
+            [
+                ExprTok::Ident(v),
+                ExprTok::Punct('>'),
+                ExprTok::Punct('='),
+                ExprTok::Num(n),
+            ] => (v.as_str(), ">=", n.as_str()),
+            [ExprTok::Ident(v), ExprTok::Punct('<'), ExprTok::Num(n)] => {
+                (v.as_str(), "<", n.as_str())
+            }
+            [ExprTok::Ident(v), ExprTok::Punct('>'), ExprTok::Num(n)] => {
+                (v.as_str(), ">", n.as_str())
+            }
+            _ => return None,
+        };
+        if !matches!(
+            var.to_ascii_lowercase().as_str(),
+            "len"
+                | "p"
+                | "prompt"
+                | "input"
+                | "tokens"
+                | "context"
+                | "input_tokens"
+                | "prompt_tokens"
+        ) {
+            return None;
+        }
+        let _threshold = num.parse::<f64>().ok().filter(|v| *v > 0.0)?;
+        Some(matches!(op, "<" | "<="))
     }
 
     /// 严格解析纯线性 Token 计费和式：`term ('+' term)*`，每个 term 必须为 `var * num` 或 `num * var`
@@ -4003,14 +4103,13 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
     }
 
     /// 解析完整表达式节点（绝不忽略 `tier(...)` 外侧的乘除或额外运算）：
-    /// - 支持顶层三元条件分档 `cond ? true_branch : false_branch`（可嵌套）；
-    /// - 支持单个完整 `tier("label", linear_sum)`；
-    /// - 支持直接线性求和 `p * 4 + c * 20 + ...`。
+    /// - 顶层三元条件分档 `cond ? true_branch : false_branch`（可嵌套）；
+    /// - 单个完整 `tier("label", linear_sum)`；
+    /// - 直接线性求和 `p * 4 + c * 20 + ...`。
     fn parse_token_expr_node(
         slice: &[ExprTok],
-        now_unix: i64,
         parse_num: &dyn Fn(&str) -> Option<Multiplier>,
-    ) -> Option<(Option<String>, ModelPriceQuote)> {
+    ) -> Option<ModelPriceQuote> {
         let slice = strip_balanced_outer_parens(slice)?;
         if slice.is_empty() {
             return None;
@@ -4067,75 +4166,26 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
                 return None;
             }
 
-            let true_branch = parse_token_expr_node(true_slice, now_unix, parse_num)?;
-            let false_branch = parse_token_expr_node(false_slice, now_unix, parse_num)?;
+            let true_quote = parse_token_expr_node(true_slice, parse_num)?;
+            let false_quote = parse_token_expr_node(false_slice, parse_num)?;
 
-            // 若条件可被完整评估为 Asia/Shanghai 时段谓词，严格按三元真/假分支位置选取（绝不按标签名硬映射）。
-            if let Some(cond_holds) = eval_shanghai_peak_predicate(cond, now_unix) {
-                return Some(if cond_holds {
-                    true_branch
+            // 仅对明确识别的上下文长度条件选短上下文标准档；
+            // 所有时段条件（可能跨峰谷切换）或其他未知条件一律逐维取保守上界，绝不低估成本。
+            if let Some(short_is_true) = match_context_length_condition(cond) {
+                return Some(if short_is_true {
+                    true_quote
                 } else {
-                    false_branch
+                    false_quote
                 });
             }
-
-            // 未识别的时间条件（例如非上海时区或未知节假日函数）：保守选取高峰/较高价分支，避免低估成本。
-            let is_time_cond = cond.iter().any(|tok| {
-                matches!(
-                    tok,
-                    ExprTok::Ident(ident)
-                        if matches!(
-                            ident.to_ascii_lowercase().as_str(),
-                            "hour" | "weekday" | "isweekday" | "minute" | "day" | "month" | "holiday"
-                        )
-                )
-            });
-            if is_time_cond {
-                let is_peak_label = |label: &Option<String>| {
-                    label
-                        .as_deref()
-                        .is_some_and(|l| l.trim().eq_ignore_ascii_case("peak"))
-                };
-                if is_peak_label(&true_branch.0) && !is_peak_label(&false_branch.0) {
-                    return Some(true_branch);
-                }
-                if is_peak_label(&false_branch.0) && !is_peak_label(&true_branch.0) {
-                    return Some(false_branch);
-                }
-                let price_key = |q: &ModelPriceQuote| {
-                    (
-                        q.input_per_mtok.map(Multiplier::raw).unwrap_or(0),
-                        q.output_per_mtok.map(Multiplier::raw).unwrap_or(0),
-                    )
-                };
-                return Some(if price_key(&true_branch.1) >= price_key(&false_branch.1) {
-                    true_branch
-                } else {
-                    false_branch
-                });
-            }
-
-            // 上下文长度分档（如 `len <= 272000 ? tier("0_272k", ...) : tier("272k", ...)`）：优先短上下文标准档。
-            let is_standard_label = |label: &Option<String>| {
-                label.as_deref().is_some_and(|raw| {
-                    let l = raw.trim().to_ascii_lowercase();
-                    l.starts_with("0_") || l == "standard" || l == "std" || l == "normal"
-                })
-            };
-            if is_standard_label(&true_branch.0) {
-                return Some(true_branch);
-            }
-            if is_standard_label(&false_branch.0) {
-                return Some(false_branch);
-            }
-            return Some(true_branch);
+            return Some(merge_conservative_upper_bound(&true_quote, &false_quote));
         }
 
         // 单个完整 `tier("label", <linear_sum>)`：必须精确消耗整个切片，拒绝 `tier(...) * 2` 等外侧运算。
         if let (
             Some(ExprTok::Ident(ident)),
             Some(ExprTok::Punct('(')),
-            Some(ExprTok::Str(label)),
+            Some(ExprTok::Str(_)),
             Some(ExprTok::Punct(',')),
             Some(ExprTok::Punct(')')),
         ) = (
@@ -4146,7 +4196,6 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
             slice.last(),
         ) && ident.eq_ignore_ascii_case("tier")
         {
-            // 校验 `slice[1]` 的 `(` 正好与最后一个 `)` 匹配（中间不提前闭合）。
             let mut paren = 0usize;
             for (idx, tok) in slice.iter().enumerate().skip(1) {
                 match tok {
@@ -4166,170 +4215,13 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
             if paren != 0 {
                 return None;
             }
-            let quote = parse_linear_token_terms(&slice[4..slice.len() - 1], parse_num)?;
-            return Some((Some(label.clone()), quote));
+            return parse_linear_token_terms(&slice[4..slice.len() - 1], parse_num);
         }
 
-        let quote = parse_linear_token_terms(slice, parse_num)?;
-        Some((None, quote))
+        parse_linear_token_terms(slice, parse_num)
     }
 
-    parse_token_expr_node(&tokens, now_unix, &parse_num).map(|(_, quote)| quote)
-}
-
-/// 严格评估三元表达式条件切片 `cond` 中的 `Asia/Shanghai` 高峰布尔谓词。
-///
-/// 仅当整个条件切片被完整识别且全部消耗时返回 `Some(bool)`；任何未知函数、非 `Asia/Shanghai`
-/// 时区、未闭合括号或未识别操作符一律返回 `None`。
-/// `weekday(tz)` 严格对齐 New API / Go `time.Weekday` 编号（`0 = Sunday, 1 = Monday, ..., 6 = Saturday`）。
-fn eval_shanghai_peak_predicate(cond: &[ExprTok], now_unix: i64) -> Option<bool> {
-    if cond.is_empty() {
-        return None;
-    }
-
-    let shanghai_secs = now_unix.saturating_add(8 * 3600);
-    let dt = time::OffsetDateTime::from_unix_timestamp(shanghai_secs).ok()?;
-    let weekday = dt.weekday().number_days_from_sunday() as i64; // 0=Sun, 1=Mon..6=Sat
-    let hour = dt.hour() as i64;
-
-    struct PredParser<'a> {
-        tokens: &'a [ExprTok],
-        pos: usize,
-        weekday: i64,
-        hour: i64,
-    }
-
-    impl<'a> PredParser<'a> {
-        fn parse_or(&mut self) -> Option<bool> {
-            let mut acc = self.parse_and()?;
-            while matches!(
-                (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)),
-                (Some(ExprTok::Punct('|')), Some(ExprTok::Punct('|')))
-            ) {
-                self.pos += 2;
-                let rhs = self.parse_and()?;
-                acc = acc || rhs;
-            }
-            Some(acc)
-        }
-
-        fn parse_and(&mut self) -> Option<bool> {
-            let mut acc = self.parse_atom()?;
-            while matches!(
-                (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)),
-                (Some(ExprTok::Punct('&')), Some(ExprTok::Punct('&')))
-            ) {
-                self.pos += 2;
-                let rhs = self.parse_atom()?;
-                acc = acc && rhs;
-            }
-            Some(acc)
-        }
-
-        fn parse_shanghai_call(&mut self, func_name: &str) -> Option<()> {
-            let ExprTok::Ident(ident) = self.tokens.get(self.pos)? else {
-                return None;
-            };
-            if !ident.eq_ignore_ascii_case(func_name) {
-                return None;
-            }
-            if !matches!(self.tokens.get(self.pos + 1), Some(ExprTok::Punct('('))) {
-                return None;
-            }
-            let ExprTok::Str(tz) = self.tokens.get(self.pos + 2)? else {
-                return None;
-            };
-            if !tz.trim().eq_ignore_ascii_case("Asia/Shanghai") {
-                return None;
-            }
-            if !matches!(self.tokens.get(self.pos + 3), Some(ExprTok::Punct(')'))) {
-                return None;
-            }
-            self.pos += 4;
-            Some(())
-        }
-
-        fn parse_cmp_int(&mut self, lhs: i64) -> Option<bool> {
-            let op = match (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)) {
-                (Some(ExprTok::Punct('>')), Some(ExprTok::Punct('='))) => {
-                    self.pos += 2;
-                    ">="
-                }
-                (Some(ExprTok::Punct('<')), Some(ExprTok::Punct('='))) => {
-                    self.pos += 2;
-                    "<="
-                }
-                (Some(ExprTok::Punct('=')), Some(ExprTok::Punct('='))) => {
-                    self.pos += 2;
-                    "=="
-                }
-                (Some(ExprTok::Punct('!')), Some(ExprTok::Punct('='))) => {
-                    self.pos += 2;
-                    "!="
-                }
-                (Some(ExprTok::Punct('>')), _) => {
-                    self.pos += 1;
-                    ">"
-                }
-                (Some(ExprTok::Punct('<')), _) => {
-                    self.pos += 1;
-                    "<"
-                }
-                _ => return None,
-            };
-            let ExprTok::Num(num_str) = self.tokens.get(self.pos)? else {
-                return None;
-            };
-            let rhs = num_str.parse::<i64>().ok()?;
-            self.pos += 1;
-            Some(match op {
-                ">=" => lhs >= rhs,
-                "<=" => lhs <= rhs,
-                "==" => lhs == rhs,
-                "!=" => lhs != rhs,
-                ">" => lhs > rhs,
-                "<" => lhs < rhs,
-                _ => return None,
-            })
-        }
-
-        fn parse_atom(&mut self) -> Option<bool> {
-            if matches!(self.tokens.get(self.pos), Some(ExprTok::Punct('('))) {
-                self.pos += 1;
-                let inner = self.parse_or()?;
-                if !matches!(self.tokens.get(self.pos), Some(ExprTok::Punct(')'))) {
-                    return None;
-                }
-                self.pos += 1;
-                return Some(inner);
-            }
-            let ExprTok::Ident(ident) = self.tokens.get(self.pos)? else {
-                return None;
-            };
-            if ident.eq_ignore_ascii_case("isweekday") {
-                self.parse_shanghai_call("isweekday")?;
-                return Some((1..=5).contains(&self.weekday));
-            }
-            if ident.eq_ignore_ascii_case("weekday") {
-                self.parse_shanghai_call("weekday")?;
-                return self.parse_cmp_int(self.weekday);
-            }
-            if ident.eq_ignore_ascii_case("hour") {
-                self.parse_shanghai_call("hour")?;
-                return self.parse_cmp_int(self.hour);
-            }
-            None
-        }
-    }
-
-    let mut parser = PredParser {
-        tokens: cond,
-        pos: 0,
-        weekday,
-        hour,
-    };
-    let result = parser.parse_or()?;
-    (parser.pos == cond.len()).then_some(result)
+    parse_token_expr_node(&tokens, &parse_num)
 }
 
 fn is_non_call_usage_ident(raw: &str) -> bool {
@@ -6094,129 +5986,73 @@ mod tests {
     #[test]
     fn parse_token_billing_expr_handles_tiered_context_peak_and_fixed() {
         // 1. 简单单档 base 表达式
-        let simple = parse_token_billing_expr_at(
-            r#"tier("base", p * 2.5 + c * 15 + cr * 0.25)"#,
-            1_766_300_400,
-        )
-        .expect("simple tier");
+        let simple = parse_token_billing_expr(r#"tier("base", p * 2.5 + c * 15 + cr * 0.25)"#)
+            .expect("simple tier");
         assert_eq!(simple.billing_mode, PriceBillingMode::Token);
         assert_eq!(simple.input_per_mtok, Some(multiplier("2.5")));
         assert_eq!(simple.output_per_mtok, Some(multiplier("15")));
         assert_eq!(simple.cache_read_per_mtok, Some(multiplier("0.25")));
         assert_eq!(simple.cache_write_per_mtok, None);
 
-        // 2. 上下文分档（0_272k vs 272k）+ cc1h/cc12h 回退到 cache_write
+        // 2. 上下文分档（len <= 272000 与反转写法 len > 272000）+ cc1h/cc12h 回退到 cache_write
         let ctx_expr = r#"((len <= 272000)) ? (tier("0_272k", p * 2.5 + c * 15 + cr * 0.25 + cc1h * 3.125 + cc12h * 5)) : (tier("272k", p * 5 + c * 22.5 + cr * 0.5 + cc1h * 6.25))"#;
-        let ctx_q = parse_token_billing_expr_at(ctx_expr, 1_766_300_400).expect("ctx tier");
+        let ctx_q = parse_token_billing_expr(ctx_expr).expect("ctx tier");
         assert_eq!(ctx_q.input_per_mtok, Some(multiplier("2.5")));
         assert_eq!(ctx_q.output_per_mtok, Some(multiplier("15")));
         assert_eq!(ctx_q.cache_read_per_mtok, Some(multiplier("0.25")));
         assert_eq!(ctx_q.cache_write_per_mtok, Some(multiplier("3.125")));
 
+        let ctx_rev =
+            r#"(len > 272000) ? tier("272k", p * 5 + c * 22.5) : tier("0_272k", p * 2.5 + c * 15)"#;
+        let ctx_rev_q = parse_token_billing_expr(ctx_rev).expect("reversed ctx tier");
+        assert_eq!(ctx_rev_q.input_per_mtok, Some(multiplier("2.5")));
+        assert_eq!(ctx_rev_q.output_per_mtok, Some(multiplier("15")));
+
         // 2b. 同一维度多项累加 + 整体乘数/未支持运算返回 None + 未闭合 tier( 快速返回 None
-        let dup_dim =
-            parse_token_billing_expr_at(r#"tier("base", p * 1 + p * 2 + c * 8)"#, 1_766_300_400)
-                .expect("duplicate dim should accumulate");
+        let dup_dim = parse_token_billing_expr(r#"tier("base", p * 1 + p * 2 + c * 8)"#)
+            .expect("duplicate dim should accumulate");
         assert_eq!(dup_dim.input_per_mtok, Some(multiplier("3")));
         assert_eq!(dup_dim.output_per_mtok, Some(multiplier("8")));
         assert!(
-            parse_token_billing_expr_at(r#"tier("base", (p * 2 + c * 8) * 2)"#, 1_766_300_400)
-                .is_none(),
+            parse_token_billing_expr(r#"tier("base", (p * 2 + c * 8) * 2)"#).is_none(),
             "带整体乘数的非线性表达不得低估返回 2/8"
         );
         assert!(
-            parse_token_billing_expr_at(r#"tier("base", p * 2 + c * 8) * 2"#, 1_766_300_400)
-                .is_none(),
+            parse_token_billing_expr(r#"tier("base", p * 2 + c * 8) * 2"#).is_none(),
             "tier(...) 外侧带乘数不得忽略外侧运算返回 2/8"
         );
         assert!(
-            parse_token_billing_expr_at(r#"(tier("base", p * 2 + c * 8)) * 2"#, 1_766_300_400)
-                .is_none(),
+            parse_token_billing_expr(r#"(tier("base", p * 2 + c * 8)) * 2"#).is_none(),
             "括号包裹 tier(...) 外侧带乘数不得忽略"
         );
         let many_unclosed = r#"tier("a", p * 1 "#.repeat(64);
-        assert!(parse_token_billing_expr_at(&many_unclosed, 1_766_300_400).is_none());
+        assert!(parse_token_billing_expr(&many_unclosed).is_none());
 
-        // 3. Asia/Shanghai 工作日峰值/非峰值分档（匹配常见双高峰段三元写法）
+        // 3. 时段分档、交叉价差与未知条件：静态同步一律逐维取保守上界，杜绝跨峰谷边界低估成本
         let peak_expr = r#"weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? tier("peak", p * 1.2 + c * 4.8 + cr * 0.24 + cc * 1.5) : tier("off_peak", p * 0.6 + c * 2.4 + cr * 0.12 + cc * 0.75)"#;
-        // 2026-12-21T07:00:00Z = 周一 15:00 CST（峰值）
-        let mon_peak = time::OffsetDateTime::parse(
-            "2026-12-21T07:00:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp();
-        let q_peak = parse_token_billing_expr_at(peak_expr, mon_peak).expect("peak tier");
+        let q_peak = parse_token_billing_expr(peak_expr).expect("peak conservative bound");
         assert_eq!(q_peak.input_per_mtok, Some(multiplier("1.2")));
         assert_eq!(q_peak.output_per_mtok, Some(multiplier("4.8")));
+        assert_eq!(q_peak.cache_read_per_mtok, Some(multiplier("0.24")));
         assert_eq!(q_peak.cache_write_per_mtok, Some(multiplier("1.5")));
 
-        // 2026-12-21T15:00:00Z = 周一 23:00 CST（非峰值）
-        let mon_off = time::OffsetDateTime::parse(
-            "2026-12-21T15:00:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp();
-        let q_off = parse_token_billing_expr_at(peak_expr, mon_off).expect("off-peak tier");
-        assert_eq!(q_off.input_per_mtok, Some(multiplier("0.6")));
-        assert_eq!(q_off.output_per_mtok, Some(multiplier("2.4")));
+        // 交叉价格分支：逐维取 max(2,1)=2, max(4,8)=8, max(0.3,0.1)=0.3, max(0.5,1.2)=1.2
+        let crossed_expr = r#"minute("Asia/Shanghai") < 30 ? tier("a", p * 2 + c * 4 + cr * 0.3 + cc * 0.5) : tier("b", p * 1 + c * 8 + cr * 0.1 + cc * 1.2)"#;
+        let q_cross = parse_token_billing_expr(crossed_expr).expect("crossed dim upper bound");
+        assert_eq!(q_cross.input_per_mtok, Some(multiplier("2")));
+        assert_eq!(q_cross.output_per_mtok, Some(multiplier("8")));
+        assert_eq!(q_cross.cache_read_per_mtok, Some(multiplier("0.3")));
+        assert_eq!(q_cross.cache_write_per_mtok, Some(multiplier("1.2")));
 
-        // 2026-12-20T07:00:00Z = 周日 15:00 CST（非工作日 -> 非峰值）
-        let sun_off = time::OffsetDateTime::parse(
-            "2026-12-20T07:00:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp();
-        let q_sun = parse_token_billing_expr_at(peak_expr, sun_off).expect("sunday off-peak");
-        assert_eq!(q_sun.input_per_mtok, Some(multiplier("0.6")));
-
-        // 未知时区/条件保守回退取 peak，避免低估上游成本
-        let unknown_tz_expr = r#"hour("America/New_York") >= 9 ? tier("peak", p * 2 + c * 8) : tier("off_peak", p * 1 + c * 4)"#;
-        let q_unknown =
-            parse_token_billing_expr_at(unknown_tz_expr, mon_off).expect("unknown tz conservative");
+        // 未识别布尔条件（如 is_peak）：绝不当作上下文条件选低价真分支，必须逐维保守取上界
+        let unknown_cond =
+            r#"is_peak ? tier("off_peak", p * 1 + c * 4) : tier("peak", p * 2 + c * 8)"#;
+        let q_unknown = parse_token_billing_expr(unknown_cond).expect("unknown cond upper bound");
         assert_eq!(q_unknown.input_per_mtok, Some(multiplier("2")));
-
-        // 含单边上界 `|| hour("Asia/Shanghai") >= 22`：23:00 CST 必须识别为 peak，不可因局部解析误判 off_peak
-        let late_peak_expr = r#"(hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18) || hour("Asia/Shanghai") >= 22 ? tier("peak", p * 3 + c * 12) : tier("off_peak", p * 1 + c * 4)"#;
-        let q_late_peak =
-            parse_token_billing_expr_at(late_peak_expr, mon_off).expect("23:00 CST should be peak");
-        assert_eq!(q_late_peak.input_per_mtok, Some(multiplier("3")));
-        let mon_20 = time::OffsetDateTime::parse(
-            "2026-12-21T12:00:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp();
-        let q_late_off = parse_token_billing_expr_at(late_peak_expr, mon_20)
-            .expect("20:00 CST should be off_peak");
-        assert_eq!(q_late_off.input_per_mtok, Some(multiplier("1")));
-
-        // 反向三元（条件为真对应 off_peak、为假对应 peak）：必须按三元真假分支位置取值，不得按标签硬映射
-        let inverted_peak = r#"hour("Asia/Shanghai") >= 22 ? tier("off_peak", p * 0.6 + c * 2.4) : tier("peak", p * 1.2 + c * 4.8)"#;
-        let q_inv_23 =
-            parse_token_billing_expr_at(inverted_peak, mon_off).expect("23:00 CST -> true branch");
-        assert_eq!(q_inv_23.input_per_mtok, Some(multiplier("0.6")));
-        let q_inv_15 = parse_token_billing_expr_at(inverted_peak, mon_peak)
-            .expect("15:00 CST -> false branch");
-        assert_eq!(q_inv_15.input_per_mtok, Some(multiplier("1.2")));
-
-        // weekday("Asia/Shanghai") 对齐 New API / Go：周日为 0
-        let sunday_rule = r#"weekday("Asia/Shanghai") == 0 ? tier("off_peak", p * 0.5 + c * 2) : tier("peak", p * 1 + c * 4)"#;
-        let q_sunday = parse_token_billing_expr_at(sunday_rule, sun_off).expect("Sunday == 0");
-        assert_eq!(q_sunday.input_per_mtok, Some(multiplier("0.5")));
-        let q_monday = parse_token_billing_expr_at(sunday_rule, mon_peak).expect("Monday != 0");
-        assert_eq!(q_monday.input_per_mtok, Some(multiplier("1")));
-
-        // 含未知子谓词时必须整体返回 None 触发保守 peak 回退，不得返回 off_peak
-        let partial_unknown = r#"(hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18) || holiday("Asia/Shanghai") ? tier("peak", p * 3 + c * 12) : tier("off_peak", p * 1 + c * 4)"#;
-        let q_partial = parse_token_billing_expr_at(partial_unknown, mon_20)
-            .expect("partial unknown must conservatively pick peak");
-        assert_eq!(q_partial.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(q_unknown.output_per_mtok, Some(multiplier("8")));
 
         // 4. 固定按次表达式不应误识别为 Token 单价
-        assert!(parse_token_billing_expr_at("fixed(0.05)", mon_peak).is_none());
+        assert!(parse_token_billing_expr("fixed(0.05)").is_none());
 
         // 5. 完整 New API /api/pricing 中 tiered_expr 优先于占位 model_ratio: 37.5
         let pricing_body = json!({
@@ -6368,6 +6204,25 @@ mod tests {
                 "actual_cost": 0.0000000005,
                 "rate_multiplier": 0.5
             }),
+            // 大小写不同的模型 ID 必须分开聚合，互不覆盖
+            json!({
+                "model": "Model-A",
+                "group_id": 12,
+                "input_tokens": 1_000,
+                "input_cost": 0.003,
+                "total_cost": 0.003,
+                "actual_cost": 0.003,
+                "rate_multiplier": 1.0
+            }),
+            json!({
+                "model": "model-a",
+                "group_id": 12,
+                "input_tokens": 2_000,
+                "input_cost": 0.012,
+                "total_cost": 0.012,
+                "actual_cost": 0.012,
+                "rate_multiplier": 1.0
+            }),
             // 先有有效小样本（3 USD/MTok），后有更大 Token 但超限异常样本（20000 USD/MTok）：不得被异常样本覆盖丢弃
             json!({
                 "model": "valid-before-outlier",
@@ -6427,6 +6282,15 @@ mod tests {
             .lookup_quote("valid-before-outlier")
             .expect("outlier must not overwrite earlier valid sample");
         assert_eq!(preserved.input_per_mtok, Some(multiplier("3")));
+
+        assert_eq!(
+            catalog.lookup_quote("Model-A").unwrap().input_per_mtok,
+            Some(multiplier("3"))
+        );
+        assert_eq!(
+            catalog.lookup_quote("model-a").unwrap().input_per_mtok,
+            Some(multiplier("6"))
+        );
     }
 
     #[test]
@@ -6519,6 +6383,20 @@ mod tests {
         assert_eq!(
             native_4k.lookup("gpt-image-1"),
             Some(Some(multiplier("0.03")))
+        );
+
+        // 窗口否定词测试：「支持原生，不支持超分」不得被误判为肯定命中「超分」
+        assert_eq!(
+            keyword_polarity_in_text("支持原生，不支持超分", "超分"),
+            (false, true)
+        );
+        assert_eq!(
+            keyword_polarity_in_text("支持原生，不支持超分", "原生"),
+            (true, false)
+        );
+        assert_eq!(
+            keyword_polarity_in_text("1×无附加倍率，支持超分", "超分"),
+            (true, false)
         );
     }
 

@@ -588,30 +588,31 @@ export function Settings({
 
   const saveSub2Site = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (sub2Saving) return;
+    if (sub2Saving || testingSub2Site !== null) return;
     const submittedUrl = sub2BaseUrl;
     const submittedRt = sub2RefreshToken;
     const submittedAt = sub2AccessToken;
     const submittedAliases = parseSub2AliasUrls(sub2AliasUrls);
-    // 仅当管理员主动编辑过别名输入框，或仅更新别名（留空 refresh_token）时才提交 alias_urls，
-    // 避免未编辑的空表单覆盖「测试连接」刚自动发现的关联域名。
-    const aliasesToSend =
-      sub2AliasUrlsDirty || !submittedRt.trim() ? submittedAliases : undefined;
+    // 仅当管理员主动编辑过别名输入框时才提交 alias_urls，避免未编辑的空表单覆盖自动发现或已保存别名。
+    if (!submittedRt.trim() && !sub2AliasUrlsDirty) return;
+    const aliasesToSend = sub2AliasUrlsDirty ? submittedAliases : undefined;
     setSub2Saving(true);
     try {
-      await api.saveSub2ApiSite(
+      const saved = await api.saveSub2ApiSite(
         submittedUrl.trim(),
         submittedRt.trim() || undefined,
         submittedAt.trim() || undefined,
         aliasesToSend,
       );
+      setSub2BaseUrl(saved.base_url);
+      setSub2AliasUrls((saved.alias_urls ?? []).join("\n"));
       setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
       setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
       setSub2AliasUrlsDirty(false);
       sub2FormRef.current = {
-        baseUrl: submittedUrl.trim().replace(/\/+$/, ""),
+        baseUrl: saved.base_url,
         aliasDirty: false,
-        editSeq: sub2FormRef.current.editSeq + 1,
+        editSeq: sub2FormRef.current.editSeq,
       };
       await loadSub2Sites();
       toast.success(
@@ -627,6 +628,7 @@ export function Settings({
   };
 
   const testSub2Site = async (baseUrl: string) => {
+    if (sub2Saving || testingSub2Site !== null) return;
     setTestingSub2Site(baseUrl);
     const startSeq = sub2FormRef.current.editSeq;
     try {
@@ -1454,7 +1456,7 @@ export function Settings({
                             <Button
                               variant="secondary"
                               size="sm"
-                              disabled={testingSub2Site === site.base_url}
+                              disabled={testingSub2Site !== null || sub2Saving}
                               onClick={() => void testSub2Site(site.base_url)}
                             >
                               {testingSub2Site === site.base_url ? "测试中…" : "测试连接"}
@@ -1593,8 +1595,9 @@ export function Settings({
                 variant="primary"
                 disabled={
                   sub2Saving ||
+                  testingSub2Site !== null ||
                   !sub2BaseUrl.trim() ||
-                  (!sub2RefreshToken.trim() && !editingExistingSub2Site)
+                  (!sub2RefreshToken.trim() && !(editingExistingSub2Site && sub2AliasUrlsDirty))
                 }
               >
                 {sub2Saving && <span className="spinner" aria-hidden="true" />}
