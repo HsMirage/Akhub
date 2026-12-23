@@ -4272,8 +4272,8 @@ mod tests {
                                 "id": "gpt-6",
                                 "pricing": {
                                     "billing_mode": "token",
-                                    "input_price": 2.0,
-                                    "output_price": 8.0
+                                    "input_price": 2e-6,
+                                    "output_price": 8e-6
                                 }
                             },
                             {
@@ -4287,12 +4287,26 @@ mod tests {
                                 }
                             },
                             {
-                                "id": "vid-model",
+                                "id": "vid-per-sec",
                                 "pricing": {
                                     "billing_mode": "video",
+                                    "video_pricing": { "unit": "per_second", "default_resolution": "720p" },
+                                    "per_request_price": 0.65,
                                     "intervals": [
                                         { "tier_label": "480p", "per_request_price": 0.35 },
                                         { "tier_label": "720p", "per_request_price": 0.65 }
+                                    ]
+                                }
+                            },
+                            {
+                                "id": "vid-per-req",
+                                "pricing": {
+                                    "billing_mode": "video",
+                                    "video_pricing": { "unit": "per_request", "default_resolution": "720p" },
+                                    "per_request_price": 7.8,
+                                    "intervals": [
+                                        { "tier_label": "480p", "per_request_price": 5 },
+                                        { "tier_label": "720p", "per_request_price": 7.8 }
                                     ]
                                 }
                             }
@@ -4318,7 +4332,7 @@ mod tests {
                 .is_none()
         );
 
-        // display_sell_quote 应返回参考下游价（覆盖 Token / 图片 / 视频及分档）。
+        // display_sell_quote 应返回参考下游价（覆盖 Token / 图片 / 按秒视频 / 按次视频及分档）。
         let tok = reg
             .view()
             .display_sell_quote(&group, "gpt-6", "gpt-6", now)
@@ -4333,11 +4347,20 @@ mod tests {
         assert_eq!(img.call_price, Some(m("0.05")));
         assert_eq!(img.call_price_tiers.get("2k"), Some(&m("0.08")));
 
-        let vid = reg
+        let vid_sec = reg
             .view()
-            .display_sell_quote(&group, "vid-model", "vid-model", now)
-            .expect("应返回视频参考售价");
-        assert_eq!(vid.video_per_sec, Some(m("0.35")));
-        assert_eq!(vid.video_price_tiers.get("720p"), Some(&m("0.65")));
+            .display_sell_quote(&group, "vid-per-sec", "vid-per-sec", now)
+            .expect("应返回按秒视频参考售价");
+        assert_eq!(vid_sec.video_per_sec, Some(m("0.65")));
+        assert_eq!(vid_sec.video_price_tiers.get("480p"), Some(&m("0.35")));
+        assert_eq!(vid_sec.video_price_tiers.get("720p"), Some(&m("0.65")));
+
+        let vid_req = reg
+            .view()
+            .display_sell_quote(&group, "vid-per-req", "vid-per-req", now)
+            .expect("应返回按次视频参考售价");
+        assert_eq!(vid_req.call_price, Some(m("7.8")));
+        assert_eq!(vid_req.call_price_tiers.get("480p"), Some(&m("5")));
+        assert_eq!(vid_req.call_price_tiers.get("720p"), Some(&m("7.8")));
     }
 }
