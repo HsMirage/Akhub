@@ -612,3 +612,204 @@ async fn http_400_long_message_with_late_audio_format_exclusion_is_terminal() {
         "400 完整消息尾部包含客户端格式排除词时必须终止，不得跨站重发"
     );
 }
+
+#[tokio::test]
+async fn sse_cyber_policy_with_quota_text_preserves_cyber_policy_and_does_not_quarantine() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    let site_a_1 = wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_a\",\"status\":\"failed\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"Insufficient quota remaining on account.\"}}}\n\n".to_string();
+    site_a.fallback(Behavior::RawSse(vec![failed.clone()]));
+    site_b.fallback(Behavior::RawSse(vec![failed]));
+
+    let resp = send_responses_stream(&akhub, None, "cyber-quota").await;
+    assert_eq!(resp.status(), 422);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("cyber_policy"),
+        "cyber_policy 必须优先于额度文本信号，确保下游计费识别：{body}"
+    );
+    let key_id =
+        akhub::credential::credential_id(&site_a_1.account_id, &site_a_1.credential_digest);
+    assert_ne!(
+        akhub.state.runtime.health.key(&key_id).status(),
+        akhub::health::TargetStatus::QuotaExhausted,
+        "cyber_policy 不应被当成额度耗尽隔离凭据"
+    );
+}
+
+#[tokio::test]
+async fn http_400_content_filtered_and_audio_unsupported_keeps_content_filtered() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+    let site_c = FakeUpstream::spawn().await;
+
+    let mixed_err = Behavior::Json(
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "请求被内容审核拦截，当前模型不支持音频输入"
+            }
+        }),
+    );
+    site_a.fallback(mixed_err.clone());
+    site_b.fallback(mixed_err.clone());
+    site_c.fallback(mixed_err);
+
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-c-1", &site_c.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    let resp = send_responses(&akhub, None, "mixed-filter-audio").await;
+    assert_eq!(resp.status(), 422);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("content_filtered"),
+        "同时命中内容审核与音频能力拒收时必须保留 content_filtered：{body}"
+    );
+    assert_eq!(
+        site_a.requests() + site_b.requests() + site_c.requests(),
+        2,
+        "content_filtered 只允许换站一次（共 2 次尝试），不得走普通能力拒收继续扩散请求体"
+    );
+}
+
+#[tokio::test]
+async fn all_candidates_sse_audio_unsupported_returns_400_and_records_upstream_200() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_a\",\"status\":\"failed\",\"error\":{\"message\":\"Audio input is not supported by this model.\"}}}\n\n".to_string();
+    site_a.fallback(Behavior::RawSse(vec![failed.clone()]));
+    site_b.fallback(Behavior::RawSse(vec![failed]));
+
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    let resp = send_responses_stream(&akhub, None, "audio-sse-everywhere").await;
+    assert_eq!(
+        resp.status(),
+        400,
+        "候选全部在 SSE 返回音频能力拒收时客户端仍应收到 HTTP 400"
+    );
+    assert_eq!(site_a.requests(), 1);
+    assert_eq!(site_b.requests(), 1);
+
+    akhub.state.recorder.flush().await;
+    let record = &akhub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(record.http_status, 400);
+    assert_eq!(
+        record.upstream_status,
+        Some(200),
+        "请求记录必须保留真实的 HTTP 200 上游状态，不得失真为 400"
+    );
+    assert_eq!(record.attempts_detail.len(), 2);
+    for attempt in &record.attempts_detail {
+        assert_eq!(
+            attempt.upstream_status,
+            Some(200),
+            "尝试明细必须保留真实的 HTTP 200 上游状态：{attempt:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_resource_413_does_not_leak_internal_account_name() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let internal_name = "secret-internal-account-413";
+
+    let wired = wire_target(
+        &akhub,
+        TargetSpec::new(
+            internal_name,
+            &site_a.base_url,
+            Protocol::OpenAiChat,
+            MODEL,
+            MODEL,
+            100,
+        ),
+    )
+    .await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    akhub
+        .state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: akhub.group_id.clone(),
+            kind: "file".into(),
+            resource_id: "file-pin-413".into(),
+            account_id: wired.account_id.clone(),
+            target_id: wired.target_id.clone(),
+            key_digest: wired.credential_digest.clone(),
+            logical_model: MODEL.into(),
+            upstream_model: MODEL.into(),
+            protocol: Protocol::OpenAiChat.as_str().into(),
+            endpoint: "files_create".into(),
+            meta_json: None,
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+    site_a.fallback(payload_too_large_413());
+
+    let resp = common::client()
+        .post(format!("{}/v1/batches", akhub.base_url))
+        .header("authorization", format!("Bearer {}", akhub.key))
+        .json(&json!({
+            "input_file_id": "file-pin-413",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains(internal_name),
+        "固定资源 413 响应不得泄露内部账号名：{body}"
+    );
+    assert!(
+        body.contains("request_too_large"),
+        "固定资源 413 响应应保留 request_too_large 错误码：{body}"
+    );
+}
