@@ -409,7 +409,7 @@ async fn persist_pending_rotation(
     Err(err)
 }
 
-/// 按优先级匹配账号对应的 Sub2API 站点会话：
+/// 按优先级匹配账号对应的 Sub2API 站点会话（调用方传入已规范化的 `site_key`）：
 ///
 /// 1. 精确匹配 `sub2api_sites.base_url`；
 /// 2. 子域回退匹配已保存的主域站点（如 `https://api.example.com` → `https://example.com`）；
@@ -420,20 +420,20 @@ async fn find_matching_sub2api_site(
     state: &SharedState,
     site_key: &str,
 ) -> Result<Option<Sub2ApiSiteRecord>> {
-    if let Some(exact) = state.store.sub2api_site(site_key).await? {
+    let canonical_target = canonical_sub2api_site_key(site_key);
+    if let Some(exact) = state.store.sub2api_site(&canonical_target).await? {
         return Ok(Some(exact));
     }
-    let apex_key = probe::derive_apex_origin(site_key).map(|o| normalize_sub2api_site(&o));
+    let apex_key = probe::derive_apex_origin(&canonical_target).map(|o| normalize_sub2api_site(&o));
     if let Some(ref apex) = apex_key
         && let Some(by_apex) = state.store.sub2api_site(apex).await?
     {
         return Ok(Some(by_apex));
     }
-    let normalized_target = normalize_sub2api_site(site_key);
     let records = state.store.list_sub2api_site_records().await?;
     for rec in records {
         let matched = rec.alias_urls.iter().any(|alias| {
-            alias == &normalized_target || apex_key.as_deref().is_some_and(|apex| alias == apex)
+            alias == &canonical_target || apex_key.as_deref().is_some_and(|apex| alias == apex)
         });
         if matched {
             return Ok(Some(rec));
@@ -1034,19 +1034,35 @@ mod tests {
 
         let panel = "https://panel.example.com";
         let sealed = state.cipher.seal(b"rt_case_test").unwrap();
-        let aliases = vec!["https://edge.example.org/Proxy".to_string()];
+        let aliases = vec![
+            "https://edge.example.org/Proxy".to_string(),
+            "https://edge.example.org/Proxy/v1".to_string(),
+        ];
         let mut tx = state.store.begin_config().await.unwrap();
         tx.upsert_sub2api_site(panel, &sealed, None, None, Some(&aliases))
             .await
             .unwrap();
         tx.commit().await.unwrap();
 
-        let matched = find_matching_sub2api_site(&state, "https://EDGE.EXAMPLE.ORG/Proxy/v1")
+        let normalized_ok = normalize_sub2api_site("https://EDGE.EXAMPLE.ORG/Proxy/v1");
+        let matched = find_matching_sub2api_site(&state, &normalized_ok)
             .await
             .unwrap();
         assert_eq!(matched.as_ref().map(|r| r.base_url.as_str()), Some(panel));
 
-        let wrong_case = find_matching_sub2api_site(&state, "https://edge.example.org/proxy/v1")
+        let normalized_nested = normalize_sub2api_site("https://edge.example.org/Proxy/v1/v1");
+        assert_eq!(normalized_nested, "https://edge.example.org/Proxy/v1");
+        let matched_nested = find_matching_sub2api_site(&state, &normalized_nested)
+            .await
+            .unwrap();
+        assert_eq!(
+            matched_nested.as_ref().map(|r| r.base_url.as_str()),
+            Some(panel),
+            "已规范化的 /Proxy/v1 不得在别名匹配时二次剥离为 /Proxy"
+        );
+
+        let normalized_wrong = normalize_sub2api_site("https://edge.example.org/proxy/v1");
+        let wrong_case = find_matching_sub2api_site(&state, &normalized_wrong)
             .await
             .unwrap();
         assert!(

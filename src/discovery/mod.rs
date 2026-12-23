@@ -1107,14 +1107,12 @@ async fn fetch_call_price_resolution(
         }
         MultiplierMode::Sub2Api => {
             let mut models_had_meta: Option<ModelCatalogPricingMap> = None;
-            let mut account_models: Vec<String> = state
+            let stored_rows = state
                 .store
                 .list_account_models(&account.id)
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|row| row.upstream_model)
-                .collect();
+                .unwrap_or_default();
+            let mut account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
 
             if let Ok((cat, _, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
@@ -1265,14 +1263,12 @@ async fn fetch_call_price_resolution(
                 Ok(_) => {}
                 Err(err) => note_err(&err),
             }
-            let account_models: Vec<String> = state
+            let stored_rows = state
                 .store
                 .list_account_models(&account.id)
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|row| row.upstream_model)
-                .collect();
+                .unwrap_or_default();
+            let account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
             match fetch_sub2api_plaza_with_hints(
                 state,
                 account,
@@ -1362,6 +1358,34 @@ fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
         || lower.contains("error sending request")
         || text.contains("超时")
         || text.contains("连接失败")
+}
+
+/// 为 Sub2API 模型广场分组匹配挑选账号模型线索：
+/// 非自动同步（手动选模）账号优先只传管理员实际选中的非缺失模型，避免 `/v1/models` 中大量未选中的
+/// 通用文本模型（如 GPT-5/6）把生图/专用账号的广场分组匹配劫持到错误分组。
+fn plaza_hint_models_for_account(
+    rows: &[crate::storage::store::AccountModelRow],
+    auto_sync: bool,
+) -> Vec<String> {
+    if !auto_sync {
+        let selected: Vec<String> = rows
+            .iter()
+            .filter(|row| row.selected && !row.missing)
+            .map(|row| row.upstream_model.clone())
+            .collect();
+        if !selected.is_empty() {
+            return selected;
+        }
+    }
+    let active: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.missing)
+        .map(|row| row.upstream_model.clone())
+        .collect();
+    if !active.is_empty() {
+        return active;
+    }
+    rows.iter().map(|row| row.upstream_model.clone()).collect()
 }
 
 async fn fetch_sub2api_plaza_with_hints(

@@ -1667,13 +1667,30 @@ pub struct Sub2ApiBillingHint {
     pub rate_multiplier: Option<Multiplier>,
 }
 
-pub async fn sub2api_billing_hint(
+#[derive(Debug, Deserialize)]
+struct Sub2ApiKeyInfoGroup {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    primary: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Sub2ApiKeyInfoResponse {
+    #[serde(default)]
+    groups: Vec<Sub2ApiKeyInfoGroup>,
+}
+
+/// 最佳努力探测 Sub2API `GET /v1/sub2api/key` 获取 Key 绑定的精准 `group_id` 与 `group_name`。
+async fn sub2api_key_group_hint(
     client: &UpstreamClient,
     base_url: &str,
     api_key: &str,
     allow_private: bool,
-) -> Option<Sub2ApiBillingHint> {
-    let url = probe_url(base_url, "v1/sub2api/billing").ok()?;
+) -> Option<(Option<i64>, Option<String>)> {
+    let url = probe_url(base_url, "v1/sub2api/key").ok()?;
     url_guard::assert_resolvable(&url, allow_private)
         .await
         .ok()?;
@@ -1687,21 +1704,82 @@ pub async fn sub2api_billing_hint(
         .await
         .ok()?;
     let body = read_json_body(&endpoint, response).await.ok()?;
-    let billing: Sub2ApiBilling = serde_json::from_slice(&body).ok()?;
-    let group_id = billing
-        .group_id
-        .or_else(|| billing.group.as_ref().and_then(|g| g.id));
-    let group_name = billing
-        .group_name
+    let info: Sub2ApiKeyInfoResponse = serde_json::from_slice(&body).ok()?;
+    let target = info
+        .groups
+        .iter()
+        .find(|g| g.primary)
+        .or_else(|| (info.groups.len() == 1).then(|| &info.groups[0]))?;
+    let name = target
+        .name
         .as_deref()
-        .or_else(|| billing.group.as_ref().and_then(|g| g.name.as_deref()))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let rate_multiplier = billing
-        .group_rate_multiplier
-        .as_ref()
-        .or_else(|| billing.effective())
-        .and_then(parse_json_price);
+    if target.id.is_none() && name.is_none() {
+        return None;
+    }
+    Some((target.id, name))
+}
+
+pub async fn sub2api_billing_hint(
+    client: &UpstreamClient,
+    base_url: &str,
+    api_key: &str,
+    allow_private: bool,
+) -> Option<Sub2ApiBillingHint> {
+    let mut group_id = None;
+    let mut group_name = None;
+    let mut rate_multiplier = None;
+
+    if let Ok(url) = probe_url(base_url, "v1/sub2api/billing")
+        && url_guard::assert_resolvable(&url, allow_private)
+            .await
+            .is_ok()
+    {
+        let endpoint = url.to_string();
+        if let Ok(response) = client
+            .http_for(allow_private)
+            .get(url)
+            .bearer_auth(api_key)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            && let Ok(body) = read_json_body(&endpoint, response).await
+            && let Ok(billing) = serde_json::from_slice::<Sub2ApiBilling>(&body)
+        {
+            group_id = billing
+                .group_id
+                .or_else(|| billing.group.as_ref().and_then(|g| g.id));
+            group_name = billing
+                .group_name
+                .as_deref()
+                .or_else(|| billing.group.as_ref().and_then(|g| g.name.as_deref()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            rate_multiplier = billing
+                .group_rate_multiplier
+                .as_ref()
+                .or_else(|| billing.effective())
+                .and_then(parse_json_price);
+        }
+    }
+
+    // 标准 Sub2API 的 `/v1/sub2api/billing` 不携带分组 ID/名称；补查 `/v1/sub2api/key` 锁定精准分组。
+    if (group_id.is_none() || group_name.is_none())
+        && let Some((key_gid, key_gname)) =
+            sub2api_key_group_hint(client, base_url, api_key, allow_private).await
+    {
+        if group_id.is_none() {
+            group_id = key_gid;
+        }
+        if group_name.is_none() {
+            group_name = key_gname;
+        }
+    }
+
+    if group_id.is_none() && group_name.is_none() && rate_multiplier.is_none() {
+        return None;
+    }
     Some(Sub2ApiBillingHint {
         group_id,
         group_name,
@@ -2150,45 +2228,57 @@ pub(crate) fn parse_sub2api_usage_items(
             ..Default::default()
         });
         if in_tok >= 10 && in_cost > 0.0 {
-            record_dim(
-                &mut entry.input,
-                DimObs {
-                    group_matched,
-                    tokens: in_tok,
-                    price_per_mtok: (in_cost * scale / (in_tok as f64)) * 1_000_000.0,
-                },
-            );
+            let candidate = (in_cost * scale / (in_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.input,
+                    DimObs {
+                        group_matched,
+                        tokens: in_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
         }
         if out_tok >= 10 && out_cost > 0.0 {
-            record_dim(
-                &mut entry.output,
-                DimObs {
-                    group_matched,
-                    tokens: out_tok,
-                    price_per_mtok: (out_cost * scale / (out_tok as f64)) * 1_000_000.0,
-                },
-            );
+            let candidate = (out_cost * scale / (out_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.output,
+                    DimObs {
+                        group_matched,
+                        tokens: out_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
         }
         if cr_tok >= 10 && cr_cost > 0.0 {
-            record_dim(
-                &mut entry.cache_read,
-                DimObs {
-                    group_matched,
-                    tokens: cr_tok,
-                    price_per_mtok: (cr_cost * scale / (cr_tok as f64)) * 1_000_000.0,
-                },
-            );
+            let candidate = (cr_cost * scale / (cr_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.cache_read,
+                    DimObs {
+                        group_matched,
+                        tokens: cr_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
         }
         // 仅当未混合 1h 缓存写入时才反推标准 5m 缓存写单价。
         if cc_tok >= 10 && cc1h_tok == 0 && cc_cost > 0.0 {
-            record_dim(
-                &mut entry.cache_write,
-                DimObs {
-                    group_matched,
-                    tokens: cc_tok,
-                    price_per_mtok: (cc_cost * scale / (cc_tok as f64)) * 1_000_000.0,
-                },
-            );
+            let candidate = (cc_cost * scale / (cc_tok as f64)) * 1_000_000.0;
+            if snap_mtok_price(candidate).is_some() {
+                record_dim(
+                    &mut entry.cache_write,
+                    DimObs {
+                        group_matched,
+                        tokens: cc_tok,
+                        price_per_mtok: candidate,
+                    },
+                );
+            }
         }
     }
 
@@ -2553,9 +2643,10 @@ pub(crate) fn parse_sub2api_plaza_body(
             id_matched: bool,
             group_name_matched: bool,
             rate_matched: bool,
+            no_negation_conflict: bool,
+            name_score: usize,
             model_overlap: usize,
             jaccard_permille: usize,
-            name_score: usize,
         }
 
         let mut best_group: Option<(&PlazaGroupParsed, PlazaGroupScore)> = None;
@@ -2584,7 +2675,7 @@ pub(crate) fn parse_sub2api_plaza_body(
                 0
             };
             let rate_matched = group_matches_rate_hint(group, hint.rate_hint);
-            let name_score = score_plaza_group_against_account_name(
+            let (name_score, negation_conflict) = score_plaza_group_against_account_name(
                 group,
                 &clean_gname,
                 account_name_lower.as_deref(),
@@ -2594,9 +2685,10 @@ pub(crate) fn parse_sub2api_plaza_body(
                 id_matched,
                 group_name_matched,
                 rate_matched,
+                no_negation_conflict: !negation_conflict,
+                name_score,
                 model_overlap,
                 jaccard_permille,
-                name_score,
             };
             if best_group
                 .as_ref()
@@ -2748,29 +2840,74 @@ fn extract_account_name_price_hints(name: &str) -> Vec<(Multiplier, bool)> {
     out
 }
 
+/// 在文本中检查关键词 `kw` 是否以肯定形式或否定形式（紧邻前导 `不`/`非`/`无`）出现。
+fn keyword_polarity_in_text(haystack: &str, kw: &str) -> (bool, bool) {
+    let mut has_positive = false;
+    let mut has_negated = false;
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(kw) {
+        let idx = offset + rel;
+        let prev_char = haystack[..idx].chars().next_back();
+        if matches!(prev_char, Some('不' | '非' | '无')) {
+            has_negated = true;
+        } else {
+            has_positive = true;
+        }
+        offset = idx + kw.len();
+    }
+    (has_positive, has_negated)
+}
+
+/// 从字符串中提取所有去重后的 2 字中文特征词（跳过通用泛词与带否定前缀的组合）。
+fn extract_distinctive_cjk_bigrams(text: &str) -> std::collections::BTreeSet<String> {
+    const GENERIC_CJK: &[&str] = &[
+        "生图", "图像", "视频", "模型", "分组", "账号", "渠道", "备用", "接口", "代理", "官方",
+        "稳定", "专用", "高速", "全网", "统一", "支持", "按次", "按张", "按量", "倍率", "附加",
+        "质量", "高质", "高清", "签名", "新模", "出图", "直出", "尺寸", "默认", "通用", "普通",
+        "标准", "推荐", "首选", "批量", "全分", "分辨", "辨率", "无附", "加倍", "性价", "价比",
+        "多模", "模态", "秒计", "计费",
+    ];
+    let mut out = std::collections::BTreeSet::new();
+    let chars: Vec<char> = text.chars().collect();
+    for pair in chars.windows(2) {
+        if is_cjk(pair[0]) && is_cjk(pair[1]) {
+            if matches!(pair[0], '不' | '非' | '无') {
+                continue;
+            }
+            let bigram: String = pair.iter().collect();
+            if !GENERIC_CJK.contains(&bigram.as_str()) {
+                out.insert(bigram);
+            }
+        }
+    }
+    out
+}
+
 fn score_plaza_group_against_account_name(
     group: &PlazaGroupParsed,
     clean_gname: &str,
     account_name_lower: Option<&str>,
     account_prices: &[(Multiplier, bool)],
-) -> usize {
+) -> (usize, bool) {
     let Some(acc_lower) = account_name_lower else {
-        return 0;
+        return (0, false);
     };
     let mut score = 0usize;
+    let mut negation_conflict = false;
+    let desc_lower = group.description.to_ascii_lowercase();
 
     // 1. 完整分组名子串命中（如 `gpt-image-不超分` ⊂ `api.78ai.me-gpt-image-不超分-0.006/张`）。
     if clean_gname.chars().count() >= 3 && acc_lower.contains(clean_gname) {
         score += 2000 + clean_gname.len();
     }
 
-    // 2. 分组名特征词命中（如 `酒馆`、`adobe`、`不超分`、`原生max`）。
+    // 2. 分组名中的非泛型 ASCII/字母数字特征词命中（如 `4k`、`1k`、`adobe`、`c2pa`、`kiro`）。
     const GENERIC_TOKENS: &[&str] = &[
         "gpt", "image", "gemini", "claude", "openai", "grok", "deepseek", "api", "pro", "ultra",
-        "max", "mini", "flash", "video",
+        "max", "mini", "flash", "video", "ai", "v1", "v2", "model", "models",
     ];
-    for part in clean_gname.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
-        if part.chars().count() < 2 || GENERIC_TOKENS.contains(&part) {
+    for part in clean_gname.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.len() < 2 || GENERIC_TOKENS.contains(&part) {
             continue;
         }
         if acc_lower.contains(part) {
@@ -2778,11 +2915,39 @@ fn score_plaza_group_against_account_name(
         }
     }
 
-    // 3. 账号名中的显式单价命中分组内模型的按次基准单价或分组描述（精确区分 0.006/张 vs 0.003/张）。
+    // 3. 否定词感知的中文特征双字词匹配（如 `超分` vs `非超分`/`不超分`、`原生`、`酒馆`、`香蕉`）。
+    //    在账号名中出现的特征词若与分组名/描述同极性命中加分；若极性相反（如账号要 `超分` 而分组写 `非超分`）标记冲突。
+    let acc_cjk = extract_distinctive_cjk_bigrams(acc_lower);
+    let mut matched_cjk_in_name = 0usize;
+    let mut matched_cjk_in_desc = 0usize;
+    for kw in &acc_cjk {
+        let (acc_pos, acc_neg) = keyword_polarity_in_text(acc_lower, kw);
+        let (name_pos, name_neg) = keyword_polarity_in_text(clean_gname, kw);
+        let (desc_pos, desc_neg) = keyword_polarity_in_text(&desc_lower, kw);
+
+        let group_pos = name_pos || desc_pos;
+        let group_neg = name_neg || desc_neg;
+        if !group_pos && !group_neg {
+            continue;
+        }
+        let same_polarity_in_name = (acc_pos && name_pos) || (acc_neg && name_neg);
+        let same_polarity_in_desc = (acc_pos && desc_pos) || (acc_neg && desc_neg);
+        if same_polarity_in_name {
+            matched_cjk_in_name += 1;
+        } else if same_polarity_in_desc {
+            matched_cjk_in_desc += 1;
+        } else if (acc_pos && !acc_neg && group_neg && !group_pos)
+            || (acc_neg && !acc_pos && group_pos && !group_neg)
+        {
+            negation_conflict = true;
+        }
+    }
+    score += matched_cjk_in_name.min(3) * 200 + matched_cjk_in_desc.min(3) * 80;
+
+    // 4. 账号名中的显式单价命中分组内模型的按次基准单价或分组描述（精确区分 0.006/张 vs 0.003/张）。
     if !account_prices.is_empty() {
         let mut exact_price_hit = false;
         let mut shorthand_price_hit = false;
-        let desc_lower = group.description.to_ascii_lowercase();
         for &(hint_price, is_exact_decimal) in account_prices {
             let model_hit = group.models.iter().any(|(_, p, _)| *p == Some(hint_price));
             let desc_hit = desc_lower.contains(&hint_price.to_string());
@@ -2801,7 +2966,7 @@ fn score_plaza_group_against_account_name(
         }
     }
 
-    score
+    (score, negation_conflict)
 }
 
 /// 从 Sub2API 的 `pricing` / `per_request_pricing` 结构中提取按次基准单价。
@@ -3837,91 +4002,194 @@ pub(crate) fn parse_token_billing_expr_at(expr: &str, now_unix: i64) -> Option<M
         })
     }
 
-    // 单次线性扫描提取所有 `tier("label", <expr>)` 档位；遇到未闭合 `tier(` 或不可解析档位立即放弃。
-    let mut tiers: Vec<(String, ModelPriceQuote)> = Vec::new();
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if let ExprTok::Ident(ident) = &tokens[i]
-            && ident.eq_ignore_ascii_case("tier")
-            && matches!(tokens.get(i + 1), Some(ExprTok::Punct('(')))
-        {
-            let (Some(ExprTok::Str(label)), Some(ExprTok::Punct(','))) =
-                (tokens.get(i + 2), tokens.get(i + 3))
-            else {
-                return None;
-            };
-            let body_start = i + 4;
-            let mut depth = 1usize;
-            let mut j = body_start;
-            while j < tokens.len() && depth > 0 {
-                match tokens[j] {
-                    ExprTok::Punct('(') => depth += 1,
-                    ExprTok::Punct(')') => depth -= 1,
+    /// 解析完整表达式节点（绝不忽略 `tier(...)` 外侧的乘除或额外运算）：
+    /// - 支持顶层三元条件分档 `cond ? true_branch : false_branch`（可嵌套）；
+    /// - 支持单个完整 `tier("label", linear_sum)`；
+    /// - 支持直接线性求和 `p * 4 + c * 20 + ...`。
+    fn parse_token_expr_node(
+        slice: &[ExprTok],
+        now_unix: i64,
+        parse_num: &dyn Fn(&str) -> Option<Multiplier>,
+    ) -> Option<(Option<String>, ModelPriceQuote)> {
+        let slice = strip_balanced_outer_parens(slice)?;
+        if slice.is_empty() {
+            return None;
+        }
+
+        // 查找顶层三元 `?` 与匹配的 `:`。
+        let mut depth = 0usize;
+        let mut q_pos: Option<usize> = None;
+        for (idx, tok) in slice.iter().enumerate() {
+            match tok {
+                ExprTok::Punct('(') => depth += 1,
+                ExprTok::Punct(')') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                ExprTok::Punct('?') if depth == 0 => {
+                    q_pos = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(q_idx) = q_pos {
+            let mut paren_depth = 0usize;
+            let mut ternary_depth = 0usize;
+            let mut colon_pos: Option<usize> = None;
+            for (idx, tok) in slice.iter().enumerate().skip(q_idx + 1) {
+                match tok {
+                    ExprTok::Punct('(') => paren_depth += 1,
+                    ExprTok::Punct(')') => {
+                        if paren_depth == 0 {
+                            return None;
+                        }
+                        paren_depth -= 1;
+                    }
+                    ExprTok::Punct('?') if paren_depth == 0 => ternary_depth += 1,
+                    ExprTok::Punct(':') if paren_depth == 0 => {
+                        if ternary_depth == 0 {
+                            colon_pos = Some(idx);
+                            break;
+                        }
+                        ternary_depth -= 1;
+                    }
                     _ => {}
                 }
-                if depth > 0 {
-                    j += 1;
-                }
             }
-            if depth != 0 {
+            let c_idx = colon_pos?;
+            let cond = &slice[..q_idx];
+            let true_slice = &slice[q_idx + 1..c_idx];
+            let false_slice = &slice[c_idx + 1..];
+            if cond.is_empty() || true_slice.is_empty() || false_slice.is_empty() {
                 return None;
             }
-            let quote = parse_linear_token_terms(&tokens[body_start..j], &parse_num)?;
-            tiers.push((label.clone(), quote));
-            i = j + 1;
-            continue;
+
+            let true_branch = parse_token_expr_node(true_slice, now_unix, parse_num)?;
+            let false_branch = parse_token_expr_node(false_slice, now_unix, parse_num)?;
+
+            // 若条件可被完整评估为 Asia/Shanghai 时段谓词，严格按三元真/假分支位置选取（绝不按标签名硬映射）。
+            if let Some(cond_holds) = eval_shanghai_peak_predicate(cond, now_unix) {
+                return Some(if cond_holds {
+                    true_branch
+                } else {
+                    false_branch
+                });
+            }
+
+            // 未识别的时间条件（例如非上海时区或未知节假日函数）：保守选取高峰/较高价分支，避免低估成本。
+            let is_time_cond = cond.iter().any(|tok| {
+                matches!(
+                    tok,
+                    ExprTok::Ident(ident)
+                        if matches!(
+                            ident.to_ascii_lowercase().as_str(),
+                            "hour" | "weekday" | "isweekday" | "minute" | "day" | "month" | "holiday"
+                        )
+                )
+            });
+            if is_time_cond {
+                let is_peak_label = |label: &Option<String>| {
+                    label
+                        .as_deref()
+                        .is_some_and(|l| l.trim().eq_ignore_ascii_case("peak"))
+                };
+                if is_peak_label(&true_branch.0) && !is_peak_label(&false_branch.0) {
+                    return Some(true_branch);
+                }
+                if is_peak_label(&false_branch.0) && !is_peak_label(&true_branch.0) {
+                    return Some(false_branch);
+                }
+                let price_key = |q: &ModelPriceQuote| {
+                    (
+                        q.input_per_mtok.map(Multiplier::raw).unwrap_or(0),
+                        q.output_per_mtok.map(Multiplier::raw).unwrap_or(0),
+                    )
+                };
+                return Some(if price_key(&true_branch.1) >= price_key(&false_branch.1) {
+                    true_branch
+                } else {
+                    false_branch
+                });
+            }
+
+            // 上下文长度分档（如 `len <= 272000 ? tier("0_272k", ...) : tier("272k", ...)`）：优先短上下文标准档。
+            let is_standard_label = |label: &Option<String>| {
+                label.as_deref().is_some_and(|raw| {
+                    let l = raw.trim().to_ascii_lowercase();
+                    l.starts_with("0_") || l == "standard" || l == "std" || l == "normal"
+                })
+            };
+            if is_standard_label(&true_branch.0) {
+                return Some(true_branch);
+            }
+            if is_standard_label(&false_branch.0) {
+                return Some(false_branch);
+            }
+            return Some(true_branch);
         }
-        i += 1;
+
+        // 单个完整 `tier("label", <linear_sum>)`：必须精确消耗整个切片，拒绝 `tier(...) * 2` 等外侧运算。
+        if let (
+            Some(ExprTok::Ident(ident)),
+            Some(ExprTok::Punct('(')),
+            Some(ExprTok::Str(label)),
+            Some(ExprTok::Punct(',')),
+            Some(ExprTok::Punct(')')),
+        ) = (
+            slice.first(),
+            slice.get(1),
+            slice.get(2),
+            slice.get(3),
+            slice.last(),
+        ) && ident.eq_ignore_ascii_case("tier")
+        {
+            // 校验 `slice[1]` 的 `(` 正好与最后一个 `)` 匹配（中间不提前闭合）。
+            let mut paren = 0usize;
+            for (idx, tok) in slice.iter().enumerate().skip(1) {
+                match tok {
+                    ExprTok::Punct('(') => paren += 1,
+                    ExprTok::Punct(')') => {
+                        if paren == 0 {
+                            return None;
+                        }
+                        paren -= 1;
+                        if paren == 0 && idx + 1 < slice.len() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if paren != 0 {
+                return None;
+            }
+            let quote = parse_linear_token_terms(&slice[4..slice.len() - 1], parse_num)?;
+            return Some((Some(label.clone()), quote));
+        }
+
+        let quote = parse_linear_token_terms(slice, parse_num)?;
+        Some((None, quote))
     }
 
-    if tiers.is_empty() {
-        return parse_linear_token_terms(&tokens, &parse_num);
-    }
-    if tiers.len() == 1 {
-        return Some(tiers.remove(0).1);
-    }
-
-    // 1. 若同时存在 peak 与 off_peak 档位，按 Asia/Shanghai 工作日/小时条件选择当前生效档；
-    //    无法完整确认时段条件时保守取 peak 档，避免低估成本。
-    let peak_idx = tiers
-        .iter()
-        .position(|(label, _)| label.trim().eq_ignore_ascii_case("peak"));
-    let off_peak_idx = tiers.iter().position(|(label, _)| {
-        let l = label.trim().to_ascii_lowercase();
-        l == "off_peak" || l == "offpeak" || l == "off-peak"
-    });
-    if let (Some(p_i), Some(o_i)) = (peak_idx, off_peak_idx) {
-        let is_peak_now = eval_shanghai_peak_predicate(&tokens, now_unix).unwrap_or(true);
-        return Some(tiers.swap_remove(if is_peak_now { p_i } else { o_i }).1);
-    }
-
-    // 2. 上下文长度分档（如 0_272k / standard / base vs 272k / long_context）：优先选短上下文标准档。
-    if let Some((_, quote)) = tiers.iter().find(|(label, _)| {
-        let l = label.trim().to_ascii_lowercase();
-        l.starts_with("0_") || l == "standard" || l == "std" || l == "normal"
-    }) {
-        return Some(quote.clone());
-    }
-    // 表达式首个分支（如 `((len <= 272000)) ? tier("base", ...) : tier("base", ...)`）对应标准短上下文档。
-    Some(tiers.remove(0).1)
+    parse_token_expr_node(&tokens, now_unix, &parse_num).map(|(_, quote)| quote)
 }
 
-/// 严格评估三元表达式 `?` 之前的 `Asia/Shanghai` 高峰布尔谓词。
+/// 严格评估三元表达式条件切片 `cond` 中的 `Asia/Shanghai` 高峰布尔谓词。
 ///
-/// 仅当整个条件表达式被完整识别且全部消耗时返回 `Some(bool)`；任何未知函数、非 `Asia/Shanghai`
-/// 时区、未闭合括号或未识别操作符一律返回 `None`，交由调用方保守回退到 `peak` 档。
-fn eval_shanghai_peak_predicate(tokens: &[ExprTok], now_unix: i64) -> Option<bool> {
-    let q_pos = tokens
-        .iter()
-        .position(|t| matches!(t, ExprTok::Punct('?')))?;
-    let cond = &tokens[..q_pos];
+/// 仅当整个条件切片被完整识别且全部消耗时返回 `Some(bool)`；任何未知函数、非 `Asia/Shanghai`
+/// 时区、未闭合括号或未识别操作符一律返回 `None`。
+/// `weekday(tz)` 严格对齐 New API / Go `time.Weekday` 编号（`0 = Sunday, 1 = Monday, ..., 6 = Saturday`）。
+fn eval_shanghai_peak_predicate(cond: &[ExprTok], now_unix: i64) -> Option<bool> {
     if cond.is_empty() {
         return None;
     }
 
     let shanghai_secs = now_unix.saturating_add(8 * 3600);
     let dt = time::OffsetDateTime::from_unix_timestamp(shanghai_secs).ok()?;
-    let weekday = dt.weekday().number_from_monday() as i64; // 1=Mon..7=Sun
+    let weekday = dt.weekday().number_days_from_sunday() as i64; // 0=Sun, 1=Mon..6=Sat
     let hour = dt.hour() as i64;
 
     struct PredParser<'a> {
@@ -5856,6 +6124,16 @@ mod tests {
                 .is_none(),
             "带整体乘数的非线性表达不得低估返回 2/8"
         );
+        assert!(
+            parse_token_billing_expr_at(r#"tier("base", p * 2 + c * 8) * 2"#, 1_766_300_400)
+                .is_none(),
+            "tier(...) 外侧带乘数不得忽略外侧运算返回 2/8"
+        );
+        assert!(
+            parse_token_billing_expr_at(r#"(tier("base", p * 2 + c * 8)) * 2"#, 1_766_300_400)
+                .is_none(),
+            "括号包裹 tier(...) 外侧带乘数不得忽略"
+        );
         let many_unclosed = r#"tier("a", p * 1 "#.repeat(64);
         assert!(parse_token_billing_expr_at(&many_unclosed, 1_766_300_400).is_none());
 
@@ -5914,6 +6192,22 @@ mod tests {
         let q_late_off = parse_token_billing_expr_at(late_peak_expr, mon_20)
             .expect("20:00 CST should be off_peak");
         assert_eq!(q_late_off.input_per_mtok, Some(multiplier("1")));
+
+        // 反向三元（条件为真对应 off_peak、为假对应 peak）：必须按三元真假分支位置取值，不得按标签硬映射
+        let inverted_peak = r#"hour("Asia/Shanghai") >= 22 ? tier("off_peak", p * 0.6 + c * 2.4) : tier("peak", p * 1.2 + c * 4.8)"#;
+        let q_inv_23 =
+            parse_token_billing_expr_at(inverted_peak, mon_off).expect("23:00 CST -> true branch");
+        assert_eq!(q_inv_23.input_per_mtok, Some(multiplier("0.6")));
+        let q_inv_15 = parse_token_billing_expr_at(inverted_peak, mon_peak)
+            .expect("15:00 CST -> false branch");
+        assert_eq!(q_inv_15.input_per_mtok, Some(multiplier("1.2")));
+
+        // weekday("Asia/Shanghai") 对齐 New API / Go：周日为 0
+        let sunday_rule = r#"weekday("Asia/Shanghai") == 0 ? tier("off_peak", p * 0.5 + c * 2) : tier("peak", p * 1 + c * 4)"#;
+        let q_sunday = parse_token_billing_expr_at(sunday_rule, sun_off).expect("Sunday == 0");
+        assert_eq!(q_sunday.input_per_mtok, Some(multiplier("0.5")));
+        let q_monday = parse_token_billing_expr_at(sunday_rule, mon_peak).expect("Monday != 0");
+        assert_eq!(q_monday.input_per_mtok, Some(multiplier("1")));
 
         // 含未知子谓词时必须整体返回 None 触发保守 peak 回退，不得返回 off_peak
         let partial_unknown = r#"(hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 18) || holiday("Asia/Shanghai") ? tier("peak", p * 3 + c * 12) : tier("off_peak", p * 1 + c * 4)"#;
@@ -6074,6 +6368,25 @@ mod tests {
                 "actual_cost": 0.0000000005,
                 "rate_multiplier": 0.5
             }),
+            // 先有有效小样本（3 USD/MTok），后有更大 Token 但超限异常样本（20000 USD/MTok）：不得被异常样本覆盖丢弃
+            json!({
+                "model": "valid-before-outlier",
+                "group_id": 12,
+                "input_tokens": 1_000,
+                "input_cost": 0.003,
+                "total_cost": 0.003,
+                "actual_cost": 0.003,
+                "rate_multiplier": 1.0
+            }),
+            json!({
+                "model": "valid-before-outlier",
+                "group_id": 12,
+                "input_tokens": 2_000,
+                "input_cost": 40.0,
+                "total_cost": 40.0,
+                "actual_cost": 40.0,
+                "rate_multiplier": 1.0
+            }),
         ];
 
         let hint = Sub2ApiPlazaHint {
@@ -6110,6 +6423,103 @@ mod tests {
         assert!(catalog.lookup_quote("should-skip-long-ctx").is_none());
         assert!(catalog.lookup_quote("should-skip-image").is_none());
         assert!(catalog.lookup_quote("should-skip-priority").is_none());
+        let preserved = catalog
+            .lookup_quote("valid-before-outlier")
+            .expect("outlier must not overwrite earlier valid sample");
+        assert_eq!(preserved.input_per_mtok, Some(multiplier("3")));
+    }
+
+    #[test]
+    fn plaza_group_disambiguation_handles_cjk_keywords_and_negation() {
+        let plaza_body = serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "groups": [
+                    {
+                        "id": 363,
+                        "name": "AI 图像新模【多源】",
+                        "description": "多源生图按张明价（1×无附加倍率）：GPT-Image-2/2.5/2.6 0.06/张",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.06}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.06}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.06}}
+                        ]
+                    },
+                    {
+                        "id": 373,
+                        "name": "GPT 原生生图【4K · C2PA 签名】",
+                        "description": "OpenAI 原生尺寸直出生图（带 C2PA 官方签名，非超分，1×无附加倍率，统一 0.03/张）",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-1", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.03}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.03}}
+                        ]
+                    },
+                    {
+                        "id": 113,
+                        "name": "image 1K(高质量超分",
+                        "description": "GPT Image 高质量超分生图（1×无附加倍率，1K/2K/4K 统一 0.012/张）",
+                        "rate_multiplier": 1,
+                        "models": [
+                            {"id": "gpt-image-2", "pricing": {"billing_mode": "image", "per_request_price": 0.012}},
+                            {"id": "gpt-image-2.5-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.012}},
+                            {"id": "gpt-image-2.6-flare", "pricing": {"billing_mode": "image", "per_request_price": 0.012}}
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let selected_models = vec![
+            "gpt-image-1".to_string(),
+            "gpt-image-2".to_string(),
+            "gpt-image-2.5-flare".to_string(),
+            "gpt-image-2.6-flare".to_string(),
+        ];
+
+        // 账号名为「超分生图」：即使 Group 373 多了 1 个 gpt-image-1 重合，也必须命中 Group 113（0.012）而非标明“非超分”的 Group 373（0.03）。
+        let upscaled = parse_sub2api_plaza_body(
+            &plaza_body,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("relay-超分生图"),
+                account_models: &selected_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            upscaled.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.012")))
+        );
+        assert_eq!(
+            upscaled.lookup("gpt-image-2.5-flare"),
+            Some(Some(multiplier("0.012")))
+        );
+
+        // 账号名为「image原生 2/4k」：命中 Group 373（0.03）。
+        let native_4k = parse_sub2api_plaza_body(
+            &plaza_body,
+            &Sub2ApiPlazaHint {
+                rate_hint: Some(multiplier("1")),
+                account_name: Some("relay-image原生 2/4k"),
+                account_models: &selected_models,
+                ..Sub2ApiPlazaHint::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            native_4k.lookup("gpt-image-2"),
+            Some(Some(multiplier("0.03")))
+        );
+        assert_eq!(
+            native_4k.lookup("gpt-image-1"),
+            Some(Some(multiplier("0.03")))
+        );
     }
 
     #[test]

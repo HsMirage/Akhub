@@ -395,6 +395,7 @@ export function Settings({
   const [deletingSub2Site, setDeletingSub2Site] = useState<string | null>(null);
   const [confirmSub2Site, setConfirmSub2Site] = useState<Sub2ApiSite | null>(null);
   const sub2SitesSeqRef = useRef(0);
+  const sub2FormRef = useRef({ baseUrl: "", aliasDirty: false, editSeq: 0 });
 
   const loadSub2Sites = async () => {
     const seq = ++sub2SitesSeqRef.current;
@@ -607,6 +608,11 @@ export function Settings({
       setSub2RefreshToken((cur) => (cur === submittedRt ? "" : cur));
       setSub2AccessToken((cur) => (cur === submittedAt ? "" : cur));
       setSub2AliasUrlsDirty(false);
+      sub2FormRef.current = {
+        baseUrl: submittedUrl.trim().replace(/\/+$/, ""),
+        aliasDirty: false,
+        editSeq: sub2FormRef.current.editSeq + 1,
+      };
       await loadSub2Sites();
       toast.success(
         submittedRt.trim()
@@ -622,12 +628,15 @@ export function Settings({
 
   const testSub2Site = async (baseUrl: string) => {
     setTestingSub2Site(baseUrl);
+    const startSeq = sub2FormRef.current.editSeq;
     try {
       const result = await api.testSub2ApiSite(baseUrl);
       await loadSub2Sites();
+      const formNow = sub2FormRef.current;
       if (
-        !sub2AliasUrlsDirty &&
-        normalizedSub2InputKey === result.site.base_url
+        formNow.editSeq === startSeq &&
+        !formNow.aliasDirty &&
+        formNow.baseUrl === result.site.base_url
       ) {
         setSub2AliasUrls((result.site.alias_urls ?? []).join("\n"));
       }
@@ -1460,6 +1469,11 @@ export function Settings({
                                 setSub2AccessToken("");
                                 setSub2AliasUrls((site.alias_urls ?? []).join("\n"));
                                 setSub2AliasUrlsDirty(false);
+                                sub2FormRef.current = {
+                                  baseUrl: site.base_url,
+                                  aliasDirty: false,
+                                  editSeq: sub2FormRef.current.editSeq + 1,
+                                };
                               }}
                             >
                               更新
@@ -1491,7 +1505,15 @@ export function Settings({
                     className="input mono"
                     disabled={sub2Saving}
                     value={sub2BaseUrl}
-                    onChange={(event) => setSub2BaseUrl(event.target.value)}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setSub2BaseUrl(next);
+                      sub2FormRef.current = {
+                        baseUrl: next.trim().replace(/\/+$/, ""),
+                        aliasDirty: sub2FormRef.current.aliasDirty,
+                        editSeq: sub2FormRef.current.editSeq + 1,
+                      };
+                    }}
                     placeholder="https://sub2api.example.com"
                   />
                 )}
@@ -1554,6 +1576,11 @@ export function Settings({
                     onChange={(event) => {
                       setSub2AliasUrls(event.target.value);
                       setSub2AliasUrlsDirty(true);
+                      sub2FormRef.current = {
+                        ...sub2FormRef.current,
+                        aliasDirty: true,
+                        editSeq: sub2FormRef.current.editSeq + 1,
+                      };
                     }}
                     placeholder="例如：https://api-proxy.example.net"
                   />
