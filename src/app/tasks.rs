@@ -341,7 +341,7 @@ fn is_persistent_sync_error(error: &anyhow::Error) -> bool {
         || text.contains("环回、内网或云元数据网段")
 }
 
-fn is_unsupported_pricing_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_unsupported_pricing_error(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("未能从上游自动获取按次价格")
 }
 

@@ -4081,8 +4081,10 @@ pub(crate) fn parse_token_billing_expr(expr: &str) -> Option<ModelPriceQuote> {
                     add_dim(&mut cache_write, price)?
                 }
                 "cc1h" | "cache_creation_1h" => add_dim(&mut cache_write_1h, price)?,
-                // 扩展长缓存写入（12h）不覆盖 5m/1h 基准缓存写价，但属于合法 Token 计费项。
-                "cc12h" | "cache_creation_12h" => {}
+                // 扩展长缓存写入（12h）与音频 Token 附加项（ai/ao/ac）不覆盖标准文本 Token 基准价，
+                // 但属于 New API `tiered_expr` 合法线性计费项；仍先校验数值合法性再忽略。
+                "cc12h" | "cache_creation_12h" | "ai" | "audio_input" | "ao" | "audio_output"
+                | "ac" | "audio_cache" | "audio_cache_read" => {}
                 _ => return None,
             }
         }
@@ -4228,7 +4230,20 @@ fn is_non_call_usage_ident(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "p" | "c" | "cr" | "cw" | "cc" | "cc5m" | "cc1h" | "cc12h" | "in" | "out" | "sec" | "dur"
+        "p" | "c"
+            | "cr"
+            | "cw"
+            | "cc"
+            | "cc5m"
+            | "cc1h"
+            | "cc12h"
+            | "ai"
+            | "ao"
+            | "ac"
+            | "in"
+            | "out"
+            | "sec"
+            | "dur"
     ) {
         return true;
     }
@@ -6074,6 +6089,18 @@ mod tests {
         assert_eq!(quote.output_per_mtok, Some(multiplier("15")));
         assert_eq!(quote.cache_read_per_mtok, Some(multiplier("0.25")));
         assert_eq!(quote.cache_write_per_mtok, Some(multiplier("3.125")));
+
+        // 6. 含音频附加项（ai / ao / ac）的多模态线性表达式应正确提取文本与缓存读单价
+        let audio_quote = parse_token_billing_expr(
+            r#"tier("base", p * 3 + c * 15 + cr * 0.15 + ai * 3 + ao * 12 + ac * 0.15)"#,
+        )
+        .expect("multimodal token expr");
+        assert_eq!(audio_quote.input_per_mtok, Some(multiplier("3")));
+        assert_eq!(audio_quote.output_per_mtok, Some(multiplier("15")));
+        assert_eq!(audio_quote.cache_read_per_mtok, Some(multiplier("0.15")));
+        // 仅有音频项缺少文本输入/输出或系数非法时仍必须拒绝
+        assert!(parse_token_billing_expr(r#"tier("base", ai * 3)"#).is_none());
+        assert!(parse_token_billing_expr(r#"tier("base", p * 3 + c * 15 + ai * bad)"#).is_none());
     }
 
     #[test]

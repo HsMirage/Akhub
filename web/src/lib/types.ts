@@ -995,6 +995,8 @@ export interface Sub2ApiSiteTestResult {
   models: number;
   per_call_models: number;
   source?: "model_plaza" | "usage_fallback";
+  /** 本次验证通过后自动唤醒后台价格同步的启用账号数。 */
+  triggered_accounts?: number;
 }
 
 /** 同步执行倍率探测后的结果。 */
@@ -1021,15 +1023,23 @@ export interface BatchMultiplierRefreshResult {
   notice: string;
 }
 
-/** 批量同步上游模型的结果：逐账号收集，一个失败不影响其余（§16.2）。 */
+/** 批量同步上游模型与上下游定价的结果：逐账号收集，一个失败不影响其余（§16.2）。 */
 export interface BatchModelSyncResult {
   total: number;
   synced: number;
   failed: number;
+  managed_total?: number;
+  managed_synced?: number;
+  price_total?: number;
+  price_refreshed?: number;
+  downstream_synced?: boolean | null;
+  downstream_error?: string | null;
   results: {
     account_id: string;
     name: string;
+    mode?: "managed" | "pricing_only";
     managed_models: number;
+    priced_models?: number;
   }[];
   errors: { account_id: string; name: string; error: string }[];
   notice: string;

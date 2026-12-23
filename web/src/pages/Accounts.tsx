@@ -569,9 +569,18 @@ export function Accounts({
       const result = await api.syncAllModels();
       refreshSoon();
       setSyncModelsReport(result);
-      if (result.failed > 0) {
-        const names = result.errors.map((item) => item.name).join("、");
-        toast.error(`${result.synced}/${result.total} 成功；失败：${names}`);
+      if (result.failed > 0 || result.downstream_synced === false) {
+        const parts: string[] = [];
+        if (result.failed > 0) {
+          const names = result.errors.map((item) => item.name).join("、");
+          parts.push(`${result.synced}/${result.total} 成功；失败：${names}`);
+        } else {
+          parts.push(result.notice);
+        }
+        if (result.downstream_synced === false && result.downstream_error) {
+          parts.push(`下游定价刷新失败：${result.downstream_error}`);
+        }
+        toast.error(parts.join("；"));
       } else {
         toast.success(result.notice);
       }
@@ -679,13 +688,13 @@ export function Accounts({
             </>}
           </span>
           <div className="section-actions">
-            {/* 批量同步：一次拉取所有启用且开启自动同步账号的上游模型（§16.2）。 */}
+            {/* 批量同步：托管账号同步模型与上游单价、手动选模账号刷新上游单价，并同步下游 Sub2API 定价（§16.2）。 */}
             <Button
               size="sm"
               icon={<IconRefresh size={13} />}
               onClick={() => void syncAllModels()}
               disabled={syncingAllModels || data.accounts.length === 0}
-              title="重新同步所有已启用且开启自动同步账号的上游模型"
+              title="同步所有已启用托管账号的模型与上游价格、刷新手动选模账号上游价格，并同步下游 Sub2API 定价"
             >
               {syncingAllModels ? "同步中…" : "同步全部模型"}
             </Button>
@@ -1363,7 +1372,7 @@ export function Accounts({
       <Modal
         open={syncModelsReport !== null}
         onClose={() => setSyncModelsReport(null)}
-        title="批量同步模型结果"
+        title="批量同步模型与价格结果"
         footer={
           <Button variant="primary" onClick={() => setSyncModelsReport(null)}>
             知道了
@@ -1372,9 +1381,14 @@ export function Accounts({
       >
         <div className="stack" style={{ gap: 12 }}>
           <p style={{ margin: 0 }}>
-            共 {syncModelsReport?.total ?? 0} 个自动同步账号，成功{" "}
-            {syncModelsReport?.synced ?? 0} 个，失败 {syncModelsReport?.failed ?? 0} 个。
+            {syncModelsReport?.notice ??
+              `共 ${syncModelsReport?.total ?? 0} 个账号，成功 ${syncModelsReport?.synced ?? 0} 个，失败 ${syncModelsReport?.failed ?? 0} 个。`}
           </p>
+          {syncModelsReport?.downstream_synced === false && syncModelsReport.downstream_error && (
+            <div className="callout callout-warn">
+              下游 Sub2API 定价刷新失败：{syncModelsReport.downstream_error}
+            </div>
+          )}
           {syncModelsReport && syncModelsReport.errors.length > 0 ? (
             <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
               <table className="data">
@@ -1394,9 +1408,9 @@ export function Accounts({
                 </tbody>
               </table>
             </div>
-          ) : (
-            <div className="callout callout-info">全部账号模型同步成功。</div>
-          )}
+          ) : syncModelsReport?.downstream_synced !== false ? (
+            <div className="callout callout-info">全部账号模型与上下游价格同步成功。</div>
+          ) : null}
         </div>
       </Modal>
     </>
