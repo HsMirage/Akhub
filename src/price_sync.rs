@@ -346,6 +346,19 @@ impl Coordinator {
                 );
                 return;
             };
+            // 拿到站点许可后复查账号状态与站点地址，避免等待期间被禁用或换址后仍探测旧地址。
+            let account = match state.store.account(&account_id).await {
+                Ok(Some(fresh))
+                    if fresh.enabled && fresh.management_url() == account.management_url() =>
+                {
+                    fresh
+                }
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(account_id = %account_id, %error, "按需补价复查账号失败");
+                    return;
+                }
+            };
             match crate::discovery::refresh_call_prices_with_permit(
                 &state,
                 &account,
