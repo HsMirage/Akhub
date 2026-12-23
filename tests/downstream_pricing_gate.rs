@@ -279,7 +279,8 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
     assert_eq!(trap.requests(), 0);
     assert_eq!(cheap.requests(), 1);
 
-    // 2. 请求 gpt-test-overpriced：唯一候选倍率高于下游 0.30，必须返回 403 且零上游调用。
+    // 2. 请求 gpt-test-overpriced：唯一候选缺失上游价格（且倍率高于下游 0.30），
+    //    真实调用时会先尝试按需同步上游价格（探测 `/v1/models`），仍无价后返回 403 且零推理转发。
     let resp2 = http
         .post(format!("{}/v1/chat/completions", hub.base_url))
         .bearer_auth(&hub.key)
@@ -291,9 +292,26 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .await
         .unwrap();
     assert_eq!(resp2.status(), 403);
-    assert_eq!(overpriced.requests(), 0);
+    let over_inference_hits = overpriced
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/chat/completions")
+        .count();
+    assert_eq!(over_inference_hits, 0, "缺价拦截绝不能发出任何上游推理调用");
+    assert!(
+        overpriced
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/v1/models"),
+        "真实调用命中上游缺价时应立即触发按需拉价探测"
+    );
 
-    // 3. `/v1/models` 只应列出 gpt-test-token，隐藏 gpt-test-overpriced。
+    // 3. `/v1/models` 在分组倍率上限尚未收紧前（0.50 <= 0.80）对仅因缺价被拦的模型保持放行，
+    //    避免与下游 Sub2API 自动同步形成死锁；调用侧已在上方返回 403 阻止。
     let models_body: Value = http
         .get(format!("{}/v1/models", hub.base_url))
         .bearer_auth(&hub.key)
@@ -310,7 +328,7 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         .filter_map(|m| m["id"].as_str())
         .collect();
     assert!(names.contains(&"gpt-test-token"));
-    assert!(!names.contains(&"gpt-test-overpriced"));
+    assert!(names.contains(&"gpt-test-overpriced"));
 
     // 4. 管理台 API 必须准确报告被下游门控拦截的目标状态、暂停原因、份额 0 与上游 Token 单价。
     let setup_token = std::fs::read_to_string(hub.data_dir().join("setup-token"))
@@ -410,6 +428,25 @@ async fn downstream_sub2api_gate_filters_and_fails_over() {
         Multiplier::parse("0.30").unwrap(),
         "启用下游门控并刷新后，分组倍率上限应自动同步为下游 0.30"
     );
+
+    // 分组倍率上限同步为 0.30 后，0.50 > 0.30 属于明确倍率超限，`/v1/models` 必须隐藏它。
+    let models_after_sync: Value = http
+        .get(format!("{}/v1/models", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names_after_sync: Vec<&str> = models_after_sync["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(names_after_sync.contains(&"gpt-test-token"));
+    assert!(!names_after_sync.contains(&"gpt-test-overpriced"));
 
     let over_t = targets
         .iter()
@@ -2521,5 +2558,982 @@ async fn token_missing_price_fail_closed_manual_override_and_effective_price_all
     assert_eq!(
         mrow_cleared["manual_cache_read_price"], "0.02",
         "{mrow_cleared}"
+    );
+}
+
+#[tokio::test]
+async fn missing_price_listed_in_v1_models_blocked_on_call_and_no_cross_group_fallback() {
+    use std::sync::Mutex;
+
+    let up = FakeUpstream::spawn().await;
+    up.fallback(Behavior::Ok);
+
+    // 模拟 Sub2API 有两个同名异价的生图分组 + 一个文本分组：
+    // - group 46 (`openai超分生图`): gpt-image-2.5-flare = $0.01
+    // - group 47 (`openai原生生图`): 暂未收录 gpt-image-2.5-flare（严禁借用 group 46 的 $0.01！）
+    // - group 61 (`claude-vibecoding`): 仅有 claude-sonnet-5（缺少 claude-sonnet-5-6），
+    //   另有 gpt-known-overpriced 与 gpt-missing-upstream。
+    let plaza_payload = Arc::new(Mutex::new(json!({
+        "data": {
+            "groups": [
+                {
+                    "id": 46,
+                    "name": "openai超分生图",
+                    "platform": "openai",
+                    "rate_multiplier": 1.0,
+                    "models": [
+                        {
+                            "name": "gpt-image-2.5-flare",
+                            "pricing": {
+                                "billing_mode": "image",
+                                "per_request_price": 0.01
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": 47,
+                    "name": "openai原生生图",
+                    "platform": "openai",
+                    "rate_multiplier": 1.0,
+                    "models": []
+                },
+                {
+                    "id": 61,
+                    "name": "claude-vibecoding",
+                    "platform": "anthropic",
+                    "rate_multiplier": 0.78,
+                    "models": [
+                        {
+                            "name": "gpt-missing-upstream",
+                            "pricing": {
+                                "billing_mode": "token",
+                                "input_price": 2e-6,
+                                "output_price": 10e-6
+                            }
+                        },
+                        {
+                            "name": "gpt-known-overpriced",
+                            "pricing": {
+                                "billing_mode": "token",
+                                "input_price": 2e-6,
+                                "output_price": 10e-6
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    })));
+    let plaza_state = Arc::clone(&plaza_payload);
+    let app = Router::new().route(
+        "/api/v1/model-plaza",
+        get(move || {
+            let p = Arc::clone(&plaza_state);
+            async move { Json(p.lock().unwrap().clone()) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub2api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "claude-vibecoding".into();
+        g.multiplier_limit = Multiplier::parse("0.78").unwrap();
+        g.downstream_group_id = Some(61);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: sub2api_url,
+        allow_private_network: true,
+        ..downstream::Config::default()
+    };
+    downstream::save_config(&hub.state.store, &hub.state.cipher, &cfg, None)
+        .await
+        .unwrap();
+    downstream::refresh_once(
+        &hub.state.store,
+        &hub.state.cipher,
+        &hub.state.upstream,
+        &hub.state.runtime.downstream,
+    )
+    .await
+    .unwrap();
+
+    // 1. 下游缺价模型 claude-sonnet-5-6（上游已有合理价，倍率 0.55 <= 0.78）
+    let w_down_miss = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-down-miss",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &w_down_miss.account_id,
+            &AccountModelRow {
+                upstream_model: "claude-sonnet-5-6".into(),
+                public_name: "claude-sonnet-5-6".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Token,
+                    currency: Some("USD".into()),
+                    input_per_mtok: Some(Multiplier::parse("2").unwrap()),
+                    output_per_mtok: Some(Multiplier::parse("10").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. 上游缺价模型 gpt-missing-upstream（下游有价，上游无价，倍率 0.55 <= 0.78）
+    let _w_up_miss = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-up-miss",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "gpt-missing-upstream",
+            "gpt-missing-upstream",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+
+    // 3. 已知倒挂模型 gpt-known-overpriced（上下游均有价，但上游实付 0.55*40=22 > 下游 0.78*10=7.8）
+    let w_over = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-known-over",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "gpt-known-overpriced",
+            "gpt-known-overpriced",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &w_over.account_id,
+            &AccountModelRow {
+                upstream_model: "gpt-known-overpriced".into(),
+                public_name: "gpt-known-overpriced".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Token,
+                    currency: Some("USD".into()),
+                    input_per_mtok: Some(Multiplier::parse("2").unwrap()),
+                    output_per_mtok: Some(Multiplier::parse("40").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. 同名异价验证：在 Akhub 中构造指向 group 47（openai原生生图）的 Group，
+    //    确认绝不会跨组借用 group 46（openai超分生图）的 $0.01 价格。
+    let mut native_img_group = hub.state.config.current().groups[0].group.clone();
+    native_img_group.name = "openai原生生图".into();
+    native_img_group.downstream_group_id = Some(47);
+    assert!(
+        hub.state
+            .runtime
+            .downstream
+            .view()
+            .display_sell_quote(
+                &native_img_group,
+                "gpt-image-2.5-flare",
+                "gpt-image-2.5-flare",
+                1_798_000_000,
+            )
+            .is_none(),
+        "不得跨组借用同名异价分组的价格"
+    );
+
+    hub.state.reload_config().await.unwrap();
+
+    let http = client();
+    // `/v1/models` 必须放行下游缺价与上游缺价模型，同时隐藏已知倒挂模型。
+    let models_body: Value = http
+        .get(format!("{}/v1/models", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = models_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"claude-sonnet-5-6"),
+        "下游缺价模型必须在 /v1/models 放行: {names:?}"
+    );
+    assert!(
+        names.contains(&"gpt-missing-upstream"),
+        "上游缺价模型必须在 /v1/models 放行: {names:?}"
+    );
+    assert!(
+        !names.contains(&"gpt-known-overpriced"),
+        "已知价格倒挂模型仍须在 /v1/models 隐藏: {names:?}"
+    );
+
+    // 真实调用时：同步后仍缺价，必须阻止（403）且发出 0 次推理请求。
+    for model in [
+        "claude-sonnet-5-6",
+        "gpt-missing-upstream",
+        "gpt-known-overpriced",
+    ] {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "模型 {model} 调用时应被阻止");
+    }
+    let chat_hits = up
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/chat/completions")
+        .count();
+    assert_eq!(chat_hits, 0, "缺价与倒挂模型绝不能发出上游推理请求");
+}
+
+#[tokio::test]
+async fn real_call_triggers_on_demand_sync_for_downstream_upstream_both_and_coalesces() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let up = FakeUpstream::spawn().await;
+    up.fallback(Behavior::Json(
+        200,
+        json!({
+            "id": "cmpl-ok",
+            "object": "chat.completion",
+            "model": "ok",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "synced-ok"}, "finish_reason": "stop"}]
+        }),
+    ));
+
+    let plaza_hits = Arc::new(AtomicUsize::new(0));
+    let plaza_delay_ms = Arc::new(AtomicUsize::new(0));
+    let plaza_models = Arc::new(Mutex::new(vec![json!({
+        "name": "claude-opus-5-6",
+        "pricing": {
+            "billing_mode": "token",
+            "input_price": 4e-6,
+            "output_price": 20e-6
+        }
+    })]));
+
+    let hits_c = Arc::clone(&plaza_hits);
+    let delay_c = Arc::clone(&plaza_delay_ms);
+    let models_c = Arc::clone(&plaza_models);
+    let sub2api_app = Router::new().route(
+        "/api/v1/model-plaza",
+        get(move || {
+            let hits = Arc::clone(&hits_c);
+            let delay = Arc::clone(&delay_c);
+            let models = Arc::clone(&models_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let ms = delay.load(Ordering::SeqCst);
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+                }
+                let list = models.lock().unwrap().clone();
+                Json(json!({
+                    "data": {
+                        "groups": [{
+                            "id": 61,
+                            "name": "claude-vibecoding",
+                            "platform": "anthropic",
+                            "rate_multiplier": 0.78,
+                            "models": list
+                        }]
+                    }
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub2api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, sub2api_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "claude-vibecoding".into();
+        g.multiplier_limit = Multiplier::parse("0.78").unwrap();
+        g.downstream_group_id = Some(61);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+    // 测试内用可控冷却，既能验证冷却防抖又能快速跑完多场景。
+    hub.state
+        .price_sync
+        .set_cooldowns(Duration::from_secs(60), Duration::from_secs(60));
+
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: sub2api_url,
+        allow_private_network: true,
+        ..downstream::Config::default()
+    };
+    downstream::save_config(&hub.state.store, &hub.state.cipher, &cfg, None)
+        .await
+        .unwrap();
+    downstream::refresh_once(
+        &hub.state.store,
+        &hub.state.cipher,
+        &hub.state.upstream,
+        &hub.state.runtime.downstream,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plaza_hits.load(Ordering::SeqCst), 1);
+
+    // 场景 A：仅下游缺价（claude-sonnet-5-6 上游已有价，下游广场随后补齐）
+    let w_a = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-down-only",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &w_a.account_id,
+            &AccountModelRow {
+                upstream_model: "claude-sonnet-5-6".into(),
+                public_name: "claude-sonnet-5-6".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::Token,
+                    currency: Some("USD".into()),
+                    input_per_mtok: Some(Multiplier::parse("2").unwrap()),
+                    output_per_mtok: Some(Multiplier::parse("10").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 场景 B：仅上游缺价（claude-opus-5-6 下游已有价，上游无 account_models 报价）
+    let w_b = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-up-only",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "claude-opus-5-6",
+            "claude-opus-5-6",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+
+    // 场景 C：上下游双侧缺价（claude-fable-5-2）
+    let w_c = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-both-miss",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "claude-fable-5-2",
+            "claude-fable-5-2",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+
+    // 场景 D：真无价模型（验证并发单飞合并 + 冷却防抖）
+    let _w_d = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-truly-unpriced",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "model-truly-unpriced",
+            "model-truly-unpriced",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+
+    hub.state.reload_config().await.unwrap();
+    let http = client();
+
+    // --- 验证场景 A：下游广场刚刚新增 claude-sonnet-5-6，首次真实调用必须立即同步并成功 ---
+    plaza_models.lock().unwrap().push(json!({
+        "name": "claude-sonnet-5-6",
+        "pricing": {
+            "billing_mode": "token",
+            "input_price": 2e-6,
+            "output_price": 10e-6
+        }
+    }));
+    let resp_a = http
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "claude-sonnet-5-6",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), 200, "下游按需同步后首次调用应直接成功");
+    assert_eq!(plaza_hits.load(Ordering::SeqCst), 2);
+
+    // --- 验证场景 B：仅上游缺价，上游 `/v1/models` 有价，首次真实调用必须立即同步并成功 ---
+    up.set_models(Some(json!({
+        "data": [
+            {
+                "id": "claude-opus-5-6",
+                "pricing": {
+                    "billing_mode": "token",
+                    "input_price": 4e-6,
+                    "output_price": 20e-6
+                }
+            },
+            {
+                "id": "claude-fable-5-2",
+                "pricing": {
+                    "billing_mode": "token",
+                    "input_price": 8e-6,
+                    "output_price": 40e-6
+                }
+            }
+        ]
+    })));
+    let resp_b = http
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), 200, "上游按需同步后首次调用应直接成功");
+    // 确认同步到的上游报价已落库进 account_models（哪怕原目标是手动绑定的）。
+    let b_rows = hub
+        .state
+        .store
+        .list_account_models(&w_b.account_id)
+        .await
+        .unwrap();
+    assert!(
+        b_rows
+            .iter()
+            .any(|r| r.upstream_model == "claude-opus-5-6" && r.upstream_price.has_token_prices()),
+        "按需上游同步应将手动目标的价格写入 account_models: {b_rows:?}"
+    );
+
+    // --- 验证场景 C：上下游双侧缺价，清冷却后翻转下游广场，首次真实调用并行同步双侧并直接成功 ---
+    hub.state.price_sync.clear_downstream_cooldown();
+    plaza_models.lock().unwrap().push(json!({
+        "name": "claude-fable-5-2",
+        "pricing": {
+            "billing_mode": "token",
+            "input_price": 8e-6,
+            "output_price": 40e-6
+        }
+    }));
+    let resp_c = http
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "claude-fable-5-2",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_c.status(),
+        200,
+        "双侧缺价并行按需同步后首次调用应直接成功"
+    );
+    let c_rows = hub
+        .state
+        .store
+        .list_account_models(&w_c.account_id)
+        .await
+        .unwrap();
+    assert!(
+        c_rows
+            .iter()
+            .any(|r| r.upstream_model == "claude-fable-5-2" && r.upstream_price.has_token_prices())
+    );
+
+    // --- 验证场景 D：5 并发真无价请求 -> 单飞合并（只打 1 次下游广场）+ 随后冷却期内 0 次重复探测 ---
+    hub.state.price_sync.clear_downstream_cooldown();
+    hub.state.price_sync.clear_all_upstream_cooldowns();
+    let hits_before_burst = plaza_hits.load(Ordering::SeqCst);
+    plaza_delay_ms.store(80, Ordering::SeqCst);
+    let burst: Vec<_> = (0..5)
+        .map(|_| {
+            let http = http.clone();
+            let url = format!("{}/v1/chat/completions", hub.base_url);
+            let key = hub.key.clone();
+            async move {
+                http.post(url)
+                    .bearer_auth(key)
+                    .json(&json!({
+                        "model": "model-truly-unpriced",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        })
+        .collect();
+    let statuses = futures::future::join_all(burst).await;
+    assert!(
+        statuses.iter().all(|s| *s == 403),
+        "真无价模型同步后仍须全部拦截: {statuses:?}"
+    );
+    assert_eq!(
+        plaza_hits.load(Ordering::SeqCst) - hits_before_burst,
+        1,
+        "5 并发缺价请求必须单飞合并为恰好 1 次下游广场拉取"
+    );
+
+    // 冷却期内再来第 6 次请求：立即返回 403，不再打下游广场。
+    let resp_6 = http
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "model-truly-unpriced",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_6.status(), 403);
+    assert_eq!(
+        plaza_hits.load(Ordering::SeqCst) - hits_before_burst,
+        1,
+        "冷却期内不应重复触发下游广场同步"
+    );
+}
+
+#[tokio::test]
+async fn queue_capacity_zero_skips_sync_wait_and_triggers_background() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let plaza_hits = Arc::new(AtomicUsize::new(0));
+    let plaza_hits_srv = Arc::clone(&plaza_hits);
+    let sub2api_app = axum::Router::new().route(
+        "/api/v1/model-plaza",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&plaza_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                axum::Json(json!({
+                    "data": {
+                        "groups": [{
+                            "id": 71,
+                            "name": "claude-noqueue",
+                            "rate_multiplier": 0.78,
+                            "models": [{
+                                "id": "claude-queue-zero",
+                                "pricing": {
+                                    "billing_mode": "token",
+                                    "input_price": 0.000003,
+                                    "output_price": 0.000015
+                                }
+                            }]
+                        }]
+                    }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub2api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, sub2api_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "claude-noqueue".into();
+        g.multiplier_limit = Multiplier::parse("0.78").unwrap();
+        g.downstream_group_id = Some(71);
+        g.enforce_downstream_price = true;
+        g.queue_capacity = 0;
+    })
+    .await;
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: sub2api_url,
+        allow_private_network: true,
+        ..downstream::Config::default()
+    };
+    downstream::save_config(&hub.state.store, &hub.state.cipher, &cfg, None)
+        .await
+        .unwrap();
+    // 预设一个不含 claude-queue-zero 的下游快照（避免依赖初始 refresh 耗时）。
+    let dg = downstream::DownstreamGroup {
+        id: 71,
+        name: "claude-noqueue".into(),
+        platform: String::new(),
+        rate_multiplier: Multiplier::parse("0.78").unwrap(),
+        peak: None,
+        image_rate_independent: false,
+        image_rate_multiplier: None,
+        video_rate_independent: false,
+        video_rate_multiplier: None,
+        tool_rate_independent: false,
+        tool_rate_multiplier: None,
+        models: std::collections::HashMap::new(),
+    };
+    hub.state
+        .runtime
+        .downstream
+        .replace_success(&cfg, vec![dg], akhub::storage::now_unix());
+
+    let up = FakeUpstream::spawn().await;
+    let w = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-q0",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "claude-queue-zero",
+            "claude-queue-zero",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.55"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &w.account_id,
+            &AccountModelRow {
+                upstream_model: "claude-queue-zero".into(),
+                public_name: "claude-queue-zero".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: None,
+                manual_call_price: None,
+                manual_token_prices: akhub::multiplier::probe::ManualTokenPrices {
+                    input_per_mtok: Some(Multiplier::parse("3").unwrap()),
+                    output_per_mtok: Some(Multiplier::parse("15").unwrap()),
+                    cache_read_per_mtok: None,
+                    cache_write_per_mtok: None,
+                },
+                media_capabilities: None,
+                upstream_price: akhub::multiplier::probe::ModelPriceQuote::default(),
+                discovered_at: akhub::storage::now_unix(),
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.config.reload().await.unwrap();
+
+    let http = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let resp = http
+        .post(format!("{}/v1/chat/completions", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "model": "claude-queue-zero",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        resp.status(),
+        403,
+        "queue_capacity=0 不阻塞等待，当下仍缺价应拦截"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "queue_capacity=0 时应立即返回而不是等待 300ms 同步: {elapsed:?}"
+    );
+    // 等待后台触发完成并确认下游广场确实收到 1 次请求。
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(plaza_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn disabled_uncataloged_target_not_backfilled_and_unconfirmed_plaza_ignored() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let plaza_hits = Arc::new(AtomicUsize::new(0));
+    let confirm_group = Arc::new(AtomicBool::new(false));
+    let plaza_hits_srv = Arc::clone(&plaza_hits);
+    let confirm_group_srv = Arc::clone(&confirm_group);
+    let sub2api_app = axum::Router::new().route(
+        "/api/v1/model-plaza",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&plaza_hits_srv);
+            let confirmed = confirm_group_srv.load(Ordering::SeqCst);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let first_name = if confirmed {
+                    "confirmed-group"
+                } else {
+                    "other-group-a"
+                };
+                // 未确认阶段：无精确分组名/ID 命中，迫使解析器走模型重叠/多组推测回退 (group_confirmed=false)。
+                // 确认阶段：first_name 与账号 new_api_group 精确匹配 (group_confirmed=true)。
+                axum::Json(json!({
+                    "data": {
+                        "groups": [
+                            {
+                                "id": 901,
+                                "name": first_name,
+                                "rate_multiplier": 1,
+                                "models": [
+                                    {
+                                        "id": "shared-ambiguous-model",
+                                        "pricing": { "billing_mode": "per_request", "per_request_price": 0.01 }
+                                    },
+                                    {
+                                        "id": "disabled-manual-model",
+                                        "pricing": { "billing_mode": "per_request", "per_request_price": 0.02 }
+                                    }
+                                ]
+                            },
+                            {
+                                "id": 902,
+                                "name": "other-group-b",
+                                "rate_multiplier": 1,
+                                "models": [{
+                                    "id": "shared-ambiguous-model",
+                                    "pricing": { "billing_mode": "per_request", "per_request_price": 0.16 }
+                                }]
+                            }
+                        ]
+                    }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plaza_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, sub2api_app).await;
+    });
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "g-amb".into();
+    })
+    .await;
+    let w_enabled = wire_target(
+        &hub,
+        TargetSpec::new(
+            "acc-sub-amb",
+            &plaza_url,
+            Protocol::OpenAiChat,
+            "shared-ambiguous-model",
+            "shared-ambiguous-model",
+            10,
+        )
+        .multiplier(MultiplierMode::Sub2Api, "1"),
+    )
+    .await;
+    // 在同一账号下额外添加一个停用的、无目录行的手动目标，以及一个启用的、无目录行的手动目标。
+    let lm_disabled = akhub::domain::LogicalModel {
+        id: akhub::storage::store::ids::logical_model(),
+        group_id: hub.group_id.clone(),
+        name: "disabled-manual-model".into(),
+        enabled: true,
+        call_price_limit: None,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    let disabled_target = akhub::domain::DispatchTarget {
+        id: akhub::storage::store::ids::target(),
+        logical_model_id: lm_disabled.id.clone(),
+        account_id: w_enabled.account_id.clone(),
+        upstream_model: "disabled-manual-model".into(),
+        limits: akhub::domain::Limits::default(),
+        enabled: false,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    let lm_uncataloged = akhub::domain::LogicalModel {
+        id: akhub::storage::store::ids::logical_model(),
+        group_id: hub.group_id.clone(),
+        name: "uncataloged-ambiguous-model".into(),
+        enabled: true,
+        call_price_limit: None,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    let uncataloged_target = akhub::domain::DispatchTarget {
+        id: akhub::storage::store::ids::target(),
+        logical_model_id: lm_uncataloged.id.clone(),
+        account_id: w_enabled.account_id.clone(),
+        upstream_model: "shared-ambiguous-model".into(),
+        limits: akhub::domain::Limits::default(),
+        enabled: true,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    hub.state
+        .write_config(
+            akhub::config::Revision::Any,
+            async |tx| -> anyhow::Result<()> {
+                let mut acc = tx.account(&w_enabled.account_id).await?.unwrap();
+                acc.new_api_group = Some("confirmed-group".into());
+                tx.update_account(&acc, None).await?;
+                tx.delete_account_models(&w_enabled.account_id, &["shared-ambiguous-model".into()])
+                    .await?;
+                tx.apply_config_delta(
+                    &[lm_disabled.clone(), lm_uncataloged.clone()],
+                    &[disabled_target.clone(), uncataloged_target.clone()],
+                    &[],
+                    &[],
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap();
+
+    let account = hub
+        .state
+        .store
+        .account(&w_enabled.account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // 第一轮：分组未确认，refresh_call_prices 必须成功执行但不得写入任何猜测价或停用目标。
+    let report_unconfirmed = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert!(plaza_hits.load(Ordering::SeqCst) >= 1, "广场应实际被请求");
+    assert_eq!(report_unconfirmed.updated_models, 0);
+
+    let rows_unconfirmed = hub
+        .state
+        .store
+        .list_account_models(&w_enabled.account_id)
+        .await
+        .unwrap();
+    assert!(
+        !rows_unconfirmed
+            .iter()
+            .any(|r| r.upstream_model == "disabled-manual-model"),
+        "停用的无目录行目标绝不能被补价写入 account_models: {rows_unconfirmed:?}"
+    );
+    assert!(
+        !rows_unconfirmed.iter().any(|r| {
+            r.upstream_model == "shared-ambiguous-model"
+                && (r.upstream_call_price.is_some() || r.upstream_price.has_any_call_price())
+        }),
+        "未确认分组归属的广场回退报价绝不能被补写为确认成本: {rows_unconfirmed:?}"
+    );
+
+    // 第二轮：切换为分组精确匹配（confirmed-group），启用目标应补写确认价，停用目标仍不得写入。
+    confirm_group.store(true, Ordering::SeqCst);
+    let report_confirmed = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert!(
+        report_confirmed.updated_models >= 1,
+        "确认分组后应补写启用目标"
+    );
+
+    let rows_confirmed = hub
+        .state
+        .store
+        .list_account_models(&w_enabled.account_id)
+        .await
+        .unwrap();
+    assert!(
+        rows_confirmed.iter().any(|r| {
+            r.upstream_model == "shared-ambiguous-model"
+                && r.upstream_call_price == Some(Multiplier::parse("0.01").unwrap())
+        }),
+        "确认分组归属后应补写启用目标的确认单价: {rows_confirmed:?}"
+    );
+    assert!(
+        !rows_confirmed
+            .iter()
+            .any(|r| r.upstream_model == "disabled-manual-model"),
+        "即使同账号有确认价补写，停用的无目录行目标也绝不能被写入: {rows_confirmed:?}"
     );
 }

@@ -904,8 +904,20 @@ pub(crate) async fn refresh_call_prices_with_gate(
     revision: Revision,
     gate: &crate::multiplier::refresh::ProbeGate,
 ) -> Result<CallPriceSyncReport> {
+    let permit = gate.acquire(account.management_url()).await;
+    refresh_call_prices_with_permit(state, account, revision, permit).await
+}
+
+/// 持有已获取的站点许可执行按次价格同步：避免对已开始的 Sub2API `refresh_token` 轮换施加整任务超时，
+/// 在拉取及 `PendingRotation` 落库完成后、写库前释放许可。
+pub(crate) async fn refresh_call_prices_with_permit(
+    state: &SharedState,
+    account: &Account,
+    revision: Revision,
+    permit: crate::multiplier::refresh::ProbePermit,
+) -> Result<CallPriceSyncReport> {
     let (resolution, source) = {
-        let _permit = gate.acquire(account.management_url()).await;
+        let _permit = permit;
         fetch_call_price_resolution(state, account).await?
     };
     apply_call_price_resolution(state, account, revision, resolution, source).await
@@ -928,101 +940,117 @@ async fn apply_call_price_resolution(
             let catalog = tx.list_account_models(&account.id).await?;
             let mut writes: Vec<AccountModelRow> = Vec::new();
             let mut priced_models = 0usize;
+            let mut seen_models: std::collections::HashSet<String> = catalog
+                .iter()
+                .map(|row| row.upstream_model.clone())
+                .collect();
 
-            for row in &catalog {
-                let next_upstream = match &resolution {
-                    PricingResolution::ModelCatalog(map) => map
-                        .get(&row.upstream_model)
-                        .and_then(|(price, _)| *price)
-                        .or(row.upstream_call_price),
-                    PricingResolution::SiteCatalog(site) => site
-                        .lookup(&row.upstream_model)
-                        .unwrap_or(row.upstream_call_price),
-                    PricingResolution::Combined { models, site } => models
-                        .get(&row.upstream_model)
-                        .and_then(|(price, _)| *price)
-                        .or_else(|| site.lookup(&row.upstream_model).flatten())
-                        .or(row.upstream_call_price),
-                };
-                let next_quote = match &resolution {
-                    PricingResolution::ModelCatalog(map) => match map.get(&row.upstream_model) {
-                        Some((_, Some(q))) => {
-                            let mut next = q.clone();
-                            if next.call_price.is_none() {
-                                next.call_price = next_upstream;
-                            }
-                            next
+            let resolve_for_model =
+                |upstream_model: &str,
+                 prev_call: Option<Multiplier>,
+                 prev_quote: &crate::multiplier::probe::ModelPriceQuote| {
+                    let next_upstream = match &resolution {
+                        PricingResolution::ModelCatalog(map) => map
+                            .get(upstream_model)
+                            .and_then(|(price, _)| *price)
+                            .or(prev_call),
+                        PricingResolution::SiteCatalog(site) => {
+                            site.lookup(upstream_model).unwrap_or(prev_call)
                         }
-                        // 模型明确存在于权威 /v1/models 返回中但没有可用报价：清空旧报价。
-                        Some((_, None)) => crate::multiplier::probe::ModelPriceQuote {
-                            call_price: next_upstream,
-                            ..Default::default()
-                        },
-                        // 模型不在本次结果中：保留旧报价。
-                        None => {
-                            let mut q = row.upstream_price.clone();
-                            q.call_price = next_upstream;
-                            q
-                        }
-                    },
-                    PricingResolution::SiteCatalog(site) => {
-                        match (
-                            site.lookup(&row.upstream_model),
-                            site.lookup_quote(&row.upstream_model),
-                        ) {
-                            (_, Some(q)) => {
+                        PricingResolution::Combined { models, site } => models
+                            .get(upstream_model)
+                            .and_then(|(price, _)| *price)
+                            .or_else(|| site.lookup(upstream_model).flatten())
+                            .or(prev_call),
+                    };
+                    let next_quote = match &resolution {
+                        PricingResolution::ModelCatalog(map) => match map.get(upstream_model) {
+                            Some((_, Some(q))) => {
                                 let mut next = q.clone();
                                 if next.call_price.is_none() {
                                     next.call_price = next_upstream;
                                 }
                                 next
                             }
-                            // 权威站点目录包含该模型但无可用报价（例如 tiered_expr）：清空旧报价。
-                            (Some(_), None) => crate::multiplier::probe::ModelPriceQuote {
+                            // 模型明确存在于权威 /v1/models 返回中但没有可用报价：清空旧报价。
+                            Some((_, None)) => crate::multiplier::probe::ModelPriceQuote {
                                 call_price: next_upstream,
                                 ..Default::default()
                             },
-                            (None, None) => {
-                                let mut q = row.upstream_price.clone();
+                            // 模型不在本次结果中：保留旧报价。
+                            None => {
+                                let mut q = prev_quote.clone();
                                 q.call_price = next_upstream;
                                 q
                             }
-                        }
-                    }
-                    PricingResolution::Combined { models, site } => {
-                        let model_entry = models.get(&row.upstream_model);
-                        let model_quote = model_entry.and_then(|(_, q)| q.as_ref());
-                        let site_lookup = site.lookup(&row.upstream_model);
-                        let site_quote = site.lookup_quote(&row.upstream_model);
-                        match (site_quote, model_quote) {
-                            (Some(sq), Some(mq)) => {
-                                let mut next = merge_price_quote_fields(sq, mq);
-                                if next.call_price.is_none() {
-                                    next.call_price = next_upstream;
+                        },
+                        PricingResolution::SiteCatalog(site) => {
+                            match (
+                                site.lookup(upstream_model),
+                                site.lookup_quote(upstream_model),
+                            ) {
+                                (_, Some(q)) => {
+                                    let mut next = q.clone();
+                                    if next.call_price.is_none() {
+                                        next.call_price = next_upstream;
+                                    }
+                                    next
                                 }
-                                next
-                            }
-                            (Some(q), None) | (None, Some(q)) => {
-                                let mut next = q.clone();
-                                if next.call_price.is_none() {
-                                    next.call_price = next_upstream;
-                                }
-                                next
-                            }
-                            (None, None) if site_lookup.is_some() || model_entry.is_some() => {
-                                crate::multiplier::probe::ModelPriceQuote {
+                                // 权威站点目录包含该模型但无可用报价（例如 tiered_expr）：清空旧报价。
+                                (Some(_), None) => crate::multiplier::probe::ModelPriceQuote {
                                     call_price: next_upstream,
                                     ..Default::default()
+                                },
+                                (None, None) => {
+                                    let mut q = prev_quote.clone();
+                                    q.call_price = next_upstream;
+                                    q
                                 }
                             }
-                            (None, None) => {
-                                let mut q = row.upstream_price.clone();
-                                q.call_price = next_upstream;
-                                q
+                        }
+                        PricingResolution::Combined { models, site } => {
+                            let model_entry = models.get(upstream_model);
+                            let model_quote = model_entry.and_then(|(_, q)| q.as_ref());
+                            let site_lookup = site.lookup(upstream_model);
+                            let site_quote = site.lookup_quote(upstream_model);
+                            match (site_quote, model_quote) {
+                                (Some(sq), Some(mq)) => {
+                                    let mut next = merge_price_quote_fields(sq, mq);
+                                    if next.call_price.is_none() {
+                                        next.call_price = next_upstream;
+                                    }
+                                    next
+                                }
+                                (Some(q), None) | (None, Some(q)) => {
+                                    let mut next = q.clone();
+                                    if next.call_price.is_none() {
+                                        next.call_price = next_upstream;
+                                    }
+                                    next
+                                }
+                                (None, None) if site_lookup.is_some() || model_entry.is_some() => {
+                                    crate::multiplier::probe::ModelPriceQuote {
+                                        call_price: next_upstream,
+                                        ..Default::default()
+                                    }
+                                }
+                                (None, None) => {
+                                    let mut q = prev_quote.clone();
+                                    q.call_price = next_upstream;
+                                    q
+                                }
                             }
                         }
-                    }
+                    };
+                    (next_upstream, next_quote)
                 };
+
+            for row in &catalog {
+                let (next_upstream, next_quote) = resolve_for_model(
+                    &row.upstream_model,
+                    row.upstream_call_price,
+                    &row.upstream_price,
+                );
                 if next_upstream.is_some()
                     || next_quote.has_any_call_price()
                     || next_quote.has_any_video_price()
@@ -1037,11 +1065,119 @@ async fn apply_call_price_resolution(
                     });
                 }
             }
+
+            // 仅对已启用且尚无 `account_models` 目录行的调度目标，使用**权威/分组已确认**的报价补写；
+            // 严禁扫描停用目标，严禁把模糊广场回退当成确认成本；若本次至少有一条新目标拿到确认价，
+            // 同时为该账号其余尚无目录行的启用目标补建空价目录行，避免后续启动核对将它们误删。
+            let targets = tx.list_targets().await?;
+            let missing_target_models: Vec<(String, String)> = targets
+                .into_iter()
+                .filter(|t| {
+                    t.enabled
+                        && t.account_id == account.id
+                        && !seen_models.contains(&t.upstream_model)
+                })
+                .map(|t| (t.logical_model_id, t.upstream_model))
+                .collect();
+            if !missing_target_models.is_empty() {
+                let logical_names: HashMap<String, String> = tx
+                    .list_logical_models()
+                    .await?
+                    .into_iter()
+                    .map(|m| (m.id, m.name))
+                    .collect();
+                let empty_quote = crate::multiplier::probe::ModelPriceQuote::default();
+                let discovered_at = now_unix();
+                let resolve_confirmed_for_new = |upstream_model: &str| match &resolution {
+                    PricingResolution::ModelCatalog(_) => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::SiteCatalog(site) if site.is_group_confirmed() => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::SiteCatalog(_) => (None, empty_quote.clone()),
+                    PricingResolution::Combined { site, .. } if site.is_group_confirmed() => {
+                        resolve_for_model(upstream_model, None, &empty_quote)
+                    }
+                    PricingResolution::Combined { models, .. } => {
+                        let next_upstream =
+                            models.get(upstream_model).and_then(|(price, _)| *price);
+                        let next_quote = match models.get(upstream_model) {
+                            Some((_, Some(q))) => {
+                                let mut next = q.clone();
+                                if next.call_price.is_none() {
+                                    next.call_price = next_upstream;
+                                }
+                                next
+                            }
+                            _ => crate::multiplier::probe::ModelPriceQuote {
+                                call_price: next_upstream,
+                                ..Default::default()
+                            },
+                        };
+                        (next_upstream, next_quote)
+                    }
+                };
+                let mut staged = Vec::with_capacity(missing_target_models.len());
+                let mut any_confirmed_price = false;
+                let mut staged_seen = std::collections::HashSet::new();
+                for (lm_id, upstream_model) in missing_target_models {
+                    if !staged_seen.insert(upstream_model.clone()) {
+                        continue;
+                    }
+                    let (next_upstream, next_quote) = resolve_confirmed_for_new(&upstream_model);
+                    let has_price = next_upstream.is_some()
+                        || next_quote.has_token_prices()
+                        || next_quote.has_any_call_price()
+                        || next_quote.has_any_video_price();
+                    if has_price {
+                        any_confirmed_price = true;
+                    }
+                    let public_name = logical_names
+                        .get(&lm_id)
+                        .cloned()
+                        .unwrap_or_else(|| upstream_model.clone());
+                    staged.push((
+                        upstream_model,
+                        public_name,
+                        next_upstream,
+                        next_quote,
+                        has_price,
+                    ));
+                }
+                if any_confirmed_price {
+                    for (upstream_model, public_name, next_upstream, next_quote, has_price) in
+                        staged
+                    {
+                        seen_models.insert(upstream_model.clone());
+                        if has_price
+                            && (next_upstream.is_some()
+                                || next_quote.has_any_call_price()
+                                || next_quote.has_any_video_price())
+                        {
+                            priced_models += 1;
+                        }
+                        writes.push(AccountModelRow {
+                            upstream_model,
+                            public_name,
+                            selected: true,
+                            excluded: false,
+                            missing: false,
+                            upstream_call_price: next_upstream,
+                            manual_call_price: None,
+                            manual_token_prices: Default::default(),
+                            media_capabilities: None,
+                            upstream_price: next_quote,
+                            discovered_at,
+                        });
+                    }
+                }
+            }
             if !writes.is_empty() {
                 tx.upsert_account_models(&account.id, &writes).await?;
             }
             Ok(CallPriceSyncReport {
-                total_models: catalog.len(),
+                total_models: seen_models.len(),
                 priced_models,
                 updated_models: writes.len(),
                 source,
@@ -1113,6 +1249,11 @@ async fn fetch_call_price_resolution(
                 .await
                 .unwrap_or_default();
             let mut account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
+            for model in target_hint_models_for_account(state, &account.id) {
+                if !account_models.contains(&model) {
+                    account_models.push(model);
+                }
+            }
 
             if let Ok((cat, _, _)) =
                 fetch_upstream_catalog_raw(state, account, catalog_protocol, true).await
@@ -1268,7 +1409,12 @@ async fn fetch_call_price_resolution(
                 .list_account_models(&account.id)
                 .await
                 .unwrap_or_default();
-            let account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
+            let mut account_models = plaza_hint_models_for_account(&stored_rows, account.auto_sync);
+            for model in target_hint_models_for_account(state, &account.id) {
+                if !account_models.contains(&model) {
+                    account_models.push(model);
+                }
+            }
             match fetch_sub2api_plaza_with_hints(
                 state,
                 account,
@@ -1363,6 +1509,25 @@ fn is_transient_price_probe_error(err: &anyhow::Error) -> bool {
 /// 为 Sub2API 模型广场分组匹配挑选账号模型线索：
 /// 非自动同步（手动选模）账号优先只传管理员实际选中的非缺失模型，避免 `/v1/models` 中大量未选中的
 /// 通用文本模型（如 GPT-5/6）把生图/专用账号的广场分组匹配劫持到错误分组。
+fn target_hint_models_for_account(state: &SharedState, account_id: &str) -> Vec<String> {
+    let config = state.config.current();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for group in &config.groups {
+        for model in group.models.values() {
+            for target in &model.targets {
+                if target.account.id == account_id
+                    && target.target.enabled
+                    && seen.insert(target.target.upstream_model.clone())
+                {
+                    out.push(target.target.upstream_model.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn plaza_hint_models_for_account(
     rows: &[crate::storage::store::AccountModelRow],
     auto_sync: bool,

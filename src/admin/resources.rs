@@ -3203,6 +3203,7 @@ pub async fn save_new_api_site(
                 .map_err(AdminError::internal)
         })
         .await?;
+    state.price_sync.clear_all_upstream_cooldowns();
     let triggered_accounts = trigger_new_api_site_sync(&state, &base_url).await;
     audit(&state, &admin, "save_new_api_site", &base_url).await;
     Ok(Json(json!({
@@ -3368,6 +3369,7 @@ pub async fn save_sub2api_site(
                 "首次配置必须提供 Sub2API refresh_token（或个人密钥 uak_...）",
             ));
         };
+        state.price_sync.clear_all_upstream_cooldowns();
         let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
         audit(&state, &admin, "save_sub2api_site", &base_url).await;
         return Ok(Json(json!(summary)));
@@ -3400,6 +3402,7 @@ pub async fn save_sub2api_site(
         .runtime
         .sub2api_sessions
         .clear_pending_before(&base_url, new_generation);
+    state.price_sync.clear_all_upstream_cooldowns();
     let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
     audit(&state, &admin, "save_sub2api_site", &base_url).await;
     Ok(Json(json!(summary)))
@@ -6193,6 +6196,7 @@ pub async fn refresh_account_models(
             }));
         }
     };
+    state.price_sync.clear_upstream_cooldown(&account.id);
     state
         .model_sync
         .record_external(&account.id, true, state.settings.get().model_sync);
@@ -6465,6 +6469,7 @@ pub async fn sync_account_models(
         .map_err(|error| {
             AdminError::new(StatusCode::BAD_GATEWAY, format!("模型同步失败：{error:#}"))
         })?;
+    state.price_sync.clear_upstream_cooldown(&account.id);
     state
         .model_sync
         .record_external(&account.id, true, state.settings.get().model_sync);
@@ -8593,6 +8598,7 @@ pub async fn update_downstream_pricing(
             .map_err(|e| AdminError::bad_request(e.to_string()))
         })
         .await?;
+    state.price_sync.clear_downstream_cooldown();
     if origin_changed {
         state.runtime.downstream.clear_for_config_change(&cfg);
         if cfg.enabled {
@@ -8627,6 +8633,7 @@ pub async fn refresh_downstream_pricing(
     if cfg.enabled {
         let _ = crate::downstream::sync_group_multipliers_from_downstream(&state).await;
     }
+    state.price_sync.clear_downstream_cooldown();
     audit(&state, &admin, "refresh_downstream_pricing", "downstream").await;
     Ok(Json(downstream_pricing_dto(&state, &cfg, token.is_some())))
 }

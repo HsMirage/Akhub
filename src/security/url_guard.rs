@@ -82,12 +82,24 @@ pub async fn assert_resolvable(url: &Url, allow_private: bool) -> Result<(), Url
     }
 
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|source| UrlGuardError::ResolutionFailed {
-            host: host.to_string(),
-            source,
-        })?;
+    const DNS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let addrs =
+        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await
+        {
+            Ok(res) => res.map_err(|source| UrlGuardError::ResolutionFailed {
+                host: host.to_string(),
+                source,
+            })?,
+            Err(_) => {
+                return Err(UrlGuardError::ResolutionFailed {
+                    host: host.to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("DNS 解析超过 {} 秒未完成", DNS_LOOKUP_TIMEOUT.as_secs()),
+                    ),
+                });
+            }
+        };
     for addr in addrs {
         if is_blocked(addr.ip()) {
             return Err(UrlGuardError::BlockedAddress(addr.ip()));

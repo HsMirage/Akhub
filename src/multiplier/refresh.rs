@@ -307,7 +307,7 @@ fn group_by_site<'a>(accounts: &[&'a Account]) -> Vec<VecDeque<&'a Account>> {
 /// 饿死其他站点，也杜绝循环等待死锁。
 pub(crate) struct ProbeGate {
     global: Arc<tokio::sync::Semaphore>,
-    per_site: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    per_site: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
 pub(crate) struct ProbePermit {
@@ -319,7 +319,16 @@ impl ProbeGate {
     pub(crate) fn new(max_global: usize) -> Self {
         Self {
             global: Arc::new(tokio::sync::Semaphore::new(max_global.max(1))),
-            per_site: std::sync::Mutex::new(HashMap::new()),
+            per_site: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 复用同一套站点互斥表，但分配独立的全局并发配额（例如隔离后台定时维护与按需补价，
+    /// 既防止按需请求饿死维护任务，又保证同一站点在任意时刻仍严格 ≤ 1）。
+    pub(crate) fn with_shared_sites(&self, max_global: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(max_global.max(1))),
+            per_site: Arc::clone(&self.per_site),
         }
     }
 
@@ -348,6 +357,17 @@ impl ProbeGate {
             _global: global_permit,
             _site: site_permit,
         }
+    }
+
+    /// 带排队超时的闸门获取：超时仅取消等待许可本身，绝不强杀已开始的会话续期或网络请求。
+    pub(crate) async fn acquire_timeout(
+        &self,
+        base_url: &str,
+        timeout: Duration,
+    ) -> Option<ProbePermit> {
+        tokio::time::timeout(timeout, self.acquire(base_url))
+            .await
+            .ok()
     }
 }
 

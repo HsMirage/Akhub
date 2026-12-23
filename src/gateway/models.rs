@@ -216,6 +216,9 @@ pub fn is_target_listable_for_model(
     {
         return false;
     }
+    // 上游或下游缺价格（`BlockKind::MissingPrice`）时，只要逻辑模型与目标均已启用且未命中其他硬停，
+    // 在 `/v1/models` 列表中保持放行，避免与下游 Sub2API 自动同步上游模型形成死锁；
+    // 真实调用时仍由路由层按需触发价格同步，若仍缺价则严格拦截。
     if downstream
         .evaluate_target_detailed(
             group,
@@ -225,7 +228,7 @@ pub fn is_target_listable_for_model(
             None,
             now_unix,
         )
-        .is_some()
+        .is_some_and(|decision| decision.kind != crate::downstream::BlockKind::MissingPrice)
     {
         return false;
     }

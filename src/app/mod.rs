@@ -555,6 +555,10 @@ pub struct AppState {
     pub model_sync: tasks::ModelSyncHandle,
     /// 下游 Sub2API 定价同步任务的唤醒句柄。
     pub downstream_refresh: crate::downstream::RefreshHandle,
+    /// 模型/价格同步共享的上游按站点并发闸门（后台自动同步与真实调用按需补价共用，保证单站点 ≤ 1）。
+    pub(crate) model_sync_gate: Arc<crate::multiplier::refresh::ProbeGate>,
+    /// 真实调用命中缺价时的按需价格同步协调器（单飞合并 + 短冷却防抖）。
+    pub price_sync: Arc<crate::price_sync::Coordinator>,
     /// 主密钥来自环境变量，供后台展示密钥状态。
     pub master_key_from_env: bool,
     /// 数据目录：大请求体的临时文件落在这里（§17.3、§19.4）。
@@ -640,6 +644,12 @@ impl AppState {
         );
         let response_writer = crate::gateway::responses::StateWriter::spawn(store.clone());
 
+        let model_sync_gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
+            tasks::MAX_CONCURRENT_MODEL_SYNCS,
+        ));
+        let price_sync = Arc::new(crate::price_sync::Coordinator::new_with_site_gate(
+            &model_sync_gate,
+        ));
         let state = Arc::new(AppState {
             cipher: keys.cipher,
             key_digest: keys.key_digest,
@@ -655,6 +665,8 @@ impl AppState {
             refresh: tasks::RefreshHandle::default(),
             model_sync: tasks::ModelSyncHandle::default(),
             downstream_refresh: crate::downstream::RefreshHandle::default(),
+            model_sync_gate,
+            price_sync,
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
             cost_cache: CostCache::default(),
@@ -670,11 +682,12 @@ impl AppState {
     ///
     /// Key 池必须一起重建：管理员刚改了凭据，热路径不能还拿着旧的那把。
     pub async fn reload_config(&self) -> Result<()> {
+        let _switch = self.config.lock_switch().await;
         // 恢复备份会换掉分组 Key 的 pepper；先换 pepper 再换配置快照，
         // 新快照里的摘要才对得上（§23.5）。
         self.key_digest
             .replace(crate::security::keyring::load_pepper(&self.store, &self.cipher).await?);
-        let config = self.config.reload().await?;
+        let config = self.config.reload_unlocked().await?;
         self.reload_credentials().await?;
         self.runtime.retain(&config);
         self.reseed_multipliers().await
