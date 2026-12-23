@@ -3587,7 +3587,7 @@ pub async fn audio_tasks_cancel(
     .await
 }
 
-/// `GET /v1/tasks/{task_id}`（极序通用异步任务查询，与 `/v1/audio/tasks/{task_id}` 共用 `AudioTask` 资源表）
+/// `GET /v1/tasks/{task_id}`（极序通用异步任务查询，独立 `ResourceKind::Task` 避免与 `/v1/audio/tasks` 碰撞）
 pub async fn tasks_get(
     State(state): State<SharedState>,
     Path(task_id): Path<String>,
@@ -3598,7 +3598,7 @@ pub async fn tasks_get(
         state,
         ResourceRequest {
             endpoint: Endpoint::TasksGet,
-            kind: ResourceKind::AudioTask,
+            kind: ResourceKind::Task,
             method: Method::GET,
             lookup_ids: vec![task_id.clone()],
             upstream_suffix: "v1/tasks".into(),
@@ -3626,7 +3626,7 @@ pub async fn tasks_cancel(
         state,
         ResourceRequest {
             endpoint: Endpoint::TasksCancel,
-            kind: ResourceKind::AudioTask,
+            kind: ResourceKind::Task,
             method: Method::POST,
             lookup_ids: vec![task_id.clone()],
             upstream_suffix: "v1/tasks".into(),

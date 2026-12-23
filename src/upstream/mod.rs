@@ -241,6 +241,7 @@ pub enum ResourceKind {
     GeminiCachedContent,
     GeminiInteraction,
     AudioTask,
+    Task,
     MediaAsset,
 }
 
@@ -261,6 +262,7 @@ impl ResourceKind {
             Self::GeminiCachedContent => "gemini_cached_content",
             Self::GeminiInteraction => "gemini_interaction",
             Self::AudioTask => "audio_task",
+            Self::Task => "task",
             Self::MediaAsset => "media_asset",
         }
     }
@@ -280,6 +282,7 @@ impl ResourceKind {
             "gemini_cached_content" => Some(Self::GeminiCachedContent),
             "gemini_interaction" => Some(Self::GeminiInteraction),
             "audio_task" => Some(Self::AudioTask),
+            "task" => Some(Self::Task),
             "media_asset" => Some(Self::MediaAsset),
             _ => None,
         }
@@ -301,6 +304,7 @@ impl ResourceKind {
             | Self::GeminiCachedContent
             | Self::GeminiInteraction
             | Self::AudioTask
+            | Self::Task
             | Self::MediaAsset => 7 * 24 * 60 * 60,
         }
     }
@@ -644,10 +648,16 @@ impl Endpoint {
                 non_text_token_estimation: true,
                 ..base(Protocol::OpenAiChat)
             },
-            Self::AudioTasksCreate | Self::TasksCreate => EndpointSpec {
+            Self::AudioTasksCreate => EndpointSpec {
                 non_idempotent_paid_create: true,
                 non_text_token_estimation: true,
                 records_resource: Some(ResourceKind::AudioTask),
+                ..base(Protocol::OpenAiChat)
+            },
+            Self::TasksCreate => EndpointSpec {
+                non_idempotent_paid_create: true,
+                non_text_token_estimation: true,
+                records_resource: Some(ResourceKind::Task),
                 ..base(Protocol::OpenAiChat)
             },
             Self::AudioTasksGet | Self::AudioTasksCancel | Self::TasksGet | Self::TasksCancel => {

@@ -1142,7 +1142,10 @@ fn collect_audio_task_media_ids(body: &serde_json::Value) -> Vec<String> {
             return false;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+        {
             return false;
         }
         if seen.insert(trimmed.to_string()) {
