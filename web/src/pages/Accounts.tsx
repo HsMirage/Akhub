@@ -1408,8 +1408,10 @@ export function Accounts({
                 </tbody>
               </table>
             </div>
-          ) : syncModelsReport?.downstream_synced !== false ? (
+          ) : syncModelsReport?.downstream_synced === true ? (
             <div className="callout callout-info">全部账号模型与上下游价格同步成功。</div>
+          ) : syncModelsReport?.downstream_synced !== false ? (
+            <div className="callout callout-info">全部账号模型与上游价格同步成功。</div>
           ) : null}
         </div>
       </Modal>
