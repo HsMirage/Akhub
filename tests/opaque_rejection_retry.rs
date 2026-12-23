@@ -451,3 +451,164 @@ async fn large_responses_sse_audio_unsupported_fails_over_to_other_host() {
     assert_eq!(site_a.requests(), 2);
     assert_eq!(site_b.requests(), 1);
 }
+
+#[tokio::test]
+async fn sse_cyber_policy_with_audio_text_preserves_cyber_policy_code() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_a\",\"status\":\"failed\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"Audio input is not supported by this model.\"}}}\n\n".to_string();
+    site_a.fallback(Behavior::RawSse(vec![failed]));
+
+    let resp = send_responses_stream(&akhub, None, "cyber-audio").await;
+    assert_eq!(resp.status(), 422);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("cyber_policy"),
+        "结构化 cyber_policy 不得被音频拒收文案覆盖为 unsupported_parameter：{body}"
+    );
+}
+
+#[tokio::test]
+async fn sse_quota_exhausted_with_audio_text_isolates_credential_and_fails_over() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    let site_a_1 = wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_a\",\"status\":\"failed\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Audio input is not supported by this model.\"}}}\n\n".to_string();
+    site_a.fallback(Behavior::RawSse(vec![failed]));
+    site_b.fallback(Behavior::Ok);
+
+    let resp = send_responses_stream(&akhub, None, "quota-audio").await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(site_a.requests(), 1);
+    assert_eq!(site_b.requests(), 1);
+
+    let key_id =
+        akhub::credential::credential_id(&site_a_1.account_id, &site_a_1.credential_digest);
+    assert_eq!(
+        akhub.state.runtime.health.key(&key_id).status(),
+        akhub::health::TargetStatus::QuotaExhausted,
+        "同时带 insufficient_quota 的 SSE 错误必须隔离凭据进入冷却"
+    );
+}
+
+#[tokio::test]
+async fn cross_protocol_chat_to_responses_sse_audio_unsupported_fails_over_neutrally() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    let site_a_1 = wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100).pinned(),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 50).pinned(),
+    )
+    .await;
+
+    let instructions = "x".repeat(48 * 1024);
+    let created = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_a\",\"status\":\"in_progress\",\"instructions\":\"{instructions}\"}}}}\n\n"
+    );
+    let in_progress = format!(
+        "event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"id\":\"resp_a\",\"status\":\"in_progress\",\"instructions\":\"{instructions}\"}}}}\n\n"
+    );
+    let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_a\",\"status\":\"failed\",\"error\":{\"message\":\"Audio input is not supported by this model.\"}}}\n\n".to_string();
+    assert!(created.len() + in_progress.len() > 64 * 1024);
+
+    site_a.fallback(Behavior::RawSse(vec![created, in_progress, failed]));
+    site_b.fallback(Behavior::Ok);
+
+    let resp = common::client()
+        .post(format!("{}/v1/chat/completions", akhub.base_url))
+        .header("authorization", format!("Bearer {}", akhub.key))
+        .json(&json!({
+            "model": MODEL,
+            "stream": true,
+            "messages": [{"role": "user", "content": "audio-xproto"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("Audio input is not supported by this model."),
+        "跨协议流式切到 site-b 后不得透出 site-a 错误：{body}"
+    );
+    assert_eq!(site_a.requests(), 1);
+    assert_eq!(site_b.requests(), 1);
+    assert_eq!(site_a.seen.lock().unwrap()[0].path, "/v1/responses");
+    assert_eq!(site_b.seen.lock().unwrap()[0].path, "/v1/responses");
+
+    let target_state = akhub.state.runtime.health.target(&site_a_1.target_id);
+    let account_state = akhub.state.runtime.health.account(&site_a_1.account_id);
+    assert_eq!(target_state.diagnostics().consecutive_failures, 0);
+    assert_eq!(
+        target_state.status(&account_state, None),
+        akhub::health::TargetStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn http_400_long_message_with_late_audio_format_exclusion_is_terminal() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    let msg = format!(
+        "Audio input is not supported. {} Unsupported audio format: amr.",
+        "detail text ".repeat(38)
+    );
+    let err = Behavior::Json(
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": msg,
+            }
+        }),
+    );
+    site_a.fallback(err);
+    site_b.fallback(Behavior::Ok);
+
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+
+    let resp = send_responses(&akhub, None, "bad-format-long").await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        site_a.requests() + site_b.requests(),
+        1,
+        "400 完整消息尾部包含客户端格式排除词时必须终止，不得跨站重发"
+    );
+}

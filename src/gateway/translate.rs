@@ -21,7 +21,9 @@ use crate::protocol::{self, sse};
 /// 放弃嗅探前最多缓冲多少字节。
 ///
 /// 触顶后直接提交：宁可失去切换机会，也不能让一个只发注释的代理吃光内存。
-const MAX_BUFFER_BYTES: usize = 64 * 1024;
+/// 与 [`stream::MAX_SNIFF_BYTES`] 保持一致，避免跨协议 Responses 大前缀在
+/// `response.failed` 到达前提前提交。
+const MAX_BUFFER_BYTES: usize = 512 * 1024;
 
 /// 完整 Responses 事件可能包含最终输出，但未结束的帧不能无限占用内存。
 const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -38,6 +40,10 @@ pub struct Committed {
 pub struct Failure {
     pub code: ErrorCode,
     pub message: String,
+    /// 提交前 SSE 错误帧的原始 `data` 字节，供上层按完整消息重新分类。
+    pub raw_error_data: Option<Vec<u8>>,
+    /// 提交前 SSE 错误帧提取出的错误摘要文案（不含账号前缀）。
+    pub raw_message: Option<String>,
 }
 
 impl Failure {
@@ -45,6 +51,8 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            raw_error_data: None,
+            raw_message: None,
         }
     }
 }
@@ -115,10 +123,12 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         let mut frames = reader.push(&chunk).into_iter();
         while let Some(frame) = frames.next() {
             if let Some((code, message)) = frame_error_classified(&frame) {
-                return Err(Failure::new(
+                return Err(Failure {
                     code,
-                    format!("账号「{account}」的流式响应报错：{message}"),
-                ));
+                    message: format!("账号「{account}」的流式响应报错：{message}"),
+                    raw_error_data: (!frame.data.is_empty()).then(|| frame.data.into_bytes()),
+                    raw_message: Some(message),
+                });
             }
             let mut committed = false;
             for event in parser.push(&frame) {

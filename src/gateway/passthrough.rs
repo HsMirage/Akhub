@@ -2673,7 +2673,11 @@ impl Walk<'_> {
                     .map(|(key, _)| key)
                     .chain(self.project_key.iter())
                 {
-                    self.forward.state.runtime.sticky.clear(key);
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
                 }
                 tracing::warn!(
                     request_id = self.forward.request_id,
@@ -2725,7 +2729,11 @@ impl Walk<'_> {
                     .map(|(key, _)| key)
                     .chain(self.project_key.iter())
                 {
-                    self.forward.state.runtime.sticky.clear(key);
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
                 }
                 tracing::warn!(
                     request_id = self.forward.request_id,
@@ -2825,7 +2833,11 @@ impl Walk<'_> {
                     .map(|(key, _)| key)
                     .chain(self.project_key.iter())
                 {
-                    self.forward.state.runtime.sticky.clear(key);
+                    self.forward
+                        .state
+                        .runtime
+                        .sticky
+                        .clear_if_target(key, &candidate.target.target.id);
                 }
                 if self.opaque_rejection_retries >= MAX_OPAQUE_REJECTION_RETRIES {
                     tracing::warn!(
@@ -5188,6 +5200,16 @@ async fn commit_stream(
                     if let Some(seed) = &stream_state {
                         responses::forget_pending(&forward.chain.group_id, &seed.gateway_id);
                     }
+                    if let Some(raw_message) = failure.raw_message.as_deref() {
+                        return Err(classify_pre_commit_stream_error(
+                            forward,
+                            target,
+                            status,
+                            &redactor,
+                            failure.raw_error_data.as_deref(),
+                            raw_message,
+                        ));
+                    }
                     return Err(AttemptFailure::switchable(failure.code, failure.message)
                         .with_status(status));
                 }
@@ -5397,57 +5419,14 @@ async fn commit_stream(
                             });
                         }
                         stream::Verdict::Error(message) => {
-                            let error_data = sniffer.last_error_data();
-                            let error_payload = error_data.and_then(|raw| {
-                                serde_json::from_slice::<serde_json::Value>(raw).ok()
-                            });
-                            let full_message = error_data
-                                .and_then(upstream_error_message)
-                                .unwrap_or_else(|| message.clone());
-                            if is_upstream_audio_or_modality_unsupported(&full_message)
-                                || is_upstream_audio_or_modality_unsupported(&message)
-                            {
-                                let public = redactor.payload(
-                                    error_payload.as_ref().unwrap_or(&serde_json::Value::Null),
-                                );
-                                tracing::warn!(
-                                    request_id = forward.request_id,
-                                    account = target.account.name,
-                                    model = target.target.upstream_model,
-                                    upstream_status = status.as_u16(),
-                                    detail = %full_message,
-                                    "上游流式响应拒绝该音频/模态输入，换渠道重试"
-                                );
-                                return Err(AttemptFailure::OpaqueRejection {
-                                    status: StatusCode::BAD_REQUEST,
-                                    message: full_message,
-                                    public: Some(public),
-                                });
-                            }
-                            let quota_exhausted = error_data
-                                .is_some_and(is_quota_or_balance_exhausted_body)
-                                || is_quota_or_balance_exhausted_text(&message);
-                            let code = if quota_exhausted {
-                                ErrorCode::UpstreamExhausted
-                            } else {
-                                crate::gateway::error::classify_stream_error(
-                                    error_payload.as_ref(),
-                                    &message,
-                                )
-                            };
-                            return Err(AttemptFailure::Switchable {
-                                code,
-                                message: format!(
-                                    "账号「{}」的流式响应报错：{message}",
-                                    target.account.name
-                                ),
-                                upstream_status: Some(status),
-                                retry_after: None,
-                                upstream_body: error_data.map(<[u8]>::to_vec),
-                                structural: false,
-                                key_invalid: false,
-                                quota_exhausted,
-                            });
+                            return Err(classify_pre_commit_stream_error(
+                                forward,
+                                target,
+                                status,
+                                &redactor,
+                                sniffer.last_error_data(),
+                                &message,
+                            ));
                         }
                     }
                 }
@@ -5652,48 +5631,14 @@ async fn commit_stream(
             }
             // 语义内容出现前的明确错误事件：还没花钱，可以换号。
             stream::Verdict::Error(message) => {
-                let error_data = sniffer.last_error_data();
-                let error_payload = error_data
-                    .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
-                let full_message = error_data
-                    .and_then(upstream_error_message)
-                    .unwrap_or_else(|| message.clone());
-                if is_upstream_audio_or_modality_unsupported(&full_message)
-                    || is_upstream_audio_or_modality_unsupported(&message)
-                {
-                    let public = redactor
-                        .payload(error_payload.as_ref().unwrap_or(&serde_json::Value::Null));
-                    tracing::warn!(
-                        request_id = forward.request_id,
-                        account = target.account.name,
-                        model = target.target.upstream_model,
-                        upstream_status = status.as_u16(),
-                        detail = %full_message,
-                        "上游流式响应拒绝该音频/模态输入，换渠道重试"
-                    );
-                    return Err(AttemptFailure::OpaqueRejection {
-                        status: StatusCode::BAD_REQUEST,
-                        message: full_message,
-                        public: Some(public),
-                    });
-                }
-                let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
-                    || is_quota_or_balance_exhausted_text(&message);
-                let code = if quota_exhausted {
-                    ErrorCode::UpstreamExhausted
-                } else {
-                    crate::gateway::error::classify_stream_error(error_payload.as_ref(), &message)
-                };
-                return Err(AttemptFailure::Switchable {
-                    code,
-                    message: format!("账号「{}」的流式响应报错：{message}", target.account.name),
-                    upstream_status: Some(status),
-                    retry_after: None,
-                    upstream_body: error_data.map(<[u8]>::to_vec),
-                    structural: false,
-                    key_invalid: false,
-                    quota_exhausted,
-                });
+                return Err(classify_pre_commit_stream_error(
+                    forward,
+                    target,
+                    status,
+                    &redactor,
+                    sniffer.last_error_data(),
+                    &message,
+                ));
             }
         }
     }
@@ -6350,8 +6295,11 @@ async fn classify_upstream_error(
     {
         return Err(failure);
     }
-    let message =
-        upstream_error_message(&bytes).unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
+    let full_message = upstream_error_message_full(&bytes);
+    let message = full_message
+        .as_deref()
+        .map(|text| text.chars().take(400).collect::<String>())
+        .unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
     // 请求已通过网关自身体量上限，上游返回 413 表明只是该上游反向代理限制更窄，
     // 未开始生成、未消耗 token，优先换到其他站点重试。
     if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -6378,10 +6326,13 @@ async fn classify_upstream_error(
     }
     // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
     // 不罚该渠道健康分（纯文本流量仍正常）。客户端自身损坏/超长音频已在谓词内排除。
+    // 判定必须使用未截断的完整消息，避免截断点后的排除词被丢掉。
     if matches!(
         status,
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-    ) && is_upstream_audio_or_modality_unsupported(&message)
+    ) && full_message
+        .as_deref()
+        .is_some_and(is_upstream_audio_or_modality_unsupported)
     {
         tracing::warn!(
             request_id = forward.request_id,
@@ -6653,26 +6604,86 @@ async fn classify_upstream_error(
     Err(AttemptFailure::Terminal(Box::new(response), Some(status)))
 }
 
-/// 从上游错误体里取出可以安全转达的文本。绝不返回完整 URL、Key 或堆栈。
+/// 统一分类提交前 SSE 错误帧。
 ///
-/// 兼容 Gemini 非 SSE 流式端点返回的数组包裹错误体 `[{"error":{"message":...}}]`。
-pub(crate) fn upstream_error_message(bytes: &[u8]) -> Option<String> {
+/// 必须先消费结构化额度耗尽与安全策略/流式标准错误码（如 `cyber_policy`、
+/// `insufficient_quota`），仅在未被更明确信号归类时，才按未截断的完整消息判断是否
+/// 属于音频/多模态能力拒收（中性跨站切换）。
+fn classify_pre_commit_stream_error(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    status: StatusCode,
+    redactor: &crate::security::redact::ErrorRedactor,
+    error_data: Option<&[u8]>,
+    fallback_message: &str,
+) -> AttemptFailure {
+    let error_payload =
+        error_data.and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+    let full_message = error_data
+        .and_then(upstream_error_message_full)
+        .unwrap_or_else(|| fallback_message.to_string());
+    let quota_exhausted = error_data.is_some_and(is_quota_or_balance_exhausted_body)
+        || is_quota_or_balance_exhausted_text(&full_message);
+    let code = if quota_exhausted {
+        ErrorCode::UpstreamExhausted
+    } else {
+        crate::gateway::error::classify_stream_error(error_payload.as_ref(), &full_message)
+    };
+    if !quota_exhausted
+        && code == ErrorCode::UpstreamProtocolError
+        && is_upstream_audio_or_modality_unsupported(&full_message)
+    {
+        let display_message: String = full_message.chars().take(400).collect();
+        let public = redactor.payload(error_payload.as_ref().unwrap_or(&serde_json::Value::Null));
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %display_message,
+            "上游流式响应拒绝该音频/模态输入，换渠道重试"
+        );
+        return AttemptFailure::OpaqueRejection {
+            status: StatusCode::BAD_REQUEST,
+            message: display_message,
+            public: Some(public),
+        };
+    }
+    let summary: String = fallback_message.chars().take(200).collect();
+    AttemptFailure::Switchable {
+        code,
+        message: format!("账号「{}」的流式响应报错：{summary}", target.account.name),
+        upstream_status: Some(status),
+        retry_after: None,
+        upstream_body: error_data.map(<[u8]>::to_vec),
+        structural: false,
+        key_invalid: false,
+        quota_exhausted,
+    }
+}
+
+/// 从上游错误体里取出未截断且已脱敏的文本，供错误分类逻辑使用。
+///
+/// 兼容 Gemini 数组包裹错误体以及 Responses 嵌套的 `/response/error/message`。
+pub(crate) fn upstream_error_message_full(bytes: &[u8]) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let root = parsed
         .as_array()
         .and_then(|arr| arr.first())
         .unwrap_or(&parsed);
     let message = root
-        .get("error")
-        .and_then(|error| error.get("message"))
+        .pointer("/error/message")
+        .or_else(|| root.pointer("/response/error/message"))
         .or_else(|| root.get("message"))
         .and_then(serde_json::Value::as_str)?;
-    Some(
-        crate::security::redact::text(message)
-            .chars()
-            .take(400)
-            .collect(),
-    )
+    Some(crate::security::redact::text(message))
+}
+
+/// 从上游错误体里取出可以安全转达的文本（截断到 400 字符）。绝不返回完整 URL、Key 或堆栈。
+///
+/// 兼容 Gemini 非 SSE 流式端点返回的数组包裹错误体 `[{"error":{"message":...}}]`。
+pub(crate) fn upstream_error_message(bytes: &[u8]) -> Option<String> {
+    upstream_error_message_full(bytes).map(|text| text.chars().take(400).collect())
 }
 
 /// 上游这个 400 是不是**无法归因**到请求本身（§13.7）。
@@ -6983,6 +6994,18 @@ fn is_upstream_audio_or_modality_unsupported(message: &str) -> bool {
         "decode",
         "corrupt",
         "base64",
+        "不支持音频格式",
+        "不支持该音频格式",
+        "不支持此音频格式",
+        "音频格式不支持",
+        "无效音频",
+        "音频无效",
+        "音频损坏",
+        "音频解码",
+        "音频过长",
+        "音频过短",
+        "音频过大",
+        "采样率",
     ];
     if CLIENT_SIDE_AUDIO_ERRORS
         .iter()
@@ -10245,11 +10268,60 @@ Content-Type: application/octet-stream\r\n\
             "Audio input is not supported with audio output enabled",
             "Failed to download audio url",
             "Unable to decode base64 audio payload",
+            "不支持音频格式：amr，请使用 wav",
+            "不支持该音频格式",
+            "音频损坏无法解析",
+            "音频过长",
         ] {
             assert!(
                 !is_upstream_audio_or_modality_unsupported(client_error),
                 "should exclude client-side error: {client_error}"
             );
         }
+    }
+
+    #[test]
+    fn upstream_error_message_full_reads_nested_responses_error_without_truncating() {
+        // 使用带空格的普通英文句子，避免连续 450 字符被 `redact::text` 误判为密钥并压缩。
+        let padding = "detail text ".repeat(38);
+        assert!(padding.len() > 400);
+        let nested_payload = serde_json::to_vec(&json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {
+                    "message": format!("{padding} Audio input is not supported by this model.")
+                }
+            }
+        }))
+        .unwrap();
+        let nested_full = upstream_error_message_full(&nested_payload).unwrap();
+        assert!(is_upstream_audio_or_modality_unsupported(&nested_full));
+        assert_eq!(
+            upstream_error_message(&nested_payload)
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
+
+        let late_exclusion_payload = serde_json::to_vec(&json!({
+            "error": {
+                "message": format!("Audio input is not supported. {padding} Unsupported audio format: amr.")
+            }
+        }))
+        .unwrap();
+        let late_full = upstream_error_message_full(&late_exclusion_payload).unwrap();
+        assert!(
+            !is_upstream_audio_or_modality_unsupported(&late_full),
+            "late client-side exclusion past 400 chars must still exclude capability failover"
+        );
+        assert_eq!(
+            upstream_error_message(&late_exclusion_payload)
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
     }
 }
