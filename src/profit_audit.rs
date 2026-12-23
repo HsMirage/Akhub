@@ -1,0 +1,2284 @@
+//! 全站盈利与风控体检引擎（仅统计已启用且已分配分组的账号）。
+//!
+//! 职责边界：
+//! - 从源头严格过滤：停用账号（`enabled == false`）、未分配分组账号（`group_id == None`）、
+//!   仅含停用账号的分组、以及已停用的逻辑模型 / 调度目标一律排除在统计与结果之外。
+//! - 复用 Akhub 原生定点价格域（[`Multiplier`]）与 [`crate::downstream`] 换算口径，
+//!   纯函数 [`evaluate`] 不做任何网络调用，可直接被管理后台只读接口与单元测试复用。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::app::SharedState;
+use crate::config::{RuntimeConfig, TargetView};
+use crate::domain::{Account, Multiplier};
+use crate::downstream::{
+    self, DownstreamGroup, DownstreamModel, conservative_default_call_price, convert_cost_to_usd,
+    convert_sell_to_usd, mul_floor,
+};
+use crate::multiplier::probe::PriceBillingMode;
+use crate::multiplier::{self, Status as MultiplierStatus};
+use crate::storage::now_unix;
+
+/// 默认薄利提醒阈值（毛利率百分比）。
+pub const DEFAULT_THIN_MARGIN_PCT: f64 = 10.0;
+
+/// 盈利总览各分类统计（仅统计已启用范围）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfitAuditCounts {
+    pub loss_count: usize,
+    pub unpriced_count: usize,
+    pub cache_loss_count: usize,
+    pub guardrail_count: usize,
+    pub thin_margin_count: usize,
+    pub blind_spot_count: usize,
+    pub groups_checked: usize,
+    pub accounts_checked: usize,
+    pub active_models_checked: usize,
+}
+
+/// 单条盈利或风控体检结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfitAuditFinding {
+    pub id: String,
+    /// `"loss"` | `"unpriced"` | `"cache_loss"` | `"guardrail"` | `"thin_margin"` | `"blind_spot"`
+    pub kind: &'static str,
+    /// `"danger"` | `"orange"` | `"warn"` | `"neutral"`
+    pub severity: &'static str,
+    pub badge: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub model_name: String,
+    pub upstream_model: String,
+    pub account_id: String,
+    pub account_name: String,
+    pub account_auto_sync: bool,
+    pub target_id: String,
+    pub sell_display: String,
+    pub cost_display: String,
+    pub margin_pct: Option<f64>,
+    /// `"manual"` | `"upstream"` | `"multiplier"` | `"config"`
+    pub cost_source: &'static str,
+    /// `"stop_loss_model"` | `"disable_account"` | `"open_account_models"` | `"open_account"` | `"open_groups"` | `"open_settings"` | `"none"`
+    pub action_kind: &'static str,
+    pub short_tip: String,
+}
+
+/// 盈利总览完整报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfitAuditReport {
+    pub generated_at: i64,
+    /// `"healthy"` | `"warning"` | `"critical"`
+    pub health_status: &'static str,
+    pub downstream_enabled: bool,
+    pub downstream_configured: bool,
+    pub downstream_stale: bool,
+    pub downstream_refreshed_at: Option<i64>,
+    pub downstream_last_error: Option<String>,
+    pub cny_per_usd: Multiplier,
+    pub thin_margin_threshold_pct: f64,
+    pub counts: ProfitAuditCounts,
+    pub items: Vec<ProfitAuditFinding>,
+}
+
+/// 从运行时共享状态构建只读盈利体检报告。
+pub async fn build_report(state: &SharedState, thin_margin_pct: f64) -> Result<ProfitAuditReport> {
+    let accounts = state.store.list_accounts().await?;
+    let (downstream_cfg, _) = downstream::load_config(&state.store, &state.cipher).await?;
+    let config = state.config.current();
+    let multipliers = state.runtime.multipliers.view();
+    let down_view = state.runtime.downstream.view();
+    let down_snap = down_view.snapshot();
+    Ok(evaluate(
+        &config,
+        &accounts,
+        &multipliers,
+        &downstream_cfg,
+        down_snap,
+        thin_margin_pct,
+        now_unix(),
+    ))
+}
+
+/// 纯函数体检评估，便于离线单测与确定性回归验证。
+pub fn evaluate(
+    config: &RuntimeConfig,
+    accounts: &[Account],
+    multipliers: &multiplier::View,
+    downstream_cfg: &downstream::Config,
+    downstream_snap: &downstream::Snapshot,
+    thin_margin_pct: f64,
+    now_unix: i64,
+) -> ProfitAuditReport {
+    let thin_threshold = if thin_margin_pct.is_finite() {
+        thin_margin_pct.clamp(0.0, 90.0)
+    } else {
+        DEFAULT_THIN_MARGIN_PCT
+    };
+    let downstream_configured = !downstream_cfg.base_url.trim().is_empty();
+    let downstream_enabled = downstream_cfg.enabled;
+    let downstream_stale = downstream_enabled
+        && (downstream_snap.groups.is_empty() || downstream_snap.is_stale(now_unix));
+    let cny_per_usd = if downstream_snap.groups.is_empty() {
+        downstream_cfg.cny_per_usd
+    } else {
+        downstream_snap.cny_per_usd
+    };
+    let tz_offset_secs = downstream_snap.peak_tz_offset_secs;
+
+    // 1. 严格从源头过滤：仅保留已启用且已分配分组的账号。
+    let mut enabled_by_group: HashMap<&str, Vec<&Account>> = HashMap::new();
+    for acc in accounts {
+        if !acc.enabled {
+            continue;
+        }
+        let Some(gid) = acc.group_id.as_deref() else {
+            continue;
+        };
+        enabled_by_group.entry(gid).or_default().push(acc);
+    }
+
+    let mut items: Vec<ProfitAuditFinding> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut push_item = |finding: ProfitAuditFinding| {
+        if seen_ids.insert(finding.id.clone()) {
+            items.push(finding);
+        }
+    };
+
+    let mut counts = ProfitAuditCounts {
+        loss_count: 0,
+        unpriced_count: 0,
+        cache_loss_count: 0,
+        guardrail_count: 0,
+        thin_margin_count: 0,
+        blind_spot_count: 0,
+        groups_checked: 0,
+        accounts_checked: 0,
+        active_models_checked: 0,
+    };
+
+    // 2. 全局下游快照护栏。
+    if downstream_stale {
+        let empty = downstream_snap.groups.is_empty();
+        push_item(ProfitAuditFinding {
+            id: "guardrail|downstream_snapshot".into(),
+            kind: "guardrail",
+            severity: "danger",
+            badge: if empty {
+                "下游未就绪".into()
+            } else {
+                "下游已过期".into()
+            },
+            group_id: String::new(),
+            group_name: "全局设置".into(),
+            model_name: "Sub2API 定价快照".into(),
+            upstream_model: String::new(),
+            account_id: String::new(),
+            account_name: String::new(),
+            account_auto_sync: false,
+            target_id: String::new(),
+            sell_display: if empty {
+                "未拉取".into()
+            } else {
+                "已过期".into()
+            },
+            cost_display: "需刷新".into(),
+            margin_pct: None,
+            cost_source: "config",
+            action_kind: "open_settings",
+            short_tip: if empty {
+                "请先前往设置刷新下游定价快照".into()
+            } else {
+                "下游定价快照已过期，请立即刷新".into()
+            },
+        });
+    }
+
+    let has_downstream_groups = !downstream_snap.groups.is_empty();
+
+    // 3. 逐分组体检（仅纳入至少含 1 个已启用账号的分组）。
+    for group_view in &config.groups {
+        let group = &group_view.group;
+        let Some(group_accounts) = enabled_by_group.get(group.id.as_str()) else {
+            continue;
+        };
+        if group_accounts.is_empty() {
+            continue;
+        }
+
+        counts.groups_checked += 1;
+        counts.accounts_checked += group_accounts.len();
+
+        // 收集本分组下每个已启用账号的有效调度目标（过滤停用逻辑模型 / 停用账号 / 停用目标）。
+        let mut targets_by_account: HashMap<&str, Vec<(&str, &Arc<TargetView>)>> = HashMap::new();
+        for (logical_name, model_view) in &group_view.models {
+            if !model_view.model.enabled {
+                continue;
+            }
+            for target in &model_view.targets {
+                if !target.account.enabled || !target.target.enabled {
+                    continue;
+                }
+                targets_by_account
+                    .entry(target.account.id.as_str())
+                    .or_default()
+                    .push((logical_name.as_str(), target));
+            }
+        }
+
+        let dg: Option<&DownstreamGroup> = has_downstream_groups
+            .then(|| downstream_snap.match_group(group))
+            .flatten();
+
+        // 3.1 分组级护栏与盲区（仅当存在下游定价快照时检查）。
+        if has_downstream_groups {
+            if !group.enforce_downstream_price {
+                push_item(ProfitAuditFinding {
+                    id: format!("guardrail|enforce_off|{}", group.id),
+                    kind: "guardrail",
+                    severity: "warn",
+                    badge: "未开价格门控".into(),
+                    group_id: group.id.clone(),
+                    group_name: group.name.clone(),
+                    model_name: "enforce_downstream_price".into(),
+                    upstream_model: String::new(),
+                    account_id: String::new(),
+                    account_name: "分组配置".into(),
+                    account_auto_sync: false,
+                    target_id: String::new(),
+                    sell_display: "关闭".into(),
+                    cost_display: "建议开启".into(),
+                    margin_pct: None,
+                    cost_source: "config",
+                    action_kind: "open_groups",
+                    short_tip: "未开启下游定价门控，存在倒挂放行风险".into(),
+                });
+            }
+            if dg.is_none() {
+                if has_explicit_binding(group) {
+                    push_item(ProfitAuditFinding {
+                        id: format!("guardrail|binding_unmatched|{}", group.id),
+                        kind: "guardrail",
+                        severity: "danger",
+                        badge: "下游绑定失效".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: "downstream_group".into(),
+                        upstream_model: String::new(),
+                        account_id: String::new(),
+                        account_name: "分组绑定".into(),
+                        account_auto_sync: false,
+                        target_id: String::new(),
+                        sell_display: "未命中".into(),
+                        cost_display: binding_label(group),
+                        margin_pct: None,
+                        cost_source: "config",
+                        action_kind: "open_groups",
+                        short_tip: "显式绑定的下游分组未匹配，请核对".into(),
+                    });
+                } else {
+                    push_item(ProfitAuditFinding {
+                        id: format!("blind|group_unmatched|{}", group.id),
+                        kind: "blind_spot",
+                        severity: "neutral",
+                        badge: "未匹配下游组".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: "downstream_group".into(),
+                        upstream_model: String::new(),
+                        account_id: String::new(),
+                        account_name: "分组绑定".into(),
+                        account_auto_sync: false,
+                        target_id: String::new(),
+                        sell_display: "未匹配".into(),
+                        cost_display: "按同名匹配".into(),
+                        margin_pct: None,
+                        cost_source: "config",
+                        action_kind: "open_groups",
+                        short_tip: "请在分组中绑定对应的下游 Sub2API 分组".into(),
+                    });
+                }
+            }
+        }
+
+        // 3.2 逐已启用账号体检。
+        for acc in group_accounts {
+            let eff = multipliers.effective(acc, group.multiplier_limit, now_unix);
+            match eff.status {
+                MultiplierStatus::Unknown => {
+                    push_item(ProfitAuditFinding {
+                        id: format!("blind|mult_unknown|{}", acc.id),
+                        kind: "blind_spot",
+                        severity: "warn",
+                        badge: "倍率未知".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: "账号倍率".into(),
+                        upstream_model: String::new(),
+                        account_id: acc.id.clone(),
+                        account_name: acc.name.clone(),
+                        account_auto_sync: acc.auto_sync,
+                        target_id: String::new(),
+                        sell_display: "—".into(),
+                        cost_display: format!("上次 {}x", eff.value),
+                        margin_pct: None,
+                        cost_source: "multiplier",
+                        action_kind: "open_account",
+                        short_tip: "倍率宽限期已过，请检查账号凭据或刷新倍率".into(),
+                    });
+                }
+                MultiplierStatus::Stale => {
+                    push_item(ProfitAuditFinding {
+                        id: format!("blind|mult_stale|{}", acc.id),
+                        kind: "blind_spot",
+                        severity: "warn",
+                        badge: "倍率过期".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: "账号倍率".into(),
+                        upstream_model: String::new(),
+                        account_id: acc.id.clone(),
+                        account_name: acc.name.clone(),
+                        account_auto_sync: acc.auto_sync,
+                        target_id: String::new(),
+                        sell_display: "—".into(),
+                        cost_display: format!("暂用 {}x", eff.value),
+                        margin_pct: None,
+                        cost_source: "multiplier",
+                        action_kind: "open_account",
+                        short_tip: "自动倍率刷新失败，仍在宽限期内".into(),
+                    });
+                }
+                MultiplierStatus::Known => {}
+            }
+
+            let acc_targets = targets_by_account
+                .get(acc.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let mut has_base_rate_unpriced_target = false;
+            for (logical_name, target) in acc_targets {
+                counts.active_models_checked += 1;
+                let Some(dg) = dg else {
+                    continue;
+                };
+                if !eff.status.is_usable() {
+                    continue;
+                }
+                let dm = dg
+                    .find_model(logical_name)
+                    .or_else(|| dg.find_model(&target.target.upstream_model));
+                let Some(dm) = dm else {
+                    has_base_rate_unpriced_target = true;
+                    push_item(ProfitAuditFinding {
+                        id: format!(
+                            "unpriced|{}|{}",
+                            target.target.id,
+                            logical_name.to_ascii_lowercase()
+                        ),
+                        kind: "unpriced",
+                        severity: "orange",
+                        badge: "下游无定价".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: (*logical_name).to_string(),
+                        upstream_model: target.target.upstream_model.clone(),
+                        account_id: acc.id.clone(),
+                        account_name: acc.name.clone(),
+                        account_auto_sync: acc.auto_sync,
+                        target_id: target.target.id.clone(),
+                        sell_display: "未定价".into(),
+                        cost_display: format_upstream_cost_hint(target, eff.value, cny_per_usd),
+                        margin_pct: None,
+                        cost_source: upstream_cost_source_hint(target),
+                        action_kind: "open_account_models",
+                        short_tip: "下游 Sub2API 分组未配置此模型售价".into(),
+                    });
+                    continue;
+                };
+
+                let down_model_mult =
+                    dg.effective_multiplier_for(dm.quote.billing_mode, now_unix, tz_offset_secs);
+
+                let ctx = ModelEvalCtx {
+                    group_id: &group.id,
+                    group_name: &group.name,
+                    logical_name,
+                    target,
+                    acc,
+                    eff_mult: eff.value,
+                    dm,
+                    down_model_mult,
+                    cny_per_usd,
+                    thin_threshold,
+                };
+
+                let has_complete = match dm.quote.billing_mode {
+                    PriceBillingMode::Token => evaluate_token_model(&ctx, &mut push_item),
+                    PriceBillingMode::PerRequest | PriceBillingMode::Image => {
+                        evaluate_per_call_model(&ctx, &mut push_item)
+                    }
+                    PriceBillingMode::Video => evaluate_video_model(&ctx, &mut push_item),
+                    PriceBillingMode::Unknown => false,
+                };
+                let uses_independent_media_rate =
+                    (dm.quote.billing_mode == PriceBillingMode::Image && dg.image_rate_independent)
+                        || (dm.quote.billing_mode == PriceBillingMode::Video
+                            && dg.video_rate_independent);
+                if !has_complete && !uses_independent_media_rate {
+                    has_base_rate_unpriced_target = true;
+                }
+            }
+
+            // 3.3 整账号倍率兜底检测（纯独立图片/视频倍率账号且缺价时不受基础倍率误报）。
+            if eff.status.is_usable() {
+                if let Some(dg) = dg {
+                    let down_mult = dg.effective_rate_multiplier(now_unix, tz_offset_secs);
+                    let needs_base_mult_fallback =
+                        acc_targets.is_empty() || has_base_rate_unpriced_target;
+                    if down_mult > Multiplier::ZERO
+                        && eff.value > down_mult
+                        && needs_base_mult_fallback
+                    {
+                        let ratio = eff.value.to_f64() / down_mult.to_f64();
+                        push_item(ProfitAuditFinding {
+                            id: format!("loss|mult|{}", acc.id),
+                            kind: "loss",
+                            severity: "danger",
+                            badge: format!("倍率亏 {ratio:.1}x"),
+                            group_id: group.id.clone(),
+                            group_name: group.name.clone(),
+                            model_name: "整账号".into(),
+                            upstream_model: String::new(),
+                            account_id: acc.id.clone(),
+                            account_name: acc.name.clone(),
+                            account_auto_sync: acc.auto_sync,
+                            target_id: String::new(),
+                            sell_display: format!("{down_mult}x"),
+                            cost_display: format!("{}x", eff.value),
+                            margin_pct: margin_pct_of(down_mult, eff.value),
+                            cost_source: "multiplier",
+                            action_kind: "disable_account",
+                            short_tip: "有效倍率高于下游分组倍率，建议停用".into(),
+                        });
+                    }
+                } else if group.multiplier_limit > Multiplier::ZERO
+                    && eff.value > group.multiplier_limit
+                {
+                    push_item(ProfitAuditFinding {
+                        id: format!("loss|limit|{}", acc.id),
+                        kind: "loss",
+                        severity: "danger",
+                        badge: "超倍率上限".into(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        model_name: "整账号".into(),
+                        upstream_model: String::new(),
+                        account_id: acc.id.clone(),
+                        account_name: acc.name.clone(),
+                        account_auto_sync: acc.auto_sync,
+                        target_id: String::new(),
+                        sell_display: format!("限 {}x", group.multiplier_limit),
+                        cost_display: format!("{}x", eff.value),
+                        margin_pct: margin_pct_of(group.multiplier_limit, eff.value),
+                        cost_source: "multiplier",
+                        action_kind: "disable_account",
+                        short_tip: "账号有效倍率超过分组上限，建议停用".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. 统计与排序。
+    for it in &items {
+        match it.kind {
+            "loss" => counts.loss_count += 1,
+            "unpriced" => counts.unpriced_count += 1,
+            "cache_loss" => counts.cache_loss_count += 1,
+            "guardrail" => counts.guardrail_count += 1,
+            "thin_margin" => counts.thin_margin_count += 1,
+            "blind_spot" => counts.blind_spot_count += 1,
+            _ => {}
+        }
+    }
+
+    items.sort_by(|a, b| {
+        severity_rank(a.kind)
+            .cmp(&severity_rank(b.kind))
+            .then_with(|| match (a.margin_pct, b.margin_pct) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.group_name.cmp(&b.group_name))
+            .then_with(|| a.model_name.cmp(&b.model_name))
+            .then_with(|| a.account_name.cmp(&b.account_name))
+    });
+
+    let health_status = if counts.loss_count > 0 || counts.unpriced_count > 0 {
+        "critical"
+    } else if counts.cache_loss_count > 0
+        || counts.guardrail_count > 0
+        || counts.thin_margin_count > 0
+        || counts.blind_spot_count > 0
+    {
+        "warning"
+    } else {
+        "healthy"
+    };
+
+    ProfitAuditReport {
+        generated_at: now_unix,
+        health_status,
+        downstream_enabled,
+        downstream_configured,
+        downstream_stale,
+        downstream_refreshed_at: downstream_snap.refreshed_at,
+        downstream_last_error: downstream_snap.last_error.clone(),
+        cny_per_usd,
+        thin_margin_threshold_pct: thin_threshold,
+        counts,
+        items,
+    }
+}
+
+struct ModelEvalCtx<'a> {
+    group_id: &'a str,
+    group_name: &'a str,
+    logical_name: &'a str,
+    target: &'a Arc<TargetView>,
+    acc: &'a Account,
+    eff_mult: Multiplier,
+    dm: &'a DownstreamModel,
+    down_model_mult: Multiplier,
+    cny_per_usd: Multiplier,
+    thin_threshold: f64,
+}
+
+impl ModelEvalCtx<'_> {
+    fn stop_model_action(&self) -> (&'static str, &'static str) {
+        if self.acc.auto_sync {
+            ("open_account", "托管账号需先关闭自动同步或停用账号")
+        } else {
+            ("stop_loss_model", "立即停用此账号下的亏本模型")
+        }
+    }
+}
+
+fn evaluate_token_model(
+    ctx: &ModelEvalCtx<'_>,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) -> bool {
+    let dm_quote = &ctx.dm.quote;
+    let down_cur = dm_quote.normalized_currency();
+    let sell_dim = |opt: Option<Multiplier>| {
+        opt.filter(|&p| p >= Multiplier::ZERO).and_then(|p| {
+            convert_sell_to_usd(mul_floor(p, ctx.down_model_mult), down_cur, ctx.cny_per_usd)
+        })
+    };
+    let sell_in = sell_dim(dm_quote.input_per_mtok);
+    let sell_out = sell_dim(dm_quote.output_per_mtok);
+    let sell_cr = sell_dim(dm_quote.cache_read_per_mtok);
+    let sell_cw = sell_dim(dm_quote.cache_write_per_mtok);
+
+    if dm_quote.input_per_mtok.is_none() || dm_quote.output_per_mtok.is_none() {
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "unpriced|tok|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "unpriced",
+            severity: "orange",
+            badge: "下游缺Token价".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: fmt_pair_usd(sell_in, sell_out),
+            cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            margin_pct: None,
+            cost_source: upstream_cost_source_hint(ctx.target),
+            action_kind: "open_groups",
+            short_tip: "下游缺少完整的输入/输出单价".into(),
+        });
+        return false;
+    }
+
+    let up_in_raw = ctx.target.effective_token_input();
+    let up_out_raw = ctx.target.effective_token_output();
+    let up_cr_raw = ctx.target.effective_token_cache_read();
+    let up_cw_raw = ctx.target.effective_token_cache_write();
+
+    let Some((in_base, in_cur, in_manual)) = up_in_raw else {
+        push_missing_upstream_token(ctx, sell_in, sell_out, push_item);
+        return false;
+    };
+    let Some((out_base, out_cur, out_manual)) = up_out_raw else {
+        push_missing_upstream_token(ctx, sell_in, sell_out, push_item);
+        return false;
+    };
+
+    let cost_in = convert_cost_to_usd(in_base.mul_ceil(ctx.eff_mult), in_cur, ctx.cny_per_usd);
+    let cost_out = convert_cost_to_usd(out_base.mul_ceil(ctx.eff_mult), out_cur, ctx.cny_per_usd);
+    let (Some(si), Some(so), Some(ci), Some(co)) = (sell_in, sell_out, cost_in, cost_out) else {
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "blind|fx|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "blind_spot",
+            severity: "neutral",
+            badge: "币种无法折算".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: fmt_pair_usd(sell_in, sell_out),
+            cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            margin_pct: None,
+            cost_source: if in_manual || out_manual {
+                "manual"
+            } else {
+                "upstream"
+            },
+            action_kind: "open_account_models",
+            short_tip: "请检查汇率设置或上下游币种".into(),
+        });
+        return false;
+    };
+
+    let cost_source = if in_manual || out_manual {
+        "manual"
+    } else {
+        "upstream"
+    };
+    let sell_disp = fmt_pair_usd(Some(si), Some(so));
+    let cost_disp = fmt_pair_usd(Some(ci), Some(co));
+
+    let mut loss_pair: Option<(Multiplier, Multiplier)> = None;
+    let mut worst_ratio = 0.0_f64;
+    let mut worst_mg: Option<f64> = None;
+    let mut zero_sell_loss = false;
+
+    for (s, c) in [(si, ci), (so, co)] {
+        if s > Multiplier::ZERO {
+            if let Some(mg) = margin_pct_of(s, c) {
+                worst_mg = Some(worst_mg.map_or(mg, |cur| cur.min(mg)));
+            }
+            if c > s {
+                let ratio = c.to_f64() / s.to_f64();
+                if ratio > worst_ratio {
+                    worst_ratio = ratio;
+                    loss_pair = Some((s, c));
+                }
+            }
+        } else if c > s {
+            zero_sell_loss = true;
+            loss_pair = Some((s, c));
+            worst_ratio = f64::INFINITY;
+        }
+    }
+
+    if let Some((ls, lc)) = loss_pair {
+        let (action_kind, short_tip) = ctx.stop_model_action();
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "loss|tok|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "loss",
+            severity: "danger",
+            badge: fmt_loss_badge(ls, lc),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: sell_disp,
+            cost_display: cost_disp,
+            margin_pct: if zero_sell_loss { None } else { worst_mg },
+            cost_source,
+            action_kind,
+            short_tip: short_tip.into(),
+        });
+    } else if let Some(mg) = worst_mg
+        && mg < ctx.thin_threshold
+    {
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "thin|tok|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "thin_margin",
+            severity: "warn",
+            badge: format!("毛利 {mg:.1}%"),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: sell_disp,
+            cost_display: cost_disp,
+            margin_pct: Some(mg),
+            cost_source,
+            action_kind: "open_account_models",
+            short_tip: "毛利偏薄，关注上游调价".into(),
+        });
+    }
+
+    // 独立检测缓存读 / 缓存写倒挂（定点 5% 容差，避免浮点误差）。
+    let cache_checks = [
+        ("cr", "缓读倒挂", "读", sell_cr, up_cr_raw),
+        ("cw", "缓写倒挂", "写", sell_cw, up_cw_raw),
+    ];
+    for (suffix, badge, prefix, sell_opt, up_opt) in cache_checks {
+        let (Some(s), Some((up_base, up_cur, is_manual))) = (sell_opt, up_opt) else {
+            continue;
+        };
+        if s <= Multiplier::ZERO || up_base <= Multiplier::ZERO {
+            continue;
+        }
+        let Some(c) = convert_cost_to_usd(up_base.mul_ceil(ctx.eff_mult), up_cur, ctx.cny_per_usd)
+        else {
+            continue;
+        };
+        if exceeds_with_5pct_tolerance(c, s) {
+            let (action_kind, short_tip) = ctx.stop_model_action();
+            push_item(ProfitAuditFinding {
+                id: format!(
+                    "cache_loss|{suffix}|{}|{}",
+                    ctx.target.target.id,
+                    ctx.logical_name.to_ascii_lowercase()
+                ),
+                kind: "cache_loss",
+                severity: "orange",
+                badge: badge.into(),
+                group_id: ctx.group_id.into(),
+                group_name: ctx.group_name.into(),
+                model_name: ctx.logical_name.into(),
+                upstream_model: ctx.target.target.upstream_model.clone(),
+                account_id: ctx.acc.id.clone(),
+                account_name: ctx.acc.name.clone(),
+                account_auto_sync: ctx.acc.auto_sync,
+                target_id: ctx.target.target.id.clone(),
+                sell_display: format!("{prefix} {}", fmt_usd_short(s)),
+                cost_display: format!("{prefix} {}", fmt_usd_short(c)),
+                margin_pct: margin_pct_of(s, c),
+                cost_source: if is_manual { "manual" } else { "upstream" },
+                action_kind,
+                short_tip: if ctx.acc.auto_sync {
+                    short_tip.into()
+                } else {
+                    "缓存成本高于售价（超 5% 容差）".into()
+                },
+            });
+        }
+    }
+
+    true
+}
+
+fn push_missing_upstream_token(
+    ctx: &ModelEvalCtx<'_>,
+    sell_in: Option<Multiplier>,
+    sell_out: Option<Multiplier>,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) {
+    push_item(ProfitAuditFinding {
+        id: format!(
+            "blind|up_tok|{}|{}",
+            ctx.target.target.id,
+            ctx.logical_name.to_ascii_lowercase()
+        ),
+        kind: "blind_spot",
+        severity: "neutral",
+        badge: "缺上游成本价".into(),
+        group_id: ctx.group_id.into(),
+        group_name: ctx.group_name.into(),
+        model_name: ctx.logical_name.into(),
+        upstream_model: ctx.target.target.upstream_model.clone(),
+        account_id: ctx.acc.id.clone(),
+        account_name: ctx.acc.name.clone(),
+        account_auto_sync: ctx.acc.auto_sync,
+        target_id: ctx.target.target.id.clone(),
+        sell_display: fmt_pair_usd(sell_in, sell_out),
+        cost_display: "未采价".into(),
+        margin_pct: None,
+        cost_source: "multiplier",
+        action_kind: "open_account_models",
+        short_tip: "请先同步上游报价或手动填写成本价".into(),
+    });
+}
+
+fn evaluate_per_call_model(
+    ctx: &ModelEvalCtx<'_>,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) -> bool {
+    let unit = if ctx.dm.quote.billing_mode == PriceBillingMode::Image {
+        "/张"
+    } else {
+        "/次"
+    };
+    let down_has_any =
+        ctx.dm.quote.call_price.is_some() || !ctx.dm.quote.call_price_tiers.is_empty();
+    if !down_has_any {
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "unpriced|call|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "unpriced",
+            severity: "orange",
+            badge: "下游无定价".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: "未定价".into(),
+            cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            margin_pct: None,
+            cost_source: upstream_cost_source_hint(ctx.target),
+            action_kind: "open_groups",
+            short_tip: "下游未配置按次/图片售价".into(),
+        });
+        return false;
+    }
+
+    let up_base_opt = ctx.target.base_call_price();
+    let up_has_any =
+        up_base_opt.is_some() || !ctx.target.upstream_price.call_price_tiers.is_empty();
+    if !up_has_any {
+        let sell_hint = conservative_default_call_price(&ctx.dm.quote)
+            .map(|p| format!("{}{unit}", fmt_usd_short(mul_floor(p, ctx.down_model_mult))))
+            .unwrap_or_else(|| "已定价".into());
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "blind|up_call|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "blind_spot",
+            severity: "neutral",
+            badge: "缺上游按次价".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: sell_hint,
+            cost_display: "未采价".into(),
+            margin_pct: None,
+            cost_source: "multiplier",
+            action_kind: "open_account_models",
+            short_tip: "请先同步按次价或手动填写成本价".into(),
+        });
+        return false;
+    }
+
+    let upstream_default_base = ctx
+        .target
+        .upstream_call_price
+        .or(ctx.target.upstream_price.call_price);
+    let mut compared_any = false;
+    if !ctx.dm.quote.call_price_tiers.is_empty() {
+        for (tier, &down_base) in &ctx.dm.quote.call_price_tiers {
+            if down_base < Multiplier::ZERO {
+                continue;
+            }
+            let (up_base, cost_source) = if let Some(manual) = ctx.target.manual_call_price {
+                (manual, "manual")
+            } else if let Some(&tier_price) = ctx.target.upstream_price.call_price_tiers.get(tier) {
+                (tier_price, "upstream")
+            } else if let Some(def) = upstream_default_base {
+                (def, "upstream")
+            } else {
+                continue;
+            };
+            if up_base <= Multiplier::ZERO {
+                continue;
+            }
+            compared_any = true;
+            let sell = mul_floor(down_base, ctx.down_model_mult);
+            let cost = up_base.mul_ceil(ctx.eff_mult);
+            evaluate_unit_pair(ctx, tier, unit, sell, cost, cost_source, push_item);
+        }
+    } else if let (Some(down_base), Some((up_base, src))) =
+        (conservative_default_call_price(&ctx.dm.quote), up_base_opt)
+        && down_base >= Multiplier::ZERO
+        && up_base > Multiplier::ZERO
+    {
+        compared_any = true;
+        let sell = mul_floor(down_base, ctx.down_model_mult);
+        let cost = up_base.mul_ceil(ctx.eff_mult);
+        evaluate_unit_pair(ctx, "", unit, sell, cost, src.as_str(), push_item);
+    }
+
+    if !compared_any {
+        push_tier_mismatch(ctx, "call", push_item);
+    }
+    compared_any
+}
+
+fn evaluate_video_model(
+    ctx: &ModelEvalCtx<'_>,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) -> bool {
+    let unit = "/秒";
+    let down_has_any =
+        ctx.dm.quote.video_per_sec.is_some() || !ctx.dm.quote.video_price_tiers.is_empty();
+    if !down_has_any {
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "unpriced|vid|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "unpriced",
+            severity: "orange",
+            badge: "下游无定价".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: "未定价".into(),
+            cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            margin_pct: None,
+            cost_source: upstream_cost_source_hint(ctx.target),
+            action_kind: "open_groups",
+            short_tip: "下游未配置视频按秒售价".into(),
+        });
+        return false;
+    }
+
+    let up_has_any = ctx.target.upstream_price.has_any_video_price();
+    if !up_has_any {
+        let sell_hint = ctx
+            .dm
+            .quote
+            .video_per_sec
+            .or_else(|| ctx.dm.quote.video_price_tiers.values().next().copied())
+            .map(|p| format!("{}{unit}", fmt_usd_short(mul_floor(p, ctx.down_model_mult))))
+            .unwrap_or_else(|| "已定价".into());
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "blind|up_vid|{}|{}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "blind_spot",
+            severity: "neutral",
+            badge: "缺上游视频价".into(),
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: sell_hint,
+            cost_display: "未采价".into(),
+            margin_pct: None,
+            cost_source: "multiplier",
+            action_kind: "open_account_models",
+            short_tip: "请先同步上游视频按秒单价".into(),
+        });
+        return false;
+    }
+
+    let mut compared_any = false;
+    if !ctx.dm.quote.video_price_tiers.is_empty() {
+        for (tier, &down_base) in &ctx.dm.quote.video_price_tiers {
+            if down_base < Multiplier::ZERO {
+                continue;
+            }
+            let Some(up_base) = ctx
+                .target
+                .upstream_price
+                .video_price_tiers
+                .get(tier)
+                .copied()
+                .or(ctx.target.upstream_price.video_per_sec)
+            else {
+                continue;
+            };
+            if up_base <= Multiplier::ZERO {
+                continue;
+            }
+            compared_any = true;
+            let sell = mul_floor(down_base, ctx.down_model_mult);
+            let cost = up_base.mul_ceil(ctx.eff_mult);
+            evaluate_unit_pair(ctx, tier, unit, sell, cost, "upstream", push_item);
+        }
+    } else if let (Some(down_base), Some(up_base)) = (
+        ctx.dm.quote.video_per_sec,
+        ctx.target.upstream_price.video_per_sec,
+    ) && down_base >= Multiplier::ZERO
+        && up_base > Multiplier::ZERO
+    {
+        compared_any = true;
+        let sell = mul_floor(down_base, ctx.down_model_mult);
+        let cost = up_base.mul_ceil(ctx.eff_mult);
+        evaluate_unit_pair(ctx, "", unit, sell, cost, "upstream", push_item);
+    }
+
+    if !compared_any {
+        push_tier_mismatch(ctx, "vid", push_item);
+    }
+    compared_any
+}
+
+fn push_tier_mismatch(
+    ctx: &ModelEvalCtx<'_>,
+    kind_tag: &str,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) {
+    push_item(ProfitAuditFinding {
+        id: format!(
+            "blind|tier_mismatch|{kind_tag}|{}|{}",
+            ctx.target.target.id,
+            ctx.logical_name.to_ascii_lowercase()
+        ),
+        kind: "blind_spot",
+        severity: "neutral",
+        badge: "档位未对齐".into(),
+        group_id: ctx.group_id.into(),
+        group_name: ctx.group_name.into(),
+        model_name: ctx.logical_name.into(),
+        upstream_model: ctx.target.target.upstream_model.clone(),
+        account_id: ctx.acc.id.clone(),
+        account_name: ctx.acc.name.clone(),
+        account_auto_sync: ctx.acc.auto_sync,
+        target_id: ctx.target.target.id.clone(),
+        sell_display: "有分档".into(),
+        cost_display: "无对应档".into(),
+        margin_pct: None,
+        cost_source: upstream_cost_source_hint(ctx.target),
+        action_kind: "open_account_models",
+        short_tip: "上下游分档键不重合，请核对分档或补默认价".into(),
+    });
+}
+
+fn evaluate_unit_pair(
+    ctx: &ModelEvalCtx<'_>,
+    tier: &str,
+    unit: &str,
+    sell: Multiplier,
+    cost: Multiplier,
+    cost_source: &'static str,
+    push_item: &mut impl FnMut(ProfitAuditFinding),
+) {
+    let tier_key = tier.to_ascii_lowercase();
+    let tier_label = tier.to_ascii_uppercase();
+    let mg = margin_pct_of(sell, cost);
+    if cost > sell {
+        let base_badge = fmt_loss_badge(sell, cost);
+        let badge = if tier_label.is_empty() {
+            base_badge
+        } else {
+            format!("{tier_label} {base_badge}")
+        };
+        let (action_kind, short_tip) = ctx.stop_model_action();
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "loss|unit|{}|{}|{tier_key}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "loss",
+            severity: "danger",
+            badge,
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: format!("{}{unit}", fmt_usd_short(sell)),
+            cost_display: format!("{}{unit}", fmt_usd_short(cost)),
+            margin_pct: mg,
+            cost_source,
+            action_kind,
+            short_tip: short_tip.into(),
+        });
+    } else if let Some(m) = mg
+        && m < ctx.thin_threshold
+    {
+        let badge = if tier_label.is_empty() {
+            format!("毛利 {m:.1}%")
+        } else {
+            format!("{tier_label} 毛利 {m:.1}%")
+        };
+        push_item(ProfitAuditFinding {
+            id: format!(
+                "thin|unit|{}|{}|{tier_key}",
+                ctx.target.target.id,
+                ctx.logical_name.to_ascii_lowercase()
+            ),
+            kind: "thin_margin",
+            severity: "warn",
+            badge,
+            group_id: ctx.group_id.into(),
+            group_name: ctx.group_name.into(),
+            model_name: ctx.logical_name.into(),
+            upstream_model: ctx.target.target.upstream_model.clone(),
+            account_id: ctx.acc.id.clone(),
+            account_name: ctx.acc.name.clone(),
+            account_auto_sync: ctx.acc.auto_sync,
+            target_id: ctx.target.target.id.clone(),
+            sell_display: format!("{}{unit}", fmt_usd_short(sell)),
+            cost_display: format!("{}{unit}", fmt_usd_short(cost)),
+            margin_pct: Some(m),
+            cost_source,
+            action_kind: "open_account_models",
+            short_tip: "毛利偏薄，关注上游涨价".into(),
+        });
+    }
+}
+
+fn exceeds_with_5pct_tolerance(cost: Multiplier, sell: Multiplier) -> bool {
+    (cost.raw() as i128) * 100 > (sell.raw() as i128) * 105
+}
+
+fn has_explicit_binding(group: &crate::domain::Group) -> bool {
+    group.downstream_group_id.is_some()
+        || group
+            .downstream_group_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn binding_label(group: &crate::domain::Group) -> String {
+    if let Some(id) = group.downstream_group_id {
+        format!("ID={id}")
+    } else if let Some(name) = group
+        .downstream_group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        name.to_string()
+    } else {
+        "未指定".into()
+    }
+}
+
+fn upstream_cost_source_hint(target: &TargetView) -> &'static str {
+    if target.manual_call_price.is_some() || target.manual_token_prices.is_any_set() {
+        "manual"
+    } else if target.upstream_call_price.is_some()
+        || target.upstream_price.has_token_prices()
+        || target.upstream_price.has_any_call_price()
+        || target.upstream_price.has_any_video_price()
+    {
+        "upstream"
+    } else {
+        "multiplier"
+    }
+}
+
+fn format_upstream_cost_hint(
+    target: &TargetView,
+    eff_mult: Multiplier,
+    cny_per_usd: Multiplier,
+) -> String {
+    if let (Some((in_b, in_c, _)), Some((out_b, out_c, _))) = (
+        target.effective_token_input(),
+        target.effective_token_output(),
+    ) {
+        let ci = convert_cost_to_usd(in_b.mul_ceil(eff_mult), in_c, cny_per_usd);
+        let co = convert_cost_to_usd(out_b.mul_ceil(eff_mult), out_c, cny_per_usd);
+        if ci.is_some() || co.is_some() {
+            return fmt_pair_usd(ci, co);
+        }
+    }
+    if let Some((call_b, _)) = target.base_call_price() {
+        return format!("{}/次", fmt_usd_short(call_b.mul_ceil(eff_mult)));
+    }
+    if let Some(vps) = target.upstream_price.video_per_sec {
+        return format!("{}/秒", fmt_usd_short(vps.mul_ceil(eff_mult)));
+    }
+    format!("{eff_mult}x")
+}
+
+fn fmt_usd_short(v: Multiplier) -> String {
+    let f = v.to_f64();
+    if f >= 1.0 {
+        format!("${f:.2}")
+    } else if f >= 0.01 {
+        format!("${f:.3}")
+    } else {
+        format!("${f:.4}")
+    }
+}
+
+fn fmt_pair_usd(inp: Option<Multiplier>, outp: Option<Multiplier>) -> String {
+    match (inp, outp) {
+        (Some(i), Some(o)) => format!("{} / {}", fmt_usd_short(i), fmt_usd_short(o)),
+        (Some(i), None) => format!("入 {}", fmt_usd_short(i)),
+        (None, Some(o)) => format!("出 {}", fmt_usd_short(o)),
+        (None, None) => "—".into(),
+    }
+}
+
+fn fmt_loss_badge(sell: Multiplier, cost: Multiplier) -> String {
+    if sell > Multiplier::ZERO {
+        let ratio = cost.to_f64() / sell.to_f64();
+        if ratio >= 1.95 {
+            return format!("亏 {ratio:.1}x");
+        }
+        let loss_pct = (ratio - 1.0) * 100.0;
+        return format!("亏 {loss_pct:.0}%");
+    }
+    "亏本倒挂".into()
+}
+
+fn margin_pct_of(sell: Multiplier, cost: Multiplier) -> Option<f64> {
+    if sell <= Multiplier::ZERO {
+        return None;
+    }
+    let s = sell.to_f64();
+    let c = cost.to_f64();
+    Some((((s - c) / s) * 1000.0).round() / 10.0)
+}
+
+fn severity_rank(kind: &str) -> u8 {
+    match kind {
+        "loss" => 0,
+        "unpriced" => 1,
+        "cache_loss" => 2,
+        "guardrail" => 3,
+        "thin_margin" => 4,
+        "blind_spot" => 5,
+        _ => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::config::{GroupView, LogicalModelView};
+    use crate::domain::{
+        DispatchTarget, Group, Limits, LogicalModel, MultiplierMode, Protocol, SchedulingWeights,
+    };
+    use crate::multiplier::probe::{ManualTokenPrices, ModelPriceQuote};
+    use crate::storage::store::MultiplierSnapshotRow;
+
+    fn m(s: &str) -> Multiplier {
+        Multiplier::parse(s).unwrap()
+    }
+
+    fn make_group(id: &str, name: &str, limit: &str, enforce: bool) -> Group {
+        Group {
+            id: id.into(),
+            name: name.into(),
+            key_prefix: "ak_test".into(),
+            key_digest_hex: "0".repeat(64),
+            multiplier_limit: m(limit),
+            weights: SchedulingWeights::default(),
+            queue_capacity: 10,
+            max_wait_secs: 0,
+            allow_degrade: false,
+            allow_managed_background: false,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: enforce,
+            call_price_limit: None,
+            per_call_lowest_price_first: false,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn make_account(
+        id: &str,
+        group_id: Option<&str>,
+        name: &str,
+        enabled: bool,
+        mult: &str,
+        auto_sync: bool,
+    ) -> Account {
+        Account {
+            id: id.into(),
+            group_id: group_id.map(str::to_string),
+            name: name.into(),
+            base_url: "https://upstream.example.com".into(),
+            management_url: None,
+            preferred_protocol: Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: m(mult),
+            hide_original: false,
+            auto_sync,
+            is_backup: false,
+            limits: Limits::default(),
+            enabled,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn make_target(
+        id: &str,
+        model_id: &str,
+        account: Arc<Account>,
+        upstream_model: &str,
+        enabled: bool,
+        upstream_call_price: Option<Multiplier>,
+        manual_call_price: Option<Multiplier>,
+        manual_token_prices: ManualTokenPrices,
+        upstream_price: ModelPriceQuote,
+    ) -> Arc<TargetView> {
+        Arc::new(TargetView {
+            target: DispatchTarget {
+                id: id.into(),
+                logical_model_id: model_id.into(),
+                account_id: account.id.clone(),
+                upstream_model: upstream_model.into(),
+                limits: Limits::default(),
+                enabled,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+            },
+            priority: account.default_priority,
+            account,
+            upstream_call_price,
+            manual_call_price,
+            manual_token_prices,
+            media_capabilities: None,
+            upstream_price,
+        })
+    }
+
+    fn make_model_view(
+        id: &str,
+        group_id: &str,
+        name: &str,
+        enabled: bool,
+        targets: Vec<Arc<TargetView>>,
+    ) -> Arc<LogicalModelView> {
+        Arc::new(LogicalModelView {
+            model: LogicalModel {
+                id: id.into(),
+                group_id: group_id.into(),
+                name: name.into(),
+                enabled,
+                call_price_limit: None,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+            },
+            targets,
+            exposed: true,
+            aliases: Vec::new(),
+        })
+    }
+
+    fn token_quote(inp: &str, out: &str, cr: Option<&str>, cw: Option<&str>) -> ModelPriceQuote {
+        ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: Some("USD".into()),
+            input_per_mtok: Some(m(inp)),
+            output_per_mtok: Some(m(out)),
+            cache_read_per_mtok: cr.map(m),
+            cache_write_per_mtok: cw.map(m),
+            ..ModelPriceQuote::default()
+        }
+    }
+
+    fn down_cfg(enabled: bool) -> downstream::Config {
+        downstream::Config {
+            enabled,
+            base_url: "https://down.example.com".into(),
+            cny_per_usd: m("7.2"),
+            ..downstream::Config::default()
+        }
+    }
+
+    fn down_group(
+        id: i64,
+        name: &str,
+        rate: &str,
+        models: Vec<(&str, ModelPriceQuote)>,
+    ) -> DownstreamGroup {
+        let mut map = HashMap::new();
+        for (mname, quote) in models {
+            map.insert(
+                mname.to_ascii_lowercase(),
+                DownstreamModel {
+                    name: mname.into(),
+                    quote,
+                },
+            );
+        }
+        DownstreamGroup {
+            id,
+            name: name.into(),
+            platform: "openai".into(),
+            rate_multiplier: m(rate),
+            peak: None,
+            image_rate_independent: false,
+            image_rate_multiplier: None,
+            video_rate_independent: false,
+            video_rate_multiplier: None,
+            tool_rate_independent: false,
+            tool_rate_multiplier: None,
+            models: map,
+        }
+    }
+
+    #[test]
+    fn excludes_disabled_accounts_empty_groups_unassigned_and_disabled_models() {
+        let now = 1_700_000_000;
+        let g_active = make_group("g1", "GPT-Main", "1.0", true);
+        let g_only_disabled = make_group("g2", "Disabled-Group", "1.0", false);
+
+        let a_enabled = Arc::new(make_account(
+            "a1",
+            Some("g1"),
+            "启用健康号",
+            true,
+            "0.5",
+            false,
+        ));
+        let a_disabled = Arc::new(make_account(
+            "a2",
+            Some("g1"),
+            "停用亏本号",
+            false,
+            "9.0",
+            false,
+        ));
+        let a_in_empty = Arc::new(make_account(
+            "a3",
+            Some("g2"),
+            "停用组号",
+            false,
+            "9.0",
+            false,
+        ));
+        let a_unassigned = Arc::new(make_account("a4", None, "未分配启用号", true, "9.0", false));
+
+        let t_ok = make_target(
+            "t1",
+            "m1",
+            a_enabled.clone(),
+            "gpt-5",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("2", "10", None, None),
+        );
+        let t_disabled_target = make_target(
+            "t2",
+            "m1",
+            a_enabled.clone(),
+            "gpt-5-old",
+            false,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("100", "200", None, None),
+        );
+        let t_from_disabled_acc = make_target(
+            "t3",
+            "m1",
+            a_disabled.clone(),
+            "gpt-5",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("100", "200", None, None),
+        );
+        let t_disabled_model = make_target(
+            "t4",
+            "m2",
+            a_enabled.clone(),
+            "gpt-disabled",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("100", "200", None, None),
+        );
+
+        let mut models_g1 = HashMap::new();
+        models_g1.insert(
+            "gpt-5".into(),
+            make_model_view(
+                "m1",
+                "g1",
+                "gpt-5",
+                true,
+                vec![t_ok, t_disabled_target, t_from_disabled_acc],
+            ),
+        );
+        models_g1.insert(
+            "gpt-disabled".into(),
+            make_model_view("m2", "g1", "gpt-disabled", false, vec![t_disabled_model]),
+        );
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![
+                Arc::new(GroupView {
+                    group: g_active,
+                    models: models_g1,
+                }),
+                Arc::new(GroupView {
+                    group: g_only_disabled,
+                    models: HashMap::new(),
+                }),
+            ],
+        };
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "GPT-Main",
+                "1.0",
+                vec![("gpt-5", token_quote("2", "10", None, None))],
+            )],
+            now,
+        );
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[
+                (*a_enabled).clone(),
+                (*a_disabled).clone(),
+                (*a_in_empty).clone(),
+                (*a_unassigned).clone(),
+            ],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert_eq!(report.health_status, "healthy");
+        assert_eq!(report.counts.groups_checked, 1);
+        assert_eq!(report.counts.accounts_checked, 1);
+        assert_eq!(report.counts.active_models_checked, 1);
+        assert!(
+            report.items.is_empty(),
+            "unexpected items: {:?}",
+            report.items
+        );
+    }
+
+    #[test]
+    fn detects_token_loss_thin_margin_cache_loss_and_auto_sync_action() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Claude", "1.0", true);
+        let a_manual = Arc::new(make_account("a1", Some("g1"), "手动号", true, "1.0", false));
+        let a_auto = Arc::new(make_account("a2", Some("g1"), "托管号", true, "1.0", true));
+
+        let t_loss = make_target(
+            "t1",
+            "m1",
+            a_manual.clone(),
+            "claude-loss",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("5", "20", Some("0.1"), None),
+        );
+        let t_auto_loss = make_target(
+            "t2",
+            "m1",
+            a_auto.clone(),
+            "claude-loss",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("5", "20", None, None),
+        );
+        let t_thin = make_target(
+            "t3",
+            "m2",
+            a_manual.clone(),
+            "claude-thin",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("1.9", "10", Some("0.105"), None),
+        );
+        let t_cache = make_target(
+            "t4",
+            "m3",
+            a_manual.clone(),
+            "claude-cache",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("1", "5", Some("0.12"), None),
+        );
+
+        let mut models = HashMap::new();
+        models.insert(
+            "claude-loss".into(),
+            make_model_view("m1", "g1", "claude-loss", true, vec![t_loss, t_auto_loss]),
+        );
+        models.insert(
+            "claude-thin".into(),
+            make_model_view("m2", "g1", "claude-thin", true, vec![t_thin]),
+        );
+        models.insert(
+            "claude-cache".into(),
+            make_model_view("m3", "g1", "claude-cache", true, vec![t_cache]),
+        );
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "Claude",
+                "1.0",
+                vec![
+                    ("claude-loss", token_quote("2", "10", Some("0.2"), None)),
+                    ("claude-thin", token_quote("2", "12", Some("0.10"), None)),
+                    ("claude-cache", token_quote("2", "12", Some("0.10"), None)),
+                ],
+            )],
+            now,
+        );
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[(*a_manual).clone(), (*a_auto).clone()],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert_eq!(report.health_status, "critical");
+        assert_eq!(report.counts.loss_count, 2);
+        assert_eq!(report.counts.thin_margin_count, 1);
+        assert_eq!(report.counts.cache_loss_count, 1);
+
+        let manual_loss = report.items.iter().find(|i| i.target_id == "t1").unwrap();
+        assert_eq!(manual_loss.action_kind, "stop_loss_model");
+        assert_eq!(manual_loss.badge, "亏 2.5x");
+
+        let auto_loss = report.items.iter().find(|i| i.target_id == "t2").unwrap();
+        assert_eq!(auto_loss.action_kind, "open_account");
+
+        // 0.105 vs 0.10 恰好 5% 容差边界，不应误报缓存倒挂
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t3" && i.kind == "cache_loss")
+        );
+        let cache = report
+            .items
+            .iter()
+            .find(|i| i.target_id == "t4" && i.kind == "cache_loss")
+            .unwrap();
+        assert_eq!(cache.badge, "缓读倒挂");
+        assert_eq!(cache.action_kind, "stop_loss_model");
+    }
+
+    #[test]
+    fn detects_image_tiers_video_tiers_unpriced_missing_cost_and_guardrails() {
+        let now = 1_700_000_000;
+        let mut g = make_group("g1", "Media", "1.0", false);
+        g.downstream_group_id = Some(99);
+        let a = Arc::new(make_account("a1", Some("g1"), "媒体号", true, "1.0", false));
+
+        let g2 = make_group("g2", "Media2", "1.0", true);
+        let a2 = Arc::new(make_account(
+            "a2",
+            Some("g2"),
+            "媒体号2",
+            true,
+            "1.0",
+            false,
+        ));
+
+        let mut up_img_tiers = BTreeMap::new();
+        up_img_tiers.insert("1k".into(), m("0.04"));
+        up_img_tiers.insert("4k".into(), m("0.12"));
+        let t_img = make_target(
+            "t_img",
+            "m_img",
+            a2.clone(),
+            "img-pro",
+            true,
+            Some(m("0.04")),
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.04")),
+                call_price_tiers: up_img_tiers,
+                ..ModelPriceQuote::default()
+            },
+        );
+
+        let mut up_vid_tiers = BTreeMap::new();
+        up_vid_tiers.insert("720p".into(), m("0.20"));
+        let t_vid = make_target(
+            "t_vid",
+            "m_vid",
+            a2.clone(),
+            "vid-pro",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_price_tiers: up_vid_tiers,
+                ..ModelPriceQuote::default()
+            },
+        );
+
+        let t_unpriced = make_target(
+            "t_unp",
+            "m_unp",
+            a2.clone(),
+            "unknown-model",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote::default(),
+        );
+        let t_missing_cost = make_target(
+            "t_miss",
+            "m_miss",
+            a2.clone(),
+            "tok-no-cost",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote::default(),
+        );
+
+        let mut models_g2 = HashMap::new();
+        models_g2.insert(
+            "img-pro".into(),
+            make_model_view("m_img", "g2", "img-pro", true, vec![t_img]),
+        );
+        models_g2.insert(
+            "vid-pro".into(),
+            make_model_view("m_vid", "g2", "vid-pro", true, vec![t_vid]),
+        );
+        models_g2.insert(
+            "unknown-model".into(),
+            make_model_view("m_unp", "g2", "unknown-model", true, vec![t_unpriced]),
+        );
+        models_g2.insert(
+            "tok-no-cost".into(),
+            make_model_view("m_miss", "g2", "tok-no-cost", true, vec![t_missing_cost]),
+        );
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![
+                Arc::new(GroupView {
+                    group: g,
+                    models: HashMap::new(),
+                }),
+                Arc::new(GroupView {
+                    group: g2,
+                    models: models_g2,
+                }),
+            ],
+        };
+
+        let mut down_img_tiers = BTreeMap::new();
+        down_img_tiers.insert("1k".into(), m("0.10"));
+        down_img_tiers.insert("4k".into(), m("0.08"));
+        let mut down_vid_tiers = BTreeMap::new();
+        down_vid_tiers.insert("720p".into(), m("0.15"));
+
+        let cfg = down_cfg(true);
+        // 故意设为过期快照
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                2,
+                "Media2",
+                "1.0",
+                vec![
+                    (
+                        "img-pro",
+                        ModelPriceQuote {
+                            billing_mode: PriceBillingMode::Image,
+                            call_price: Some(m("0.08")),
+                            call_price_tiers: down_img_tiers,
+                            ..ModelPriceQuote::default()
+                        },
+                    ),
+                    (
+                        "vid-pro",
+                        ModelPriceQuote {
+                            billing_mode: PriceBillingMode::Video,
+                            video_price_tiers: down_vid_tiers,
+                            ..ModelPriceQuote::default()
+                        },
+                    ),
+                    ("tok-no-cost", token_quote("2", "8", None, None)),
+                ],
+            )],
+            now - 10_000,
+        );
+
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[(*a).clone(), (*a2).clone()],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert!(report.downstream_stale);
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.badge == "下游已过期" && i.kind == "guardrail")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.badge == "未开价格门控" && i.group_id == "g1")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.badge == "下游绑定失效" && i.group_id == "g1")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_img" && i.badge.starts_with("4K 亏"))
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_vid" && i.badge.starts_with("720P 亏"))
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_unp" && i.badge == "下游无定价")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_miss" && i.badge == "缺上游成本价")
+        );
+    }
+
+    #[test]
+    fn detects_account_multiplier_loss_and_stale_or_unknown_blind_spots_without_false_positive() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "GPT", "1.0", true);
+        // 低基准价高倍率且模型完整定价 → 不应误报整账号倍率亏
+        let a_priced = Arc::new(make_account(
+            "a_priced",
+            Some("g1"),
+            "低基高倍",
+            true,
+            "1.5",
+            false,
+        ));
+        // 无完整定价且高倍率 → 应报整账号倍率亏
+        let a_over = Arc::new(make_account(
+            "a_over",
+            Some("g1"),
+            "超价号",
+            true,
+            "2.0",
+            false,
+        ));
+        // 自动倍率过期与未知
+        let mut a_stale = make_account("a_stale", Some("g1"), "过期号", true, "0.5", false);
+        a_stale.multiplier_mode = MultiplierMode::Sub2Api;
+        let mut a_unknown = make_account("a_unknown", Some("g1"), "未知号", true, "0.5", false);
+        a_unknown.multiplier_mode = MultiplierMode::Sub2Api;
+
+        let t_priced = make_target(
+            "t_p",
+            "m1",
+            a_priced.clone(),
+            "gpt-5",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("1", "4", None, None),
+        );
+        let mut models = HashMap::new();
+        models.insert(
+            "gpt-5".into(),
+            make_model_view("m1", "g1", "gpt-5", true, vec![t_priced]),
+        );
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "GPT",
+                "1.0",
+                vec![("gpt-5", token_quote("2", "8", None, None))],
+            )],
+            now,
+        );
+        let mult_reg = multiplier::Registry::new();
+        let all_accounts = vec![
+            (*a_priced).clone(),
+            (*a_over).clone(),
+            a_stale.clone(),
+            a_unknown.clone(),
+        ];
+        mult_reg.seed(
+            &all_accounts,
+            &[
+                MultiplierSnapshotRow {
+                    account_id: "a_stale".into(),
+                    multiplier: m("0.5"),
+                    source: MultiplierMode::Sub2Api,
+                    observed_at: Some(now - 600),
+                    refreshed_at: now - 600,
+                    status: "multiplier_stale".into(),
+                    stale_since: Some(now - 60),
+                    last_error: Some("timeout".into()),
+                },
+                MultiplierSnapshotRow {
+                    account_id: "a_unknown".into(),
+                    multiplier: m("0.5"),
+                    source: MultiplierMode::Sub2Api,
+                    observed_at: Some(now - 10_000),
+                    refreshed_at: now - 10_000,
+                    status: "multiplier_unknown".into(),
+                    stale_since: Some(now - 10_000),
+                    last_error: Some("timeout".into()),
+                },
+            ],
+            now,
+        );
+
+        let report = evaluate(
+            &config,
+            &all_accounts,
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| i.account_id == "a_priced" && i.kind == "loss"),
+            "fully priced low-base account should not trigger whole-account multiplier loss"
+        );
+        let over = report
+            .items
+            .iter()
+            .find(|i| i.account_id == "a_over" && i.kind == "loss")
+            .unwrap();
+        assert_eq!(over.action_kind, "disable_account");
+        assert_eq!(over.badge, "倍率亏 2.0x");
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.account_id == "a_stale" && i.badge == "倍率过期")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.account_id == "a_unknown" && i.badge == "倍率未知")
+        );
+    }
+
+    #[test]
+    fn checks_group_limit_when_downstream_disabled() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Main", "0.8", true);
+        let a_over = make_account("a1", Some("g1"), "超限号", true, "1.2", false);
+        let a_ok = make_account("a2", Some("g1"), "正常号", true, "0.5", false);
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView {
+                group: g,
+                models: HashMap::new(),
+            })],
+        };
+        let cfg = downstream::Config::default();
+        let snap = downstream::Snapshot::disabled();
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[a_over, a_ok],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert!(!report.downstream_configured);
+        assert!(!report.downstream_enabled);
+        assert_eq!(report.counts.loss_count, 1);
+        let item = &report.items[0];
+        assert_eq!(item.account_id, "a1");
+        assert_eq!(item.badge, "超倍率上限");
+        assert_eq!(item.action_kind, "disable_account");
+    }
+
+    #[test]
+    fn reports_tier_mismatch_zero_sell_loss_and_skips_independent_media_fallback() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Mixed", "1.0", true);
+        let a_img = Arc::new(make_account(
+            "a_img",
+            Some("g1"),
+            "独立生图号",
+            true,
+            "2.0",
+            false,
+        ));
+        let a_vid = Arc::new(make_account(
+            "a_vid",
+            Some("g1"),
+            "视频号",
+            true,
+            "1.0",
+            false,
+        ));
+        let a_tok = Arc::new(make_account(
+            "a_tok",
+            Some("g1"),
+            "免费输入号",
+            true,
+            "1.0",
+            false,
+        ));
+
+        // 1) 生图分档完全不重合，且开启 image_rate_independent → 报档位未对齐，不误报整账号倍率亏
+        let mut up_img_tiers = BTreeMap::new();
+        up_img_tiers.insert("hd".into(), m("0.05"));
+        let t_img = make_target(
+            "t_img_mis",
+            "m_img",
+            a_img.clone(),
+            "img-mis",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price_tiers: up_img_tiers,
+                ..ModelPriceQuote::default()
+            },
+        );
+
+        // 2) 视频分档完全不重合 → 报档位未对齐
+        let mut up_vid_tiers = BTreeMap::new();
+        up_vid_tiers.insert("480p".into(), m("0.10"));
+        let t_vid = make_target(
+            "t_vid_mis",
+            "m_vid",
+            a_vid.clone(),
+            "vid-mis",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_price_tiers: up_vid_tiers,
+                ..ModelPriceQuote::default()
+            },
+        );
+
+        // 3) Token 输入价 $0 而上游 > $0，输出有正毛利 → 应报 loss 且 margin_pct 为 None
+        let t_zero = make_target(
+            "t_zero",
+            "m_tok",
+            a_tok.clone(),
+            "tok-zero-in",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("0.5", "8", None, None),
+        );
+
+        let mut models = HashMap::new();
+        models.insert(
+            "img-mis".into(),
+            make_model_view("m_img", "g1", "img-mis", true, vec![t_img]),
+        );
+        models.insert(
+            "vid-mis".into(),
+            make_model_view("m_vid", "g1", "vid-mis", true, vec![t_vid]),
+        );
+        models.insert(
+            "tok-zero-in".into(),
+            make_model_view("m_tok", "g1", "tok-zero-in", true, vec![t_zero]),
+        );
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
+
+        let mut down_img_tiers = BTreeMap::new();
+        down_img_tiers.insert("4k".into(), m("0.12"));
+        let mut down_vid_tiers = BTreeMap::new();
+        down_vid_tiers.insert("1080p".into(), m("0.20"));
+        let mut dg = down_group(
+            1,
+            "Mixed",
+            "1.0",
+            vec![
+                (
+                    "img-mis",
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Image,
+                        call_price_tiers: down_img_tiers,
+                        ..ModelPriceQuote::default()
+                    },
+                ),
+                (
+                    "vid-mis",
+                    ModelPriceQuote {
+                        billing_mode: PriceBillingMode::Video,
+                        video_price_tiers: down_vid_tiers,
+                        ..ModelPriceQuote::default()
+                    },
+                ),
+                ("tok-zero-in", token_quote("0", "10", None, None)),
+            ],
+        );
+        dg.image_rate_independent = true;
+        dg.image_rate_multiplier = Some(m("1.0"));
+
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(&cfg, vec![dg], now);
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(
+            &config,
+            &[(*a_img).clone(), (*a_vid).clone(), (*a_tok).clone()],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            now,
+        );
+
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_img_mis" && i.badge == "档位未对齐")
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_vid_mis" && i.badge == "档位未对齐")
+        );
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| i.account_id == "a_img" && i.kind == "loss"),
+            "independent image rate account should not trigger base-multiplier fallback loss"
+        );
+        let zero_loss = report
+            .items
+            .iter()
+            .find(|i| i.target_id == "t_zero" && i.kind == "loss")
+            .unwrap();
+        assert_eq!(zero_loss.badge, "亏本倒挂");
+        assert_eq!(zero_loss.margin_pct, None);
+    }
+}

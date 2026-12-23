@@ -8467,6 +8467,28 @@ pub async fn refresh_downstream_pricing(
     Ok(Json(downstream_pricing_dto(&state, &cfg, token.is_some())))
 }
 
+#[derive(Deserialize)]
+pub struct ProfitAuditQuery {
+    #[serde(default)]
+    pub thin_margin_pct: Option<f64>,
+}
+
+/// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型。
+pub async fn profit_audit(
+    State(state): State<SharedState>,
+    _admin: Admin,
+    Query(query): Query<ProfitAuditQuery>,
+) -> AdminResult<Json<crate::profit_audit::ProfitAuditReport>> {
+    let thin_margin_pct = query
+        .thin_margin_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::profit_audit::DEFAULT_THIN_MARGIN_PCT);
+    let report = crate::profit_audit::build_report(&state, thin_margin_pct)
+        .await
+        .map_err(AdminError::internal)?;
+    Ok(Json(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

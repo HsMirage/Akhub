@@ -508,6 +508,15 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn from_groups_for_test(
+        cfg: &Config,
+        groups: Vec<DownstreamGroup>,
+        refreshed_at: i64,
+    ) -> Self {
+        Self::from_groups(cfg, groups, refreshed_at)
+    }
+
     fn from_groups(cfg: &Config, groups: Vec<DownstreamGroup>, refreshed_at: i64) -> Self {
         let mut by_id = HashMap::with_capacity(groups.len());
         let mut by_name = HashMap::with_capacity(groups.len());
@@ -2413,7 +2422,7 @@ pub fn parse_sub2api_downstream_plaza(body: &[u8]) -> Result<Vec<DownstreamGroup
 
 /// 保守默认按次售价：存在分档时取 `call_price` 与分档优选默认价（如 1K）的较小值，
 /// 用于无尺寸真实请求核价与调度视图展示，避免默认档倒挂亏本。
-fn conservative_default_call_price(quote: &ModelPriceQuote) -> Option<Multiplier> {
+pub(crate) fn conservative_default_call_price(quote: &ModelPriceQuote) -> Option<Multiplier> {
     if quote.call_price_tiers.is_empty() {
         return quote.call_price;
     }
@@ -2430,7 +2439,7 @@ fn conservative_default_call_price(quote: &ModelPriceQuote) -> Option<Multiplier
 }
 
 /// 定点乘法向下取整（用于下游售价保守估计，避免把售价高估 1 micro）。
-fn mul_floor(a: Multiplier, b: Multiplier) -> Multiplier {
+pub(crate) fn mul_floor(a: Multiplier, b: Multiplier) -> Multiplier {
     let product = (a.raw() as i128) * (b.raw() as i128);
     let rounded = product.div_euclid(SCALE as i128);
     Multiplier::from_raw(rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
@@ -2455,7 +2464,7 @@ pub(crate) fn convert_cost_to_usd(
 }
 
 /// 售价币种折算为 USD（向下取整，保守不高估售价）。
-fn convert_sell_to_usd(
+pub(crate) fn convert_sell_to_usd(
     amount: Multiplier,
     currency: &str,
     cny_per_usd: Multiplier,

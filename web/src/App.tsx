@@ -17,6 +17,7 @@ import {
   IconSearch,
   IconServer,
   IconSettings,
+  IconShield,
   IconSun,
 } from "./components/Icons";
 import type { Overview as OverviewData, UpdateStatus } from "./lib/types";
@@ -27,6 +28,7 @@ import { Overview } from "./pages/Overview";
 // 除首屏 Overview / Gate 外，其余页面与重型弹层按需代码分割，
 // 并在侧边栏悬停/聚焦时预加载，兼顾首屏下载体积与切页零卡顿。
 const PAGE_LOADERS: Partial<Record<Route, () => Promise<unknown>>> = {
+  profit: () => import("./pages/ProfitOverview"),
   groups: () => import("./pages/Groups"),
   accounts: () => import("./pages/Accounts"),
   targets: () => import("./pages/Targets"),
@@ -35,6 +37,9 @@ const PAGE_LOADERS: Partial<Record<Route, () => Promise<unknown>>> = {
   settings: () => import("./pages/SettingsPage"),
 };
 
+const ProfitOverview = lazy(() =>
+  import("./pages/ProfitOverview").then((m) => ({ default: m.ProfitOverview })),
+);
 const Groups = lazy(() => import("./pages/Groups").then((m) => ({ default: m.Groups })));
 const Accounts = lazy(() => import("./pages/Accounts").then((m) => ({ default: m.Accounts })));
 const Targets = lazy(() => import("./pages/Targets").then((m) => ({ default: m.Targets })));
@@ -179,6 +184,7 @@ const NAV_GROUPS: {
     label: "监控与分析",
     items: [
       { route: "overview", icon: <IconGauge /> },
+      { route: "profit", icon: <IconShield /> },
       { route: "targets", icon: <IconRoute /> },
       { route: "requests", icon: <IconList /> },
       { route: "cost", icon: <IconLayers /> },
@@ -196,6 +202,7 @@ const NAV_GROUPS: {
 
 const NAV_HINTS: Partial<Record<Route, string>> = {
   overview: "配置状态与近期流量",
+  profit: "仅统计已启用账号的亏本、漏定价与风控体检",
   groups: "调度硬边界与下游 Key",
   accounts: "上游凭据、模型命名与限制",
   targets: "按模型查看账号评分与可用性",
@@ -582,6 +589,15 @@ function Console({
               <Suspense fallback={<Skeleton rows={4} />}>
                 {route === "overview" && (
                   <Overview data={data} navigate={navigate} />
+                )}
+                {route === "profit" && (
+                  <ProfitOverview
+                    data={data}
+                    navigate={navigate}
+                    patch={patch}
+                    refreshSoon={refreshSoon}
+                    refreshTick={refreshTick}
+                  />
                 )}
                 {route === "groups" && (
                   <Groups data={data} refresh={refresh} patch={patch} refreshSoon={refreshSoon} />

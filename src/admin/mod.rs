@@ -260,6 +260,7 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/api/auth/login", post(login))
         .route("/admin/api/auth/logout", post(logout))
         .route("/admin/api/overview", get(r::overview))
+        .route("/admin/api/profit-audit", get(r::profit_audit))
         .route(
             "/admin/api/downstream-pricing",
             get(r::get_downstream_pricing).put(r::update_downstream_pricing),
