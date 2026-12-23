@@ -117,6 +117,69 @@ function exposedNames(row: AccountModel, hideOriginal: boolean): string[] {
     : [row.upstream_model];
 }
 
+function formatTieredUnitPrice(
+  base: string | null | undefined,
+  tiers: Record<string, string> | undefined,
+  unit: string,
+): string | null {
+  const entries = tiers ? Object.entries(tiers) : [];
+  if (base != null) {
+    return entries.length > 0
+      ? `${base}/${unit} (${entries.map(([tier, price]) => `${tier}:${price}`).join(" ")})`
+      : `${base}/${unit}`;
+  }
+  if (entries.length > 0) {
+    return entries.map(([tier, price]) => `${tier}: ${price}`).join(" · ");
+  }
+  return null;
+}
+
+function formatDownstreamPriceSummary(
+  row: AccountModel,
+  prefer: "call" | "video" | "token",
+  withTokenUnit = false,
+): string | null {
+  const callText = formatTieredUnitPrice(
+    row.downstream_call_price,
+    row.downstream_call_price_tiers,
+    "次",
+  );
+  const videoText = formatTieredUnitPrice(
+    row.downstream_video_per_sec,
+    row.downstream_video_price_tiers,
+    "秒",
+  );
+  const tokenBits = [
+    row.downstream_input_price != null || row.downstream_output_price != null
+      ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
+      : null,
+    row.downstream_cache_read_price != null
+      ? `缓读 $${row.downstream_cache_read_price}`
+      : null,
+    row.downstream_cache_write_price != null
+      ? `缓写 $${row.downstream_cache_write_price}`
+      : null,
+  ].filter(Boolean);
+  const tokenText =
+    tokenBits.length > 0
+      ? `${tokenBits.join(" · ")}${withTokenUnit ? "/MTok" : ""}`
+      : null;
+
+  const ordered =
+    prefer === "call"
+      ? [callText, videoText, tokenText]
+      : prefer === "video"
+        ? [videoText, callText, tokenText]
+        : [tokenText, callText, videoText];
+  return ordered.find((item): item is string => item != null) ?? null;
+}
+
+function downstreamPriceTitle(row: AccountModel): string {
+  return row.downstream_price_status == null
+    ? "参考下游 Sub2API 售价（当前分组未启用下游价格门控，仅展示）"
+    : "已从下游 Sub2API 自动拉取并对比的模型生效售价";
+}
+
 export function ModelSelectionDialog({
   account,
   data,
@@ -1750,6 +1813,18 @@ const ModelRow = memo(function ModelRow({
                       .join(" · ")}
                   </span>
                 )}
+              {(() => {
+                const down = formatDownstreamPriceSummary(row, "call");
+                return down ? (
+                  <span
+                    className="text-faint mono"
+                    style={{ fontSize: 10.5 }}
+                    title={downstreamPriceTitle(row)}
+                  >
+                    下游 {down}
+                  </span>
+                ) : null;
+              })()}
             </div>
           ) : row.effective_video_price != null || row.upstream_video_price != null ? (
             <div className="stack" style={{ gap: 2 }}>
@@ -1775,6 +1850,18 @@ const ModelRow = memo(function ModelRow({
                       .join(" · ")}
                   </span>
                 )}
+              {(() => {
+                const down = formatDownstreamPriceSummary(row, "video");
+                return down ? (
+                  <span
+                    className="text-faint mono"
+                    style={{ fontSize: 10.5 }}
+                    title={downstreamPriceTitle(row)}
+                  >
+                    下游 {down}
+                  </span>
+                ) : null;
+              })()}
             </div>
           ) : row.effective_input_price != null ||
             row.effective_output_price != null ||
@@ -1816,56 +1903,36 @@ const ModelRow = memo(function ModelRow({
                 基准 {row.manual_input_price ?? row.upstream_input_price ?? "—"}/
                 {row.manual_output_price ?? row.upstream_output_price ?? "—"} × {accountMultiplier}
               </span>
-              {(row.downstream_input_price != null ||
-                row.downstream_output_price != null ||
-                row.downstream_cache_read_price != null ||
-                row.downstream_cache_write_price != null) && (
-                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                  下游{" "}
-                  {[
-                    row.downstream_input_price != null || row.downstream_output_price != null
-                      ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
-                      : null,
-                    row.downstream_cache_read_price != null
-                      ? `缓读 $${row.downstream_cache_read_price}`
-                      : null,
-                    row.downstream_cache_write_price != null
-                      ? `缓写 $${row.downstream_cache_write_price}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-              )}
+              {(() => {
+                const down = formatDownstreamPriceSummary(row, "token");
+                return down ? (
+                  <span
+                    className="text-faint mono"
+                    style={{ fontSize: 10.5 }}
+                    title={downstreamPriceTitle(row)}
+                  >
+                    下游 {down}
+                  </span>
+                ) : null;
+              })()}
             </div>
           ) : (
             <div className="stack" style={{ gap: 2 }}>
               <span className="text-faint" style={{ fontSize: 12 }}>
                 未获取到单价
               </span>
-              {(row.downstream_input_price != null ||
-                row.downstream_output_price != null ||
-                row.downstream_cache_read_price != null ||
-                row.downstream_cache_write_price != null ||
-                row.downstream_call_price != null) && (
-                <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                  {row.downstream_call_price != null
-                    ? `下游 ${row.downstream_call_price}/次`
-                    : `下游 ${[
-                        row.downstream_input_price != null || row.downstream_output_price != null
-                          ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
-                          : null,
-                        row.downstream_cache_read_price != null
-                          ? `缓读 $${row.downstream_cache_read_price}`
-                          : null,
-                        row.downstream_cache_write_price != null
-                          ? `缓写 $${row.downstream_cache_write_price}`
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}`}
-                </span>
-              )}
+              {(() => {
+                const down = formatDownstreamPriceSummary(row, "call");
+                return down ? (
+                  <span
+                    className="text-faint mono"
+                    style={{ fontSize: 10.5 }}
+                    title={downstreamPriceTitle(row)}
+                  >
+                    下游 {down}
+                  </span>
+                ) : null;
+              })()}
             </div>
           )}
         </td>
@@ -2025,10 +2092,14 @@ const ModelRow = memo(function ModelRow({
                         ? editCallPrice.trim()
                         : (row.upstream_call_price ?? null);
                     const preview = computeEffectiveCallPrice(candidateBase, accountMultiplier);
+                    const down = formatDownstreamPriceSummary(row, "call", true);
+                    const downSuffix = down
+                      ? ` · ${row.downstream_price_status == null ? "参考下游" : "下游售价"}：${down}`
+                      : "";
                     if (preview !== null && candidateBase !== null) {
-                      return `有效单次价 ${preview}/次（基准 ${candidateBase} × 当前有效倍率 ${accountMultiplier}）`;
+                      return `有效单次价 ${preview}/次（基准 ${candidateBase} × 当前有效倍率 ${accountMultiplier}）${downSuffix}`;
                     }
-                    return "填写上游未乘倍率的单次基准价；调度与成本页会自动乘账号有效倍率横向比价";
+                    return `填写上游未乘倍率的单次基准价；调度与成本页会自动乘账号有效倍率横向比价${downSuffix}`;
                   })()}
                 </span>
               </div>
@@ -2206,26 +2277,11 @@ const ModelRow = memo(function ModelRow({
                         : `清空后将按上游 ${upCur} 报价与下游汇率在保存时重新折算`,
                     );
                   }
-                  if (
-                    row.downstream_input_price != null ||
-                    row.downstream_output_price != null ||
-                    row.downstream_cache_read_price != null ||
-                    row.downstream_cache_write_price != null
-                  ) {
-                    const downBits = [
-                      row.downstream_input_price != null || row.downstream_output_price != null
-                        ? `入 $${row.downstream_input_price ?? "—"} / 出 $${row.downstream_output_price ?? "—"}`
-                        : null,
-                      row.downstream_cache_read_price != null
-                        ? `缓读 $${row.downstream_cache_read_price}`
-                        : null,
-                      row.downstream_cache_write_price != null
-                        ? `缓写 $${row.downstream_cache_write_price}`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
-                    parts.push(`下游售价：${downBits}/MTok`);
+                  const down = formatDownstreamPriceSummary(row, "token", true);
+                  if (down) {
+                    parts.push(
+                      `${row.downstream_price_status == null ? "参考下游" : "下游售价"}：${down}`,
+                    );
                   }
                   return parts.length > 0
                     ? parts.join(" · ")
