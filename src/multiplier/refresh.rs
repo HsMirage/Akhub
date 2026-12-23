@@ -39,6 +39,7 @@ pub struct Scheduler {
     interval: Duration,
     due: HashMap<String, Instant>,
     failures: HashMap<String, u32>,
+    force_gen: HashMap<String, u64>,
 }
 
 impl Scheduler {
@@ -47,7 +48,13 @@ impl Scheduler {
             interval,
             due: HashMap::new(),
             failures: HashMap::new(),
+            force_gen: HashMap::new(),
         }
+    }
+
+    /// 返回该账号当前的 `force()` 代际号，用于区分领取任务后是否发生过新的强制刷新。
+    pub fn force_generation(&self, account_id: &str) -> u64 {
+        self.force_gen.get(account_id).copied().unwrap_or(0)
     }
 
     /// 后台改了刷新间隔后热更新；若间隔被缩短，立即收紧所有非退避账号的下次到期时刻，
@@ -124,29 +131,33 @@ impl Scheduler {
             .insert(account_id.to_string(), now + jitter(account_id, wait));
     }
 
-    /// 记录一次后台轮次的刷新结果：若探针在途期间管理员触发了 `force()`（`due > round_started`），
+    /// 记录一次后台轮次的刷新结果：若探针在途期间管理员触发了 `force()`（代际号推进或 `due > round_started`），
     /// 说明账号配置/凭据刚刚更新，丢弃旧在途结果以免覆盖插队排期或误增失败退避。
     pub fn record_round_outcome(
         &mut self,
         account_id: &str,
         ok: bool,
         permanent: bool,
+        claimed_force_gen: u64,
         round_started: Instant,
         now: Instant,
     ) {
-        if self
-            .due
-            .get(account_id)
-            .is_some_and(|existing| *existing > round_started)
+        if self.force_generation(account_id) != claimed_force_gen
+            || self
+                .due
+                .get(account_id)
+                .is_some_and(|existing| *existing > round_started)
         {
             return;
         }
         self.record_with_kind(account_id, ok, permanent, now);
     }
 
-    /// 手动刷新 / 编辑保存后插队：清除旧失败退避并让账号立即进入刷新（§11.3）。
+    /// 手动刷新 / 编辑保存后插队：清除旧失败退避、推进代际号并让账号立即进入刷新（§11.3）。
     pub fn force(&mut self, account_id: &str, now: Instant) {
         self.failures.remove(account_id);
+        let generation = self.force_gen.entry(account_id.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
         self.due.insert(account_id.to_string(), now);
     }
 
@@ -156,6 +167,8 @@ impl Scheduler {
         self.due
             .retain(|id, _| accounts.iter().any(|a| a.enabled && &a.id == id));
         self.failures
+            .retain(|id, _| accounts.iter().any(|a| a.enabled && &a.id == id));
+        self.force_gen
             .retain(|id, _| accounts.iter().any(|a| a.enabled && &a.id == id));
     }
 }
@@ -1020,5 +1033,31 @@ mod tests {
         scheduler.record("auto", false, Instant::now());
         tokio::time::advance(Duration::from_secs(40)).await;
         assert_eq!(scheduler.due(&accounts, Instant::now()).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn force_on_same_instant_prevents_stale_round_outcome_overwrite() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let accounts = vec![account("auto", MultiplierMode::Sub2Api)];
+        let round_started = Instant::now();
+        let claimed_gen = scheduler.force_generation("auto");
+        assert_eq!(scheduler.due(&accounts, round_started).len(), 1);
+
+        // 在同一时钟刻度内（round_started == force_at）管理员保存了新凭据并 force()。
+        scheduler.force("auto", round_started);
+        // 旧在途探测结果返回失败或成功，均不得覆盖刚才的插队排期。
+        scheduler.record_round_outcome(
+            "auto",
+            false,
+            true,
+            claimed_gen,
+            round_started,
+            round_started,
+        );
+        assert_eq!(
+            scheduler.due(&accounts, round_started).len(),
+            1,
+            "同一时钟刻度内的 force 不得被旧在途结果覆盖"
+        );
     }
 }
