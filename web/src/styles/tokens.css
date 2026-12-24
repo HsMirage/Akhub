@@ -1,9 +1,8 @@
 /*
  * Akhub 设计系统 · 令牌
  *
- * 取向：精密、克制、富有光影质感的运维控制台。
- * 深色优先，发丝线与微妙内高光构建层次；电光紫只留给“当前 / 可点 / 主操作”。
- * 所有颜色均在此处收敛定义，components.css 只消费变量。
+ * 精密、克制、高对比度的运维控制台。
+ * 深色优先，靠发丝线与表面层级划分结构；强调色仅用于当前项、交互与主操作。
  */
 
 :root {
@@ -33,10 +32,9 @@
   --transition: 140ms cubic-bezier(0.22, 1, 0.36, 1);
   --transition-slow: 220ms cubic-bezier(0.32, 0.72, 0, 1);
 
-  --sidebar-width: 232px;
-  --content-max: 1320px;
+  --sidebar-width: 224px;
 
-  /* 数据可视化和谐色板（成本占比 / 多序列分布） */
+  /* 数据可视化色板 */
   --viz-1: #7c6cff;
   --viz-2: #34d399;
   --viz-3: #60a5fa;
@@ -45,135 +43,111 @@
   --viz-6: #2dd4bf;
 }
 
-/* 深色：默认主题 · Obsidian 精密暗面 */
+/* 深色：默认主题 */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #09090c;
-  --bg-elevated: #0e0e13;
-  --surface: #131319;
-  --surface-2: #17171f;
-  --surface-hover: #1b1b24;
-  --surface-active: #23232f;
+  --bg: #0b0b0e;
+  --bg-elevated: #101015;
+  --surface: #14141a;
+  --surface-2: #191920;
+  --surface-hover: #1e1e27;
+  --surface-active: #252530;
 
-  /* 环境顶光与毛玻璃 */
-  --bg-ambient: radial-gradient(
-    900px 360px at 52% -140px,
-    rgba(124, 108, 255, 0.085),
-    transparent 70%
-  );
-  --glass-bg: rgba(14, 14, 19, 0.82);
-  --glass-pop: rgba(18, 18, 25, 0.92);
+  --glass-bg: rgba(16, 16, 21, 0.88);
+  --glass-pop: rgba(20, 20, 26, 0.96);
 
-  /* 发丝线与顶部微高光 */
-  --border: rgba(255, 255, 255, 0.065);
-  --border-strong: rgba(255, 255, 255, 0.125);
-  --border-focus: rgba(124, 108, 255, 0.58);
-  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  --inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-focus: rgba(124, 108, 255, 0.6);
 
-  --text: #f0f0f5;
-  --text-dim: #a3a3b2;
-  --text-faint: #777787;
+  --text: #f1f1f6;
+  --text-dim: #adadb9;
+  --text-faint: #848494;
 
   --accent: #7c6cff;
   --accent-hover: #8f80ff;
   --accent-deep: #6453e8;
   --accent-soft: rgba(124, 108, 255, 0.14);
-  --accent-border: rgba(124, 108, 255, 0.3);
+  --accent-border: rgba(124, 108, 255, 0.34);
   --accent-contrast: #ffffff;
-  --accent-shadow: 0 1px 2px rgba(0, 0, 0, 0.45),
-    0 4px 14px -2px rgba(124, 108, 255, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --accent-shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.5),
-    0 6px 20px -2px rgba(124, 108, 255, 0.5),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  --accent-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --accent-shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.42);
 
   --success: #34d399;
   --success-soft: rgba(52, 211, 153, 0.12);
-  --success-border: rgba(52, 211, 153, 0.25);
+  --success-border: rgba(52, 211, 153, 0.28);
   --warn: #f5b841;
   --warn-soft: rgba(245, 184, 65, 0.12);
-  --warn-border: rgba(245, 184, 65, 0.26);
+  --warn-border: rgba(245, 184, 65, 0.28);
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.12);
-  --danger-border: rgba(248, 113, 113, 0.26);
+  --danger-border: rgba(248, 113, 113, 0.28);
   --info: #60a5fa;
   --info-soft: rgba(96, 165, 250, 0.12);
-  --info-border: rgba(96, 165, 250, 0.26);
+  --info-border: rgba(96, 165, 250, 0.28);
 
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
-  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.04);
-  --shadow-lg: 0 28px 80px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --glow: 0 0 0 1px rgba(124, 108, 255, 0.18);
-  --chart-grid: rgba(255, 255, 255, 0.055);
-  --chart-hover-band: rgba(124, 108, 255, 0.075);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.34);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --glow: 0 0 0 1px rgba(124, 108, 255, 0.2);
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-hover-band: rgba(124, 108, 255, 0.08);
 }
 
-/* 浅色：通透瓷白，高对比但不刺眼 */
+/* 浅色：清晰瓷白，高对比 */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f5f6fa;
-  --bg-elevated: #fcfcfd;
+  --bg: #f6f7fa;
+  --bg-elevated: #ffffff;
   --surface: #ffffff;
-  --surface-2: #f8f9fc;
-  --surface-hover: #f0f1f6;
-  --surface-active: #e6e8f0;
+  --surface-2: #f4f5f8;
+  --surface-hover: #eef0f5;
+  --surface-active: #e4e7ee;
 
-  --bg-ambient: radial-gradient(
-    900px 340px at 52% -140px,
-    rgba(93, 76, 240, 0.06),
-    transparent 70%
-  );
-  --glass-bg: rgba(245, 246, 250, 0.84);
-  --glass-pop: rgba(255, 255, 255, 0.94);
+  --glass-bg: rgba(255, 255, 255, 0.88);
+  --glass-pop: rgba(255, 255, 255, 0.98);
 
-  --border: rgba(15, 23, 42, 0.075);
-  --border-strong: rgba(15, 23, 42, 0.14);
-  --border-focus: rgba(93, 76, 240, 0.52);
-  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  --inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-focus: rgba(91, 72, 240, 0.56);
 
   --text: #11131a;
-  --text-dim: #4c5162;
-  --text-faint: #6c7284;
+  --text-dim: #454a59;
+  --text-faint: #616778;
 
   --accent: #5b48f0;
   --accent-hover: #4b38e2;
   --accent-deep: #4330d4;
-  --accent-soft: rgba(91, 72, 240, 0.095);
-  --accent-border: rgba(91, 72, 240, 0.24);
+  --accent-soft: rgba(91, 72, 240, 0.09);
+  --accent-border: rgba(91, 72, 240, 0.26);
   --accent-contrast: #ffffff;
-  --accent-shadow: 0 1px 2px rgba(34, 24, 110, 0.16),
-    0 4px 12px -2px rgba(91, 72, 240, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.26);
-  --accent-shadow-hover: 0 2px 4px rgba(34, 24, 110, 0.2),
-    0 6px 16px -2px rgba(91, 72, 240, 0.4),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  --accent-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
+  --accent-shadow-hover: 0 2px 6px rgba(15, 23, 42, 0.2);
 
   --success: #0a7d4f;
   --success-soft: rgba(10, 125, 79, 0.09);
-  --success-border: rgba(10, 125, 79, 0.22);
+  --success-border: rgba(10, 125, 79, 0.24);
   --warn: #9a6008;
   --warn-soft: rgba(180, 116, 16, 0.1);
-  --warn-border: rgba(180, 116, 16, 0.24);
+  --warn-border: rgba(180, 116, 16, 0.26);
   --danger: #c62828;
   --danger-soft: rgba(198, 40, 40, 0.085);
-  --danger-border: rgba(198, 40, 40, 0.22);
+  --danger-border: rgba(198, 40, 40, 0.24);
   --info: #155ec8;
   --info-soft: rgba(21, 94, 200, 0.085);
-  --info-border: rgba(21, 94, 200, 0.22);
+  --info-border: rgba(21, 94, 200, 0.24);
 
-  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.07);
   --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.1), 0 0 0 1px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 24px 64px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.05);
-  --glow: 0 0 0 1px rgba(91, 72, 240, 0.12);
-  --chart-grid: rgba(15, 23, 42, 0.06);
-  --chart-hover-band: rgba(91, 72, 240, 0.06);
+  --glow: 0 0 0 1px rgba(91, 72, 240, 0.14);
+  --chart-grid: rgba(15, 23, 42, 0.07);
+  --chart-hover-band: rgba(91, 72, 240, 0.07);
 
   --viz-1: #5b48f0;
   --viz-2: #0d9464;
@@ -199,7 +173,7 @@ body {
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13.5px;
-  line-height: 1.6;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;

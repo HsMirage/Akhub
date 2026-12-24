@@ -149,7 +149,7 @@ export function Cost({
     <section className="section">
       <header className="section-head">
         <span className="section-desc">
-          按倍率计费与按次计费仅在同一个下游模型名内部做横向比价，不做跨模型加总。
+          仅在同模型内比价
         </span>
         <div className="section-actions">
           <Segmented
@@ -189,8 +189,8 @@ export function Cost({
       ) : view === null && loadError ? null : view === null || view.models.length === 0 ? (
         <EmptyState
           icon={<IconGauge size={19} />}
-          title="区间内没有成功请求"
-          description="只统计成功请求——失败调用不产生上游消耗。跑一些真实流量后再回来，或先确认请求是否成功。"
+          title="无成功请求"
+          description="仅统计成功调用。"
           action={
             <Button variant="secondary" onClick={() => navigate("requests")}>
               查看请求记录
@@ -211,8 +211,7 @@ export function Cost({
           />
           {view.retention_off && (
             <div className="callout callout-warn">
-              保留天数当前为 0：成本口径来自内存汇总，<b>只统计当天</b>；
-              选择「本月」也只能看到当天的数据。
+              保留天数为 0，当前仅统计当天数据。
             </div>
           )}
           <div className="toolbar">
@@ -263,8 +262,8 @@ export function Cost({
               <option value="multiplier">按均倍率排序</option>
             </select>
             <span className="toolbar-spacer" />
-            <InfoTip label="成本口径说明">
-              按倍率模型以有效倍率对比；按次模型以「基准按次价 × 账号有效倍率」对比有效单次价。「可再省比例」假设该模型全部请求改走最便宜合格目标。
+            <InfoTip label="说明">
+              按倍率模型比较有效倍率，按次模型比较有效单次价。可再省比例指全部改走最便宜目标的差额。
             </InfoTip>
             <span className="toolbar-count tabular">
               {filteredModels.length} / {view.models.length} 个模型
@@ -421,9 +420,7 @@ function ModelCostCard({
             </span>
           )}
           {model.single_target && (
-            <span
-              title="只挂在一个账号下：省不了钱，也谈不上分散风险。新增第二个同价或更低的上游后才有意义。"
-            >
+            <span title="仅一个账号提供该模型">
               <Badge tone="neutral">单目标</Badge>
             </span>
           )}
@@ -510,13 +507,8 @@ function ModelCostCard({
         </div>
       </div>
 
-      <p className="cost-footnote">
-        {isPerCall
-          ? "按次计费模型按调用次数统计占比与花费（有效单次价 = 基准按次价 × 账号有效倍率）；可再省比例假设全部请求改走最便宜按次目标。"
-          : `账号占比按本模型内${model.share_basis === "tokens" ? " Token 用量" : "请求次数"}计算；可再省比例假设全部走最便宜目标。不跨模型加总。`}
-      </p>
       {showTokenFallbackNote && (
-        <p className="cost-footnote cost-token-note">上游未上报 Token，占比按请求数</p>
+        <p className="cost-footnote cost-token-note">未上报 Token，按请求数计占比</p>
       )}
     </article>
   );

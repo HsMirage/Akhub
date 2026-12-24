@@ -417,24 +417,24 @@ function TargetList({
       <section className="section">
         <div className="section-body">
         {targetTotal === 0 ? (
-          <EmptyState
-            icon={<IconRoute size={19} />}
-            title="还没有可调度的模型"
-            description={
-              data.accounts.length === 0
-                ? "先创建上游账号，再到「模型管理」获取模型。"
-                : "到账号的「模型管理」获取并启用模型，这里就会自动出现目标。"
-            }
-            action={
-              <Button
-                variant="primary"
-                icon={<IconSettings size={13} />}
-                onClick={() => navigate("accounts")}
-              >
-                去账号模型管理
-              </Button>
-            }
-          />
+        <EmptyState
+          icon={<IconRoute size={19} />}
+          title="暂无可调度模型"
+          description={
+            data.accounts.length === 0
+              ? "先新建上游账号并添加模型。"
+              : "在账号的「模型管理」中启用模型。"
+          }
+          action={
+            <Button
+              variant="primary"
+              icon={<IconSettings size={13} />}
+              onClick={() => navigate("accounts")}
+            >
+              去模型管理
+            </Button>
+          }
+        />
         ) : (
           <>
             <div className="toolbar">
@@ -538,12 +538,12 @@ function TargetList({
                       <span className="routing-group-label">分组</span>
                       <span className="routing-group-name">{group.name}</span>
                       {group.per_call_lowest_price_first && (
-                        <Badge tone="accent" title="该分组对按次模型开启了同层最低价严格优先">
-                          按次最低价严格优先
+                        <Badge tone="accent" title="同层按次模型优先选最低价">
+                          最低价优先
                         </Badge>
                       )}
                       {group.call_price_limit != null && (
-                        <Badge tone="info" title="分组级独立按次单价上限（模型级可覆盖）">
+                        <Badge tone="info" title="分组按次单价上限">
                           按次 ≤ {group.call_price_limit}
                         </Badge>
                       )}
@@ -606,10 +606,8 @@ function targetHasIssue(target: DispatchTarget, account: Account | undefined): b
 function statsHint(stats: TargetStatsSample | null): string | undefined {
   if (!stats) return undefined;
   const source = `${PROTOCOL_LABELS[stats.protocol]} · ${stats.streaming ? "流式" : "非流式"}`;
-  const base = `来自 ${source} 的 ${stats.samples} 个样本`;
-  return stats.warm
-    ? base
-    : `${base}，有效 ${stats.effective_samples.toFixed(1)} 条（门槛 ${stats.warm_threshold}）：只作参考，评分仍按中性分`;
+  const base = `${source} · ${stats.samples} 条样本`;
+  return stats.warm ? base : `${base}（冷启动 ${stats.effective_samples.toFixed(1)}/${stats.warm_threshold}）`;
 }
 
 const ModelBlock = memo(function ModelBlock({
@@ -736,7 +734,6 @@ const ModelBlock = memo(function ModelBlock({
         role="button"
         tabIndex={0}
         aria-expanded={expanded}
-        title={expanded ? "收起这张卡片的账号明细" : "展开这张卡片看每个账号的评分与可用性"}
         onClick={handleToggle}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -752,7 +749,7 @@ const ModelBlock = memo(function ModelBlock({
           <IconChevronDown size={15} />
         </span>
         <div className="routing-model-headline">
-          <span className="routing-model-kicker">下游模型名</span>
+          <span className="routing-model-kicker">模型</span>
           <span className="routing-model-name mono" title={model.name}>
             {model.name}
           </span>
@@ -799,9 +796,9 @@ const ModelBlock = memo(function ModelBlock({
         </div>
         {aliases.length > 0 && (
           <div className="routing-model-alias-row">
-            <span className="routing-model-kicker">下游也能用这些名字</span>
+            <span className="routing-model-kicker">别名</span>
             {aliases.map((alias) => (
-              <span key={alias} className="model-exposed-chip mono" title={`下游也可用：${alias}`}>
+              <span key={alias} className="model-exposed-chip mono" title={`可用名：${alias}`}>
                 {alias}
               </span>
             ))}
@@ -928,13 +925,13 @@ const ModelBlock = memo(function ModelBlock({
               <span className="routing-layer-note">
                 {layer.isBackup
                   ? backupTakeover
-                    ? "所有正常账号当前不可用，流量已切换至备用层；正常账号恢复后自动切回（倍率超限仍禁止调用）"
+                    ? "正常账号不可用，备用已接管"
                     : normalTargets.length === 0
-                      ? "当前模型仅有备用账号，有效倍率不超限时按 Scoring v2 分配"
-                      : "备用待命：日常不参与调度，仅当上方正常账号全部不可用时才会切换至此；正常账号恢复后自动切回（倍率超限仍禁止调用）"
+                      ? "仅备用账号"
+                      : "备用待命"
                   : isPrimaryNormal
-                    ? "日常流量都走这一层；同层按 Scoring v2（Softmax + UCB + 实时并发削峰）分配"
-                    : "上一层全部不可用（停用 / 冷却 / 额度耗尽）时才会使用"}
+                    ? "主力层"
+                    : "上一层不可用时启用"}
               </span>
             </div>
             <div className="table-wrap">
@@ -956,8 +953,8 @@ const ModelBlock = memo(function ModelBlock({
                     <th>综合评分</th>
                     <th>可用性 / 诊断</th>
                     <th>延迟 / 速度 / 缓存</th>
-                    <th title="当前并发（目标 / 账号总在途）/ 并发上限；下面一行是 RPM / TPM 限制">并发</th>
-                    <th title="Scoring v2 实时期望占比：平移不变 Softmax exp(10·Δs) + UCB 冷启动 + 实时在途并发阻尼；悬停可对比阻尼前理论份额。">
+                    <th title="当前并发 / 上限；下行显示 RPM / TPM">并发</th>
+                    <th title="预计流量占比（受实时并发影响）">
                       预计分配
                     </th>
                     <th aria-label="操作" />
@@ -1024,7 +1021,7 @@ const ModelBlock = memo(function ModelBlock({
                           {target.effective_media_capabilities != null && (
                             <span
                               className="text-faint"
-                              style={{ fontSize: 10.5 }}
+                              style={{ fontSize: 12 }}
                               title={formatMediaCapabilitiesTitle(
                                 target.effective_media_capabilities,
                                 target.media_capabilities != null
@@ -1046,7 +1043,7 @@ const ModelBlock = memo(function ModelBlock({
                             <span className="cell-strong">{target.effective_call_price}/次</span>
                             <span
                               className="text-faint"
-                              style={{ fontSize: 11 }}
+                              style={{ fontSize: 12 }}
                               title={
                                 target.call_price_source === "manual"
                                   ? `手动按次基准价 ${target.base_call_price ?? ""} × 有效倍率 ${account?.effective_multiplier ?? "1"}`
@@ -1063,7 +1060,7 @@ const ModelBlock = memo(function ModelBlock({
                             </span>
                             {target.call_price_tiers &&
                               Object.keys(target.call_price_tiers).length > 0 && (
-                                <span className="text-faint" style={{ fontSize: 10 }}>
+                                <span className="text-faint" style={{ fontSize: 12 }}>
                                   {Object.entries(target.call_price_tiers)
                                     .map(([tier, price]) => `${tier}: ${price}`)
                                     .join(" · ")}
@@ -1074,7 +1071,7 @@ const ModelBlock = memo(function ModelBlock({
                                 Object.keys(target.downstream_call_price_tiers).length > 0)) && (
                               <span
                                 className="text-faint"
-                                style={{ fontSize: 10 }}
+                                style={{ fontSize: 12 }}
                                 title="已从下游 Sub2API 自动拉取并对比的模型生效售价"
                               >
                                 下游{" "}
@@ -1096,12 +1093,12 @@ const ModelBlock = memo(function ModelBlock({
                         ) : target.effective_video_per_sec != null ? (
                           <div className="stack" style={{ gap: 2 }}>
                             <span className="cell-strong">{target.effective_video_per_sec}/秒</span>
-                            <span className="text-faint" style={{ fontSize: 11 }}>
+                            <span className="text-faint" style={{ fontSize: 12 }}>
                               视频 · 倍率 {account?.effective_multiplier ?? "—"}
                             </span>
                             {target.video_price_tiers &&
                               Object.keys(target.video_price_tiers).length > 0 && (
-                                <span className="text-faint" style={{ fontSize: 10 }}>
+                                <span className="text-faint" style={{ fontSize: 12 }}>
                                   {Object.entries(target.video_price_tiers)
                                     .map(([tier, price]) => `${tier}: ${price}`)
                                     .join(" · ")}
@@ -1115,7 +1112,7 @@ const ModelBlock = memo(function ModelBlock({
                                 Object.keys(target.downstream_call_price_tiers).length > 0)) && (
                               <span
                                 className="text-faint"
-                                style={{ fontSize: 10 }}
+                                style={{ fontSize: 12 }}
                                 title="已从下游 Sub2API 自动拉取的生效/参考售价"
                               >
                                 下游{" "}
@@ -1208,64 +1205,36 @@ const ModelBlock = memo(function ModelBlock({
                         {score ? (
                           <span className="row" style={{ gap: 4 }}>
                             <ScoreMeter score={score} />
-                            <InfoTip label={`查看「${account?.name ?? ""}」的 Scoring v2 评分明细`}>
+                            <InfoTip label={`评分明细：${account?.name ?? ""}`}>
                               <span className="stack" style={{ gap: 4 }}>
                                 <span>
-                                  {score.pricing_basis === "per_call" ? (
-                                    <>
-                                      按次价格 {score.multiplier.toFixed(2)}（贡献{" "}
-                                      {(contrib?.multiplier ?? 0).toFixed(3)} ·{" "}
-                                      {score.has_call_price_limit
-                                        ? "双基准：上限余量与同层比价各半"
-                                        : "按同层最便宜有效单次价相对比值"}
-                                      ）
-                                    </>
-                                  ) : (
-                                    <>
-                                      倍率 {score.multiplier.toFixed(2)}（贡献{" "}
-                                      {(contrib?.multiplier ?? 0).toFixed(3)} · 上限余量与同层比价各半）
-                                    </>
-                                  )}
+                                  {score.pricing_basis === "per_call" ? "按次价格" : "倍率"}{" "}
+                                  {score.multiplier.toFixed(2)}（贡献 {(contrib?.multiplier ?? 0).toFixed(3)}）
                                 </span>
                                 <span>
-                                  可靠性 {score.reliability.toFixed(2)}（贡献{" "}
-                                  {(contrib?.reliability ?? 0).toFixed(3)}）
+                                  可靠性 {score.reliability.toFixed(2)}（贡献 {(contrib?.reliability ?? 0).toFixed(3)}）
                                 </span>
                                 <span>
-                                  缓存 {score.cache_hit.toFixed(2)}（贡献{" "}
-                                  {(contrib?.cache_hit ?? 0).toFixed(3)}
-                                  {score.active_dimensions?.cache_hit === false ? " · 未激活" : ""}）
+                                  缓存 {score.cache_hit.toFixed(2)}（贡献 {(contrib?.cache_hit ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.cache_hit === false ? " · 未启用" : ""}）
                                 </span>
                                 <span>
-                                  吞吐 {score.throughput.toFixed(2)}（贡献{" "}
-                                  {(contrib?.throughput ?? 0).toFixed(3)}
-                                  {score.active_dimensions?.throughput === false ? " · 未激活" : ""}）
+                                  吞吐 {score.throughput.toFixed(2)}（贡献 {(contrib?.throughput ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.throughput === false ? " · 未启用" : ""}）
                                 </span>
                                 <span>
                                   {score.latency_mode === "total" ? "总耗时" : "首字"}{" "}
-                                  {score.first_token.toFixed(2)}（贡献{" "}
-                                  {(contrib?.first_token ?? 0).toFixed(3)}
-                                  {score.active_dimensions?.latency === false ? " · 未激活" : ""}）
+                                  {score.first_token.toFixed(2)}（贡献 {(contrib?.first_token ?? 0).toFixed(3)}
+                                  {score.active_dimensions?.latency === false ? " · 未启用" : ""}）
                                 </span>
                                 {(score.reliability_gate ?? 1) < 0.999 && (
-                                  <span>
-                                    可靠度软门控：×{(score.reliability_gate ?? 1).toFixed(2)}
-                                  </span>
+                                  <span>可靠度系数 ×{(score.reliability_gate ?? 1).toFixed(2)}</span>
                                 )}
                                 {(score.stale_penalty ?? 1) < 0.999 && (
-                                  <span>
-                                    倍率过期降权：×{(score.stale_penalty ?? 1).toFixed(2)}
-                                  </span>
+                                  <span>倍率过期系数 ×{(score.stale_penalty ?? 1).toFixed(2)}</span>
                                 )}
                                 <span>
-                                  权重：Softmax {(score.core_weight ?? 0).toFixed(3)} + 探索{" "}
-                                  {score.exploration.toFixed(3)}
-                                  {damping < 0.999 ? ` × 并发阻尼 ${damping.toFixed(2)}` : ""}
-                                </span>
-                                <span>
-                                  样本：总有效 {score.effective_samples.toFixed(1)} / 成功性能{" "}
-                                  {(score.effective_perf_samples ?? score.effective_samples).toFixed(1)}{" "}
-                                  （门槛 {score.warm_threshold}）
+                                  样本 {score.effective_samples.toFixed(1)} / {score.warm_threshold}
                                 </span>
                               </span>
                             </InfoTip>
@@ -1277,20 +1246,20 @@ const ModelBlock = memo(function ModelBlock({
                       <td>
                         <TargetStatusBadge target={target} account={account} />
                         {target.pause_reason && (
-                          <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+                          <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
                             {target.pause_reason}
                           </div>
                         )}
                         {target.price_block_reason &&
                           target.price_block_reason !== target.pause_reason && (
-                            <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+                            <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
                               {target.price_block_reason}
                             </div>
                           )}
                         {target.tier_risk_notice && (
                           <div
                             style={{
-                              fontSize: 11,
+                              fontSize: 12,
                               marginTop: 2,
                               color: "var(--warn, var(--warning, #d97706))",
                             }}
@@ -1301,7 +1270,7 @@ const ModelBlock = memo(function ModelBlock({
                         {(target.last_upstream_status != null || target.last_error_code) && (
                           <div
                             className="text-faint mono"
-                            style={{ fontSize: 11, marginTop: 2 }}
+                            style={{ fontSize: 12, marginTop: 2 }}
                             title="熔断器记录的最近故障原因"
                           >
                             {target.last_upstream_status != null
@@ -1331,7 +1300,7 @@ const ModelBlock = memo(function ModelBlock({
                                   ? `${(latencyMs / 1000).toFixed(1)}s`
                                   : `${Math.round(latencyMs)} ms`}
                                 {latencyDev != null && latencyDev >= 20 && (
-                                  <span className="text-faint" style={{ fontSize: 10 }}>
+                                  <span className="text-faint" style={{ fontSize: 12 }}>
                                     {" "}
                                     ±
                                     {latencyDev >= 1000
@@ -1341,7 +1310,7 @@ const ModelBlock = memo(function ModelBlock({
                                 )}
                               </div>
                             )}
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               {target.output_tps != null
                                 ? `${target.output_tps.toFixed(1)} tok/s`
                                 : "—"}
@@ -1352,7 +1321,7 @@ const ModelBlock = memo(function ModelBlock({
                           </>
                         )}
                         {target.stats && !target.stats.warm && (
-                          <div className="text-faint" style={{ fontSize: 11 }}>
+                          <div className="text-faint" style={{ fontSize: 12 }}>
                             有效样本 {target.stats.effective_samples.toFixed(1)}/
                             {target.stats.warm_threshold}
                           </div>
@@ -1372,13 +1341,13 @@ const ModelBlock = memo(function ModelBlock({
                           </span>
                           /{formatConcurrencyLimit(target.effective_limits)}
                           {(target.account_inflight ?? 0) > target.inflight && (
-                            <span className="text-faint" style={{ fontSize: 10 }}>
+                            <span className="text-faint" style={{ fontSize: 12 }}>
                               {" "}
                               (号{target.account_inflight})
                             </span>
                           )}
                         </div>
-                        <div className="text-faint" style={{ fontSize: 11 }}>
+                        <div className="text-faint" style={{ fontSize: 12 }}>
                           {formatLimits(target.effective_limits)}
                         </div>
                       </td>
@@ -1400,7 +1369,7 @@ const ModelBlock = memo(function ModelBlock({
                               待命
                             </span>
                             {share > 0 && (
-                              <span className="text-faint" style={{ fontSize: 10 }}>
+                              <span className="text-faint" style={{ fontSize: 12 }}>
                                 接管 {Math.round(share * 100)}%
                               </span>
                             )}
@@ -1414,7 +1383,7 @@ const ModelBlock = memo(function ModelBlock({
                               </span>
                             </div>
                             {hasDampingShift && (
-                              <div className="text-faint" style={{ fontSize: 10, marginTop: 2 }}>
+                              <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
                                 原 {Math.round(baseShare * 100)}% · 削峰
                               </div>
                             )}

@@ -1,8 +1,10 @@
 import type {
   Account,
+  AccountBalanceSnapshot,
   AccountKeyInput,
   AccountModel,
   AvailableModel,
+  BalancesRefreshResult,
   BatchAccountAction,
   BatchAccountsResult,
   CallPriceRefreshResult,
@@ -614,11 +616,33 @@ export const api = {
     put<DownstreamPricing>("/downstream-pricing", values),
   refreshDownstreamPricing: () => post<DownstreamPricing>("/downstream-pricing/refresh"),
   /** 盈利总览体检（仅统计已启用且已分配分组的账号）。 */
-  profitAudit: (thinMarginPct?: number) => {
+  profitAudit: (thinMarginPct?: number, balanceThresholdUsd?: number) => {
+    const params = new URLSearchParams();
+    if (thinMarginPct !== undefined && Number.isFinite(thinMarginPct)) {
+      params.set("thin_margin_pct", String(thinMarginPct));
+    }
+    if (balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)) {
+      params.set("balance_threshold_usd", String(balanceThresholdUsd));
+    }
+    const query = params.toString();
+    return request<ProfitAuditReport>(`/profit-audit${query ? `?${query}` : ""}`);
+  },
+  /** 刷新全部已启用账号的上游余额。 */
+  refreshBalances: (balanceThresholdUsd?: number) => {
     const query =
-      thinMarginPct !== undefined && Number.isFinite(thinMarginPct)
-        ? `?thin_margin_pct=${encodeURIComponent(String(thinMarginPct))}`
+      balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)
+        ? `?balance_threshold_usd=${encodeURIComponent(String(balanceThresholdUsd))}`
         : "";
-    return request<ProfitAuditReport>(`/profit-audit${query}`);
+    return post<BalancesRefreshResult>(`/balances/refresh${query}`);
+  },
+  /** 刷新单个账号的上游余额。 */
+  refreshAccountBalance: (id: string, balanceThresholdUsd?: number) => {
+    const query =
+      balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)
+        ? `?balance_threshold_usd=${encodeURIComponent(String(balanceThresholdUsd))}`
+        : "";
+    return post<AccountBalanceSnapshot>(
+      `/accounts/${id}/refresh-balance${query}`,
+    );
   },
 };

@@ -1008,7 +1008,7 @@ export function ScoreMeter({ score }: { score: Score }) {
   if (score.degraded) {
     notes.push("劣质探活档（0.8%）");
   }
-  const suffixNote = notes.length > 0 ? `；${notes.join(" · ")}` : "";
+  const suffixNote = notes.length > 0 ? ` · ${notes.join(" · ")}` : "";
   const totalTone =
     score.total >= 0.78 ? "is-high" : score.total >= 0.48 ? "is-mid" : "is-low";
   return (
@@ -1025,9 +1025,9 @@ export function ScoreMeter({ score }: { score: Score }) {
           const share = Number(contrib[key] ?? 0);
           const pct = rawSum > 0 && active ? Math.round((share / rawSum) * 100) : 0;
           const suffix = !active
-            ? "（当前参照系未激活，已动态重归一）"
+            ? "（未参与计算）"
             : rawSum > 0
-              ? `（占门控前 ${pct}%）`
+              ? `（占比 ${pct}%）`
               : "";
           const barTone = !active
             ? "is-dim"
@@ -1048,12 +1048,12 @@ export function ScoreMeter({ score }: { score: Score }) {
         })}
       </span>
       {score.degraded ? (
-        <span className="score-tag score-tag-danger" title="持续高失败率，已降入 0.8% 探活保底">
+        <span className="score-tag score-tag-danger" title="持续失败，仅保留探活流量">
           劣质
         </span>
       ) : gate < 0.999 ? (
-        <span className="score-tag score-tag-warn" title={`可靠度乘法软门控 ×${gate.toFixed(2)}`}>
-          门控
+        <span className="score-tag score-tag-warn" title={`可靠度系数 ×${gate.toFixed(2)}`}>
+          降权
         </span>
       ) : !score.warm ? (
         <span className="score-cold">冷启动</span>

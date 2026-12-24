@@ -61,25 +61,25 @@ export function Overview({
   const steps = [
     {
       title: "创建分组",
-      desc: "分组是调度的硬边界，同时签发下游 API Key",
+      desc: "签发下游 API Key",
       done: groups.length > 0,
       route: "groups" as const,
     },
     {
       title: "接入上游账号",
-      desc: "填 Base URL 与上游 Key，不需要填任何模型能力字段；还没想好归属就先建未分配账号",
+      desc: "填写 Base URL 与上游 Key",
       done: accounts.length > 0,
       route: "accounts" as const,
     },
     {
       title: "配置模型名",
-      desc: "在账号的模型管理里获取模型；把同一个模型填成相同的下游模型名，就会合并显示",
+      desc: "获取模型并设置下游名称",
       done: models.length > 0,
       route: "accounts" as const,
     },
     {
       title: "启用调度",
-      desc: "启用模型后自动生成调度目标，按账号评分与可用性自动分配",
+      desc: "启用模型后自动分配流量",
       done: overview.dispatch_targets > 0,
       route: "targets" as const,
     },
@@ -104,8 +104,7 @@ export function Overview({
       {overview.retention_off && (
         <div className="callout callout-warn" role="status">
           <span style={{ flex: 1 }}>
-            请求元数据保留天数当前为 0：明细不落库，这里的运行指标来自内存汇总，
-            <b>只覆盖当天</b>，重启后清零。
+            保留天数为 0，当前仅统计当日内存数据，重启清零。
           </span>
           <Button size="sm" variant="secondary" onClick={() => navigate("settings")}>
             去设置
@@ -117,7 +116,7 @@ export function Overview({
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">运行态势</h2>
-          <span className="section-desc">{windowLabel} · 并发与排队为当前值</span>
+          <span className="section-desc">{windowLabel}</span>
           <div className="section-actions overview-scale-pills">
             <button
               type="button"
@@ -188,7 +187,7 @@ export function Overview({
               icon={<IconGauge size={13} />}
               label="延迟 P50 / P95"
               value={`${formatMetricDuration(overview.p50_latency_ms)} / ${formatMetricDuration(overview.p95_latency_ms)}`}
-              hint={`平均 ${formatMetricDuration(overview.avg_latency_ms)} · 分位数取最近 ${formatMetricNumber(overview.latency_samples)} 条`}
+              hint={`平均 ${formatMetricDuration(overview.avg_latency_ms)} · ${formatMetricNumber(overview.latency_samples)} 条样本`}
             />
             <Stat
               icon={<IconRoute size={13} />}
@@ -270,7 +269,7 @@ export function Overview({
               );
             })}
             <button type="button" className="disconnect-link" onClick={() => navigate("requests", { error_code: "client_gone" })}>
-              <span>客户端断开 · 单独统计</span>
+              <span>客户端断开</span>
               <b className="tabular">{formatMetricNumber(overview.disconnected)} 次</b>
               <IconArrowRight size={13} />
             </button>
@@ -282,7 +281,6 @@ export function Overview({
         <section className="section">
           <header className="section-head">
             <h2 className="section-title">配置进度</h2>
-            <span className="section-desc">完成后下游即可调用</span>
           </header>
           <div className="steps">
             {steps.map((step, index) => (
@@ -336,9 +334,7 @@ export function Overview({
         <section className="section">
           <header className="section-head">
             <h2 className="section-title">最近错误</h2>
-            <span className="section-desc">
-              {windowLabel} · 含客户端断开
-            </span>
+            <span className="section-desc">{windowLabel}</span>
             {details && overview.recent_errors.length > 0 && (
               <div className="section-actions">
                 <Button size="sm" onClick={() => navigate("requests", { status: "error" })}>
@@ -348,7 +344,7 @@ export function Overview({
             )}
           </header>
           {overview.recent_errors.length === 0 ? (
-            <div className="table-empty">窗口内没有失败请求</div>
+            <div className="table-empty">无失败请求</div>
           ) : (
             <div className="table-wrap">
               <table className="data">
@@ -419,10 +415,9 @@ export function Overview({
         <section className="section">
           <header className="section-head">
             <h2 className="section-title">最近配置变化</h2>
-            <span className="section-desc">最近 5 条管理操作</span>
           </header>
           {overview.recent_changes.length === 0 ? (
-            <div className="table-empty">窗口内没有配置变化</div>
+            <div className="table-empty">无配置变化</div>
           ) : (
             <div className="table-wrap">
               <table className="data">
@@ -440,7 +435,7 @@ export function Overview({
                       <td className="cell-dim">{formatTime(change.occurred_at)}</td>
                       <td>
                         <div>{formatChangeAction(change.action)}</div>
-                        <div className="text-faint" style={{ fontSize: 11 }}>
+                        <div className="text-faint" style={{ fontSize: 12 }}>
                           {change.actor}
                         </div>
                       </td>
@@ -468,7 +463,6 @@ export function Overview({
       {details && <section className="section">
         <header className="section-head">
           <h2 className="section-title">最近请求</h2>
-          <span className="section-desc">只记元数据，不保存正文、图片、工具参数与思考内容</span>
           {requests.length > 0 && (
             <div className="section-actions">
               <Button size="sm" onClick={() => navigate("requests")}>
@@ -480,11 +474,11 @@ export function Overview({
         {requests.length === 0 ? (
           <EmptyState
             icon={<IconInbox size={19} />}
-            title={`${windowLabel}没有请求记录`}
+            title={`${windowLabel}无请求`}
             description={
               ready
-                ? "配置已就绪。用分组 Key 向 /v1/messages 或 /v1/chat/completions 发一次请求，这里就会出现记录。"
-                : "先完成上面的配置步骤。"
+                ? "使用分组 Key 调用后显示记录。"
+                : "请先完成配置步骤。"
             }
           />
         ) : (
@@ -552,21 +546,21 @@ function Alerts({
   if (overview.probe_systemic_failure) {
     items.push({
       tone: "danger",
-      text: "超过半数账号在同一轮倍率刷新中失败，判定为探针侧系统性故障；所有账号宽限期已延长到 60 分钟。请检查出站网络。",
+      text: "超半数账号倍率刷新失败，宽限期已延长至 60 分钟，请检查出站网络。",
       route: "accounts",
     });
   }
   if (overview.multiplier_unknown.length > 0) {
     items.push({
       tone: "danger",
-      text: `${overview.multiplier_unknown.length} 个账号倍率未知，已暂停调度。刷新成功后自动恢复。`,
+      text: `${overview.multiplier_unknown.length} 个账号倍率未知，已暂停调度。`,
       route: "accounts",
     });
   }
   if (overview.multiplier_stale.length > 0) {
     items.push({
       tone: "warn",
-      text: `${overview.multiplier_stale.length} 个账号倍率已过期，最长 ${formatStaleFor(Math.max(...overview.multiplier_stale.map((a) => a.stale_for ?? 0)))}。宽限期内仍参与调度，评分已降低。`,
+      text: `${overview.multiplier_stale.length} 个账号倍率过期（最长 ${formatStaleFor(Math.max(...overview.multiplier_stale.map((a) => a.stale_for ?? 0)))}），已降权。`,
       route: "accounts",
     });
   }
@@ -626,22 +620,18 @@ function ReadyPanel({
     <section className="section">
       <header className="section-head">
         <h2 className="section-title">接入方式</h2>
-        <span className="section-desc">下游只需要分组 Key 与下游模型名</span>
       </header>
       <div className="section-body">
         <div className="callout callout-info">
           <span>
-            分组 Key 同时接受 <code>Authorization: Bearer</code> 与{" "}
-            <code>x-api-key</code>。使用 <code>x-api-key</code> 时，
-            <code>/v1/models</code> 返回 Anthropic 形状。
+            支持 <code>Authorization: Bearer</code> 与 <code>x-api-key</code>。
           </span>
         </div>
 
         <div className="callout callout-warn">
           <IconAlert size={15} />
           <span style={{ flex: 1 }}>
-            完整分组 Key 只在创建或重置时显示一次，之后无法找回。如果还没有保存，
-            请到「分组」页重置一把新 Key。
+            完整 Key 仅在创建或重置时显示一次。
           </span>
           <Button size="sm" variant="secondary" onClick={() => navigate("groups")}>
             去分组页
@@ -666,8 +656,7 @@ function ReadyPanel({
 
         {firstGroup && (
           <p className="field-hint" style={{ margin: 0 }}>
-            当前示例使用第一个分组「{firstGroup.name}」（Key 前缀{" "}
-            <span className="mono">{firstGroup.key_prefix}…</span>）。
+            示例分组：{firstGroup.name}（<span className="mono">{firstGroup.key_prefix}…</span>）
           </p>
         )}
 
@@ -675,8 +664,7 @@ function ReadyPanel({
           <div className="callout callout-warn">
             <IconAlert size={15} />
             <span>
-              有 {data.overview.dropped_request_records} 条请求元数据因写入队列积压被丢弃。
-              这不影响推理调用本身——热路径不会等待落盘。
+              {data.overview.dropped_request_records} 条请求记录因写入队列满被丢弃。
             </span>
           </div>
         )}

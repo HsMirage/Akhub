@@ -1,0 +1,2054 @@
+//! 多协议上游余额采集与内存缓存。
+//!
+//! 探测顺序（按凭据层级与协议特征依次尝试）：
+//! 1. Sub2API 账号钱包：`GET /api/v1/auth/me`（使用 `sub2api_sites` 会话令牌）
+//! 2. New API / One-API 账号钱包：`GET /api/user/self`（账号或 `new_api_sites` 访问令牌 + `New-Api-User`）
+//! 3. Sub2API Key 用量：`GET /v1/usage`（首把启用中的 API Key）
+//! 4. New API / One-API 令牌用量：`GET /api/usage/token/`（优先 `user_quota.total_available`，识别 `unlimited_quota`）
+//! 5. OpenAI 兼容计费：`GET /v1/dashboard/billing/subscription` + `/usage`（拦截 `1e8` 哨兵值，缺 `total_usage` 不报余额）
+//!
+//! 安全约束：
+//! - 复用 `crate::security::url_guard` 与 `UpstreamClient::http_for(allow_private)`，严防 SSRF 与 DNS Rebinding；
+//! - 禁用自动重定向，仅手动跟随同源重定向（最多 3 次，拒绝跳转登录页或跨源泄漏凭据）；
+//! - 响应体严格限制在 64 KiB；
+//! - 所有错误信息、`reason` 与日志均严禁包含任何凭据或密钥。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use futures::stream::{self, StreamExt as _};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
+use reqwest::{Client, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::app::SharedState;
+use crate::domain::{Account, Multiplier, MultiplierMode};
+use crate::multiplier::refresh::{self, interleave_by_site};
+use crate::multiplier::sub2api_session;
+use crate::security::url_guard;
+use crate::storage::now_unix;
+use crate::upstream::UpstreamClient;
+
+/// 单次余额响应体安全上限（64 KiB）。
+const MAX_BALANCE_BODY_BYTES: usize = 64 * 1024;
+/// 同源重定向最大跟随次数。
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 3;
+/// 单次余额请求超时。
+const BALANCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 后台 / 手动批量刷新余额的最大并发数。
+pub const MAX_CONCURRENT_BALANCE_REFRESHES: usize = 6;
+/// 周期性余额刷新默认间隔（10 分钟）。
+pub const BALANCE_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+/// 默认低余额告警阈值（USD）。
+pub const DEFAULT_BALANCE_THRESHOLD_USD: f64 = 10.0;
+/// New API 默认额度换算比例（`/api/status` 缺失时兜底）。
+const DEFAULT_NEWAPI_QUOTA_PER_UNIT: f64 = 500_000.0;
+/// New API 兼容接口返回的不限额哨兵值。
+const NEWAPI_SENTINEL_LIMIT: f64 = 100_000_000.0;
+
+/// 不提供标准余额查询接口的官方直连域名后缀。
+const OFFICIAL_PROVIDER_DOMAINS: &[&str] = &[
+    "openai.com",
+    "anthropic.com",
+    "googleapis.com",
+    "deepseek.com",
+    "bigmodel.cn",
+    "moonshot.cn",
+    "kimi.com",
+    "x.ai",
+    "grok.com",
+    "ollama.com",
+    "stepfun.com",
+    "sensenova.cn",
+    "unisound.com",
+    "weixin.qq.com",
+];
+
+/// 单账号余额缓存条目（非 `pending`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedBalance {
+    /// `"ok"` | `"unlimited"` | `"unavailable"`
+    pub status: String,
+    pub amount: Option<String>,
+    pub used_amount: Option<String>,
+    pub quota_limit: Option<String>,
+    pub unit: String,
+    /// `"account"` | `"key"` | `""`
+    pub scope: String,
+    pub source_protocol: String,
+    pub reason: String,
+    pub fetched_at: i64,
+}
+
+/// 面向管理后台返回的账号余额快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountBalanceSnapshot {
+    pub account_id: String,
+    pub account_name: String,
+    pub group_id: String,
+    pub group_name: String,
+    /// `"ok"` | `"unlimited"` | `"unavailable"` | `"pending"`
+    pub status: String,
+    pub amount: Option<String>,
+    pub used_amount: Option<String>,
+    pub quota_limit: Option<String>,
+    pub unit: String,
+    /// `"account"` | `"key"` | `""`
+    pub scope: String,
+    pub reason: String,
+    pub is_low: bool,
+    pub fetched_at: Option<i64>,
+}
+
+/// 批量刷新余额响应载荷。
+#[derive(Debug, Clone, Serialize)]
+pub struct BalanceRefreshResult {
+    pub balances: Vec<AccountBalanceSnapshot>,
+    pub refreshed_at: i64,
+}
+
+#[derive(Default)]
+struct BalanceCacheState {
+    entries: HashMap<String, CachedBalance>,
+    applied_gen: HashMap<String, u64>,
+    next_gen: HashMap<String, u64>,
+}
+
+/// 线程安全的内存余额缓存，供盈利体检非阻塞读取。
+///
+/// 内置：
+/// - 按账号单调递增的刷新代际号（防止慢请求回写覆盖较新的手动刷新结果）；
+/// - 进程级共享并发信号量（后台 + 手动批量 + 单号合计 ≤ `MAX_CONCURRENT_BALANCE_REFRESHES`）。
+pub struct BalanceCache {
+    state: RwLock<BalanceCacheState>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for BalanceCache {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(BalanceCacheState::default()),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BALANCE_REFRESHES,
+            )),
+        }
+    }
+}
+
+impl BalanceCache {
+    /// 在发起网络探测前为该账号分配单调递增的刷新代际号。
+    pub fn begin_refresh(&self, account_id: &str) -> u64 {
+        let mut guard = crate::sync::write(&self.state);
+        let next = guard.next_gen.entry(account_id.to_string()).or_insert(0);
+        *next = next.saturating_add(1);
+        *next
+    }
+
+    /// 仅当代际号不落后于该账号已提交的最新代际号时才写入，返回是否实际生效。
+    pub fn put_if_current(
+        &self,
+        account_id: String,
+        generation: u64,
+        balance: CachedBalance,
+    ) -> bool {
+        let mut guard = crate::sync::write(&self.state);
+        let applied = guard.applied_gen.get(&account_id).copied().unwrap_or(0);
+        if generation < applied {
+            return false;
+        }
+        guard.applied_gen.insert(account_id.clone(), generation);
+        guard.entries.insert(account_id, balance);
+        true
+    }
+
+    /// 获取全局共享的余额刷新并发许可。
+    pub async fn acquire_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .expect("余额刷新信号量不会被关闭")
+    }
+
+    pub fn get(&self, account_id: &str) -> Option<CachedBalance> {
+        crate::sync::read(&self.state)
+            .entries
+            .get(account_id)
+            .cloned()
+    }
+
+    pub fn put(&self, account_id: String, balance: CachedBalance) {
+        let generation = self.begin_refresh(&account_id);
+        let _ = self.put_if_current(account_id, generation, balance);
+    }
+
+    pub fn snapshot(&self) -> HashMap<String, CachedBalance> {
+        crate::sync::read(&self.state).entries.clone()
+    }
+
+    pub fn retain(&self, live_account_ids: &HashSet<String>) {
+        let mut guard = crate::sync::write(&self.state);
+        guard.entries.retain(|id, _| live_account_ids.contains(id));
+        guard
+            .applied_gen
+            .retain(|id, _| live_account_ids.contains(id));
+        guard.next_gen.retain(|id, _| live_account_ids.contains(id));
+    }
+}
+
+/// 归一化低余额阈值：非法值回退默认值，负数归零。
+pub fn normalize_threshold(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.max(0.0)
+    } else {
+        DEFAULT_BALANCE_THRESHOLD_USD
+    }
+}
+
+/// 将给定币种的余额折算为 USD 用于低余额阈值比较。
+/// 空币种与 `USD` 原样返回；`CNY` / `RMB` 按 `cny_per_usd` 折算；
+/// 其他未支持币种（如 `EUR`）返回 `None`（不做跨币种误判）。
+pub fn balance_to_usd(amount: f64, unit: &str, cny_per_usd: f64) -> Option<f64> {
+    if !amount.is_finite() {
+        return None;
+    }
+    let u = unit.trim();
+    if u.is_empty() || u.eq_ignore_ascii_case("USD") {
+        return Some(amount);
+    }
+    if u.eq_ignore_ascii_case("CNY") || u.eq_ignore_ascii_case("RMB") {
+        return (cny_per_usd.is_finite() && cny_per_usd > 0.0).then_some(amount / cny_per_usd);
+    }
+    None
+}
+
+/// 读取当前生效的 `CNY/USD` 汇率（优先下游定价快照，其次持久化配置，最后默认 `7.2`）。
+pub async fn current_cny_per_usd(state: &SharedState) -> f64 {
+    let down_view = state.runtime.downstream.view();
+    let snap = down_view.snapshot();
+    if !snap.groups.is_empty() && snap.cny_per_usd > Multiplier::ZERO {
+        return snap.cny_per_usd.to_f64();
+    }
+    if let Ok((cfg, _)) = crate::downstream::load_config(&state.store, &state.cipher).await
+        && cfg.cny_per_usd > Multiplier::ZERO
+    {
+        return cfg.cny_per_usd.to_f64();
+    }
+    Multiplier::from_raw(crate::downstream::DEFAULT_CNY_PER_USD_RAW).to_f64()
+}
+
+/// 把账号元数据与可选缓存条目标注成前端快照。
+pub fn build_snapshot(
+    account: &Account,
+    group_name: &str,
+    cached: Option<&CachedBalance>,
+    threshold_usd: f64,
+    cny_per_usd: f64,
+) -> AccountBalanceSnapshot {
+    let threshold = normalize_threshold(threshold_usd);
+    let group_id = account.group_id.clone().unwrap_or_default();
+    match cached {
+        Some(entry) => {
+            let is_low = entry.status == "ok"
+                && entry
+                    .amount
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(|val| balance_to_usd(val, &entry.unit, cny_per_usd))
+                    .is_some_and(|usd| usd < threshold);
+            AccountBalanceSnapshot {
+                account_id: account.id.clone(),
+                account_name: account.name.clone(),
+                group_id,
+                group_name: group_name.to_string(),
+                status: entry.status.clone(),
+                amount: entry.amount.clone(),
+                used_amount: entry.used_amount.clone(),
+                quota_limit: entry.quota_limit.clone(),
+                unit: entry.unit.clone(),
+                scope: entry.scope.clone(),
+                reason: entry.reason.clone(),
+                is_low,
+                fetched_at: Some(entry.fetched_at),
+            }
+        }
+        None => AccountBalanceSnapshot {
+            account_id: account.id.clone(),
+            account_name: account.name.clone(),
+            group_id,
+            group_name: group_name.to_string(),
+            status: "pending".into(),
+            amount: None,
+            used_amount: None,
+            quota_limit: None,
+            unit: "USD".into(),
+            scope: String::new(),
+            reason: "等待查询".into(),
+            is_low: false,
+            fetched_at: None,
+        },
+    }
+}
+
+/// 余额列表排序：低余额优先 → 可用金额升序 → 待查/不可用/不限额 → 账号名。
+pub fn sort_snapshots(items: &mut [AccountBalanceSnapshot]) {
+    items.sort_by(|a, b| {
+        b.is_low
+            .cmp(&a.is_low)
+            .then_with(|| snapshot_rank(a).cmp(&snapshot_rank(b)))
+            .then_with(|| {
+                if a.status == "ok" && b.status == "ok" {
+                    let av = a
+                        .amount
+                        .as_deref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(f64::INFINITY);
+                    let bv = b
+                        .amount
+                        .as_deref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(f64::INFINITY);
+                    av.total_cmp(&bv)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| a.account_name.cmp(&b.account_name))
+            .then_with(|| a.group_name.cmp(&b.group_name))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
+}
+
+fn snapshot_rank(s: &AccountBalanceSnapshot) -> u8 {
+    match s.status.as_str() {
+        "ok" => 0,
+        "pending" => 1,
+        "unavailable" => 2,
+        "unlimited" => 3,
+        _ => 4,
+    }
+}
+
+/// 刷新单个账号余额并写入 `state.runtime.balances`（共享全局并发信号量与代际防覆盖）。
+pub async fn refresh_account(
+    state: &SharedState,
+    account: &Account,
+    threshold_usd: f64,
+    cny_per_usd: f64,
+) -> AccountBalanceSnapshot {
+    let generation = state.runtime.balances.begin_refresh(&account.id);
+    let _permit = state.runtime.balances.acquire_permit().await;
+    let cached = probe_account_balance(state, account).await;
+    let _ = state
+        .runtime
+        .balances
+        .put_if_current(account.id.clone(), generation, cached.clone());
+    let latest = state.runtime.balances.get(&account.id).unwrap_or(cached);
+    let config = state.config.current();
+    let group_name = account
+        .group_id
+        .as_deref()
+        .and_then(|gid| {
+            config
+                .groups
+                .iter()
+                .find(|g| g.group.id == gid)
+                .map(|g| g.group.name.as_str())
+        })
+        .unwrap_or("");
+    build_snapshot(
+        account,
+        group_name,
+        Some(&latest),
+        threshold_usd,
+        cny_per_usd,
+    )
+}
+
+/// 并发刷新全部已启用账号余额（共享全局并发上限 6，按站点交错排布）并写入缓存。
+pub async fn refresh_all_enabled(
+    state: &SharedState,
+    threshold_usd: f64,
+    cny_per_usd: f64,
+) -> anyhow::Result<BalanceRefreshResult> {
+    let refreshed_at = now_unix();
+    let accounts: Vec<Account> = state
+        .store
+        .list_accounts()
+        .await?
+        .into_iter()
+        .filter(|a| a.enabled)
+        .collect();
+
+    let live_ids: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
+    state.runtime.balances.retain(&live_ids);
+
+    let borrowed: Vec<&Account> = accounts.iter().collect();
+    let interleaved: Vec<Account> = interleave_by_site(&borrowed, borrowed.len())
+        .into_iter()
+        .cloned()
+        .collect();
+
+    // 在启动流式并发前先分配代际号，确保排队期间发起的新单号刷新拥有更高代际。
+    let planned: Vec<(Account, u64)> = interleaved
+        .into_iter()
+        .map(|acc| {
+            let generation = state.runtime.balances.begin_refresh(&acc.id);
+            (acc, generation)
+        })
+        .collect();
+
+    let results: Vec<(Account, CachedBalance)> =
+        stream::iter(planned.into_iter().map(|(acc, generation)| {
+            let state = Arc::clone(state);
+            async move {
+                let _permit = state.runtime.balances.acquire_permit().await;
+                let bal = probe_account_balance(&state, &acc).await;
+                // 回写前复查启用状态，防止刷新期间被停用的账号被重新塞回缓存。
+                let still_enabled = state
+                    .store
+                    .account(&acc.id)
+                    .await
+                    .is_ok_and(|row| row.is_some_and(|a| a.enabled));
+                if still_enabled {
+                    let _ = state.runtime.balances.put_if_current(
+                        acc.id.clone(),
+                        generation,
+                        bal.clone(),
+                    );
+                }
+                let latest = state.runtime.balances.get(&acc.id).unwrap_or(bal);
+                (acc, latest)
+            }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_BALANCE_REFRESHES)
+        .collect()
+        .await;
+
+    if let Ok(latest) = state.store.list_accounts().await {
+        let latest_live: HashSet<String> = latest
+            .into_iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.id)
+            .collect();
+        state.runtime.balances.retain(&latest_live);
+    }
+
+    let config = state.config.current();
+    let group_names: HashMap<&str, &str> = config
+        .groups
+        .iter()
+        .map(|g| (g.group.id.as_str(), g.group.name.as_str()))
+        .collect();
+    let mut snapshots: Vec<AccountBalanceSnapshot> = results
+        .iter()
+        .map(|(acc, bal)| {
+            let gname = acc
+                .group_id
+                .as_deref()
+                .and_then(|gid| group_names.get(gid).copied())
+                .unwrap_or("");
+            build_snapshot(acc, gname, Some(bal), threshold_usd, cny_per_usd)
+        })
+        .collect();
+    sort_snapshots(&mut snapshots);
+
+    Ok(BalanceRefreshResult {
+        balances: snapshots,
+        refreshed_at,
+    })
+}
+
+/// 采集单个账号余额（复用 Akhub 凭据读取与站点会话机制）。
+async fn probe_account_balance(state: &SharedState, account: &Account) -> CachedBalance {
+    let origin_url = account.management_url();
+    if is_official_provider_domain(origin_url)
+        || (origin_url != account.base_url && is_official_provider_domain(&account.base_url))
+    {
+        return unavailable("官方直连 API 无余额查询接口");
+    }
+
+    let refresh_ctx = refresh::Context {
+        store: state.store.clone(),
+        cipher: state.cipher.clone(),
+        upstream: state.upstream.clone(),
+        registry: Arc::clone(&state.runtime.multipliers),
+    };
+
+    let api_key = match refresh::account_api_key(&refresh_ctx, account).await {
+        Ok(k) => k,
+        Err(err) => {
+            tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "解密账号 API Key 失败");
+            None
+        }
+    };
+
+    let new_api_creds = if account.multiplier_mode != MultiplierMode::Sub2Api {
+        match refresh::new_api_credentials(&refresh_ctx, account).await {
+            Ok(creds) => creds,
+            Err(err) => {
+                tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "读取 New API 凭据失败，降级使用 API Key 探测");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let sub2api_session = if account.multiplier_mode != MultiplierMode::NewApi {
+        match resolve_sub2api_session_for_balance(state, account).await {
+            Ok(sess) => sess,
+            Err(err) => {
+                tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "读取 Sub2API 站点会话失败，降级使用其他协议探测");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let session_ref = sub2api_session
+        .as_ref()
+        .map(|(url, tok)| (url.as_str(), tok.as_str()));
+    let new_api_ref = new_api_creds
+        .as_ref()
+        .map(|(tok, uid)| (tok.as_str(), uid.as_str()));
+
+    let mut result = collect_balance_with_credentials(
+        &state.upstream,
+        origin_url,
+        account.allow_private_network,
+        account.multiplier_mode,
+        session_ref,
+        new_api_ref,
+        api_key.as_deref(),
+    )
+    .await;
+
+    // 二次脱敏兜底：确保任何情况下都不把凭据带出本函数。
+    let mut secrets: Vec<&str> = Vec::new();
+    if let Some(k) = api_key.as_deref() {
+        secrets.push(k);
+    }
+    if let Some((tok, _)) = new_api_creds.as_ref() {
+        secrets.push(tok.as_str());
+    }
+    if let Some((_, tok)) = sub2api_session.as_ref() {
+        secrets.push(tok.as_str());
+    }
+    result.reason = sanitize_reason(&result.reason, &secrets);
+    result
+}
+
+/// 复用 `sub2api_session::resolve_site_session_bearer`（共享 `PendingRotation`、
+/// 密封落库与 `generation` CAS 重试路径）。
+async fn resolve_sub2api_session_for_balance(
+    state: &SharedState,
+    account: &Account,
+) -> anyhow::Result<Option<(String, String)>> {
+    if let Some(hit) = sub2api_session::resolve_site_session_bearer(
+        state,
+        account.management_url(),
+        account.allow_private_network,
+    )
+    .await?
+    {
+        return Ok(Some(hit));
+    }
+    if account.management_url() != account.base_url {
+        return sub2api_session::resolve_site_session_bearer(
+            state,
+            &account.base_url,
+            account.allow_private_network,
+        )
+        .await;
+    }
+    Ok(None)
+}
+
+/// 可离线测试的核心五协议余额采集器。
+pub async fn collect_balance_with_credentials(
+    upstream: &UpstreamClient,
+    origin_url: &str,
+    allow_private: bool,
+    mode: MultiplierMode,
+    sub2api_session: Option<(&str, &str)>,
+    new_api_creds: Option<(&str, &str)>,
+    api_key: Option<&str>,
+) -> CachedBalance {
+    if is_official_provider_domain(origin_url) {
+        return unavailable("官方直连 API 无余额查询接口");
+    }
+
+    let api_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let new_api_creds = new_api_creds
+        .map(|(tok, uid)| (tok.trim(), uid.trim()))
+        .filter(|(tok, uid)| !tok.is_empty() && !uid.is_empty());
+    let sub2api_session = sub2api_session
+        .map(|(url, tok)| (url.trim(), tok.trim()))
+        .filter(|(url, tok)| !url.is_empty() && !tok.is_empty());
+
+    if sub2api_session.is_none() && new_api_creds.is_none() && api_key.is_none() {
+        return unavailable("未配置 API Key 或管理令牌");
+    }
+
+    let origin = origin_of(origin_url);
+    let http = upstream.http_for(allow_private);
+    let mut last_res: Option<FetchResult> = None;
+    let mut newapi_hint = mode == MultiplierMode::NewApi;
+
+    let mut all_secrets: Vec<&str> = Vec::new();
+    if let Some((_, tok)) = sub2api_session {
+        all_secrets.push(tok);
+    }
+    if let Some((tok, _)) = new_api_creds {
+        all_secrets.push(tok);
+    }
+    if let Some(k) = api_key {
+        all_secrets.push(k);
+    }
+
+    // 1. Sub2API 账号钱包：GET /api/v1/auth/me（仅使用站点会话令牌，且仅发往 record.base_url）
+    if mode != MultiplierMode::NewApi
+        && let Some((sess_base, sess_tok)) = sub2api_session
+    {
+        let sess_origin = origin_of(sess_base);
+        let url = format!("{sess_origin}/api/v1/auth/me");
+        let res = get_same_origin(
+            http,
+            &url,
+            AuthHeader::Bearer(sess_tok),
+            None,
+            allow_private,
+            &all_secrets,
+        )
+        .await;
+        if looks_like_newapi_header(&res.headers) || is_newapi_error_body(&res.body) {
+            newapi_hint = true;
+        }
+        if res.is_ok()
+            && let Some(bal) = parse_sub2api_auth_me(&res.body)
+        {
+            return bal;
+        }
+        last_res = Some(res);
+    }
+
+    // 2. New API / One-API 账号钱包：GET /api/user/self（访问令牌 + New-Api-User）
+    if (mode != MultiplierMode::Sub2Api || newapi_hint)
+        && let Some((na_tok, na_uid)) = new_api_creds
+    {
+        let url = format!("{origin}/api/user/self");
+        let res = get_same_origin(
+            http,
+            &url,
+            AuthHeader::Raw(na_tok),
+            Some(na_uid),
+            allow_private,
+            &all_secrets,
+        )
+        .await;
+        if res.is_ok() {
+            let (ratio, assumed) = fetch_newapi_quota_per_unit(http, &origin, allow_private).await;
+            if let Some(bal) = parse_newapi_user_self(&res.body, ratio, assumed) {
+                return bal;
+            }
+        }
+        last_res = Some(res);
+    }
+
+    let Some(api_key) = api_key else {
+        let reason = last_res
+            .as_ref()
+            .map(note_status_reason)
+            .unwrap_or("管理令牌未能读取余额，且未配置 API Key");
+        return unavailable(sanitize_reason(reason, &all_secrets));
+    };
+
+    // 3. Sub2API Key 用量：GET /v1/usage
+    if !newapi_hint && mode != MultiplierMode::NewApi {
+        let url = format!("{origin}/v1/usage");
+        let res = get_same_origin(
+            http,
+            &url,
+            AuthHeader::Bearer(api_key),
+            None,
+            allow_private,
+            &all_secrets,
+        )
+        .await;
+        if looks_like_newapi_header(&res.headers) || is_newapi_error_body(&res.body) {
+            newapi_hint = true;
+        }
+        if res.is_ok()
+            && let Some(bal) = parse_sub2api_usage(&res.body)
+        {
+            return bal;
+        }
+        if mode == MultiplierMode::Sub2Api && res.status == Some(StatusCode::TOO_MANY_REQUESTS) {
+            return unavailable("余额接口限流（429）");
+        }
+        if mode == MultiplierMode::Sub2Api
+            && matches!(
+                res.status,
+                Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN)
+            )
+            && !newapi_hint
+        {
+            return unavailable("密钥无权限或鉴权被拒（401/403）");
+        }
+    }
+
+    // 4. New API / One-API 令牌用量：GET /api/usage/token/
+    let mut unlimited_newapi: Option<CachedBalance> = None;
+    {
+        let url = format!("{origin}/api/usage/token/");
+        let res = get_same_origin(
+            http,
+            &url,
+            AuthHeader::Bearer(api_key),
+            None,
+            allow_private,
+            &all_secrets,
+        )
+        .await;
+        if looks_like_newapi_header(&res.headers) || is_newapi_error_body(&res.body) {
+            newapi_hint = true;
+        }
+        if res.is_ok() {
+            let (ratio, assumed) = fetch_newapi_quota_per_unit(http, &origin, allow_private).await;
+            if let Some(bal) = parse_newapi_token_usage(&res.body, ratio, assumed) {
+                if bal.status == "ok" {
+                    return bal;
+                }
+                unlimited_newapi = Some(bal);
+            }
+        } else if res.status == Some(StatusCode::TOO_MANY_REQUESTS) {
+            return unavailable("余额接口限流（429）");
+        } else if newapi_hint
+            && matches!(
+                res.status,
+                Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN)
+            )
+        {
+            return unavailable("密钥无权限或鉴权被拒（401/403）");
+        }
+        last_res = Some(res);
+    }
+
+    // 5. OpenAI 兼容计费：GET /v1/dashboard/billing/subscription + /usage
+    let (legacy_bal, legacy_res) =
+        try_openai_billing(http, &origin, api_key, allow_private, &all_secrets).await;
+    if let Some(b) = legacy_bal {
+        if b.status == "ok" {
+            return b;
+        }
+        if let Some(unlim) = unlimited_newapi {
+            return unlim;
+        }
+        return b;
+    }
+    if let Some(unlim) = unlimited_newapi {
+        return unlim;
+    }
+    if let Some(lr) = legacy_res {
+        last_res = Some(lr);
+    }
+
+    let reason = last_res
+        .as_ref()
+        .map(note_status_reason)
+        .unwrap_or("上游未开放余额查询接口");
+    unavailable(sanitize_reason(reason, &all_secrets))
+}
+
+#[derive(Clone, Copy)]
+enum AuthHeader<'a> {
+    None,
+    Bearer(&'a str),
+    Raw(&'a str),
+}
+
+#[derive(Debug, Clone)]
+struct FetchResult {
+    status: Option<StatusCode>,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    network_err: Option<String>,
+}
+
+impl FetchResult {
+    fn is_ok(&self) -> bool {
+        self.network_err.is_none() && self.status.is_some_and(|s| s.is_success())
+    }
+}
+
+fn origin_of(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let cleaned = if let Ok(mut parsed) = Url::parse(trimmed) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.as_str().trim_end_matches('/').to_string()
+    } else {
+        let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        no_frag
+            .split('?')
+            .next()
+            .unwrap_or(no_frag)
+            .trim_end_matches('/')
+            .to_string()
+    };
+    cleaned
+        .strip_suffix("/v1beta")
+        .or_else(|| cleaned.strip_suffix("/v1"))
+        .unwrap_or(&cleaned)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn is_official_provider_domain(base_url: &str) -> bool {
+    if crate::downstream::is_official_api_host(base_url) {
+        return true;
+    }
+    let Ok(u) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    OFFICIAL_PROVIDER_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+fn finite_nonneg(v: Option<&Value>) -> Option<f64> {
+    let x = v?;
+    let f = x
+        .as_f64()
+        .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    (f.is_finite() && f >= 0.0).then_some(f)
+}
+
+fn finite_signed(v: Option<&Value>) -> Option<f64> {
+    let x = v?;
+    let f = x
+        .as_f64()
+        .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    f.is_finite().then_some(f)
+}
+
+fn format_amount(v: f64) -> Option<String> {
+    const MAX_SCALED: f64 = 9_000_000_000_000_000_000.0;
+    if !v.is_finite() {
+        return None;
+    }
+    let scaled = (v * 10_000.0).round();
+    if !scaled.is_finite() || scaled.abs() > MAX_SCALED {
+        return None;
+    }
+    let units = scaled as i64;
+    if units == 0 {
+        return Some("0.00".into());
+    }
+    let sign = if units < 0 { "-" } else { "" };
+    let abs = units.unsigned_abs();
+    let whole = abs / 10_000;
+    let frac = abs % 10_000;
+    if frac == 0 {
+        Some(format!("{sign}{whole}.00"))
+    } else if frac.is_multiple_of(100) {
+        Some(format!("{sign}{whole}.{:02}", frac / 100))
+    } else if frac.is_multiple_of(10) {
+        Some(format!("{sign}{whole}.{:03}", frac / 10))
+    } else {
+        Some(format!("{sign}{whole}.{frac:04}"))
+    }
+}
+
+fn looks_like_newapi_header(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-new-api-version") || headers.contains_key("x-oneapi-request-id")
+}
+
+fn is_newapi_error_body(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    v.get("error")
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "new_api_error")
+}
+
+fn is_newapi_sentinel(v: &Value) -> bool {
+    for k in ["hard_limit_usd", "soft_limit_usd", "system_hard_limit_usd"] {
+        if let Some(n) = finite_nonneg(v.get(k))
+            && n >= NEWAPI_SENTINEL_LIMIT
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unavailable(reason: impl Into<String>) -> CachedBalance {
+    CachedBalance {
+        status: "unavailable".into(),
+        amount: None,
+        used_amount: None,
+        quota_limit: None,
+        unit: "USD".into(),
+        scope: String::new(),
+        source_protocol: "unsupported".into(),
+        reason: reason.into(),
+        fetched_at: now_unix(),
+    }
+}
+
+pub(crate) fn sanitize_reason(raw: &str, secrets: &[&str]) -> String {
+    let mut s = raw.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            s = s.replace(trimmed, "[REDACTED]");
+        }
+    }
+    let redacted = crate::security::redact::text(&s);
+    redacted.chars().take(200).collect()
+}
+
+fn same_origin_redirect(current: &Url, status: StatusCode, headers: &HeaderMap) -> Option<Url> {
+    if !status.is_redirection() {
+        return None;
+    }
+    let loc = headers.get(LOCATION)?.to_str().ok()?.trim();
+    if loc.is_empty() || loc.contains('\\') {
+        return None;
+    }
+    let next = current.join(loc).ok()?;
+    if next.host_str().is_none() || !next.username().is_empty() || next.password().is_some() {
+        return None;
+    }
+    if !next.scheme().eq_ignore_ascii_case(current.scheme())
+        || !next
+            .host_str()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(current.host_str().unwrap_or(""))
+        || next.port_or_known_default() != current.port_or_known_default()
+    {
+        return None;
+    }
+    let p = next.path().to_ascii_lowercase();
+    if p.contains("login")
+        || p.contains("signin")
+        || p.contains("sign-in")
+        || p.contains("sign_in")
+        || p.contains("/oauth")
+        || p.contains("/sso")
+    {
+        return None;
+    }
+    Some(next)
+}
+
+async fn read_limited(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_BALANCE_BODY_BYTES as u64
+    {
+        return Err("响应体超过 64KiB 安全上限".into());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取响应体失败")? {
+        if buf.len().saturating_add(chunk.len()) > MAX_BALANCE_BODY_BYTES {
+            return Err("响应体超过 64KiB 安全上限".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn get_same_origin(
+    http: &Client,
+    url_str: &str,
+    auth: AuthHeader<'_>,
+    extra_user_id: Option<&str>,
+    allow_private: bool,
+    secrets: &[&str],
+) -> FetchResult {
+    let Ok(mut cur) = Url::parse(url_str) else {
+        return FetchResult {
+            status: None,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            network_err: Some("无效的余额接口地址".into()),
+        };
+    };
+    if !matches!(cur.scheme(), "http" | "https")
+        || !cur.username().is_empty()
+        || cur.password().is_some()
+    {
+        return FetchResult {
+            status: None,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            network_err: Some("余额接口地址协议或格式不受支持".into()),
+        };
+    }
+
+    for _hop in 0..=MAX_SAME_ORIGIN_REDIRECTS {
+        if let Err(err) = url_guard::assert_resolvable(&cur, allow_private).await {
+            let msg = match err {
+                url_guard::UrlGuardError::BlockedAddress(_) => "目标地址属于受限内网网段，已拦截",
+                url_guard::UrlGuardError::ResolutionFailed { .. } => "域名解析失败",
+                _ => "余额接口地址校验未通过",
+            };
+            return FetchResult {
+                status: None,
+                headers: HeaderMap::new(),
+                body: Vec::new(),
+                network_err: Some(msg.into()),
+            };
+        }
+
+        let mut req = http.get(cur.clone()).timeout(BALANCE_TIMEOUT);
+        match auth {
+            AuthHeader::None => {}
+            AuthHeader::Bearer(tok) => {
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", tok.trim())) {
+                    req = req.header(AUTHORIZATION, hv);
+                }
+            }
+            AuthHeader::Raw(tok) => {
+                if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
+                    req = req.header(AUTHORIZATION, hv);
+                }
+            }
+        }
+        if let Some(uid) = extra_user_id.filter(|s| !s.trim().is_empty())
+            && let Ok(hv) = HeaderValue::from_str(uid.trim())
+        {
+            req = req.header("New-Api-User", hv);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                if let Some(next) = same_origin_redirect(&cur, status, &headers) {
+                    cur = next;
+                    continue;
+                }
+                if status.is_redirection() {
+                    return FetchResult {
+                        status: Some(status),
+                        headers,
+                        body: Vec::new(),
+                        network_err: Some("余额接口重定向被拦截（仅允许同源且非登录页）".into()),
+                    };
+                }
+                match read_limited(resp).await {
+                    Ok(body) => {
+                        return FetchResult {
+                            status: Some(status),
+                            headers,
+                            body,
+                            network_err: None,
+                        };
+                    }
+                    Err(e) => {
+                        return FetchResult {
+                            status: Some(status),
+                            headers,
+                            body: Vec::new(),
+                            network_err: Some(sanitize_reason(&e, secrets)),
+                        };
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = if e.is_timeout() {
+                    "查询余额超时"
+                } else if e.is_connect() {
+                    "连接上游失败"
+                } else {
+                    "网络请求失败"
+                };
+                return FetchResult {
+                    status: None,
+                    headers: HeaderMap::new(),
+                    body: Vec::new(),
+                    network_err: Some(msg.into()),
+                };
+            }
+        }
+    }
+
+    FetchResult {
+        status: None,
+        headers: HeaderMap::new(),
+        body: Vec::new(),
+        network_err: Some("余额接口重定向次数过多".into()),
+    }
+}
+
+fn note_status_reason(res: &FetchResult) -> &str {
+    if let Some(err) = &res.network_err {
+        return err.as_str();
+    }
+    match res.status {
+        Some(StatusCode::UNAUTHORIZED) | Some(StatusCode::FORBIDDEN) => {
+            "密钥无权限或鉴权被拒（401/403）"
+        }
+        Some(StatusCode::TOO_MANY_REQUESTS) => "余额接口限流（429）",
+        Some(s) if s.is_server_error() => "上游服务器异常（5xx）",
+        _ => "上游未开放余额查询接口",
+    }
+}
+
+fn billing_window_dates() -> (String, String) {
+    let today = time::OffsetDateTime::now_utc().date();
+    let start = today - time::Duration::days(90);
+    // OpenAI 兼容计费接口的 end_date 可能是开区间，取次日避免漏掉当天消费。
+    let end = today + time::Duration::days(1);
+    let fmt = |d: time::Date| -> String {
+        format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day())
+    };
+    (fmt(start), fmt(end))
+}
+
+async fn fetch_newapi_quota_per_unit(
+    http: &Client,
+    origin: &str,
+    allow_private: bool,
+) -> (f64, bool) {
+    let url = format!("{origin}/api/status");
+    let res = get_same_origin(http, &url, AuthHeader::None, None, allow_private, &[]).await;
+    if res.is_ok()
+        && let Ok(v) = serde_json::from_slice::<Value>(&res.body)
+        && let Some(q) = v
+            .get("data")
+            .and_then(|d| d.get("quota_per_unit"))
+            .and_then(|x| x.as_f64())
+        && q.is_finite()
+        && q > 0.0
+    {
+        return (q, false);
+    }
+    (DEFAULT_NEWAPI_QUOTA_PER_UNIT, true)
+}
+
+fn parse_sub2api_auth_me(body: &[u8]) -> Option<CachedBalance> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(code) = v.get("code").and_then(Value::as_i64)
+        && code != 0
+    {
+        return None;
+    }
+    let data = v.get("data").unwrap_or(&v);
+    let bal = finite_signed(data.get("balance"))?;
+    let amount = format_amount(bal)?;
+    Some(CachedBalance {
+        status: "ok".into(),
+        amount: Some(amount),
+        used_amount: None,
+        quota_limit: None,
+        unit: "USD".into(),
+        scope: "account".into(),
+        source_protocol: "sub2api_auth_me".into(),
+        reason: String::new(),
+        fetched_at: now_unix(),
+    })
+}
+
+fn parse_sub2api_usage(body: &[u8]) -> Option<CachedBalance> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if v.get("isValid").is_none() && v.get("planName").is_none() {
+        return None;
+    }
+    let unit = v
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("USD")
+        .to_ascii_uppercase();
+    if let Some(bal) = finite_signed(v.get("balance"))
+        && let Some(amount) = format_amount(bal)
+    {
+        return Some(CachedBalance {
+            status: "ok".into(),
+            amount: Some(amount),
+            used_amount: finite_nonneg(v.get("used")).and_then(format_amount),
+            quota_limit: None,
+            unit,
+            scope: "account".into(),
+            source_protocol: "sub2api_usage".into(),
+            reason: String::new(),
+            fetched_at: now_unix(),
+        });
+    }
+    if let Some(rem) = finite_signed(v.get("remaining"))
+        && let Some(amount) = format_amount(rem)
+    {
+        return Some(CachedBalance {
+            status: "ok".into(),
+            amount: Some(amount),
+            used_amount: finite_nonneg(v.get("used")).and_then(format_amount),
+            quota_limit: None,
+            unit,
+            scope: "key".into(),
+            source_protocol: "sub2api_usage".into(),
+            reason: String::new(),
+            fetched_at: now_unix(),
+        });
+    }
+    None
+}
+
+fn parse_newapi_user_self(
+    body: &[u8],
+    quota_per_unit: f64,
+    assumed: bool,
+) -> Option<CachedBalance> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if v.get("success").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let data = v.get("data")?;
+    let quota = finite_signed(data.get("quota"))?;
+    let amount = format_amount(quota / quota_per_unit)?;
+    let used =
+        finite_nonneg(data.get("used_quota")).and_then(|u| format_amount(u / quota_per_unit));
+    let reason = if assumed {
+        "按默认 500000 额度/$ 换算".into()
+    } else {
+        String::new()
+    };
+    Some(CachedBalance {
+        status: "ok".into(),
+        amount: Some(amount),
+        used_amount: used,
+        quota_limit: None,
+        unit: "USD".into(),
+        scope: "account".into(),
+        source_protocol: "newapi_user_self".into(),
+        reason,
+        fetched_at: now_unix(),
+    })
+}
+
+fn parse_newapi_token_usage(
+    body: &[u8],
+    quota_per_unit: f64,
+    assumed: bool,
+) -> Option<CachedBalance> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let code_ok = v.get("code").and_then(Value::as_bool) == Some(true)
+        || v.get("success").and_then(Value::as_bool) == Some(true);
+    if !code_ok {
+        return None;
+    }
+    let data = v.get("data")?;
+    if data.get("object").and_then(Value::as_str) != Some("token_usage") {
+        return None;
+    }
+    let used =
+        finite_nonneg(data.get("total_used")).and_then(|u| format_amount(u / quota_per_unit));
+    let granted =
+        finite_nonneg(data.get("total_granted")).and_then(|g| format_amount(g / quota_per_unit));
+    let note = if assumed {
+        "按默认 500000 额度/$ 换算".into()
+    } else {
+        String::new()
+    };
+
+    if let Some(uq) = data.get("user_quota")
+        && let Some(wallet_raw) = finite_signed(uq.get("total_available"))
+        && let Some(wallet) = format_amount(wallet_raw / quota_per_unit)
+    {
+        let wallet_used =
+            finite_nonneg(uq.get("total_used")).and_then(|u| format_amount(u / quota_per_unit));
+        return Some(CachedBalance {
+            status: "ok".into(),
+            amount: Some(wallet),
+            used_amount: wallet_used.or(used),
+            quota_limit: None,
+            unit: "USD".into(),
+            scope: "account".into(),
+            source_protocol: "newapi_token_usage".into(),
+            reason: note,
+            fetched_at: now_unix(),
+        });
+    }
+
+    if data.get("unlimited_quota").and_then(Value::as_bool) == Some(true) {
+        return Some(CachedBalance {
+            status: "unlimited".into(),
+            amount: None,
+            used_amount: used,
+            quota_limit: None,
+            unit: "USD".into(),
+            scope: "key".into(),
+            source_protocol: "newapi_token_usage".into(),
+            reason: "不限额令牌".into(),
+            fetched_at: now_unix(),
+        });
+    }
+
+    let avail_raw = finite_signed(data.get("total_available"))?;
+    let amount = format_amount(avail_raw / quota_per_unit)?;
+    Some(CachedBalance {
+        status: "ok".into(),
+        amount: Some(amount),
+        used_amount: used,
+        quota_limit: granted,
+        unit: "USD".into(),
+        scope: "key".into(),
+        source_protocol: "newapi_token_usage".into(),
+        reason: note,
+        fetched_at: now_unix(),
+    })
+}
+
+async fn try_openai_billing(
+    http: &Client,
+    origin: &str,
+    api_key: &str,
+    allow_private: bool,
+    secrets: &[&str],
+) -> (Option<CachedBalance>, Option<FetchResult>) {
+    let sub_url = format!("{origin}/v1/dashboard/billing/subscription");
+    let sub_res = get_same_origin(
+        http,
+        &sub_url,
+        AuthHeader::Bearer(api_key),
+        None,
+        allow_private,
+        secrets,
+    )
+    .await;
+    if !sub_res.is_ok() {
+        return (None, Some(sub_res));
+    }
+    let Ok(sub_v) = serde_json::from_slice::<Value>(&sub_res.body) else {
+        return (None, Some(sub_res));
+    };
+    if is_newapi_sentinel(&sub_v) {
+        return (
+            Some(CachedBalance {
+                status: "unlimited".into(),
+                amount: None,
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "key".into(),
+                source_protocol: "openai_billing".into(),
+                reason: "上游返回不限额兼容标记（1e8）".into(),
+                fetched_at: now_unix(),
+            }),
+            Some(sub_res),
+        );
+    }
+    let Some(hard_limit) = finite_nonneg(sub_v.get("hard_limit_usd")).filter(|&v| v > 0.0) else {
+        return (None, Some(sub_res));
+    };
+
+    let (start_date, end_date) = billing_window_dates();
+    let usage_url =
+        format!("{origin}/v1/dashboard/billing/usage?start_date={start_date}&end_date={end_date}");
+    let usage_res = get_same_origin(
+        http,
+        &usage_url,
+        AuthHeader::Bearer(api_key),
+        None,
+        allow_private,
+        secrets,
+    )
+    .await;
+    if !usage_res.is_ok() {
+        return (
+            Some(unavailable("仅返回总额度未返回已用量")),
+            Some(usage_res),
+        );
+    }
+    let Ok(usage_v) = serde_json::from_slice::<Value>(&usage_res.body) else {
+        return (
+            Some(unavailable("已用量接口返回非 JSON 内容")),
+            Some(usage_res),
+        );
+    };
+    let Some(total_usage_cents) = finite_nonneg(usage_v.get("total_usage")) else {
+        return (
+            Some(unavailable("仅返回总额度未返回 total_usage")),
+            Some(usage_res),
+        );
+    };
+    let used = total_usage_cents / 100.0;
+    let remaining = hard_limit - used;
+    let Some(amount) = format_amount(remaining) else {
+        return (None, Some(usage_res));
+    };
+    (
+        Some(CachedBalance {
+            status: "ok".into(),
+            amount: Some(amount),
+            used_amount: format_amount(used),
+            quota_limit: format_amount(hard_limit),
+            unit: "USD".into(),
+            scope: "key".into(),
+            source_protocol: "openai_billing".into(),
+            reason: String::new(),
+            fetched_at: now_unix(),
+        }),
+        Some(usage_res),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::header::{CONTENT_LENGTH, LOCATION};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock(router: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn sub2api_auth_me_takes_highest_priority() {
+        let origin = spawn_mock(
+            Router::new()
+                .route(
+                    "/api/v1/auth/me",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer sess_jwt_secret")
+                        );
+                        axum::Json(serde_json::json!({
+                            "code": 0,
+                            "data": { "balance": 42.5 }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/usage",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "isValid": true,
+                            "remaining": 1.25
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let upstream = UpstreamClient::new().unwrap();
+        let bal = collect_balance_with_credentials(
+            &upstream,
+            &origin,
+            true,
+            MultiplierMode::Sub2Api,
+            Some((&origin, "sess_jwt_secret")),
+            None,
+            Some("sk-unused-key"),
+        )
+        .await;
+        assert_eq!(bal.status, "ok");
+        assert_eq!(bal.amount.as_deref(), Some("42.50"));
+        assert_eq!(bal.scope, "account");
+        assert_eq!(bal.source_protocol, "sub2api_auth_me");
+    }
+
+    #[tokio::test]
+    async fn newapi_user_self_reads_quota_per_unit() {
+        let origin = spawn_mock(
+            Router::new()
+                .route(
+                    "/api/user/self",
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("na_mgmt_token")
+                        );
+                        assert_eq!(
+                            headers.get("new-api-user").and_then(|v| v.to_str().ok()),
+                            Some("7")
+                        );
+                        axum::Json(serde_json::json!({
+                            "success": true,
+                            "data": { "quota": 2500000, "used_quota": 500000 }
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/status",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "success": true,
+                            "data": { "quota_per_unit": 100000.0 }
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let upstream = UpstreamClient::new().unwrap();
+        let bal = collect_balance_with_credentials(
+            &upstream,
+            &origin,
+            true,
+            MultiplierMode::NewApi,
+            None,
+            Some(("na_mgmt_token", "7")),
+            Some("sk-key-123"),
+        )
+        .await;
+        assert_eq!(bal.status, "ok");
+        assert_eq!(bal.amount.as_deref(), Some("25.00"));
+        assert_eq!(bal.used_amount.as_deref(), Some("5.00"));
+        assert_eq!(bal.scope, "account");
+        assert_eq!(bal.source_protocol, "newapi_user_self");
+    }
+
+    #[tokio::test]
+    async fn sub2api_usage_probe_returns_remaining_and_used() {
+        let origin = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "isValid": true,
+                    "planName": "PayG",
+                    "remaining": 8.4,
+                    "used": 1.6,
+                    "unit": "usd"
+                }))
+            }),
+        ))
+        .await;
+
+        let upstream = UpstreamClient::new().unwrap();
+        let bal = collect_balance_with_credentials(
+            &upstream,
+            &origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-sub2api-test"),
+        )
+        .await;
+        assert_eq!(bal.status, "ok");
+        assert_eq!(bal.amount.as_deref(), Some("8.40"));
+        assert_eq!(bal.used_amount.as_deref(), Some("1.60"));
+        assert_eq!(bal.unit, "USD");
+        assert_eq!(bal.scope, "key");
+        assert_eq!(bal.source_protocol, "sub2api_usage");
+    }
+
+    #[tokio::test]
+    async fn newapi_token_usage_prefers_user_quota_and_detects_unlimited() {
+        let origin_wallet = spawn_mock(
+            Router::new()
+                .route(
+                    "/api/usage/token/",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "code": true,
+                            "data": {
+                                "object": "token_usage",
+                                "total_available": 500000,
+                                "total_used": 100000,
+                                "total_granted": 600000,
+                                "unlimited_quota": true,
+                                "user_quota": {
+                                    "total_available": 7500000,
+                                    "total_used": 2500000
+                                }
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/status",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "data": { "quota_per_unit": 500000.0 }
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let upstream = UpstreamClient::new().unwrap();
+        let bal = collect_balance_with_credentials(
+            &upstream,
+            &origin_wallet,
+            true,
+            MultiplierMode::NewApi,
+            None,
+            None,
+            Some("sk-na-wallet"),
+        )
+        .await;
+        assert_eq!(bal.status, "ok");
+        assert_eq!(bal.amount.as_deref(), Some("15.00"));
+        assert_eq!(bal.used_amount.as_deref(), Some("5.00"));
+        assert_eq!(bal.scope, "account");
+        assert_eq!(bal.source_protocol, "newapi_token_usage");
+
+        let origin_unlim = spawn_mock(Router::new().route(
+            "/api/usage/token/",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "code": true,
+                    "data": {
+                        "object": "token_usage",
+                        "unlimited_quota": true,
+                        "total_used": 1000000
+                    }
+                }))
+            }),
+        ))
+        .await;
+        let bal_unlim = collect_balance_with_credentials(
+            &upstream,
+            &origin_unlim,
+            true,
+            MultiplierMode::NewApi,
+            None,
+            None,
+            Some("sk-na-unlim"),
+        )
+        .await;
+        assert_eq!(bal_unlim.status, "unlimited");
+        assert_eq!(bal_unlim.amount, None);
+        assert_eq!(bal_unlim.used_amount.as_deref(), Some("2.00"));
+        assert_eq!(bal_unlim.source_protocol, "newapi_token_usage");
+    }
+
+    #[tokio::test]
+    async fn openai_billing_computes_remaining_intercepts_1e8_and_requires_total_usage() {
+        let upstream = UpstreamClient::new().unwrap();
+
+        let ok_origin = spawn_mock(
+            Router::new()
+                .route(
+                    "/v1/dashboard/billing/subscription",
+                    get(|| async { axum::Json(serde_json::json!({ "hard_limit_usd": 50.0 })) }),
+                )
+                .route(
+                    "/v1/dashboard/billing/usage",
+                    get(|| async { axum::Json(serde_json::json!({ "total_usage": 1250.0 })) }),
+                ),
+        )
+        .await;
+        let ok_bal = collect_balance_with_credentials(
+            &upstream,
+            &ok_origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-openai-ok"),
+        )
+        .await;
+        assert_eq!(ok_bal.status, "ok");
+        assert_eq!(ok_bal.amount.as_deref(), Some("37.50"));
+        assert_eq!(ok_bal.used_amount.as_deref(), Some("12.50"));
+        assert_eq!(ok_bal.quota_limit.as_deref(), Some("50.00"));
+        assert_eq!(ok_bal.source_protocol, "openai_billing");
+
+        let sentinel_origin = spawn_mock(Router::new().route(
+            "/v1/dashboard/billing/subscription",
+            get(|| async { axum::Json(serde_json::json!({ "hard_limit_usd": 100_000_000.0 })) }),
+        ))
+        .await;
+        let sentinel_bal = collect_balance_with_credentials(
+            &upstream,
+            &sentinel_origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-openai-1e8"),
+        )
+        .await;
+        assert_eq!(sentinel_bal.status, "unlimited");
+        assert_eq!(sentinel_bal.amount, None);
+        assert!(sentinel_bal.reason.contains("1e8"));
+
+        let missing_usage_origin = spawn_mock(
+            Router::new()
+                .route(
+                    "/v1/dashboard/billing/subscription",
+                    get(|| async { axum::Json(serde_json::json!({ "hard_limit_usd": 20.0 })) }),
+                )
+                .route(
+                    "/v1/dashboard/billing/usage",
+                    get(|| async { axum::Json(serde_json::json!({ "daily_costs": [] })) }),
+                ),
+        )
+        .await;
+        let missing_bal = collect_balance_with_credentials(
+            &upstream,
+            &missing_usage_origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-openai-nou"),
+        )
+        .await;
+        assert_eq!(missing_bal.status, "unavailable");
+        assert_eq!(missing_bal.amount, None);
+        assert!(missing_bal.reason.contains("total_usage"));
+    }
+
+    #[tokio::test]
+    async fn blocks_private_network_when_not_opted_in_and_blocks_login_redirect_and_oversize() {
+        let upstream = UpstreamClient::new().unwrap();
+        let loopback_origin = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "isValid": true,
+                    "remaining": 99.0
+                }))
+            }),
+        ))
+        .await;
+        let blocked = collect_balance_with_credentials(
+            &upstream,
+            &loopback_origin,
+            false,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-should-not-leak"),
+        )
+        .await;
+        assert_eq!(blocked.status, "unavailable");
+        assert!(!blocked.reason.contains("sk-should-not-leak"));
+
+        let login_redirect_origin = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(|| async { (StatusCode::FOUND, [(LOCATION, "/login?next=/v1/usage")], "") }),
+        ))
+        .await;
+        let redir_bal = collect_balance_with_credentials(
+            &upstream,
+            &login_redirect_origin,
+            true,
+            MultiplierMode::Sub2Api,
+            None,
+            None,
+            Some("sk-redir-secret"),
+        )
+        .await;
+        assert_eq!(redir_bal.status, "unavailable");
+        assert!(!redir_bal.reason.contains("sk-redir-secret"));
+
+        let oversize_origin = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(|| async {
+                let big = vec![b'a'; MAX_BALANCE_BODY_BYTES + 1024];
+                ([(CONTENT_LENGTH, big.len().to_string())], big).into_response()
+            }),
+        ))
+        .await;
+        let big_bal = collect_balance_with_credentials(
+            &upstream,
+            &oversize_origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-big-secret"),
+        )
+        .await;
+        assert_eq!(big_bal.status, "unavailable");
+        assert!(!big_bal.reason.contains("sk-big-secret"));
+    }
+
+    #[test]
+    fn sanitize_reason_redacts_secrets_and_sort_puts_low_balance_first() {
+        let secret = "sk-live-very-secret-token-999999";
+        let raw = format!("上游返回错误 {secret} 请核对");
+        let cleaned = sanitize_reason(&raw, &[secret]);
+        assert!(!cleaned.contains(secret));
+        assert!(cleaned.contains("[REDACTED]") || cleaned.contains('…'));
+
+        let mk = |id: &str, name: &str, status: &str, amount: Option<&str>, is_low: bool| {
+            AccountBalanceSnapshot {
+                account_id: id.into(),
+                account_name: name.into(),
+                group_id: "g1".into(),
+                group_name: "G".into(),
+                status: status.into(),
+                amount: amount.map(str::to_string),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "account".into(),
+                reason: String::new(),
+                is_low,
+                fetched_at: (status != "pending").then_some(100),
+            }
+        };
+        let mut items = vec![
+            mk("u", "不限额号", "unlimited", None, false),
+            mk("p", "待查号", "pending", None, false),
+            mk("h", "充裕号", "ok", Some("50.00"), false),
+            mk("l2", "低额B", "ok", Some("8.00"), true),
+            mk("l1", "低额A", "ok", Some("2.00"), true),
+            mk("e", "不可用号", "unavailable", None, false),
+        ];
+        sort_snapshots(&mut items);
+        let order: Vec<&str> = items.iter().map(|i| i.account_id.as_str()).collect();
+        assert_eq!(order, vec!["l1", "l2", "h", "p", "e", "u"]);
+    }
+
+    #[test]
+    fn negative_balances_preserve_sign_and_mark_low_in_usd_only() {
+        assert_eq!(format_amount(-2.5).as_deref(), Some("-2.50"));
+        assert_eq!(format_amount(-0.00001).as_deref(), Some("0.00"));
+        assert_eq!(format_amount(-0.1234).as_deref(), Some("-0.1234"));
+
+        let s2a = parse_sub2api_auth_me(br#"{"code":0,"data":{"balance":-2.5}}"#).unwrap();
+        assert_eq!(s2a.status, "ok");
+        assert_eq!(s2a.amount.as_deref(), Some("-2.50"));
+
+        let usage =
+            parse_sub2api_usage(br#"{"isValid":true,"remaining":-1.25,"unit":"USD"}"#).unwrap();
+        assert_eq!(usage.status, "ok");
+        assert_eq!(usage.amount.as_deref(), Some("-1.25"));
+
+        let na = parse_newapi_user_self(
+            br#"{"success":true,"data":{"quota":-500000,"used_quota":1000000}}"#,
+            500_000.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(na.amount.as_deref(), Some("-1.00"));
+        assert_eq!(na.used_amount.as_deref(), Some("2.00"));
+
+        let tok = parse_newapi_token_usage(
+            br#"{"code":true,"data":{"object":"token_usage","total_available":-250000,"total_used":750000}}"#,
+            500_000.0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tok.amount.as_deref(), Some("-0.50"));
+
+        let acc = Account {
+            id: "a1".into(),
+            group_id: Some("g1".into()),
+            name: "测试号".into(),
+            base_url: "https://example.com".into(),
+            management_url: None,
+            preferred_protocol: crate::domain::Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: crate::domain::Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: crate::domain::Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        assert!(build_snapshot(&acc, "G", Some(&s2a), 10.0, 7.2).is_low);
+
+        // ¥50 CNY ÷ 7.2 ≈ $6.94 < $10 → 低余额；¥100 RMB ÷ 7.2 ≈ $13.89 >= $10 → 正常。
+        let cny_low = CachedBalance {
+            status: "ok".into(),
+            amount: Some("50.00".into()),
+            used_amount: None,
+            quota_limit: None,
+            unit: "CNY".into(),
+            scope: "key".into(),
+            source_protocol: "sub2api_usage".into(),
+            reason: String::new(),
+            fetched_at: 100,
+        };
+        assert!(
+            build_snapshot(&acc, "G", Some(&cny_low), 10.0, 7.2).is_low,
+            "CNY 50 at 7.2 should convert to ~6.94 USD (< 10)"
+        );
+        let rmb_ok = CachedBalance {
+            amount: Some("100.00".into()),
+            unit: "RMB".into(),
+            ..cny_low.clone()
+        };
+        assert!(!build_snapshot(&acc, "G", Some(&rmb_ok), 10.0, 7.2).is_low);
+
+        let eur_bal = CachedBalance {
+            amount: Some("5.00".into()),
+            unit: "EUR".into(),
+            ..cny_low.clone()
+        };
+        assert!(
+            !build_snapshot(&acc, "G", Some(&eur_bal), 10.0, 7.2).is_low,
+            "unsupported non-USD/CNY unit must skip USD threshold comparison"
+        );
+        let empty_unit_bal = CachedBalance {
+            amount: Some("5.00".into()),
+            unit: String::new(),
+            ..cny_low
+        };
+        assert!(build_snapshot(&acc, "G", Some(&empty_unit_bal), 10.0, 7.2).is_low);
+    }
+
+    #[test]
+    fn balance_cache_rejects_stale_refresh_generation() {
+        let cache = BalanceCache::default();
+        let gen_slow = cache.begin_refresh("acc-1");
+        let gen_fast = cache.begin_refresh("acc-1");
+        assert!(gen_fast > gen_slow);
+
+        let fast_bal = CachedBalance {
+            status: "ok".into(),
+            amount: Some("5.00".into()),
+            used_amount: None,
+            quota_limit: None,
+            unit: "USD".into(),
+            scope: "account".into(),
+            source_protocol: "sub2api_auth_me".into(),
+            reason: String::new(),
+            fetched_at: 100,
+        };
+        let slow_bal = CachedBalance {
+            amount: Some("100.00".into()),
+            fetched_at: 100,
+            ..fast_bal.clone()
+        };
+        assert!(cache.put_if_current("acc-1".into(), gen_fast, fast_bal));
+        assert!(!cache.put_if_current("acc-1".into(), gen_slow, slow_bal));
+        assert_eq!(
+            cache.get("acc-1").and_then(|b| b.amount).as_deref(),
+            Some("5.00")
+        );
+    }
+
+    #[tokio::test]
+    async fn balance_cache_semaphore_caps_combined_concurrency_at_six() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(BalanceCache::default());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let cache = Arc::clone(&cache);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            handles.push(tokio::spawn(async move {
+                let _permit = cache.acquire_permit().await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(max_active.load(Ordering::SeqCst) <= MAX_CONCURRENT_BALANCE_REFRESHES);
+    }
+
+    #[tokio::test]
+    async fn openai_billing_allows_negative_remaining_and_uses_tomorrow_end_date() {
+        let captured_end = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_ref = Arc::clone(&captured_end);
+        let origin = spawn_mock(
+            Router::new()
+                .route(
+                    "/v1/dashboard/billing/subscription",
+                    get(|| async { axum::Json(serde_json::json!({ "hard_limit_usd": 10.0 })) }),
+                )
+                .route(
+                    "/v1/dashboard/billing/usage",
+                    get(
+                        move |axum::extract::Query(params): axum::extract::Query<
+                            HashMap<String, String>,
+                        >| {
+                            let end = params.get("end_date").cloned().unwrap_or_default();
+                            *captured_ref.lock().unwrap() = end;
+                            async { axum::Json(serde_json::json!({ "total_usage": 1250.0 })) }
+                        },
+                    ),
+                ),
+        )
+        .await;
+        let upstream = UpstreamClient::new().unwrap();
+        let bal = collect_balance_with_credentials(
+            &upstream,
+            &origin,
+            true,
+            MultiplierMode::Manual,
+            None,
+            None,
+            Some("sk-overdrawn"),
+        )
+        .await;
+        assert_eq!(bal.status, "ok");
+        assert_eq!(bal.amount.as_deref(), Some("-2.50"));
+        assert_eq!(bal.used_amount.as_deref(), Some("12.50"));
+        let expected_end = {
+            let tomorrow = time::OffsetDateTime::now_utc().date() + time::Duration::days(1);
+            format!(
+                "{:04}-{:02}-{:02}",
+                tomorrow.year(),
+                tomorrow.month() as u8,
+                tomorrow.day()
+            )
+        };
+        assert_eq!(*captured_end.lock().unwrap(), expected_end);
+    }
+
+    #[test]
+    fn origin_of_strips_query_and_fragment_and_redirects_block_oauth_sso() {
+        assert_eq!(
+            origin_of("https://api.example.com/v1/?foo=bar#frag"),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            origin_of("https://api.example.com/v1beta?key=abc"),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            origin_of("https://api.example.com/sub/v1#section"),
+            "https://api.example.com/sub"
+        );
+
+        let cur = Url::parse("https://api.example.com/v1/usage").unwrap();
+        for loc in ["/oauth/authorize", "/auth/oauth2", "/sso/login", "/sso"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_str(loc).unwrap());
+            assert!(
+                same_origin_redirect(&cur, StatusCode::FOUND, &headers).is_none(),
+                "expected {loc} redirect to be blocked"
+            );
+        }
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(LOCATION, HeaderValue::from_static("/v1/usage/v2"));
+        assert!(same_origin_redirect(&cur, StatusCode::FOUND, &ok_headers).is_some());
+    }
+}

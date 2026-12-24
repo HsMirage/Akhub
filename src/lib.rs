@@ -6,6 +6,7 @@
 pub mod admin;
 pub mod app;
 pub mod auth;
+pub mod balance;
 pub mod capability;
 pub mod config;
 pub mod credential;

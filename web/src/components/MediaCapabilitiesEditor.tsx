@@ -1,4 +1,5 @@
 import { MEDIA_CAPABILITY_LABELS, MEDIA_CAPABILITY_META, type MediaCapability } from "../lib/types";
+import "../styles/model-dialog.css";
 
 const IMAGE_CAPS = MEDIA_CAPABILITY_META.filter((item) => item.group === "image");
 const VIDEO_CAPS = MEDIA_CAPABILITY_META.filter((item) => item.group === "video");
@@ -27,7 +28,7 @@ export function formatMediaCapabilitiesTitle(
   prefix?: string,
 ): string {
   const labels = caps.map((cap) => MEDIA_CAPABILITY_LABELS[cap] ?? cap);
-  const body = labels.length > 0 ? labels.join("、") : "空（拒绝所有媒体端点）";
+  const body = labels.length > 0 ? labels.join("、") : "已禁用全部";
   return prefix ? `${prefix}：${body}` : body;
 }
 
@@ -66,8 +67,20 @@ export function MediaCapabilitiesEditor({
     onChange(ordered);
   };
 
-  const resetLabel = mode === "account" ? "自动推测（默认）" : "继承账号级";
-  const explicitLabel = mode === "account" ? "显式声明" : "模型独立覆盖";
+  const resetLabel = mode === "account" ? "自动" : "沿用账号";
+  const explicitLabel = mode === "account" ? "自定义" : "覆盖";
+
+  const hintText = !isExplicit
+    ? mode === "account"
+      ? "按协议自动转发，点击选项改为自定义。"
+      : inherited === null
+        ? "沿用账号设置，点击选项单独覆盖。"
+        : inherited.length === 0
+          ? "账号已禁用全部媒体端点，点击可单独覆盖。"
+          : `沿用：${inherited.map((c) => MEDIA_CAPABILITY_LABELS[c] ?? c).join("、")}`
+    : value.length === 0
+      ? "已禁用全部生图与视频端点。"
+      : null;
 
   return (
     <div className={`media-caps-editor${compact ? " media-caps-compact" : ""}`}>
@@ -97,33 +110,16 @@ export function MediaCapabilitiesEditor({
         {isExplicit && (
           <button
             type="button"
-            className="link-button"
-            style={{ fontSize: 11.5 }}
+            className="link-button model-edit-inline-link"
             onClick={() => onChange(null)}
             disabled={disabled}
           >
-            {mode === "account" ? "恢复自动推测" : "恢复继承账号"}
+            {mode === "account" ? "恢复自动" : "恢复沿用"}
           </button>
         )}
       </div>
 
-      {!isExplicit && (
-        <div className="field-hint">
-          {mode === "account"
-            ? "未显式声明时按首选协议推测，仅做同协议原生转发；点击下方任一能力即切换为显式声明并启用对应跨协议适配。"
-            : inherited === null
-              ? "当前继承账号级（自动推测）；点击下方任一能力可为该模型单独覆盖媒体能力。"
-              : inherited.length === 0
-                ? "当前继承账号级（显式空集合，拒绝媒体端点）；点击下方能力可单独覆盖。"
-                : `当前继承账号级（${inherited.map((c) => MEDIA_CAPABILITY_LABELS[c] ?? c).join("、")}）；点击下方能力可单独覆盖。`}
-        </div>
-      )}
-
-      {isExplicit && value.length === 0 && (
-        <div className="field-hint">
-          已显式声明为空集合：混合调度池中会过滤此{mode === "account" ? "账号" : "模型"}的全部生图与视频请求，防止错打 404。
-        </div>
-      )}
+      {hintText && <div className="media-caps-hint">{hintText}</div>}
 
       <div className="media-caps-groups">
         <div className="media-caps-group">
@@ -137,7 +133,7 @@ export function MediaCapabilitiesEditor({
                   type="button"
                   className={`media-cap-chip${active ? " is-selected" : ""}${!isExplicit ? " is-inherited" : ""}`}
                   aria-pressed={isExplicit ? active : false}
-                  title={`${item.label}（${item.value}）：${item.hint}`}
+                  title={item.hint}
                   onClick={() => toggleCap(item.value)}
                   disabled={disabled}
                 >
@@ -158,7 +154,7 @@ export function MediaCapabilitiesEditor({
                   type="button"
                   className={`media-cap-chip${active ? " is-selected" : ""}${!isExplicit ? " is-inherited" : ""}`}
                   aria-pressed={isExplicit ? active : false}
-                  title={`${item.label}（${item.value}）：${item.hint}`}
+                  title={item.hint}
                   onClick={() => toggleCap(item.value)}
                   disabled={disabled}
                 >

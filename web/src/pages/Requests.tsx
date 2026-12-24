@@ -107,10 +107,7 @@ function toRequestFilters(form: RequestFilterForm): RequestFilters {
 }
 
 /** 上游没上报用量时的提示：说清"是没人报"，而不是"没记录"。 */
-const USAGE_MISSING_HINT =
-  "上游未上报完整用量，或响应在最终用量事件之前中断。未知不代表没有输出，可能已经传输了思考或正文。Akhub 不估算 Token。" +
-  "如果整个上游都不上报，请确认它的 OpenAI/Anthropic 兼容实现是否返回 usage。" +
-  "请求记录里已点的行会显示这次流的结尾状态（中断的记 client_gone）。";
+const USAGE_MISSING_HINT = "上游未上报用量，不作估算。";
 
 /** 命中前缀缓存的那部分 Token（§11.6）。上游一项都没报时返回 null，不写 0。 */
 function formatCacheTokens(
@@ -549,13 +546,13 @@ export function Requests({
 
   const retentionText =
     data.settings.retention_days === 0
-      ? "当前不记录新请求明细，运行汇总请查看概览。"
-      : `当前保留最近 ${data.settings.retention_days} 天；默认查询近 24 小时。`;
+      ? "当前不保存新记录"
+      : `保留 ${data.settings.retention_days} 天`;
 
   return (
     <section className="section request-page">
       <header className="section-head">
-        <span className="section-desc">只记元数据，不保存正文与图片 · {retentionText}</span>
+        <span className="section-desc">{retentionText}</span>
         <div className="section-actions">
           <Segmented
             size="sm"
@@ -772,13 +769,13 @@ export function Requests({
       ) : records.length === 0 ? (
         <EmptyState
           icon={<IconInbox size={19} />}
-          title={loading ? "正在查询请求记录" : hasFilters ? "没有符合条件的记录" : "还没有请求记录"}
+          title={loading ? "查询中…" : hasFilters ? "无匹配记录" : "无请求记录"}
           description={
             loading
-              ? "正在从后台读取当前页。"
+              ? "正在加载数据。"
               : !hasFilters
-                ? "用分组 Key 向 /v1/messages 或 /v1/chat/completions 发一次请求就会出现。元数据由后台任务批量落盘，热路径不等待写入。"
-                : "调整筛选条件后重新查询，或点击「重置」查看全部。"
+                ? "使用分组 Key 调用后会显示记录。"
+                : "调整筛选条件或点击重置。"
           }
           action={
             hasFilters ? (
@@ -885,7 +882,7 @@ export function Requests({
                         {record.error_code && (
                           <div
                             className="text-faint row" title={record.error_code}
-                            style={{ fontSize: 11, marginTop: 2, gap: 4 }}
+                            style={{ fontSize: 12, marginTop: 2, gap: 4 }}
                           >
                             {errorCodeInfo(record.error_code)?.label ?? record.error_code}
                             {errorCodeInfo(record.error_code) && (
@@ -904,7 +901,7 @@ export function Requests({
                         <div className="mono">{record.logical_model ?? "—"}</div>
                         <div
                           className="text-faint row"
-                          style={{ fontSize: 11, marginTop: 2, gap: 6 }}
+                          style={{ fontSize: 12, marginTop: 2, gap: 6 }}
                         >
                           <span>
                             {PROTOCOL_LABELS[record.protocol] ?? record.protocol}
@@ -969,14 +966,14 @@ export function Requests({
                       >
                         {formatTokenPair(record.input_tokens, record.output_tokens)}
                         {record.output_tokens === null && (
-                          <div className="text-faint" style={{ fontSize: 11, fontWeight: 400 }}>
+                          <div className="text-faint" style={{ fontSize: 12, fontWeight: 400 }}>
                             {outputUsageNote(record.output_tokens, record.streaming, record.error_code)}
                           </div>
                         )}
                         {/* 缓存读写单独一行：它既不属于输入也不属于输出，混进
                             输入里会让"这次到底花了多少钱"完全看不出来（§11.6）。 */}
                         {cacheTokens && (
-                          <div className="text-faint" style={{ fontSize: 11, fontWeight: 400 }}>
+                          <div className="text-faint" style={{ fontSize: 12, fontWeight: 400 }}>
                             {cacheTokens}
                           </div>
                         )}
@@ -1022,7 +1019,7 @@ export function Requests({
                         {record.effective_call_price != null ? (
                           <>
                             <div className="cell-strong">{record.effective_call_price}/次</div>
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               倍率 {record.effective_multiplier ?? "—"}
                               {record.multiplier_source
                                 ? ` · ${record.multiplier_source === "manual" ? "手动" : "自动"}`
@@ -1031,7 +1028,7 @@ export function Requests({
                             {record.cheapest_call_price &&
                               record.dearest_call_price &&
                               record.cheapest_call_price !== record.dearest_call_price && (
-                                <div className="text-faint" style={{ fontSize: 11 }}>
+                                <div className="text-faint" style={{ fontSize: 12 }}>
                                   区间 {record.cheapest_call_price}–{record.dearest_call_price}/次
                                 </div>
                               )}
@@ -1040,14 +1037,14 @@ export function Requests({
                           <>
                             {record.effective_multiplier ?? "—"}
                             {record.multiplier_source && (
-                              <div className="text-faint" style={{ fontSize: 11 }}>
+                              <div className="text-faint" style={{ fontSize: 12 }}>
                                 {record.multiplier_source === "manual" ? "手动" : "自动"}
                               </div>
                             )}
                             {record.cheapest_multiplier &&
                               record.dearest_multiplier &&
                               record.cheapest_multiplier !== record.dearest_multiplier && (
-                                <div className="text-faint" style={{ fontSize: 11 }}>
+                                <div className="text-faint" style={{ fontSize: 12 }}>
                                   区间 {record.cheapest_multiplier}–{record.dearest_multiplier}
                                 </div>
                               )}
@@ -1172,7 +1169,7 @@ export function Requests({
                                           {attempt.account_id && attempt.upstream_model && (
                                             <div
                                               className="mono text-faint"
-                                              style={{ fontSize: 11, marginTop: 2 }}
+                                              style={{ fontSize: 12, marginTop: 2 }}
                                             >
                                               {attempt.upstream_model}
                                               {(attempt.key_label || attempt.key_id) && (

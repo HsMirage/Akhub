@@ -1454,6 +1454,36 @@ export type ProfitAuditActionKind =
   | "open_settings"
   | "none";
 
+export type AccountBalanceStatus = "ok" | "unlimited" | "unavailable" | "pending";
+
+export interface AccountBalanceSnapshot {
+  account_id: string;
+  account_name: string;
+  group_id: string;
+  group_name: string;
+  status: AccountBalanceStatus;
+  amount: string | null;
+  used_amount: string | null;
+  quota_limit: string | null;
+  unit: string;
+  scope: "account" | "key" | "";
+  reason: string;
+  is_low: boolean;
+  fetched_at: number | null;
+}
+
+export interface BalancesRefreshResult {
+  balances: AccountBalanceSnapshot[];
+  refreshed_at: number;
+}
+
+export interface ProfitPriceLine {
+  label: string;
+  sell: string;
+  cost: string;
+  is_loss: boolean;
+}
+
 export interface ProfitAuditCounts {
   loss_count: number;
   unpriced_count: number;
@@ -1461,6 +1491,7 @@ export interface ProfitAuditCounts {
   guardrail_count: number;
   thin_margin_count: number;
   blind_spot_count: number;
+  low_balance_count: number;
   groups_checked: number;
   accounts_checked: number;
   active_models_checked: number;
@@ -1481,6 +1512,7 @@ export interface ProfitAuditFinding {
   target_id: string;
   sell_display: string;
   cost_display: string;
+  price_lines: ProfitPriceLine[];
   margin_pct: number | null;
   cost_source: "manual" | "upstream" | "multiplier" | "config";
   action_kind: ProfitAuditActionKind;
@@ -1497,6 +1529,8 @@ export interface ProfitAuditReport {
   downstream_last_error: string | null;
   cny_per_usd: string;
   thin_margin_threshold_pct: number;
+  balance_threshold_usd: number;
   counts: ProfitAuditCounts;
+  account_balances: AccountBalanceSnapshot[];
   items: ProfitAuditFinding[];
 }

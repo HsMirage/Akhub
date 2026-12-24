@@ -8642,9 +8642,17 @@ pub async fn refresh_downstream_pricing(
 pub struct ProfitAuditQuery {
     #[serde(default)]
     pub thin_margin_pct: Option<f64>,
+    #[serde(default)]
+    pub balance_threshold_usd: Option<f64>,
 }
 
-/// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型。
+#[derive(Deserialize)]
+pub struct BalanceThresholdQuery {
+    #[serde(default)]
+    pub balance_threshold_usd: Option<f64>,
+}
+
+/// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型，非阻塞读取余额缓存。
 pub async fn profit_audit(
     State(state): State<SharedState>,
     _admin: Admin,
@@ -8654,10 +8662,50 @@ pub async fn profit_audit(
         .thin_margin_pct
         .filter(|v| v.is_finite())
         .unwrap_or(crate::profit_audit::DEFAULT_THIN_MARGIN_PCT);
-    let report = crate::profit_audit::build_report(&state, thin_margin_pct)
+    let balance_threshold_usd = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let report = crate::profit_audit::build_report(&state, thin_margin_pct, balance_threshold_usd)
         .await
         .map_err(AdminError::internal)?;
     Ok(Json(report))
+}
+
+/// 手动并发刷新全部已启用账号的上游余额（全局并发上限 6）。
+pub async fn refresh_balances(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Query(query): Query<BalanceThresholdQuery>,
+) -> AdminResult<Json<crate::balance::BalanceRefreshResult>> {
+    let threshold = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
+    let result = crate::balance::refresh_all_enabled(&state, threshold, cny_per_usd)
+        .await
+        .map_err(AdminError::internal)?;
+    audit(&state, &admin, "refresh_balances", "all").await;
+    Ok(Json(result))
+}
+
+/// 手动刷新单个账号的上游余额。
+pub async fn refresh_account_balance(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+    Query(query): Query<BalanceThresholdQuery>,
+) -> AdminResult<Json<crate::balance::AccountBalanceSnapshot>> {
+    let account = find_account(&state, &id).await?;
+    let threshold = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
+    let snapshot = crate::balance::refresh_account(&state, &account, threshold, cny_per_usd).await;
+    audit(&state, &admin, "refresh_account_balance", &account.id).await;
+    Ok(Json(snapshot))
 }
 
 #[cfg(test)]

@@ -211,6 +211,10 @@ pub fn spawn(state: &SharedState) {
         let weak = weak.clone();
         move || official_pricing_refresh(weak.clone())
     });
+    supervise("上游余额刷新", {
+        let weak = weak.clone();
+        move || balance_refresh(weak.clone())
+    });
     supervise("过期清理", move || cleanup(weak.clone()));
 }
 
@@ -861,6 +865,33 @@ where
         tracing::info!(removed = total, has_backlog = hit_cap, "已清理{what}");
     }
     hit_cap
+}
+
+/// 定期刷新已启用上游账号余额（每 10 分钟，并发上限 6，非阻塞）。
+async fn balance_refresh(state: Weak<AppState>) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    loop {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
+        match crate::balance::refresh_all_enabled(
+            &state,
+            crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+            cny_per_usd,
+        )
+        .await
+        {
+            Ok(result) => {
+                tracing::debug!(accounts = result.balances.len(), "完成一轮上游账号余额刷新");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "本轮上游账号余额刷新失败");
+            }
+        }
+        drop(state);
+        tokio::time::sleep(crate::balance::BALANCE_REFRESH_INTERVAL).await;
+    }
 }
 
 /// 定期同步 `models.dev` 官方基准价目录（失败保留旧快照与内置兜底）。

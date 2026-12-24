@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::app::SharedState;
+use crate::balance::{self, AccountBalanceSnapshot, CachedBalance, DEFAULT_BALANCE_THRESHOLD_USD};
 use crate::config::{RuntimeConfig, TargetView};
 use crate::domain::{Account, Multiplier};
 use crate::downstream::{
@@ -26,6 +27,15 @@ use crate::storage::now_unix;
 /// 默认薄利提醒阈值（毛利率百分比）。
 pub const DEFAULT_THIN_MARGIN_PCT: f64 = 10.0;
 
+/// 单条价格对比明细行（供前端对齐展示输入/输出/缓读/缓写/按次/分档售价与成本）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProfitPriceLine {
+    pub label: String,
+    pub sell: String,
+    pub cost: String,
+    pub is_loss: bool,
+}
+
 /// 盈利总览各分类统计（仅统计已启用范围）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfitAuditCounts {
@@ -35,6 +45,7 @@ pub struct ProfitAuditCounts {
     pub guardrail_count: usize,
     pub thin_margin_count: usize,
     pub blind_spot_count: usize,
+    pub low_balance_count: usize,
     pub groups_checked: usize,
     pub accounts_checked: usize,
     pub active_models_checked: usize,
@@ -59,6 +70,7 @@ pub struct ProfitAuditFinding {
     pub target_id: String,
     pub sell_display: String,
     pub cost_display: String,
+    pub price_lines: Vec<ProfitPriceLine>,
     pub margin_pct: Option<f64>,
     /// `"manual"` | `"upstream"` | `"multiplier"` | `"config"`
     pub cost_source: &'static str,
@@ -80,30 +92,39 @@ pub struct ProfitAuditReport {
     pub downstream_last_error: Option<String>,
     pub cny_per_usd: Multiplier,
     pub thin_margin_threshold_pct: f64,
+    pub balance_threshold_usd: f64,
+    pub account_balances: Vec<AccountBalanceSnapshot>,
     pub counts: ProfitAuditCounts,
     pub items: Vec<ProfitAuditFinding>,
 }
 
-/// 从运行时共享状态构建只读盈利体检报告。
-pub async fn build_report(state: &SharedState, thin_margin_pct: f64) -> Result<ProfitAuditReport> {
+/// 从运行时共享状态构建只读盈利体检报告（非阻塞读取余额缓存）。
+pub async fn build_report(
+    state: &SharedState,
+    thin_margin_pct: f64,
+    balance_threshold_usd: f64,
+) -> Result<ProfitAuditReport> {
     let accounts = state.store.list_accounts().await?;
     let (downstream_cfg, _) = downstream::load_config(&state.store, &state.cipher).await?;
     let config = state.config.current();
     let multipliers = state.runtime.multipliers.view();
     let down_view = state.runtime.downstream.view();
     let down_snap = down_view.snapshot();
-    Ok(evaluate(
+    let balances = state.runtime.balances.snapshot();
+    Ok(evaluate_with_balances(
         &config,
         &accounts,
         &multipliers,
         &downstream_cfg,
         down_snap,
         thin_margin_pct,
+        &balances,
+        balance_threshold_usd,
         now_unix(),
     ))
 }
 
-/// 纯函数体检评估，便于离线单测与确定性回归验证。
+/// 纯函数体检评估（不含余额缓存），便于离线单测与确定性回归验证。
 pub fn evaluate(
     config: &RuntimeConfig,
     accounts: &[Account],
@@ -113,11 +134,39 @@ pub fn evaluate(
     thin_margin_pct: f64,
     now_unix: i64,
 ) -> ProfitAuditReport {
+    let empty_balances = HashMap::new();
+    evaluate_with_balances(
+        config,
+        accounts,
+        multipliers,
+        downstream_cfg,
+        downstream_snap,
+        thin_margin_pct,
+        &empty_balances,
+        DEFAULT_BALANCE_THRESHOLD_USD,
+        now_unix,
+    )
+}
+
+/// 带余额快照的纯函数体检评估。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_with_balances(
+    config: &RuntimeConfig,
+    accounts: &[Account],
+    multipliers: &multiplier::View,
+    downstream_cfg: &downstream::Config,
+    downstream_snap: &downstream::Snapshot,
+    thin_margin_pct: f64,
+    balances: &HashMap<String, CachedBalance>,
+    balance_threshold_usd: f64,
+    now_unix: i64,
+) -> ProfitAuditReport {
     let thin_threshold = if thin_margin_pct.is_finite() {
         thin_margin_pct.clamp(0.0, 90.0)
     } else {
         DEFAULT_THIN_MARGIN_PCT
     };
+    let balance_threshold = balance::normalize_threshold(balance_threshold_usd);
     let downstream_configured = !downstream_cfg.base_url.trim().is_empty();
     let downstream_enabled = downstream_cfg.enabled;
     let downstream_stale = downstream_enabled
@@ -156,10 +205,12 @@ pub fn evaluate(
         guardrail_count: 0,
         thin_margin_count: 0,
         blind_spot_count: 0,
+        low_balance_count: 0,
         groups_checked: 0,
         accounts_checked: 0,
         active_models_checked: 0,
     };
+    let mut account_balances: Vec<AccountBalanceSnapshot> = Vec::new();
 
     // 2. 全局下游快照护栏。
     if downstream_stale {
@@ -175,7 +226,7 @@ pub fn evaluate(
             },
             group_id: String::new(),
             group_name: "全局设置".into(),
-            model_name: "Sub2API 定价快照".into(),
+            model_name: "下游报价快照".into(),
             upstream_model: String::new(),
             account_id: String::new(),
             account_name: String::new(),
@@ -187,14 +238,11 @@ pub fn evaluate(
                 "已过期".into()
             },
             cost_display: "需刷新".into(),
+            price_lines: Vec::new(),
             margin_pct: None,
             cost_source: "config",
             action_kind: "open_settings",
-            short_tip: if empty {
-                "请先前往设置刷新下游定价快照".into()
-            } else {
-                "下游定价快照已过期，请立即刷新".into()
-            },
+            short_tip: "刷新下游报价".into(),
         });
     }
 
@@ -242,10 +290,10 @@ pub fn evaluate(
                     id: format!("guardrail|enforce_off|{}", group.id),
                     kind: "guardrail",
                     severity: "warn",
-                    badge: "未开价格门控".into(),
+                    badge: "未开价格保护".into(),
                     group_id: group.id.clone(),
                     group_name: group.name.clone(),
-                    model_name: "enforce_downstream_price".into(),
+                    model_name: "价格保护".into(),
                     upstream_model: String::new(),
                     account_id: String::new(),
                     account_name: "分组配置".into(),
@@ -253,10 +301,11 @@ pub fn evaluate(
                     target_id: String::new(),
                     sell_display: "关闭".into(),
                     cost_display: "建议开启".into(),
+                    price_lines: Vec::new(),
                     margin_pct: None,
                     cost_source: "config",
                     action_kind: "open_groups",
-                    short_tip: "未开启下游定价门控，存在倒挂放行风险".into(),
+                    short_tip: "开启价格保护".into(),
                 });
             }
             if dg.is_none() {
@@ -265,10 +314,10 @@ pub fn evaluate(
                         id: format!("guardrail|binding_unmatched|{}", group.id),
                         kind: "guardrail",
                         severity: "danger",
-                        badge: "下游绑定失效".into(),
+                        badge: "分组绑定失效".into(),
                         group_id: group.id.clone(),
                         group_name: group.name.clone(),
-                        model_name: "downstream_group".into(),
+                        model_name: "分组绑定".into(),
                         upstream_model: String::new(),
                         account_id: String::new(),
                         account_name: "分组绑定".into(),
@@ -276,31 +325,33 @@ pub fn evaluate(
                         target_id: String::new(),
                         sell_display: "未命中".into(),
                         cost_display: binding_label(group),
+                        price_lines: Vec::new(),
                         margin_pct: None,
                         cost_source: "config",
                         action_kind: "open_groups",
-                        short_tip: "显式绑定的下游分组未匹配，请核对".into(),
+                        short_tip: "重新绑定下游分组".into(),
                     });
                 } else {
                     push_item(ProfitAuditFinding {
                         id: format!("blind|group_unmatched|{}", group.id),
                         kind: "blind_spot",
                         severity: "neutral",
-                        badge: "未匹配下游组".into(),
+                        badge: "未绑下游组".into(),
                         group_id: group.id.clone(),
                         group_name: group.name.clone(),
-                        model_name: "downstream_group".into(),
+                        model_name: "分组绑定".into(),
                         upstream_model: String::new(),
                         account_id: String::new(),
                         account_name: "分组绑定".into(),
                         account_auto_sync: false,
                         target_id: String::new(),
                         sell_display: "未匹配".into(),
-                        cost_display: "按同名匹配".into(),
+                        cost_display: "同名匹配".into(),
+                        price_lines: Vec::new(),
                         margin_pct: None,
                         cost_source: "config",
                         action_kind: "open_groups",
-                        short_tip: "请在分组中绑定对应的下游 Sub2API 分组".into(),
+                        short_tip: "绑定下游分组".into(),
                     });
                 }
             }
@@ -308,6 +359,14 @@ pub fn evaluate(
 
         // 3.2 逐已启用账号体检。
         for acc in group_accounts {
+            account_balances.push(balance::build_snapshot(
+                acc,
+                &group.name,
+                balances.get(&acc.id),
+                balance_threshold,
+                cny_per_usd.to_f64(),
+            ));
+
             let eff = multipliers.effective(acc, group.multiplier_limit, now_unix);
             match eff.status {
                 MultiplierStatus::Unknown => {
@@ -326,10 +385,11 @@ pub fn evaluate(
                         target_id: String::new(),
                         sell_display: "—".into(),
                         cost_display: format!("上次 {}x", eff.value),
+                        price_lines: Vec::new(),
                         margin_pct: None,
                         cost_source: "multiplier",
                         action_kind: "open_account",
-                        short_tip: "倍率宽限期已过，请检查账号凭据或刷新倍率".into(),
+                        short_tip: "刷新倍率或检查密钥".into(),
                     });
                 }
                 MultiplierStatus::Stale => {
@@ -348,10 +408,11 @@ pub fn evaluate(
                         target_id: String::new(),
                         sell_display: "—".into(),
                         cost_display: format!("暂用 {}x", eff.value),
+                        price_lines: Vec::new(),
                         margin_pct: None,
                         cost_source: "multiplier",
                         action_kind: "open_account",
-                        short_tip: "自动倍率刷新失败，仍在宽限期内".into(),
+                        short_tip: "刷新账号倍率".into(),
                     });
                 }
                 MultiplierStatus::Known => {}
@@ -406,10 +467,15 @@ pub fn evaluate(
                             target_eff.value,
                             cny_per_usd,
                         ),
+                        price_lines: build_missing_downstream_price_lines(
+                            target,
+                            target_eff.value,
+                            cny_per_usd,
+                        ),
                         margin_pct: None,
                         cost_source: upstream_cost_source_hint(target),
                         action_kind: "open_account_models",
-                        short_tip: "下游 Sub2API 分组未配置此模型售价".into(),
+                        short_tip: "补齐下游售价".into(),
                     });
                     continue;
                 };
@@ -473,10 +539,16 @@ pub fn evaluate(
                             target_id: String::new(),
                             sell_display: format!("{down_mult}x"),
                             cost_display: format!("{}x", eff.value),
+                            price_lines: vec![ProfitPriceLine {
+                                label: "倍率".into(),
+                                sell: format!("{down_mult}x"),
+                                cost: format!("{}x", eff.value),
+                                is_loss: true,
+                            }],
                             margin_pct: margin_pct_of(down_mult, eff.value),
                             cost_source: "multiplier",
                             action_kind: "disable_account",
-                            short_tip: "有效倍率高于下游分组倍率，建议停用".into(),
+                            short_tip: "停用该账号".into(),
                         });
                     }
                 } else if group.multiplier_limit > Multiplier::ZERO
@@ -497,10 +569,16 @@ pub fn evaluate(
                         target_id: String::new(),
                         sell_display: format!("限 {}x", group.multiplier_limit),
                         cost_display: format!("{}x", eff.value),
+                        price_lines: vec![ProfitPriceLine {
+                            label: "倍率".into(),
+                            sell: format!("限 {}x", group.multiplier_limit),
+                            cost: format!("{}x", eff.value),
+                            is_loss: true,
+                        }],
                         margin_pct: margin_pct_of(group.multiplier_limit, eff.value),
                         cost_source: "multiplier",
                         action_kind: "disable_account",
-                        short_tip: "账号有效倍率超过分组上限，建议停用".into(),
+                        short_tip: "停用该账号".into(),
                     });
                 }
             }
@@ -508,6 +586,9 @@ pub fn evaluate(
     }
 
     // 4. 统计与排序。
+    balance::sort_snapshots(&mut account_balances);
+    counts.low_balance_count = account_balances.iter().filter(|b| b.is_low).count();
+
     for it in &items {
         match it.kind {
             "loss" => counts.loss_count += 1,
@@ -534,17 +615,18 @@ pub fn evaluate(
             .then_with(|| a.account_name.cmp(&b.account_name))
     });
 
-    let health_status = if counts.loss_count > 0 || counts.unpriced_count > 0 {
-        "critical"
-    } else if counts.cache_loss_count > 0
-        || counts.guardrail_count > 0
-        || counts.thin_margin_count > 0
-        || counts.blind_spot_count > 0
-    {
-        "warning"
-    } else {
-        "healthy"
-    };
+    let health_status =
+        if counts.loss_count > 0 || counts.cache_loss_count > 0 || counts.unpriced_count > 0 {
+            "critical"
+        } else if counts.guardrail_count > 0
+            || counts.thin_margin_count > 0
+            || counts.blind_spot_count > 0
+            || counts.low_balance_count > 0
+        {
+            "warning"
+        } else {
+            "healthy"
+        };
 
     ProfitAuditReport {
         generated_at: now_unix,
@@ -556,6 +638,8 @@ pub fn evaluate(
         downstream_last_error: downstream_snap.last_error.clone(),
         cny_per_usd,
         thin_margin_threshold_pct: thin_threshold,
+        balance_threshold_usd: balance_threshold,
+        account_balances,
         counts,
         items,
     }
@@ -577,9 +661,9 @@ struct ModelEvalCtx<'a> {
 impl ModelEvalCtx<'_> {
     fn stop_model_action(&self) -> (&'static str, &'static str) {
         if self.acc.auto_sync {
-            ("open_account", "托管账号需先关闭自动同步或停用账号")
+            ("open_account", "停用账号或关同步")
         } else {
-            ("stop_loss_model", "立即停用此账号下的亏本模型")
+            ("stop_loss_model", "停用该模型")
         }
     }
 }
@@ -600,7 +684,21 @@ fn evaluate_token_model(
     let sell_cr = sell_dim(dm_quote.cache_read_per_mtok);
     let sell_cw = sell_dim(dm_quote.cache_write_per_mtok);
 
+    let up_in_raw = ctx.target.effective_token_input();
+    let up_out_raw = ctx.target.effective_token_output();
+    let up_cr_raw = ctx.target.effective_token_cache_read();
+    let up_cw_raw = ctx.target.effective_token_cache_write();
+    let cost_dim = |opt: Option<(Multiplier, &str, bool)>| {
+        opt.and_then(|(b, cur, _)| {
+            convert_cost_to_usd(b.mul_ceil(ctx.eff_mult), cur, ctx.cny_per_usd)
+        })
+    };
+    let cost_cr = cost_dim(up_cr_raw);
+    let cost_cw = cost_dim(up_cw_raw);
+
     if dm_quote.input_per_mtok.is_none() || dm_quote.output_per_mtok.is_none() {
+        let ci = cost_dim(up_in_raw);
+        let co = cost_dim(up_out_raw);
         push_item(ProfitAuditFinding {
             id: format!(
                 "unpriced|tok|{}|{}",
@@ -609,7 +707,7 @@ fn evaluate_token_model(
             ),
             kind: "unpriced",
             severity: "orange",
-            badge: "下游缺Token价".into(),
+            badge: "下游缺单价".into(),
             group_id: ctx.group_id.into(),
             group_name: ctx.group_name.into(),
             model_name: ctx.logical_name.into(),
@@ -620,25 +718,54 @@ fn evaluate_token_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: fmt_pair_usd(sell_in, sell_out),
             cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            price_lines: build_token_price_lines(
+                sell_in,
+                sell_out,
+                sell_cr,
+                sell_cw,
+                ci,
+                co,
+                cost_cr,
+                cost_cw,
+                "未定价",
+                "未采价",
+            ),
             margin_pct: None,
             cost_source: upstream_cost_source_hint(ctx.target),
             action_kind: "open_groups",
-            short_tip: "下游缺少完整的输入/输出单价".into(),
+            short_tip: "补齐下游售价".into(),
         });
         return false;
     }
 
-    let up_in_raw = ctx.target.effective_token_input();
-    let up_out_raw = ctx.target.effective_token_output();
-    let up_cr_raw = ctx.target.effective_token_cache_read();
-    let up_cw_raw = ctx.target.effective_token_cache_write();
-
     let Some((in_base, in_cur, in_manual)) = up_in_raw else {
-        push_missing_upstream_token(ctx, sell_in, sell_out, push_item);
+        push_missing_upstream_token(
+            ctx,
+            sell_in,
+            sell_out,
+            sell_cr,
+            sell_cw,
+            cost_dim(up_in_raw),
+            cost_dim(up_out_raw),
+            cost_cr,
+            cost_cw,
+            push_item,
+        );
         return false;
     };
     let Some((out_base, out_cur, out_manual)) = up_out_raw else {
-        push_missing_upstream_token(ctx, sell_in, sell_out, push_item);
+        push_missing_upstream_token(
+            ctx,
+            sell_in,
+            sell_out,
+            sell_cr,
+            sell_cw,
+            cost_dim(up_in_raw),
+            cost_dim(up_out_raw),
+            cost_cr,
+            cost_cw,
+            push_item,
+        );
         return false;
     };
 
@@ -653,7 +780,7 @@ fn evaluate_token_model(
             ),
             kind: "blind_spot",
             severity: "neutral",
-            badge: "币种无法折算".into(),
+            badge: "币种不匹配".into(),
             group_id: ctx.group_id.into(),
             group_name: ctx.group_name.into(),
             model_name: ctx.logical_name.into(),
@@ -664,6 +791,18 @@ fn evaluate_token_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: fmt_pair_usd(sell_in, sell_out),
             cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            price_lines: build_token_price_lines(
+                sell_in,
+                sell_out,
+                sell_cr,
+                sell_cw,
+                cost_in,
+                cost_out,
+                cost_cr,
+                cost_cw,
+                "无法折算",
+                "无法折算",
+            ),
             margin_pct: None,
             cost_source: if in_manual || out_manual {
                 "manual"
@@ -671,7 +810,7 @@ fn evaluate_token_model(
                 "upstream"
             },
             action_kind: "open_account_models",
-            short_tip: "请检查汇率设置或上下游币种".into(),
+            short_tip: "检查汇率或币种".into(),
         });
         return false;
     };
@@ -683,6 +822,62 @@ fn evaluate_token_model(
     };
     let sell_disp = fmt_pair_usd(Some(si), Some(so));
     let cost_disp = fmt_pair_usd(Some(ci), Some(co));
+    let token_lines = build_token_price_lines(
+        Some(si),
+        Some(so),
+        sell_cr,
+        sell_cw,
+        Some(ci),
+        Some(co),
+        cost_cr,
+        cost_cw,
+        "—",
+        "—",
+    );
+
+    // 先独立检测缓存读 / 缓存写倒挂（定点 5% 容差），避免存在缓存倒挂的模型同时误归入薄利。
+    let mut has_cache_loss = false;
+    let cache_checks = [
+        ("cr", "缓读倒挂", "读", sell_cr, up_cr_raw, cost_cr),
+        ("cw", "缓写倒挂", "写", sell_cw, up_cw_raw, cost_cw),
+    ];
+    for (suffix, badge, prefix, sell_opt, up_opt, cost_opt) in cache_checks {
+        let (Some(s), Some((up_base, _, is_manual)), Some(c)) = (sell_opt, up_opt, cost_opt) else {
+            continue;
+        };
+        if s < Multiplier::ZERO || up_base <= Multiplier::ZERO {
+            continue;
+        }
+        if exceeds_with_5pct_tolerance(c, s) {
+            has_cache_loss = true;
+            let (action_kind, short_tip) = ctx.stop_model_action();
+            push_item(ProfitAuditFinding {
+                id: format!(
+                    "cache_loss|{suffix}|{}|{}",
+                    ctx.target.target.id,
+                    ctx.logical_name.to_ascii_lowercase()
+                ),
+                kind: "cache_loss",
+                severity: "danger",
+                badge: badge.into(),
+                group_id: ctx.group_id.into(),
+                group_name: ctx.group_name.into(),
+                model_name: ctx.logical_name.into(),
+                upstream_model: ctx.target.target.upstream_model.clone(),
+                account_id: ctx.acc.id.clone(),
+                account_name: ctx.acc.name.clone(),
+                account_auto_sync: ctx.acc.auto_sync,
+                target_id: ctx.target.target.id.clone(),
+                sell_display: format!("{prefix} {}", fmt_usd_short(s)),
+                cost_display: format!("{prefix} {}", fmt_usd_short(c)),
+                price_lines: token_lines.clone(),
+                margin_pct: margin_pct_of(s, c),
+                cost_source: if is_manual { "manual" } else { "upstream" },
+                action_kind,
+                short_tip: short_tip.into(),
+            });
+        }
+    }
 
     let mut loss_pair: Option<(Multiplier, Multiplier)> = None;
     let mut worst_ratio = 0.0_f64;
@@ -729,12 +924,15 @@ fn evaluate_token_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: sell_disp,
             cost_display: cost_disp,
+            price_lines: token_lines,
             margin_pct: if zero_sell_loss { None } else { worst_mg },
             cost_source,
             action_kind,
             short_tip: short_tip.into(),
         });
-    } else if let Some(mg) = worst_mg
+    } else if !has_cache_loss
+        && let Some(mg) = worst_mg
+        && mg >= 0.0
         && mg < ctx.thin_threshold
     {
         push_item(ProfitAuditFinding {
@@ -756,69 +954,28 @@ fn evaluate_token_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: sell_disp,
             cost_display: cost_disp,
+            price_lines: token_lines,
             margin_pct: Some(mg),
             cost_source,
             action_kind: "open_account_models",
-            short_tip: "毛利偏薄，关注上游调价".into(),
+            short_tip: "关注上游调价".into(),
         });
-    }
-
-    // 独立检测缓存读 / 缓存写倒挂（定点 5% 容差，避免浮点误差）。
-    let cache_checks = [
-        ("cr", "缓读倒挂", "读", sell_cr, up_cr_raw),
-        ("cw", "缓写倒挂", "写", sell_cw, up_cw_raw),
-    ];
-    for (suffix, badge, prefix, sell_opt, up_opt) in cache_checks {
-        let (Some(s), Some((up_base, up_cur, is_manual))) = (sell_opt, up_opt) else {
-            continue;
-        };
-        if s < Multiplier::ZERO || up_base <= Multiplier::ZERO {
-            continue;
-        }
-        let Some(c) = convert_cost_to_usd(up_base.mul_ceil(ctx.eff_mult), up_cur, ctx.cny_per_usd)
-        else {
-            continue;
-        };
-        if exceeds_with_5pct_tolerance(c, s) {
-            let (action_kind, short_tip) = ctx.stop_model_action();
-            push_item(ProfitAuditFinding {
-                id: format!(
-                    "cache_loss|{suffix}|{}|{}",
-                    ctx.target.target.id,
-                    ctx.logical_name.to_ascii_lowercase()
-                ),
-                kind: "cache_loss",
-                severity: "orange",
-                badge: badge.into(),
-                group_id: ctx.group_id.into(),
-                group_name: ctx.group_name.into(),
-                model_name: ctx.logical_name.into(),
-                upstream_model: ctx.target.target.upstream_model.clone(),
-                account_id: ctx.acc.id.clone(),
-                account_name: ctx.acc.name.clone(),
-                account_auto_sync: ctx.acc.auto_sync,
-                target_id: ctx.target.target.id.clone(),
-                sell_display: format!("{prefix} {}", fmt_usd_short(s)),
-                cost_display: format!("{prefix} {}", fmt_usd_short(c)),
-                margin_pct: margin_pct_of(s, c),
-                cost_source: if is_manual { "manual" } else { "upstream" },
-                action_kind,
-                short_tip: if ctx.acc.auto_sync {
-                    short_tip.into()
-                } else {
-                    "缓存成本高于售价（超 5% 容差）".into()
-                },
-            });
-        }
     }
 
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_missing_upstream_token(
     ctx: &ModelEvalCtx<'_>,
     sell_in: Option<Multiplier>,
     sell_out: Option<Multiplier>,
+    sell_cr: Option<Multiplier>,
+    sell_cw: Option<Multiplier>,
+    cost_in: Option<Multiplier>,
+    cost_out: Option<Multiplier>,
+    cost_cr: Option<Multiplier>,
+    cost_cw: Option<Multiplier>,
     push_item: &mut impl FnMut(ProfitAuditFinding),
 ) {
     push_item(ProfitAuditFinding {
@@ -840,10 +997,22 @@ fn push_missing_upstream_token(
         target_id: ctx.target.target.id.clone(),
         sell_display: fmt_pair_usd(sell_in, sell_out),
         cost_display: "未采价".into(),
+        price_lines: build_token_price_lines(
+            sell_in,
+            sell_out,
+            sell_cr,
+            sell_cw,
+            cost_in,
+            cost_out,
+            cost_cr,
+            cost_cw,
+            "—",
+            "未采价",
+        ),
         margin_pct: None,
         cost_source: "multiplier",
         action_kind: "open_account_models",
-        short_tip: "请先同步上游报价或手动填写成本价".into(),
+        short_tip: "同步上游报价".into(),
     });
 }
 
@@ -878,10 +1047,15 @@ fn evaluate_per_call_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: "未定价".into(),
             cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            price_lines: build_missing_downstream_price_lines(
+                ctx.target,
+                ctx.eff_mult,
+                ctx.cny_per_usd,
+            ),
             margin_pct: None,
             cost_source: upstream_cost_source_hint(ctx.target),
             action_kind: "open_groups",
-            short_tip: "下游未配置按次/图片售价".into(),
+            short_tip: "补齐下游售价".into(),
         });
         return false;
     }
@@ -919,12 +1093,18 @@ fn evaluate_per_call_model(
             account_name: ctx.acc.name.clone(),
             account_auto_sync: ctx.acc.auto_sync,
             target_id: ctx.target.target.id.clone(),
-            sell_display: sell_hint,
+            sell_display: sell_hint.clone(),
             cost_display: "未采价".into(),
+            price_lines: build_missing_upstream_call_price_lines(
+                ctx.dm.quote.call_price,
+                &ctx.dm.quote.call_price_tiers,
+                ctx.down_model_mult,
+                unit,
+            ),
             margin_pct: None,
             cost_source: "multiplier",
             action_kind: "open_account_models",
-            short_tip: "请先同步按次价或手动填写成本价".into(),
+            short_tip: "同步上游报价".into(),
         });
         return false;
     }
@@ -1008,10 +1188,15 @@ fn evaluate_video_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: "未定价".into(),
             cost_display: format_upstream_cost_hint(ctx.target, ctx.eff_mult, ctx.cny_per_usd),
+            price_lines: build_missing_downstream_price_lines(
+                ctx.target,
+                ctx.eff_mult,
+                ctx.cny_per_usd,
+            ),
             margin_pct: None,
             cost_source: upstream_cost_source_hint(ctx.target),
             action_kind: "open_groups",
-            short_tip: "下游未配置视频按秒售价".into(),
+            short_tip: "补齐下游售价".into(),
         });
         return false;
     }
@@ -1044,10 +1229,16 @@ fn evaluate_video_model(
             target_id: ctx.target.target.id.clone(),
             sell_display: sell_hint,
             cost_display: "未采价".into(),
+            price_lines: build_missing_upstream_call_price_lines(
+                ctx.dm.quote.video_per_sec,
+                &ctx.dm.quote.video_price_tiers,
+                ctx.down_model_mult,
+                unit,
+            ),
             margin_pct: None,
             cost_source: "multiplier",
             action_kind: "open_account_models",
-            short_tip: "请先同步上游视频按秒单价".into(),
+            short_tip: "同步上游报价".into(),
         });
         return false;
     }
@@ -1125,10 +1316,16 @@ fn push_tier_mismatch(
         target_id: ctx.target.target.id.clone(),
         sell_display: "有分档".into(),
         cost_display: "无对应档".into(),
+        price_lines: vec![ProfitPriceLine {
+            label: "分档".into(),
+            sell: "有分档".into(),
+            cost: "无对应档".into(),
+            is_loss: false,
+        }],
         margin_pct: None,
         cost_source: upstream_cost_source_hint(ctx.target),
         action_kind: "open_account_models",
-        short_tip: "上下游分档键不重合，请核对分档或补默认价".into(),
+        short_tip: "核对分档价格".into(),
     });
 }
 
@@ -1143,6 +1340,19 @@ fn evaluate_unit_pair(
 ) {
     let tier_key = tier.to_ascii_lowercase();
     let tier_label = tier.to_ascii_uppercase();
+    let line_label = if tier_label.is_empty() {
+        "单价".to_string()
+    } else {
+        tier_label.clone()
+    };
+    let sell_disp = format!("{}{unit}", fmt_usd_short(sell));
+    let cost_disp = format!("{}{unit}", fmt_usd_short(cost));
+    let price_lines = vec![ProfitPriceLine {
+        label: line_label,
+        sell: sell_disp.clone(),
+        cost: cost_disp.clone(),
+        is_loss: cost > sell,
+    }];
     let mg = margin_pct_of(sell, cost);
     if cost > sell {
         let base_badge = fmt_loss_badge(sell, cost);
@@ -1169,14 +1379,16 @@ fn evaluate_unit_pair(
             account_name: ctx.acc.name.clone(),
             account_auto_sync: ctx.acc.auto_sync,
             target_id: ctx.target.target.id.clone(),
-            sell_display: format!("{}{unit}", fmt_usd_short(sell)),
-            cost_display: format!("{}{unit}", fmt_usd_short(cost)),
+            sell_display: sell_disp,
+            cost_display: cost_disp,
+            price_lines,
             margin_pct: mg,
             cost_source,
             action_kind,
             short_tip: short_tip.into(),
         });
     } else if let Some(m) = mg
+        && m >= 0.0
         && m < ctx.thin_threshold
     {
         let badge = if tier_label.is_empty() {
@@ -1201,14 +1413,142 @@ fn evaluate_unit_pair(
             account_name: ctx.acc.name.clone(),
             account_auto_sync: ctx.acc.auto_sync,
             target_id: ctx.target.target.id.clone(),
-            sell_display: format!("{}{unit}", fmt_usd_short(sell)),
-            cost_display: format!("{}{unit}", fmt_usd_short(cost)),
+            sell_display: sell_disp,
+            cost_display: cost_disp,
+            price_lines,
             margin_pct: Some(m),
             cost_source,
             action_kind: "open_account_models",
-            short_tip: "毛利偏薄，关注上游涨价".into(),
+            short_tip: "关注上游调价".into(),
         });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_token_price_lines(
+    sell_in: Option<Multiplier>,
+    sell_out: Option<Multiplier>,
+    sell_cr: Option<Multiplier>,
+    sell_cw: Option<Multiplier>,
+    cost_in: Option<Multiplier>,
+    cost_out: Option<Multiplier>,
+    cost_cr: Option<Multiplier>,
+    cost_cw: Option<Multiplier>,
+    missing_sell_label: &str,
+    missing_cost_label: &str,
+) -> Vec<ProfitPriceLine> {
+    let mut lines = Vec::with_capacity(4);
+    let push_dim = |out: &mut Vec<ProfitPriceLine>,
+                    label: &str,
+                    s: Option<Multiplier>,
+                    c: Option<Multiplier>| {
+        out.push(ProfitPriceLine {
+            label: label.into(),
+            sell: s
+                .map(fmt_usd_short)
+                .unwrap_or_else(|| missing_sell_label.into()),
+            cost: c
+                .map(fmt_usd_short)
+                .unwrap_or_else(|| missing_cost_label.into()),
+            is_loss: matches!((s, c), (Some(sv), Some(cv)) if cv > sv),
+        });
+    };
+    push_dim(&mut lines, "入", sell_in, cost_in);
+    push_dim(&mut lines, "出", sell_out, cost_out);
+    if sell_cr.is_some() || cost_cr.is_some() {
+        push_dim(&mut lines, "缓读", sell_cr, cost_cr);
+    }
+    if sell_cw.is_some() || cost_cw.is_some() {
+        push_dim(&mut lines, "缓写", sell_cw, cost_cw);
+    }
+    lines
+}
+
+fn build_missing_downstream_price_lines(
+    target: &TargetView,
+    eff_mult: Multiplier,
+    cny_per_usd: Multiplier,
+) -> Vec<ProfitPriceLine> {
+    let cost_dim = |opt: Option<(Multiplier, &str, bool)>| {
+        opt.and_then(|(b, cur, _)| convert_cost_to_usd(b.mul_ceil(eff_mult), cur, cny_per_usd))
+    };
+    let ci = cost_dim(target.effective_token_input());
+    let co = cost_dim(target.effective_token_output());
+    let ccr = cost_dim(target.effective_token_cache_read());
+    let ccw = cost_dim(target.effective_token_cache_write());
+    if ci.is_some() || co.is_some() || ccr.is_some() || ccw.is_some() {
+        return build_token_price_lines(None, None, None, None, ci, co, ccr, ccw, "未定价", "—");
+    }
+    let mut lines = Vec::new();
+    if let Some((call_b, _)) = target.base_call_price() {
+        let unit = if target.upstream_price.billing_mode == PriceBillingMode::Image {
+            "/张"
+        } else {
+            "/次"
+        };
+        lines.push(ProfitPriceLine {
+            label: "单价".into(),
+            sell: "未定价".into(),
+            cost: format!("{}{unit}", fmt_usd_short(call_b.mul_ceil(eff_mult))),
+            is_loss: false,
+        });
+    }
+    for (tier, &price) in &target.upstream_price.call_price_tiers {
+        let unit = if target.upstream_price.billing_mode == PriceBillingMode::Image {
+            "/张"
+        } else {
+            "/次"
+        };
+        lines.push(ProfitPriceLine {
+            label: tier.to_ascii_uppercase(),
+            sell: "未定价".into(),
+            cost: format!("{}{unit}", fmt_usd_short(price.mul_ceil(eff_mult))),
+            is_loss: false,
+        });
+    }
+    if let Some(vps) = target.upstream_price.video_per_sec {
+        lines.push(ProfitPriceLine {
+            label: "单价".into(),
+            sell: "未定价".into(),
+            cost: format!("{}/秒", fmt_usd_short(vps.mul_ceil(eff_mult))),
+            is_loss: false,
+        });
+    }
+    for (tier, &price) in &target.upstream_price.video_price_tiers {
+        lines.push(ProfitPriceLine {
+            label: tier.to_ascii_uppercase(),
+            sell: "未定价".into(),
+            cost: format!("{}/秒", fmt_usd_short(price.mul_ceil(eff_mult))),
+            is_loss: false,
+        });
+    }
+    lines
+}
+
+fn build_missing_upstream_call_price_lines(
+    default_price: Option<Multiplier>,
+    tiers: &std::collections::BTreeMap<String, Multiplier>,
+    down_model_mult: Multiplier,
+    unit: &str,
+) -> Vec<ProfitPriceLine> {
+    let mut lines = Vec::new();
+    if let Some(p) = default_price {
+        lines.push(ProfitPriceLine {
+            label: "单价".into(),
+            sell: format!("{}{unit}", fmt_usd_short(mul_floor(p, down_model_mult))),
+            cost: "未采价".into(),
+            is_loss: false,
+        });
+    }
+    for (tier, &p) in tiers {
+        lines.push(ProfitPriceLine {
+            label: tier.to_ascii_uppercase(),
+            sell: format!("{}{unit}", fmt_usd_short(mul_floor(p, down_model_mult))),
+            cost: "未采价".into(),
+            is_loss: false,
+        });
+    }
+    lines
 }
 
 fn exceeds_with_5pct_tolerance(cost: Multiplier, sell: Multiplier) -> bool {
@@ -1314,14 +1654,15 @@ fn margin_pct_of(sell: Multiplier, cost: Multiplier) -> Option<f64> {
     }
     let s = sell.to_f64();
     let c = cost.to_f64();
-    Some((((s - c) / s) * 1000.0).round() / 10.0)
+    let raw = (((s - c) / s) * 1000.0).round() / 10.0;
+    Some(if raw == 0.0 { 0.0 } else { raw })
 }
 
 fn severity_rank(kind: &str) -> u8 {
     match kind {
         "loss" => 0,
-        "unpriced" => 1,
-        "cache_loss" => 2,
+        "cache_loss" => 1,
+        "unpriced" => 2,
         "guardrail" => 3,
         "thin_margin" => 4,
         "blind_spot" => 5,
@@ -1775,7 +2116,207 @@ mod tests {
             .find(|i| i.target_id == "t4" && i.kind == "cache_loss")
             .unwrap();
         assert_eq!(cache.badge, "缓读倒挂");
+        assert_eq!(cache.severity, "danger");
         assert_eq!(cache.action_kind, "stop_loss_model");
+        assert!(cache.price_lines.iter().any(|l| l.label == "入"));
+        assert!(cache.price_lines.iter().any(|l| l.label == "出"));
+        assert!(
+            cache
+                .price_lines
+                .iter()
+                .any(|l| l.label == "缓读" && l.is_loss)
+        );
+    }
+
+    #[test]
+    fn thin_margin_strictly_non_negative_and_excludes_cache_loss_and_includes_cw_price_lines() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Claude", "1.0", true);
+        let a = Arc::new(make_account("a1", Some("g1"), "测试号", true, "1.0", false));
+
+        // 1) 输入输出毛利仅 5%（薄利），同时缓读/缓写严重倒挂 → 只能归入 cache_loss（danger），绝不进 thin_margin
+        let t_both = make_target(
+            "t_both",
+            "m1",
+            a.clone(),
+            "claude-both",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("1.9", "9.5", Some("0.50"), Some("3.00")),
+        );
+        // 2) 零毛利边界（cost == sell）→ 合法归入 thin_margin（0.0% >= 0.0）
+        let t_zero_margin = make_target(
+            "t_zero_mg",
+            "m2",
+            a.clone(),
+            "claude-zero-mg",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            token_quote("2", "10", Some("0.20"), Some("2.00")),
+        );
+        // 3) 按次倒挂 → 绝不进 thin_margin，price_lines 含单价且 is_loss = true
+        let t_call_loss = make_target(
+            "t_call_loss",
+            "m3",
+            a.clone(),
+            "img-loss",
+            true,
+            Some(m("0.12")),
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.12")),
+                ..ModelPriceQuote::default()
+            },
+        );
+
+        let mut models = HashMap::new();
+        models.insert(
+            "claude-both".into(),
+            make_model_view("m1", "g1", "claude-both", true, vec![t_both]),
+        );
+        models.insert(
+            "claude-zero-mg".into(),
+            make_model_view("m2", "g1", "claude-zero-mg", true, vec![t_zero_margin]),
+        );
+        models.insert(
+            "img-loss".into(),
+            make_model_view("m3", "g1", "img-loss", true, vec![t_call_loss]),
+        );
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "Claude",
+                "1.0",
+                vec![
+                    (
+                        "claude-both",
+                        token_quote("2", "10", Some("0.20"), Some("2.00")),
+                    ),
+                    (
+                        "claude-zero-mg",
+                        token_quote("2", "10", Some("0.20"), Some("2.00")),
+                    ),
+                    (
+                        "img-loss",
+                        ModelPriceQuote {
+                            billing_mode: PriceBillingMode::Image,
+                            call_price: Some(m("0.10")),
+                            ..ModelPriceQuote::default()
+                        },
+                    ),
+                ],
+            )],
+            now,
+        );
+        let mult_reg = multiplier::Registry::new();
+        let mut balances = HashMap::new();
+        balances.insert(
+            "a1".into(),
+            CachedBalance {
+                status: "ok".into(),
+                amount: Some("3.50".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "account".into(),
+                source_protocol: "sub2api_auth_me".into(),
+                reason: String::new(),
+                fetched_at: now,
+            },
+        );
+        let report = evaluate_with_balances(
+            &config,
+            &[(*a).clone()],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            &balances,
+            10.0,
+            now,
+        );
+
+        assert_eq!(report.counts.low_balance_count, 1);
+        assert_eq!(report.account_balances.len(), 1);
+        assert!(report.account_balances[0].is_low);
+
+        // 所有 thin_margin 必须严格 >= 0.0 且不包含 cache_loss/loss
+        for it in report.items.iter().filter(|i| i.kind == "thin_margin") {
+            let mg = it.margin_pct.expect("thin_margin must have margin_pct");
+            assert!((0.0..10.0).contains(&mg), "bad thin_margin: {:?}", it);
+        }
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| i.target_id == "t_both" && i.kind == "thin_margin"),
+            "cache-inverted model must not be classified as thin_margin"
+        );
+        let both_cr = report
+            .items
+            .iter()
+            .find(|i| i.target_id == "t_both" && i.badge == "缓读倒挂")
+            .unwrap();
+        assert_eq!(both_cr.severity, "danger");
+        assert!(
+            both_cr
+                .price_lines
+                .iter()
+                .any(|l| l.label == "缓读" && l.is_loss)
+        );
+        assert!(
+            both_cr
+                .price_lines
+                .iter()
+                .any(|l| l.label == "缓写" && l.is_loss)
+        );
+
+        let call_loss = report
+            .items
+            .iter()
+            .find(|i| i.target_id == "t_call_loss" && i.kind == "loss")
+            .unwrap();
+        assert_eq!(call_loss.price_lines.len(), 1);
+        assert_eq!(call_loss.price_lines[0].label, "单价");
+        assert!(call_loss.price_lines[0].is_loss);
+    }
+
+    #[test]
+    fn pending_balance_for_never_queried_enabled_account() {
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Main", "1.0", true);
+        let a = make_account("a1", Some("g1"), "新账号", true, "0.5", false);
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView {
+                group: g,
+                models: HashMap::new(),
+            })],
+        };
+        let cfg = downstream::Config::default();
+        let snap = downstream::Snapshot::disabled();
+        let mult_reg = multiplier::Registry::new();
+        let report = evaluate(&config, &[a], &mult_reg.view(), &cfg, &snap, 10.0, now);
+
+        assert_eq!(report.balance_threshold_usd, 10.0);
+        assert_eq!(report.counts.low_balance_count, 0);
+        assert_eq!(report.account_balances.len(), 1);
+        assert_eq!(report.account_balances[0].status, "pending");
+        assert_eq!(report.account_balances[0].fetched_at, None);
+        assert_eq!(report.account_balances[0].amount, None);
     }
 
     #[test]
@@ -1948,13 +2489,13 @@ mod tests {
             report
                 .items
                 .iter()
-                .any(|i| i.badge == "未开价格门控" && i.group_id == "g1")
+                .any(|i| i.badge == "未开价格保护" && i.group_id == "g1")
         );
         assert!(
             report
                 .items
                 .iter()
-                .any(|i| i.badge == "下游绑定失效" && i.group_id == "g1")
+                .any(|i| i.badge == "分组绑定失效" && i.group_id == "g1")
         );
         assert!(
             report

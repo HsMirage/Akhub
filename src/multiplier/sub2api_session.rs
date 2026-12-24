@@ -614,6 +614,31 @@ async fn resolve_plaza_bearer(
     }
 }
 
+/// 为余额采集等非模型广场场景复用站点会话解析、轮换暂存（`PendingRotation`）、
+/// 密封落库与 `generation` CAS 重试路径。
+///
+/// 安全边界：调用前与返回前均执行传输安全校验（公网拒绝明文 HTTP，内网 HTTP 需显式开启
+/// `allow_private`），且返回的 `site_base_url` 始终是管理员显式配置的站点根地址。
+pub(crate) async fn resolve_site_session_bearer(
+    state: &SharedState,
+    raw_base_url: &str,
+    allow_private: bool,
+) -> Result<Option<(String, String)>> {
+    let site_key = normalize_sub2api_site(raw_base_url);
+    if let Some(record) = find_matching_sub2api_site(state, &site_key).await? {
+        let site_url = reqwest::Url::parse(&record.base_url)?;
+        validate_site_transport(&site_url, Some(allow_private))?;
+    } else {
+        return Ok(None);
+    }
+    let Some(resolved) = resolve_plaza_bearer(state, &site_key, allow_private, None).await? else {
+        return Ok(None);
+    };
+    let resolved_url = reqwest::Url::parse(&resolved.site_base_url)?;
+    validate_site_transport(&resolved_url, Some(allow_private))?;
+    Ok(Some((resolved.site_base_url, resolved.token)))
+}
+
 /// 若该站点配置了 Sub2API 会话凭据，使用会话 JWT（含 401 自动续期重试）拉取 `/api/v1/model-plaza`；
 /// 若站方关闭了模型广场（返回 404/405），自动回退拉取 `/api/v1/usage`
 /// 从已结算账单流水反推各模型四维基础单价。
@@ -1069,5 +1094,71 @@ mod tests {
             wrong_case.is_none(),
             "URL 路径大小写不同不得误命中另一站点别名"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_site_session_bearer_reuses_pending_rotation_and_enforces_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+
+        let site = "https://balance-sess.example.com";
+        let sealed_old = state.cipher.seal(b"rt_old_consumed_bal").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(site, &sealed_old, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let generation = state
+            .store
+            .sub2api_site(site)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let now = now_unix();
+        state.runtime.sub2api_sessions.set_pending(
+            site,
+            PendingRotation {
+                generation,
+                refresh_token: Zeroizing::new("rt_new_bal".to_string()),
+                access_token: Zeroizing::new("at_new_bal".to_string()),
+                expires_at: Some(now + 3600),
+                refreshed_at: now,
+            },
+        );
+
+        let (resolved_url, token) = resolve_site_session_bearer(&state, site, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_url, site);
+        assert_eq!(token, "at_new_bal");
+        assert!(state.runtime.sub2api_sessions.get_pending(site).is_none());
+
+        let persisted = state.store.sub2api_site(site).await.unwrap().unwrap();
+        let persisted_rt = state.cipher.open(&persisted.sealed_refresh_token).unwrap();
+        assert_eq!(persisted_rt.as_slice(), b"rt_new_bal");
+
+        // 内网 HTTP 未显式开启 allow_private 时必须拒绝发送会话令牌。
+        let http_site = "http://127.0.0.1:18080";
+        let sealed_http = state.cipher.seal(b"uak_static_local").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(http_site, &sealed_http, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            resolve_site_session_bearer(&state, http_site, false)
+                .await
+                .is_err()
+        );
+        let (_, local_tok) = resolve_site_session_bearer(&state, http_site, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(local_tok, "uak_static_local");
     }
 }
