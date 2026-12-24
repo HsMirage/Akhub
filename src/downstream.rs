@@ -1785,6 +1785,14 @@ impl Default for Registry {
     }
 }
 
+/// 下游 Sub2API 定价刷新提交结果，区分真正提交、保留旧快照与代次冲突。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Committed(usize),
+    KeptStale(String),
+    GenerationMismatch,
+}
+
 impl Registry {
     pub fn new() -> Self {
         Self {
@@ -1814,7 +1822,7 @@ impl Registry {
     pub fn replace_success(&self, cfg: &Config, groups: Vec<DownstreamGroup>, now_unix: i64) {
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current_gen = self.generation();
-        self.replace_success_locked(current_gen, cfg, groups, now_unix);
+        let _ = self.replace_success_locked(current_gen, cfg, groups, now_unix);
     }
 
     pub fn replace_success_if_gen(
@@ -1824,12 +1832,24 @@ impl Registry {
         groups: Vec<DownstreamGroup>,
         now_unix: i64,
     ) -> bool {
+        !matches!(
+            self.replace_success_if_gen_detailed(expected_gen, cfg, groups, now_unix),
+            RefreshOutcome::GenerationMismatch
+        )
+    }
+
+    pub fn replace_success_if_gen_detailed(
+        &self,
+        expected_gen: u64,
+        cfg: &Config,
+        groups: Vec<DownstreamGroup>,
+        now_unix: i64,
+    ) -> RefreshOutcome {
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation() != expected_gen {
-            return false;
+            return RefreshOutcome::GenerationMismatch;
         }
-        self.replace_success_locked(expected_gen, cfg, groups, now_unix);
-        true
+        self.replace_success_locked(expected_gen, cfg, groups, now_unix)
     }
 
     fn replace_success_locked(
@@ -1838,11 +1858,12 @@ impl Registry {
         cfg: &Config,
         groups: Vec<DownstreamGroup>,
         now_unix: i64,
-    ) {
+    ) -> RefreshOutcome {
         let next_origin = origin_key(&cfg.base_url);
         let prev = self.current.load_full();
         // 同源刷新若异常返回空分组列表，保留原快照并记录错误，避免静默取消门控保护。
         if groups.is_empty() && prev.source_origin == next_origin && !prev.groups.is_empty() {
+            let reason = "下游 Sub2API 返回空分组列表，已保留原快照".to_string();
             let mut next = (*prev).clone();
             next.enabled = cfg.enabled;
             next.cny_per_usd = cfg.cny_per_usd;
@@ -1850,12 +1871,14 @@ impl Registry {
             next.peak_tz_offset_secs = cfg.peak_tz_offset_secs();
             next.fail_closed_on_missing_price = cfg.fail_closed_on_missing_price;
             next.fail_closed_on_stale = cfg.fail_closed_on_stale;
-            next.last_error = Some("下游 Sub2API 返回空分组列表，已保留原快照".to_string());
+            next.last_error = Some(reason.clone());
             self.current.store(Arc::new(next));
-            return;
+            return RefreshOutcome::KeptStale(reason);
         }
+        let count = groups.len();
         self.current
             .store(Arc::new(Snapshot::from_groups(cfg, groups, now_unix)));
+        RefreshOutcome::Committed(count)
     }
 
     pub fn replace_disabled(&self, cfg: &Config) {
@@ -2258,6 +2281,29 @@ pub async fn refresh_for_preview_or_live(
     upstream: &UpstreamClient,
     registry: &Registry,
 ) -> Result<usize> {
+    let (count, _outcome) =
+        refresh_for_preview_or_live_inner(store, cipher, upstream, registry).await?;
+    Ok(count)
+}
+
+/// 手动刷新下游 Sub2API 分组定价并返回实际提交结果，避免将保留旧快照或代次冲突误报为已同步。
+pub async fn refresh_for_preview_or_live_detailed(
+    store: &Store,
+    cipher: &Cipher,
+    upstream: &UpstreamClient,
+    registry: &Registry,
+) -> Result<RefreshOutcome> {
+    let (_count, outcome) =
+        refresh_for_preview_or_live_inner(store, cipher, upstream, registry).await?;
+    Ok(outcome)
+}
+
+async fn refresh_for_preview_or_live_inner(
+    store: &Store,
+    cipher: &Cipher,
+    upstream: &UpstreamClient,
+    registry: &Registry,
+) -> Result<(usize, RefreshOutcome)> {
     let start_gen = registry.generation();
     let (cfg, token) = load_config(store, cipher).await?;
     if cfg.base_url.trim().is_empty() {
@@ -2267,13 +2313,13 @@ pub async fn refresh_for_preview_or_live(
     match fetch_downstream_groups(upstream, &cfg, token.as_deref()).await {
         Ok(groups) => {
             let count = groups.len();
-            let _ = registry.replace_success_if_gen(
+            let outcome = registry.replace_success_if_gen_detailed(
                 start_gen,
                 &cfg,
                 groups,
                 OffsetDateTime::now_utc().unix_timestamp(),
             );
-            Ok(count)
+            Ok((count, outcome))
         }
         Err(err) => {
             let _ = registry.record_error_if_gen(start_gen, &cfg, format!("{err:#}"));
@@ -4480,5 +4526,47 @@ mod tests {
             .expect("下游缺模型且上游仅有 billing_mode 无单价时应拦截");
         assert_eq!(decision.kind, BlockKind::MissingPrice);
         assert_eq!(decision.missing_scope, Some(MissingPriceScope::Both));
+    }
+
+    #[test]
+    fn replace_success_if_gen_detailed_reports_committed_kept_stale_and_gen_mismatch() {
+        let now = 1_800_000_000i64;
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".to_string(),
+            ..Config::default()
+        };
+        let dg = DownstreamGroup {
+            id: 1,
+            name: "G".to_string(),
+            platform: String::new(),
+            rate_multiplier: m("1"),
+            peak: None,
+            image_rate_independent: false,
+            image_rate_multiplier: None,
+            video_rate_independent: false,
+            video_rate_multiplier: None,
+            tool_rate_independent: false,
+            tool_rate_multiplier: None,
+            models: HashMap::new(),
+        };
+        let reg = Registry::new();
+        let gen0 = reg.generation();
+        assert_eq!(
+            reg.replace_success_if_gen_detailed(gen0, &cfg, vec![dg.clone()], now),
+            RefreshOutcome::Committed(1)
+        );
+        // 同源空分组刷新必须报告 KeptStale 并保留原快照。
+        assert_eq!(
+            reg.replace_success_if_gen_detailed(gen0, &cfg, Vec::new(), now + 10),
+            RefreshOutcome::KeptStale("下游 Sub2API 返回空分组列表，已保留原快照".to_string())
+        );
+        assert_eq!(reg.view().snapshot().groups.len(), 1);
+        // 代次推进后旧刷新必须报告 GenerationMismatch。
+        reg.clear_for_config_change(&cfg);
+        assert_eq!(
+            reg.replace_success_if_gen_detailed(gen0, &cfg, vec![dg], now + 20),
+            RefreshOutcome::GenerationMismatch
+        );
     }
 }

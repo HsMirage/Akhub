@@ -1395,7 +1395,31 @@ impl<'a> AccountListContext<'a> {
             crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
             now,
         );
-        let issue_counts = crate::profit_audit::collect_account_issue_counts(&report);
+        let mut issue_counts = crate::profit_audit::collect_account_issue_counts(&report);
+        // 盈利体检仅覆盖已分组账号；这里为已启用但未分配分组的账号补齐缓存中的低余额标记，
+        // 避免它们在「仅看异常」筛选下漏掉余额告警。
+        let cny_per_usd = if down_snap.groups.is_empty() {
+            downstream_cfg.cny_per_usd
+        } else {
+            down_snap.cny_per_usd
+        }
+        .to_f64();
+        for account in accounts {
+            if !account.enabled || account.group_id.is_some() {
+                continue;
+            }
+            if balances
+                .build_snapshot(
+                    account,
+                    "",
+                    crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+                    cny_per_usd,
+                )
+                .is_low
+            {
+                issue_counts.entry(account.id.clone()).or_default().3 = true;
+            }
+        }
         Self {
             config,
             multipliers,
@@ -6309,38 +6333,8 @@ pub async fn refresh_account_call_prices(
     Path(id): Path<String>,
 ) -> AdminResult<Json<Value>> {
     let account = find_account(&state, &id).await?;
-    let (downstream_enabled, downstream_load_err) = match crate::downstream::load_config(
-        &state.store,
-        &state.cipher,
-    )
-    .await
-    {
-        Ok((cfg, _)) => (cfg.enabled, None),
-        Err(err) => {
-            let safe = crate::security::redact::text(&format!("{err:#}"));
-            tracing::warn!(account_id = %id, error = %safe, "读取下游定价配置失败，跳过并发下游刷新");
-            (false, Some(safe))
-        }
-    };
-
-    let (upstream_res, downstream_res) = if downstream_enabled {
-        let up = discovery::refresh_call_prices(&state, &account, admin.revision);
-        let down = crate::downstream::refresh_for_preview_or_live(
-            &state.store,
-            &state.cipher,
-            &state.upstream,
-            &state.runtime.downstream,
-        );
-        let (u, d) = tokio::join!(up, down);
-        (u, Some(d))
-    } else {
-        (
-            discovery::refresh_call_prices(&state, &account, admin.revision).await,
-            None,
-        )
-    };
-
-    let report = match upstream_res {
+    // 先执行上游按次价格同步；上游失败或触发 409 时绝不副作用发布共享的下游定价快照。
+    let report = match discovery::refresh_call_prices(&state, &account, admin.revision).await {
         Ok(report) => report,
         Err(error) => {
             audit_result(&state, &admin, "refresh_account_call_prices", &id, "failed").await;
@@ -6350,21 +6344,49 @@ pub async fn refresh_account_call_prices(
         }
     };
 
-    let (downstream_synced, downstream_error) = match (downstream_load_err, downstream_res) {
-        (Some(safe), _) => (Some(false), Some(format!("读取配置失败：{safe}"))),
-        (None, None) => (None, None),
-        (None, Some(Ok(_))) => {
-            // 放在上游价格写入完成之后再同步分组倍率，避免触发乐观锁 409。
-            let synced_groups =
-                crate::downstream::sync_group_multipliers_from_downstream(&state).await;
-            tracing::debug!(account_id = %id, synced_groups, "下游分组倍率上限同步完成");
-            (Some(true), None)
-        }
-        (None, Some(Err(err))) => {
+    let (downstream_synced, downstream_error) = match crate::downstream::load_config(
+        &state.store,
+        &state.cipher,
+    )
+    .await
+    {
+        Err(err) => {
             let safe = crate::security::redact::text(&format!("{err:#}"));
-            tracing::warn!(account_id = %id, error = %safe, "并发刷新下游定价失败（非致命）");
-            (Some(false), Some(safe))
+            tracing::warn!(account_id = %id, error = %safe, "读取下游定价配置失败，跳过下游刷新");
+            (Some(false), Some(format!("读取配置失败：{safe}")))
         }
+        Ok((cfg, _)) if !cfg.enabled => (None, None),
+        Ok(_) => match crate::downstream::refresh_for_preview_or_live_detailed(
+            &state.store,
+            &state.cipher,
+            &state.upstream,
+            &state.runtime.downstream,
+        )
+        .await
+        {
+            Ok(crate::downstream::RefreshOutcome::Committed(_)) => {
+                // 放在上游价格写入完成之后再同步分组倍率，避免触发乐观锁 409。
+                let synced_groups =
+                    crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                tracing::debug!(account_id = %id, synced_groups, "下游分组倍率上限同步完成");
+                (Some(true), None)
+            }
+            Ok(crate::downstream::RefreshOutcome::KeptStale(reason)) => {
+                let safe = crate::security::redact::text(&reason);
+                tracing::warn!(account_id = %id, error = %safe, "下游定价刷新未覆盖原快照");
+                (Some(false), Some(safe))
+            }
+            Ok(crate::downstream::RefreshOutcome::GenerationMismatch) => {
+                let msg = "下游配置已变更，本次未覆盖快照".to_string();
+                tracing::warn!(account_id = %id, "{msg}");
+                (Some(false), Some(msg))
+            }
+            Err(err) => {
+                let safe = crate::security::redact::text(&format!("{err:#}"));
+                tracing::warn!(account_id = %id, error = %safe, "刷新下游定价失败（非致命）");
+                (Some(false), Some(safe))
+            }
+        },
     };
 
     audit(&state, &admin, "refresh_account_call_prices", &id).await;
@@ -9044,5 +9066,75 @@ mod tests {
 
         // 仅含查询串的非法输入应直接拒绝，不能退化为刷新全部账号。
         assert!(normalize_balance_site_key(Some("?key=sk-1234567890abcdef")).is_err());
+    }
+
+    #[tokio::test]
+    async fn unassigned_enabled_account_keeps_low_balance_issue_outside_profit_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let unassigned = Account {
+            id: "acc_unassigned".into(),
+            group_id: None,
+            name: "未分配低余额".into(),
+            base_url: "https://relay.example.com/v1".into(),
+            management_url: None,
+            preferred_protocol: Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        state.runtime.balances.put(
+            unassigned.id.clone(),
+            crate::balance::CachedBalance {
+                status: "ok".into(),
+                amount: Some("1.50".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "account".into(),
+                source_protocol: "sub2api_auth_me".into(),
+                reason: String::new(),
+                fetched_at: crate::storage::now_unix(),
+            },
+        );
+        let config = state.config.current();
+        let down_cfg = crate::downstream::Config::default();
+        let balances = state.runtime.balances.view();
+        let down_view = state.runtime.downstream.view();
+        let mult_view = state.runtime.multipliers.view();
+        let report = crate::profit_audit::evaluate_with_balances(
+            &config,
+            std::slice::from_ref(&unassigned),
+            &mult_view,
+            &down_cfg,
+            down_view.snapshot(),
+            crate::profit_audit::DEFAULT_THIN_MARGIN_PCT,
+            &balances,
+            crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+            crate::storage::now_unix(),
+        );
+        // profit_audit 仍严格排除未分配账号。
+        assert!(report.account_balances.is_empty());
+        assert_eq!(report.counts.low_balance_count, 0);
+
+        // 账号列表 DTO 仍保留未分配启用账号的低余额危险告警。
+        let dto = account_dto(&state, &unassigned, false).await;
+        assert!(dto.issues.low_balance);
+        assert_eq!(dto.issues.severity, "danger");
     }
 }

@@ -1128,6 +1128,29 @@ pub async fn refresh_account(
     )
 }
 
+fn select_accounts_for_site_filter(
+    enabled_accounts: Vec<Account>,
+    raw_filter: &str,
+) -> Vec<Account> {
+    let exact = normalize_site_filter(raw_filter);
+    let exact_matches: Vec<Account> = enabled_accounts
+        .iter()
+        .filter(|a| site_key_of(&a.base_url) == exact)
+        .cloned()
+        .collect();
+    if !exact_matches.is_empty() {
+        return exact_matches;
+    }
+    let stripped = site_key_of(&exact);
+    if stripped == exact {
+        return Vec::new();
+    }
+    enabled_accounts
+        .into_iter()
+        .filter(|a| site_key_of(&a.base_url) == stripped)
+        .collect()
+}
+
 /// 并发刷新全部已启用账号余额（或按 `site_key_filter` 仅刷新匹配站点的启用账号），
 /// 共享全局并发上限 6 并写入缓存；按站点刷新时不会驱逐其他站点的缓存条目。
 pub async fn refresh_all_enabled(
@@ -1138,14 +1161,7 @@ pub async fn refresh_all_enabled(
     site_key_filter: Option<&str>,
 ) -> anyhow::Result<BalanceRefreshResult> {
     let refreshed_at = now_unix();
-    let filter_keys = site_key_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            let exact = normalize_site_filter(raw);
-            let stripped = site_key_of(&exact);
-            (exact, stripped)
-        });
+    let filter_raw = site_key_filter.map(str::trim).filter(|s| !s.is_empty());
     let enabled_accounts: Vec<Account> = state
         .store
         .list_accounts()
@@ -1154,14 +1170,9 @@ pub async fn refresh_all_enabled(
         .filter(|a| a.enabled)
         .collect();
 
-    let accounts: Vec<Account> = if let Some((ref exact, ref stripped)) = filter_keys {
-        enabled_accounts
-            .into_iter()
-            .filter(|a| {
-                let key = site_key_of(&a.base_url);
-                key == *exact || key == *stripped
-            })
-            .collect()
+    let has_filter = filter_raw.is_some();
+    let accounts: Vec<Account> = if let Some(raw) = filter_raw {
+        select_accounts_for_site_filter(enabled_accounts, raw)
     } else {
         let live_ids: HashSet<String> = enabled_accounts.iter().map(|a| a.id.clone()).collect();
         state.runtime.balances.retain(&live_ids);
@@ -1174,7 +1185,6 @@ pub async fn refresh_all_enabled(
         .cloned()
         .collect();
 
-    let has_filter = filter_keys.is_some();
     // 在启动流式并发前先分配缓存级单调修订号，确保排队期间发起的新单号刷新拥有更高修订号。
     let planned: Vec<(Account, u64, Option<String>)> = interleaved
         .into_iter()
@@ -3434,38 +3444,106 @@ mod tests {
             Some("88.00")
         );
 
-        // 含重复 /proxy/v1/v1 路径的站点：其 site_key 为 /proxy/v1，按该 site_key 回传刷新不得二次剥离 /v1。
+        // 含重复 /proxy/v1/v1 路径的站点：其 site_key 为 /proxy/v1，按该 site_key 回传刷新
+        // 必须精确命中嵌套站点且不得顺带刷新同前缀的 /proxy/v1（key 为 /proxy）账号。
         let nested_hits = Arc::new(AtomicUsize::new(0));
         let nested_hits_ref = Arc::clone(&nested_hits);
-        let site_nested = spawn_mock(Router::new().route(
-            "/proxy/v1/v1/usage",
-            get(move || {
-                nested_hits_ref.fetch_add(1, Ordering::SeqCst);
-                async {
-                    axum::Json(serde_json::json!({
-                        "isValid": true,
-                        "remaining": 15.5
-                    }))
-                }
-            }),
-        ))
+        let sibling_hits = Arc::new(AtomicUsize::new(0));
+        let sibling_hits_ref = Arc::clone(&sibling_hits);
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_ref = Arc::clone(&fallback_hits);
+        let site_nested = spawn_mock(
+            Router::new()
+                .route(
+                    "/proxy/v1/v1/usage",
+                    get(move || {
+                        nested_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 15.5
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/proxy/v1/usage",
+                    get(move || {
+                        sibling_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 33.0
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/only-b/v1/usage",
+                    get(move || {
+                        fallback_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 22.0
+                            }))
+                        }
+                    }),
+                ),
+        )
         .await;
         let acc_nested = mk_acc(
             "acc_nested",
             "嵌套V1号",
             format!("{site_nested}/proxy/v1/v1"),
         );
+        let acc_sibling = mk_acc("acc_sibling", "单层V1号", format!("{site_nested}/proxy/v1"));
+        let acc_only_b = mk_acc("acc_only_b", "回退V1号", format!("{site_nested}/only-b/v1"));
         let nested_site_key = site_key_of(&acc_nested.base_url);
         assert_eq!(nested_site_key, format!("{site_nested}/proxy/v1"));
+        assert_eq!(
+            site_key_of(&acc_sibling.base_url),
+            format!("{site_nested}/proxy")
+        );
         let sealed_nested = state.cipher.seal(b"sk-nested").unwrap();
+        let sealed_sibling = state.cipher.seal(b"sk-sibling").unwrap();
+        let sealed_only_b = state.cipher.seal(b"sk-only-b").unwrap();
         let mut tx = state.store.begin_config().await.unwrap();
         tx.insert_account(&acc_nested, None).await.unwrap();
+        tx.insert_account(&acc_sibling, None).await.unwrap();
+        tx.insert_account(&acc_only_b, None).await.unwrap();
         tx.replace_account_keys(
             &acc_nested.id,
             &[crate::storage::config::AccountKeyWrite {
                 id: "kn".into(),
                 label: "kn".into(),
                 sealed_key: sealed_nested,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.replace_account_keys(
+            &acc_sibling.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "ks".into(),
+                label: "ks".into(),
+                sealed_key: sealed_sibling,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.replace_account_keys(
+            &acc_only_b.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "kb2".into(),
+                label: "kb2".into(),
+                sealed_key: sealed_only_b,
                 credential_digest: String::new(),
                 limits: crate::domain::Limits::default(),
                 enabled: true,
@@ -3483,8 +3561,30 @@ mod tests {
         assert_eq!(nested_res.balances[0].site_key, nested_site_key);
         assert_eq!(nested_res.balances[0].amount.as_deref(), Some("15.50"));
         assert_eq!(nested_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
         assert_eq!(hits_a.load(Ordering::SeqCst), 1);
         assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // 无精确匹配时仍回退到剥离 /v1 后的站点键。
+        let fallback_res = refresh_all_enabled(
+            &state,
+            10.0,
+            7.2,
+            false,
+            Some(&format!("{site_nested}/only-b/v1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_res.balances.len(), 1);
+        assert_eq!(fallback_res.balances[0].account_id, "acc_only_b");
+        assert_eq!(
+            fallback_res.balances[0].site_key,
+            format!("{site_nested}/only-b")
+        );
+        assert_eq!(fallback_res.balances[0].amount.as_deref(), Some("22.00"));
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
 
         // 并发改址期间，expected_site_key 不一致时必须跳过探测与覆盖。
         let rev_skip = state.runtime.balances.begin_refresh(&acc_nested.id);
