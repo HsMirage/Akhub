@@ -446,9 +446,14 @@ export const api = {
   /** 拉取上游模型列表并合并目录（§16.1）。失败时保留原目录，只报错。 */
   refreshAccountModels: (id: string) =>
     post<AccountModel[]>(`/accounts/${id}/models/refresh`),
-  /** 从上游 Sub2API / New API 同步已有模型目录的按次基准价格。 */
+  /** 从上游 Sub2API / New API 同步已有模型目录单价（启用下游定价时同步刷新下游）。 */
   refreshAccountCallPrices: (id: string) =>
-    post<CallPriceRefreshResult>(`/accounts/${id}/models/refresh-call-prices`),
+    post<
+      CallPriceRefreshResult & {
+        downstream_synced?: boolean | null;
+        downstream_error?: string | null;
+      }
+    >(`/accounts/${id}/models/refresh-call-prices`),
   /** 手动添加上游模型并纳入调度（§16.5）。 */
   addManualModel: (
     id: string,
@@ -629,15 +634,22 @@ export const api = {
     const query = params.toString();
     return request<ProfitAuditReport>(`/profit-audit${query ? `?${query}` : ""}`);
   },
-  /** 刷新全部已启用账号的上游余额（不走配置写队列，避免阻塞停模型/停账号）。 */
-  refreshBalances: (balanceThresholdUsd?: number) => {
-    const query =
-      balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)
-        ? `?balance_threshold_usd=${encodeURIComponent(String(balanceThresholdUsd))}`
-        : "";
-    return post<BalancesRefreshResult>(`/balances/refresh${query}`, undefined, {
-      bypassWriteQueue: true,
-    });
+  /** 刷新已启用账号的上游余额（可按 site_key 仅刷新同一网站；不走配置写队列）。 */
+  refreshBalances: (balanceThresholdUsd?: number, siteKey?: string) => {
+    const params = new URLSearchParams();
+    if (balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)) {
+      params.set("balance_threshold_usd", String(balanceThresholdUsd));
+    }
+    const trimmedSite = siteKey?.trim();
+    if (trimmedSite) {
+      params.set("site_key", trimmedSite);
+    }
+    const query = params.toString();
+    return post<BalancesRefreshResult>(
+      `/balances/refresh${query ? `?${query}` : ""}`,
+      undefined,
+      { bypassWriteQueue: true },
+    );
   },
   /** 刷新单个账号的上游余额（不走配置写队列，避免阻塞配置写操作）。 */
   refreshAccountBalance: (id: string, balanceThresholdUsd?: number) => {

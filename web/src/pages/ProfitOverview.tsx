@@ -256,10 +256,166 @@ function sortBalances(
     const dr = rank(a) - rank(b);
     if (dr !== 0) return dr;
     if (rank(a) <= 1) {
-      const dn = num(a) - num(b);
-      if (dn !== 0) return dn;
+      const aNum = num(a);
+      const bNum = num(b);
+      if (aNum !== bNum) return aNum < bNum ? -1 : 1;
     }
     return a.account_name.localeCompare(b.account_name, "zh-CN");
+  });
+}
+
+function normalizeSiteKey(snap: AccountBalanceSnapshot): string {
+  const key = snap.site_key?.trim();
+  return key && key.length > 0 ? key : snap.account_id;
+}
+
+interface SiteBalanceGroup {
+  siteKey: string;
+  siteLabel: string;
+  displayName: string;
+  accounts: AccountBalanceSnapshot[];
+  accountIds: Set<string>;
+  representative: AccountBalanceSnapshot;
+  isLow: boolean;
+  tooltip: string;
+}
+
+function balanceScopeRank(scope: AccountBalanceSnapshot["scope"]): number {
+  if (scope === "account") return 0;
+  if (scope === "key") return 1;
+  return 2;
+}
+
+function pickRepresentativeBalance(
+  accounts: AccountBalanceSnapshot[],
+  cnyPerUsd?: string | null,
+): AccountBalanceSnapshot {
+  const first = accounts[0] as AccountBalanceSnapshot;
+  if (accounts.length === 1) return first;
+  const okAccounts = accounts.filter((a) => a.status === "ok");
+  if (okAccounts.length > 0) {
+    const sorted = [...okAccounts].sort((a, b) => {
+      if (a.is_low !== b.is_low) return a.is_low ? -1 : 1;
+      const aUsd = parseUsdEquivalent(a, cnyPerUsd);
+      const bUsd = parseUsdEquivalent(b, cnyPerUsd);
+      const aNum = aUsd !== null ? aUsd : Number.POSITIVE_INFINITY;
+      const bNum = bUsd !== null ? bUsd : Number.POSITIVE_INFINITY;
+      if (aNum !== bNum) return aNum < bNum ? -1 : 1;
+      const ds = balanceScopeRank(a.scope) - balanceScopeRank(b.scope);
+      if (ds !== 0) return ds;
+      return a.account_name.localeCompare(b.account_name, "zh-CN");
+    });
+    return sorted[0] as AccountBalanceSnapshot;
+  }
+  const nonOkRank = (status: AccountBalanceSnapshot["status"]): number => {
+    if (status === "pending") return 0;
+    if (status === "unlimited") return 1;
+    return 2;
+  };
+  return [...accounts].sort((a, b) => {
+    const dr = nonOkRank(a.status) - nonOkRank(b.status);
+    if (dr !== 0) return dr;
+    return a.account_name.localeCompare(b.account_name, "zh-CN");
+  })[0] as AccountBalanceSnapshot;
+}
+
+function buildSiteTooltip(
+  siteLabel: string,
+  accounts: AccountBalanceSnapshot[],
+  representative: AccountBalanceSnapshot,
+): string {
+  const parts: string[] = [siteLabel];
+  if (accounts.length > 1) {
+    const okTexts = new Set(
+      accounts
+        .filter((a) => a.status === "ok")
+        .map((a) => formatBalanceText(a)),
+    );
+    if (okTexts.size > 1) {
+      parts.push(
+        accounts
+          .map((a) => `${a.account_name} ${formatBalanceText(a)}`)
+          .join(" / "),
+      );
+    } else {
+      parts.push(accounts.map((a) => a.account_name).join(" / "));
+    }
+  } else if (representative.group_name) {
+    parts.push(representative.group_name);
+  }
+  if (representative.scope === "account") parts.push("账户余额");
+  else if (representative.scope === "key") parts.push("Key 余额");
+  let latestFetch: number | null = null;
+  for (const a of accounts) {
+    if (a.fetched_at !== null && (latestFetch === null || a.fetched_at > latestFetch)) {
+      latestFetch = a.fetched_at;
+    }
+  }
+  if (latestFetch !== null) {
+    parts.push(`更新于 ${formatRelative(latestFetch)}`);
+  }
+  if (representative.reason) parts.push(representative.reason);
+  return parts.join(" · ");
+}
+
+function groupBalancesBySite(
+  balances: AccountBalanceSnapshot[],
+  cnyPerUsd?: string | null,
+): SiteBalanceGroup[] {
+  const buckets = new Map<string, AccountBalanceSnapshot[]>();
+  for (const snap of balances) {
+    const key = normalizeSiteKey(snap);
+    const list = buckets.get(key);
+    if (list) list.push(snap);
+    else buckets.set(key, [snap]);
+  }
+  const groups: SiteBalanceGroup[] = [];
+  for (const [siteKey, accounts] of buckets.entries()) {
+    const first = accounts[0] as AccountBalanceSnapshot;
+    const labelFromSnap = accounts
+      .map((a) => a.site_label?.trim() ?? "")
+      .find((s) => s.length > 0);
+    const siteLabel =
+      labelFromSnap ||
+      first.site_key?.trim().replace(/^https?:\/\//i, "") ||
+      first.account_name;
+    const displayName =
+      accounts.length > 1 ? siteLabel : first.account_name || siteLabel;
+    const representative = pickRepresentativeBalance(accounts, cnyPerUsd);
+    const isLow = accounts.some((a) => a.is_low);
+    const accountIds = new Set(accounts.map((a) => a.account_id));
+    groups.push({
+      siteKey,
+      siteLabel,
+      displayName,
+      accounts,
+      accountIds,
+      representative,
+      isLow,
+      tooltip: buildSiteTooltip(siteLabel, accounts, representative),
+    });
+  }
+  const siteRank = (g: SiteBalanceGroup): number => {
+    if (g.isLow) return 0;
+    if (g.representative.status === "ok") return 1;
+    if (g.representative.status === "pending") return 2;
+    if (g.representative.status === "unavailable") return 3;
+    return 4;
+  };
+  const siteUsd = (g: SiteBalanceGroup): number => {
+    const usd = parseUsdEquivalent(g.representative, cnyPerUsd);
+    if (usd !== null) return usd;
+    return Number.POSITIVE_INFINITY;
+  };
+  return groups.sort((a, b) => {
+    const dr = siteRank(a) - siteRank(b);
+    if (dr !== 0) return dr;
+    if (siteRank(a) <= 1) {
+      const aUsd = siteUsd(a);
+      const bUsd = siteUsd(b);
+      if (aUsd !== bUsd) return aUsd < bUsd ? -1 : 1;
+    }
+    return a.displayName.localeCompare(b.displayName, "zh-CN");
   });
 }
 
@@ -359,7 +515,7 @@ export function ProfitOverview({
   const [refreshing, setRefreshing] = useState(false);
   const [downstreamRefreshing, setDownstreamRefreshing] = useState(false);
   const [balancesRefreshing, setBalancesRefreshing] = useState(false);
-  const [refreshingAccountIds, setRefreshingAccountIds] = useState<Set<string>>(
+  const [refreshingSites, setRefreshingSites] = useState<Set<string>>(
     () => new Set(),
   );
   const [balanceError, setBalanceError] = useState<string | null>(null);
@@ -372,6 +528,7 @@ export function ProfitOverview({
   const [viewMode, setViewMode] = useState<ViewMode>("flat");
   const [groupFilter, setGroupFilter] = useState("__all__");
   const [accountFilter, setAccountFilter] = useState("__all__");
+  const [siteFilter, setSiteFilter] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [confirmItem, setConfirmItem] = useState<ProfitAuditFinding | null>(null);
   const [acting, setActing] = useState(false);
@@ -402,6 +559,79 @@ export function ProfitOverview({
     };
   }, []);
 
+  const applyIncomingBalancesBatch = useCallback(
+    (incomingBalances: AccountBalanceSnapshot[], startedSeq: number): number | null => {
+      const instCheck = resolveServerInstance(
+        activeInstanceRef.current,
+        incomingBalances,
+      );
+      if (instCheck.status === "stale") {
+        return null;
+      }
+      const instanceSwitched = instCheck.status === "switched";
+      if (instanceSwitched) {
+        activeInstanceRef.current = instCheck.next;
+        accountBalanceSeqRef.current.clear();
+        autoRefreshedPendingKeysRef.current.clear();
+      }
+      const threshold = balanceThresholdRef.current;
+      const incomingById = new Map(
+        incomingBalances.map((b) => [b.account_id, b]),
+      );
+      const currentById = new Map(
+        latestBalancesRef.current.map((b) => [b.account_id, b]),
+      );
+      const acceptedIds = incomingBalances.filter((incoming) => {
+        const existing = currentById.get(incoming.account_id);
+        if (!existing) return false;
+        const prevSeq = instanceSwitched
+          ? 0
+          : (accountBalanceSeqRef.current.get(incoming.account_id) ?? 0);
+        return shouldAcceptIncomingBalance(existing, incoming, {
+          startedSeq,
+          prevSeq,
+        });
+      });
+      setReport((prev) => {
+        if (!prev) return prev;
+        const rate = prev.cny_per_usd;
+        // 仅合并报告中已有的已分组启用账号，避免未分组账号混入余额条。
+        const merged = prev.account_balances.map((existing) => {
+          const incoming = incomingById.get(existing.account_id);
+          if (!incoming) {
+            return applyBalanceThreshold(existing, threshold, rate);
+          }
+          const prevSeq = instanceSwitched
+            ? 0
+            : (accountBalanceSeqRef.current.get(existing.account_id) ?? 0);
+          if (
+            !shouldAcceptIncomingBalance(existing, incoming, {
+              startedSeq,
+              prevSeq,
+            })
+          ) {
+            return applyBalanceThreshold(existing, threshold, rate);
+          }
+          return applyBalanceThreshold(incoming, threshold, rate);
+        });
+        const sorted = sortBalances(merged, rate);
+        const lowCount = groupBalancesBySite(sorted, rate).filter(
+          (s) => s.isLow,
+        ).length;
+        return {
+          ...prev,
+          account_balances: sorted,
+          counts: { ...prev.counts, low_balance_count: lowCount },
+        };
+      });
+      for (const b of acceptedIds) {
+        accountBalanceSeqRef.current.set(b.account_id, startedSeq);
+      }
+      return acceptedIds.length;
+    },
+    [],
+  );
+
   const refreshAllBalances = useCallback(
     async (options?: {
       silentSuccess?: boolean;
@@ -417,72 +647,13 @@ export function ProfitOverview({
       try {
         const res = await api.refreshBalances(requestedThreshold);
         if (!mountedRef.current) return;
-        const instCheck = resolveServerInstance(
-          activeInstanceRef.current,
+        const acceptedCount = applyIncomingBalancesBatch(
           res.balances,
+          startedSeq,
         );
-        if (instCheck.status === "stale") {
-          return;
-        }
-        const instanceSwitched = instCheck.status === "switched";
-        if (instanceSwitched) {
-          activeInstanceRef.current = instCheck.next;
-          accountBalanceSeqRef.current.clear();
-          autoRefreshedPendingKeysRef.current.clear();
-        }
-        const threshold = balanceThresholdRef.current;
-        const incomingById = new Map(
-          res.balances.map((b) => [b.account_id, b]),
-        );
-        const currentById = new Map(
-          latestBalancesRef.current.map((b) => [b.account_id, b]),
-        );
-        const acceptedIds = res.balances.filter((incoming) => {
-          const existing = currentById.get(incoming.account_id);
-          if (!existing) return false;
-          const prevSeq = instanceSwitched
-            ? 0
-            : (accountBalanceSeqRef.current.get(incoming.account_id) ?? 0);
-          return shouldAcceptIncomingBalance(existing, incoming, {
-            startedSeq,
-            prevSeq,
-          });
-        });
-        setReport((prev) => {
-          if (!prev) return prev;
-          const rate = prev.cny_per_usd;
-          // 仅合并报告中已有的已分组启用账号，避免未分组账号混入余额条。
-          const merged = prev.account_balances.map((existing) => {
-            const incoming = incomingById.get(existing.account_id);
-            if (!incoming) {
-              return applyBalanceThreshold(existing, threshold, rate);
-            }
-            const prevSeq = instanceSwitched
-              ? 0
-              : (accountBalanceSeqRef.current.get(existing.account_id) ?? 0);
-            if (
-              !shouldAcceptIncomingBalance(existing, incoming, {
-                startedSeq,
-                prevSeq,
-              })
-            ) {
-              return applyBalanceThreshold(existing, threshold, rate);
-            }
-            return applyBalanceThreshold(incoming, threshold, rate);
-          });
-          const sorted = sortBalances(merged, rate);
-          const lowCount = sorted.filter((b) => b.is_low).length;
-          return {
-            ...prev,
-            account_balances: sorted,
-            counts: { ...prev.counts, low_balance_count: lowCount },
-          };
-        });
-        for (const b of acceptedIds) {
-          accountBalanceSeqRef.current.set(b.account_id, startedSeq);
-        }
+        if (acceptedCount === null) return;
         if (!options?.silentSuccess) {
-          toast.success(`已刷新 ${acceptedIds.length} 个账号余额`);
+          toast.success(`已刷新 ${acceptedCount} 个账号余额`);
         }
       } catch (cause) {
         if (!mountedRef.current) return;
@@ -503,95 +674,63 @@ export function ProfitOverview({
         }
       }
     },
-    [toast],
+    [applyIncomingBalancesBatch, toast],
   );
 
-  const refreshOneBalance = async (accountId: string, accountName: string) => {
-    if (balancesRefreshing || refreshingAccountIds.has(accountId)) return;
+  const refreshSiteBalance = async (site: SiteBalanceGroup) => {
+    if (balancesRefreshing || refreshingSites.has(site.siteKey)) return;
     const startedSeq = ++balanceSeqRef.current;
-    setRefreshingAccountIds((prev) => {
+    setRefreshingSites((prev) => {
       const next = new Set(prev);
-      next.add(accountId);
+      next.add(site.siteKey);
       return next;
     });
     setBalanceError(null);
     try {
-      const updatedRaw = await api.refreshAccountBalance(
-        accountId,
-        balanceThresholdRef.current,
-      );
-      if (!mountedRef.current) return;
-      const instCheck = resolveServerInstance(activeInstanceRef.current, [
-        updatedRaw,
-      ]);
-      if (instCheck.status === "stale") {
-        return;
-      }
-      const instanceSwitched = instCheck.status === "switched";
-      if (instanceSwitched) {
-        activeInstanceRef.current = instCheck.next;
-        accountBalanceSeqRef.current.clear();
-        autoRefreshedPendingKeysRef.current.clear();
-      }
-      const prevSeq = instanceSwitched
-        ? 0
-        : (accountBalanceSeqRef.current.get(accountId) ?? 0);
-      const existingSnap = latestBalancesRef.current.find(
-        (item) => item.account_id === accountId,
-      );
-      if (
-        existingSnap !== undefined &&
-        shouldAcceptIncomingBalance(existingSnap, updatedRaw, {
-          startedSeq,
-          prevSeq,
-        })
-      ) {
-        accountBalanceSeqRef.current.set(accountId, startedSeq);
-      }
-      setReport((prev) => {
-        if (!prev) return prev;
-        const rate = prev.cny_per_usd;
-        const exists = prev.account_balances.some(
-          (b) => b.account_id === updatedRaw.account_id,
-        );
-        if (!exists) return prev;
-        const merged = prev.account_balances.map((existing) => {
-          if (existing.account_id !== updatedRaw.account_id) return existing;
-          if (
-            !shouldAcceptIncomingBalance(existing, updatedRaw, {
-              startedSeq,
-              prevSeq,
-            })
-          ) {
-            return applyBalanceThreshold(
-              existing,
+      const hasSiteKey = site.accounts.some((a) => Boolean(a.site_key?.trim()));
+      const returnedBalances = hasSiteKey
+        ? (
+            await api.refreshBalances(
               balanceThresholdRef.current,
-              rate,
-            );
-          }
-          return applyBalanceThreshold(
-            updatedRaw,
-            balanceThresholdRef.current,
-            rate,
-          );
-        });
-        const sorted = sortBalances(merged, rate);
-        const lowCount = sorted.filter((b) => b.is_low).length;
-        return {
-          ...prev,
-          account_balances: sorted,
-          counts: { ...prev.counts, low_balance_count: lowCount },
-        };
-      });
-      toast.success(`已更新「${accountName}」余额`);
+              site.siteKey,
+            )
+          ).balances
+        : [
+            await api.refreshAccountBalance(
+              site.representative.account_id,
+              balanceThresholdRef.current,
+            ),
+          ];
+      if (!mountedRef.current) return;
+      const acceptedCount = applyIncomingBalancesBatch(
+        returnedBalances,
+        startedSeq,
+      );
+      if (acceptedCount === null) return;
+      const unavailableCount = returnedBalances.filter(
+        (b) => site.accountIds.has(b.account_id) && b.status === "unavailable",
+      ).length;
+      if (site.accounts.length > 1) {
+        toast.success(
+          unavailableCount > 0
+            ? `已更新「${site.displayName}」（${acceptedCount} 个账号，${unavailableCount} 个未获取）`
+            : `已更新「${site.displayName}」（${acceptedCount} 个账号）`,
+        );
+      } else {
+        toast.success(
+          unavailableCount > 0
+            ? `已更新「${site.displayName}」余额（未获取）`
+            : `已更新「${site.displayName}」余额`,
+        );
+      }
     } catch (cause) {
       if (!mountedRef.current) return;
       toast.error(cause instanceof Error ? cause.message : "刷新余额失败");
     } finally {
       if (mountedRef.current) {
-        setRefreshingAccountIds((prev) => {
+        setRefreshingSites((prev) => {
           const next = new Set(prev);
-          next.delete(accountId);
+          next.delete(site.siteKey);
           return next;
         });
       }
@@ -662,7 +801,9 @@ export function ProfitOverview({
             }),
             rate,
           );
-          const lowCount = mergedBalances.filter((b) => b.is_low).length;
+          const lowCount = groupBalancesBySite(mergedBalances, rate).filter(
+            (s) => s.isLow,
+          ).length;
           return {
             ...next,
             balance_threshold_usd: balUsd,
@@ -733,6 +874,7 @@ export function ProfitOverview({
   const resetSecondaryFilters = () => {
     setGroupFilter("__all__");
     setAccountFilter("__all__");
+    setSiteFilter(null);
     setQuery("");
   };
 
@@ -830,6 +972,30 @@ export function ProfitOverview({
     return map;
   }, [report?.account_balances]);
 
+  const siteBalances = useMemo(
+    () =>
+      groupBalancesBySite(
+        report?.account_balances ?? [],
+        report?.cny_per_usd,
+      ),
+    [report?.account_balances, report?.cny_per_usd],
+  );
+
+  const activeSiteAccountIds = useMemo(() => {
+    if (siteFilter === null) return null;
+    const found = siteBalances.find((s) => s.siteKey === siteFilter);
+    return found ? found.accountIds : null;
+  }, [siteFilter, siteBalances]);
+
+  useEffect(() => {
+    if (
+      siteFilter !== null &&
+      !siteBalances.some((s) => s.siteKey === siteFilter)
+    ) {
+      setSiteFilter(null);
+    }
+  }, [siteFilter, siteBalances]);
+
   const tabCounts = useMemo(() => {
     const items = report?.items ?? [];
     let lossGroup = 0;
@@ -919,6 +1085,12 @@ export function ProfitOverview({
       if (groupFilter !== "__all__" && item.group_name !== groupFilter) {
         return false;
       }
+      if (
+        activeSiteAccountIds !== null &&
+        !activeSiteAccountIds.has(item.account_id)
+      ) {
+        return false;
+      }
       if (accountFilter !== "__all__" && item.account_id !== accountFilter) {
         return false;
       }
@@ -935,7 +1107,7 @@ export function ProfitOverview({
         .toLowerCase();
       return haystack.includes(needle);
     });
-  }, [categoryItems, groupFilter, accountFilter, query]);
+  }, [categoryItems, groupFilter, activeSiteAccountIds, accountFilter, query]);
 
   const groupedSections = useMemo(() => {
     if (viewMode !== "grouped") return [];
@@ -964,11 +1136,12 @@ export function ProfitOverview({
   const hasSecondaryFilter =
     groupFilter !== "__all__" ||
     accountFilter !== "__all__" ||
+    siteFilter !== null ||
     query.trim() !== "";
 
   const lowBalanceCount = useMemo(
-    () => (report?.account_balances ?? []).filter((b) => b.is_low).length,
-    [report?.account_balances],
+    () => siteBalances.filter((s) => s.isLow).length,
+    [siteBalances],
   );
 
   const summaryText = useMemo(() => {
@@ -1101,9 +1274,11 @@ export function ProfitOverview({
             : "is-ok";
     const lines = resolvePriceLines(item);
     const bal = item.account_id ? balanceByAccount.get(item.account_id) : undefined;
+    const balSiteKey = bal ? normalizeSiteKey(bal) : null;
     const balBusy =
       bal !== undefined &&
-      (balancesRefreshing || refreshingAccountIds.has(bal.account_id));
+      (balancesRefreshing ||
+        (balSiteKey !== null && refreshingSites.has(balSiteKey)));
 
     return (
       <tr key={item.id} className={`profit-row sev-${item.severity}`}>
@@ -1363,34 +1538,34 @@ export function ProfitOverview({
             </div>
           </div>
 
-          {report.account_balances.length === 0 ? (
+          {siteBalances.length === 0 ? (
             <div className="profit-balance-empty">暂无已启用账号</div>
           ) : (
             <div className="profit-balance-grid">
-              {report.account_balances.map((snap) => {
+              {siteBalances.map((site) => {
+                const rep = site.representative;
                 const busy =
-                  balancesRefreshing ||
-                  refreshingAccountIds.has(snap.account_id);
-                const selected = accountFilter === snap.account_id;
-                const dotCls = snap.is_low
+                  balancesRefreshing || refreshingSites.has(site.siteKey);
+                const selected = siteFilter === site.siteKey;
+                const dotCls = site.isLow
                   ? "is-low"
-                  : snap.status === "pending"
+                  : rep.status === "pending"
                     ? "is-pending"
-                    : snap.status === "ok"
+                    : rep.status === "ok"
                       ? "is-ok"
                       : "";
-                const valCls = snap.is_low
+                const valCls = site.isLow
                   ? "is-low"
-                  : snap.status === "pending"
+                  : rep.status === "pending"
                     ? "is-pending"
-                    : snap.status === "ok"
+                    : rep.status === "ok"
                       ? ""
                       : "is-muted";
 
                 return (
                   <div
-                    key={snap.account_id}
-                    className={`profit-balance-item${snap.is_low ? " is-low" : ""}${
+                    key={site.siteKey}
+                    className={`profit-balance-item${site.isLow ? " is-low" : ""}${
                       selected ? " is-selected" : ""
                     }`}
                   >
@@ -1398,12 +1573,13 @@ export function ProfitOverview({
                       type="button"
                       className="profit-balance-select"
                       aria-pressed={selected}
-                      title={balanceTitle(snap) || snap.account_name}
-                      onClick={() =>
-                        setAccountFilter((cur) =>
-                          cur === snap.account_id ? "__all__" : snap.account_id,
-                        )
-                      }
+                      title={site.tooltip || site.displayName}
+                      onClick={() => {
+                        const next =
+                          siteFilter === site.siteKey ? null : site.siteKey;
+                        setSiteFilter(next);
+                        if (next !== null) setAccountFilter("__all__");
+                      }}
                     >
                       <span className="profit-balance-ident">
                         <span
@@ -1411,31 +1587,35 @@ export function ProfitOverview({
                           aria-hidden="true"
                         />
                         <span className="profit-balance-name">
-                          {snap.account_name}
+                          {site.displayName}
                         </span>
+                        {site.accounts.length > 1 && (
+                          <span className="profit-balance-count">
+                            {site.accounts.length} 账号
+                          </span>
+                        )}
                       </span>
                       <span className={`profit-balance-val ${valCls}`}>
-                        {busy && snap.status === "pending" && (
+                        {busy && rep.status === "pending" && (
                           <span
                             className="spinner spinner-sm"
                             aria-hidden="true"
                           />
                         )}
-                        {formatBalanceText(snap)}
+                        {formatBalanceText(rep)}
                       </span>
                     </button>
                     <button
                       type="button"
                       className="profit-balance-refresh"
-                      aria-label={`刷新 ${snap.account_name} 余额`}
-                      title="刷新此账号余额"
-                      disabled={busy}
-                      onClick={() =>
-                        void refreshOneBalance(
-                          snap.account_id,
-                          snap.account_name,
-                        )
+                      aria-label={`刷新 ${site.displayName} 余额`}
+                      title={
+                        site.accounts.length > 1
+                          ? `刷新该网站下 ${site.accounts.length} 个账号余额`
+                          : "刷新此账号余额"
                       }
+                      disabled={busy}
+                      onClick={() => void refreshSiteBalance(site)}
                     >
                       <IconRefresh
                         size={12}
@@ -1535,7 +1715,11 @@ export function ProfitOverview({
                 className="select select-sm"
                 aria-label="筛选账号"
                 value={accountFilter}
-                onChange={(event) => setAccountFilter(event.target.value)}
+                onChange={(event) => {
+                  const val = event.target.value;
+                  setAccountFilter(val);
+                  if (val !== "__all__") setSiteFilter(null);
+                }}
               >
                 <option value="__all__">全部账号</option>
                 {accountOptions.map(([id, info]) => (

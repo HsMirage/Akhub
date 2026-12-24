@@ -287,10 +287,21 @@ export interface Account {
   call_price_models?: number;
   /** 账号级健康摘要（§6.9）：列表行内徽标用它。 */
   health: AccountHealth;
+  /** 账号级盈利、余额与健康异常摘要（停用账号为 none）。 */
+  issues?: AccountIssues;
   /** 账号内 Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。 */
   keys: AccountKey[];
   /** 本次保存一并同步更新的其他分组同名账号。 */
   synced_accounts?: SyncedAccount[];
+}
+
+export interface AccountIssues {
+  severity: "danger" | "warn" | "none";
+  loss_count: number;
+  unpriced_count: number;
+  missing_cost_count: number;
+  low_balance: boolean;
+  reasons?: string[];
 }
 
 export interface SyncedAccount {
@@ -472,7 +483,7 @@ export interface AccountModel {
   media_capabilities?: MediaCapability[] | null;
 }
 
-/** 同步账号模型按次价格的响应。 */
+/** 同步账号模型按次价格的响应（启用下游定价门控时一并刷新下游）。 */
 export interface CallPriceRefreshResult {
   models: AccountModel[];
   total_models: number;
@@ -480,6 +491,8 @@ export interface CallPriceRefreshResult {
   updated_models: number;
   source: string;
   notice: string;
+  downstream_synced?: boolean | null;
+  downstream_error?: string | null;
 }
 
 /** 分组下游账号目录里可直接选择的模型。 */
@@ -1476,6 +1489,10 @@ export interface AccountBalanceSnapshot {
   instance_id?: string;
   /** 服务端进程启动时间戳（毫秒），用于丢弃旧实例迟到响应。 */
   started_at_ms?: number;
+  /** 归一化后的上游 API 站点键（同地址账号归为同一网站）。 */
+  site_key?: string;
+  /** 站点展示名（如域名或带子路径的地址）。 */
+  site_label?: string;
 }
 
 export interface BalancesRefreshResult {

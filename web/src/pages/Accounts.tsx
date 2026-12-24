@@ -60,7 +60,33 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue";
+type AccountStatusFilter = "all" | "issues" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue";
+
+const REDUNDANT_ISSUE_REASONS = new Set([
+  "倍率未知",
+  "倍率过期",
+  "无可用 Key",
+  "Key 失效",
+  "额度耗尽",
+  "冷却中",
+]);
+
+function isPriceIssueReason(reason: string): boolean {
+  return reason.includes("倒挂") || reason.includes("漏定价") || reason.includes("缺成本价");
+}
+
+function issueTagTone(reason: string): "danger" | "warn" {
+  return reason.includes("倒挂") || reason.includes("漏定价") || reason.includes("低余额")
+    ? "danger"
+    : "warn";
+}
+
+function accountIssueLevel(account: Account, isOverdue: boolean): "danger" | "warn" | "none" {
+  if (!account.enabled) return "none";
+  if (account.issues?.severity === "danger") return "danger";
+  if (account.issues?.severity === "warn" || isOverdue) return "warn";
+  return "none";
+}
 
 /** 分组筛选的哨兵值：未分配账号不属于任何分组（§4.2.3），不能用一个真实 id 表示。 */
 const UNASSIGNED = "__unassigned__";
@@ -203,6 +229,13 @@ export function Accounts({
     a.model_synced_at === null || now / 1000 - a.model_synced_at >= 86400,
   ).map((a) => a.id)), [managed, now]);
 
+  const issueAccountCount = useMemo(
+    () =>
+      data.accounts.filter((account) => accountIssueLevel(account, overdue.has(account.id)) !== "none")
+        .length,
+    [data.accounts, overdue],
+  );
+
   const filteredAccounts = useMemo(
     () =>
       data.accounts.filter((account) => {
@@ -217,6 +250,12 @@ export function Accounts({
           return false;
         }
         if (protocolFilter !== "all" && account.preferred_protocol !== protocolFilter) {
+          return false;
+        }
+        if (
+          statusFilter === "issues" &&
+          accountIssueLevel(account, overdue.has(account.id)) === "none"
+        ) {
           return false;
         }
         if (statusFilter === "sync_overdue" && !overdue.has(account.id)) return false;
@@ -780,6 +819,9 @@ export function Accounts({
                 }
               >
                 <option value="all">全部状态</option>
+                <option value="issues">
+                  {issueAccountCount > 0 ? `仅看异常 (${issueAccountCount})` : "仅看异常"}
+                </option>
                 <option value="enabled">已启用</option>
                 <option value="disabled">已停用</option>
                 <option value="normal">仅正常账号</option>
@@ -921,7 +963,15 @@ export function Accounts({
                       </td>
                     </tr>
                   ) : (
-                    filteredAccounts.map((account) => (
+                    filteredAccounts.map((account) => {
+                      const level = accountIssueLevel(account, overdue.has(account.id));
+                      const isDanger = level === "danger";
+                      const isWarn = level === "warn";
+                      const allReasons = account.enabled ? (account.issues?.reasons ?? []) : [];
+                      const inlineReasons = allReasons.filter((r) => !REDUNDANT_ISSUE_REASONS.has(r));
+                      const shownReasons = inlineReasons.slice(0, 2);
+                      const extraCount = inlineReasons.length - shownReasons.length;
+                      return (
                       <tr
                         key={account.id}
                         data-account-id={account.id}
@@ -929,6 +979,7 @@ export function Accounts({
                           [
                             highlight === account.id ? "is-highlighted" : "",
                             selectedIds.has(account.id) ? "is-selected" : "",
+                            isDanger ? "is-account-danger" : isWarn ? "is-account-warn" : "",
                           ]
                             .filter(Boolean)
                             .join(" ") || undefined
@@ -947,7 +998,12 @@ export function Accounts({
                         </td>
                         <td>
                           <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                            <span className="cell-strong">{account.name}</span>
+                            <span
+                              className={isDanger ? "cell-strong account-name-danger" : "cell-strong"}
+                              title={allReasons.length > 0 ? allReasons.join(" · ") : undefined}
+                            >
+                              {account.name}
+                            </span>
                             {overdue.has(account.id) && (
                               <Badge tone="warn" title="启用中的托管账号近 24 小时没有成功同步记录">
                                 {account.model_synced_at === null ? "暂无同步记录" : `上次同步 ${formatRelative(account.model_synced_at, now)}`}
@@ -962,6 +1018,43 @@ export function Accounts({
                               </Badge>
                             )}
                           </div>
+                          {shownReasons.length > 0 && (
+                            <div
+                              className="account-issue-tags"
+                              title={allReasons.join(" · ")}
+                            >
+                              {shownReasons.map((reason) => {
+                                const tone = issueTagTone(reason);
+                                if (isPriceIssueReason(reason)) {
+                                  return (
+                                    <button
+                                      key={reason}
+                                      type="button"
+                                      className={`account-issue-tag is-clickable is-${tone}`}
+                                      title="点击打开模型管理修复"
+                                      onMouseEnter={() => void loadModelSelectionDialog()}
+                                      onClick={() => setSelecting(account)}
+                                    >
+                                      {reason}
+                                    </button>
+                                  );
+                                }
+                                return (
+                                  <span key={reason} className={`account-issue-tag is-${tone}`}>
+                                    {reason}
+                                  </span>
+                                );
+                              })}
+                              {extraCount > 0 && (
+                                <span
+                                  className="account-issue-more"
+                                  title={allReasons.join(" · ")}
+                                >
+                                  +{extraCount}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                             <span className="text-faint" style={{ fontSize: 12 }}>
                               {PROTOCOL_LABELS[account.preferred_protocol] ??
@@ -1119,7 +1212,8 @@ export function Accounts({
                           </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>

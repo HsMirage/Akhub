@@ -471,9 +471,23 @@
   color: var(--text-dim);
 }
 
+.model-edit-label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 .model-edit-inline-link {
   font-size: 12px;
   padding: 0;
+}
+
+.model-edit-inline-link.is-muted,
+.model-edit-inline-link:disabled {
+  color: var(--text-faint);
+  cursor: default;
+  text-decoration: none;
 }
 
 .model-edit-input-group {

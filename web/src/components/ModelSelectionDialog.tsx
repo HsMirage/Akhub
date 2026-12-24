@@ -177,6 +177,18 @@ function formatDownstreamPriceSummary(
   return ordered.find((item): item is string => item != null) ?? null;
 }
 
+function tokenPriceMatchesOfficial(draftRaw: string, official: string | null | undefined): boolean {
+  if (official == null) return true;
+  const a = draftRaw.trim();
+  const b = official.trim();
+  if (a === b) return true;
+  const numPattern = /^(?:\d+\.?\d*|\.\d+)$/;
+  if (!numPattern.test(a) || !numPattern.test(b)) return false;
+  const an = Number(a);
+  const bn = Number(b);
+  return Number.isFinite(an) && Number.isFinite(bn) && an === bn;
+}
+
 function downstreamPriceTitle(row: AccountModel): string {
   return row.downstream_price_status == null
     ? "下游参考售价（未启用价格门控）"
@@ -997,7 +1009,11 @@ export function ModelSelectionDialog({
       const res = await api.refreshAccountCallPrices(account.id);
       setRows(res.models);
       setNotice(res.notice);
-      toast.success(res.notice);
+      if (res.downstream_synced === false && res.downstream_error) {
+        toast.error(`下游售价刷新失败：${res.downstream_error}`);
+      } else {
+        toast.success(res.notice);
+      }
       await onChanged();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "同步按次价格失败");
@@ -1240,7 +1256,7 @@ export function ModelSelectionDialog({
                     <IconRefresh size={13} />
                   )
                 }
-                title={rows.length === 0 ? "请先拉取上游模型" : "从上游同步按次单价"}
+                title={rows.length === 0 ? "请先拉取上游模型" : "同步上游单价，并同步刷新下游售价"}
                 onClick={() => void refreshCallPrices()}
                 disabled={rows.length === 0 || fetching || busy !== null || saving}
               >
@@ -1729,6 +1745,41 @@ const ModelRow = memo(function ModelRow({
     row.manual_cache_read_price != null ||
     row.manual_cache_write_price != null;
 
+  const hasOfficialTokenPrice =
+    row.official_input_price != null ||
+    row.official_output_price != null ||
+    row.official_cache_read_price != null ||
+    row.official_cache_write_price != null;
+
+  const officialApplied =
+    hasOfficialTokenPrice &&
+    tokenPriceMatchesOfficial(editTokenPrices.input, row.official_input_price) &&
+    tokenPriceMatchesOfficial(editTokenPrices.output, row.official_output_price) &&
+    tokenPriceMatchesOfficial(editTokenPrices.cacheRead, row.official_cache_read_price) &&
+    tokenPriceMatchesOfficial(editTokenPrices.cacheWrite, row.official_cache_write_price);
+
+  const missingOfficialLabels = [
+    row.official_input_price == null ? "输入" : null,
+    row.official_output_price == null ? "输出" : null,
+    row.official_cache_read_price == null ? "缓读" : null,
+    row.official_cache_write_price == null ? "缓写" : null,
+  ].filter((label): label is string => label !== null);
+
+  const officialTooltip = hasOfficialTokenPrice
+    ? `${[
+        row.official_input_price != null ? `入 $${row.official_input_price}` : null,
+        row.official_output_price != null ? `出 $${row.official_output_price}` : null,
+        row.official_cache_read_price != null ? `缓读 $${row.official_cache_read_price}` : null,
+        row.official_cache_write_price != null ? `缓写 $${row.official_cache_write_price}` : null,
+      ]
+        .filter(Boolean)
+        .join(" / ")} USD/MTok${
+        missingOfficialLabels.length > 0
+          ? `（不含${missingOfficialLabels.join("/")}，保留原值）`
+          : ""
+      }`
+    : undefined;
+
   const mediaStatusLabel =
     editMediaCaps === null
       ? accountMediaCapabilities == null
@@ -2194,16 +2245,38 @@ const ModelRow = memo(function ModelRow({
               <div className="model-edit-row-tokens">
                 <div className="model-edit-label-row">
                   <span className="field-label">Token 基准单价（$/MTok，倍率前）</span>
-                  {hasTokenOverride && (
-                    <button
-                      type="button"
-                      className="link-button model-edit-inline-link"
-                      onClick={() => onTokenPricesChange(EMPTY_TOKEN_DRAFT)}
-                    >
-                      {row.upstream_input_price != null || row.upstream_output_price != null
-                        ? "恢复上游"
-                        : "清除"}
-                    </button>
+                  {(hasOfficialTokenPrice || hasTokenOverride) && (
+                    <div className="model-edit-label-actions">
+                      {hasOfficialTokenPrice && (
+                        <button
+                          type="button"
+                          className={`link-button model-edit-inline-link${officialApplied ? " is-muted" : ""}`}
+                          disabled={locked || officialApplied}
+                          title={officialTooltip}
+                          onClick={() =>
+                            onTokenPricesChange({
+                              input: row.official_input_price ?? editTokenPrices.input,
+                              output: row.official_output_price ?? editTokenPrices.output,
+                              cacheRead: row.official_cache_read_price ?? editTokenPrices.cacheRead,
+                              cacheWrite: row.official_cache_write_price ?? editTokenPrices.cacheWrite,
+                            })
+                          }
+                        >
+                          {officialApplied ? "已套用官方价" : "套用官方价"}
+                        </button>
+                      )}
+                      {hasTokenOverride && (
+                        <button
+                          type="button"
+                          className="link-button model-edit-inline-link"
+                          onClick={() => onTokenPricesChange(EMPTY_TOKEN_DRAFT)}
+                        >
+                          {row.upstream_input_price != null || row.upstream_output_price != null
+                            ? "恢复上游"
+                            : "清除"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
                 <div className="model-edit-token-grid">
