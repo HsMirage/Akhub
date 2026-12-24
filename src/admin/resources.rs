@@ -2577,6 +2577,7 @@ pub async fn update_account(
     if credentials_replaced {
         state.runtime.health.clear_account_faults(&account.id);
     }
+    state.runtime.balances.invalidate(&account.id);
     if group_changed {
         audit(&state, &admin, "move_account", &account.id).await;
     }
@@ -2601,6 +2602,7 @@ pub async fn update_account(
         if peer.credentials_replaced {
             state.runtime.health.clear_account_faults(&peer.account.id);
         }
+        state.runtime.balances.invalidate(&peer.account.id);
         audit(&state, &admin, "sync_account", &peer.account.id).await;
         kick_multiplier_refresh(&state, &peer.account);
         if peer.credentials_replaced
@@ -3204,6 +3206,7 @@ pub async fn save_new_api_site(
         })
         .await?;
     state.price_sync.clear_all_upstream_cooldowns();
+    state.runtime.balances.invalidate_all();
     let triggered_accounts = trigger_new_api_site_sync(&state, &base_url).await;
     audit(&state, &admin, "save_new_api_site", &base_url).await;
     Ok(Json(json!({
@@ -3227,6 +3230,7 @@ pub async fn delete_new_api_site(
                 .map_err(AdminError::internal)
         })
         .await?;
+    state.runtime.balances.invalidate_all();
     audit(&state, &admin, "delete_new_api_site", &base_url).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3370,6 +3374,7 @@ pub async fn save_sub2api_site(
             ));
         };
         state.price_sync.clear_all_upstream_cooldowns();
+        state.runtime.balances.invalidate_all();
         let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
         audit(&state, &admin, "save_sub2api_site", &base_url).await;
         return Ok(Json(json!(summary)));
@@ -3402,6 +3407,7 @@ pub async fn save_sub2api_site(
         .runtime
         .sub2api_sessions
         .clear_pending_before(&base_url, new_generation);
+    state.runtime.balances.invalidate_all();
     state.price_sync.clear_all_upstream_cooldowns();
     let _ = trigger_sub2api_site_model_sync(&state, &base_url, &summary.alias_urls).await;
     audit(&state, &admin, "save_sub2api_site", &base_url).await;
@@ -3585,6 +3591,7 @@ pub async fn delete_sub2api_site(
             .clear_pending_up_to(&base_url, generation);
     }
     state.runtime.sub2api_sessions.remove(&base_url);
+    state.runtime.balances.invalidate_all();
     audit(&state, &admin, "delete_sub2api_site", &base_url).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3813,6 +3820,7 @@ pub async fn delete_account(
         .await?;
     for deleted_id in &deleted_ids {
         state.runtime.health.clear_account_faults(deleted_id);
+        state.runtime.balances.invalidate(deleted_id);
         audit(&state, &admin, "delete_account", deleted_id).await;
     }
     if query.delete_same_name {
@@ -3936,6 +3944,7 @@ pub async fn batch_accounts(
                 .map(|(account, _)| account.id.clone())
                 .collect();
             for (account, was_enabled) in &updated_accounts {
+                state.runtime.balances.invalidate(&account.id);
                 audit(&state, &admin, "update_account", &account.id).await;
                 kick_multiplier_refresh(&state, account);
                 if !was_enabled && account.enabled {
@@ -4036,6 +4045,7 @@ pub async fn batch_accounts(
                 .await?;
             let affected_ids: Vec<String> = moved_accounts.iter().map(|a| a.id.clone()).collect();
             for account in &moved_accounts {
+                state.runtime.balances.invalidate(&account.id);
                 audit(&state, &admin, "move_account", &account.id).await;
                 kick_multiplier_refresh(&state, account);
                 kick_model_sync(&state, account);
@@ -4153,6 +4163,7 @@ pub async fn batch_accounts(
                 .await?;
             for deleted_id in &deleted_ids {
                 state.runtime.health.clear_account_faults(deleted_id);
+                state.runtime.balances.invalidate(deleted_id);
                 audit(&state, &admin, "delete_account", deleted_id).await;
             }
             let selected_count = ids.len();
@@ -8642,9 +8653,17 @@ pub async fn refresh_downstream_pricing(
 pub struct ProfitAuditQuery {
     #[serde(default)]
     pub thin_margin_pct: Option<f64>,
+    #[serde(default)]
+    pub balance_threshold_usd: Option<f64>,
 }
 
-/// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型。
+#[derive(Deserialize)]
+pub struct BalanceThresholdQuery {
+    #[serde(default)]
+    pub balance_threshold_usd: Option<f64>,
+}
+
+/// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型，非阻塞读取余额缓存。
 pub async fn profit_audit(
     State(state): State<SharedState>,
     _admin: Admin,
@@ -8654,10 +8673,50 @@ pub async fn profit_audit(
         .thin_margin_pct
         .filter(|v| v.is_finite())
         .unwrap_or(crate::profit_audit::DEFAULT_THIN_MARGIN_PCT);
-    let report = crate::profit_audit::build_report(&state, thin_margin_pct)
+    let balance_threshold_usd = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let report = crate::profit_audit::build_report(&state, thin_margin_pct, balance_threshold_usd)
         .await
         .map_err(AdminError::internal)?;
     Ok(Json(report))
+}
+
+/// 手动并发刷新全部已启用账号的上游余额（全局并发上限 6）。
+pub async fn refresh_balances(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Query(query): Query<BalanceThresholdQuery>,
+) -> AdminResult<Json<crate::balance::BalanceRefreshResult>> {
+    let threshold = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
+    let result = crate::balance::refresh_all_enabled(&state, threshold, cny_per_usd, true)
+        .await
+        .map_err(AdminError::internal)?;
+    audit(&state, &admin, "refresh_balances", "all").await;
+    Ok(Json(result))
+}
+
+/// 手动刷新单个账号的上游余额。
+pub async fn refresh_account_balance(
+    State(state): State<SharedState>,
+    admin: Admin,
+    Path(id): Path<String>,
+    Query(query): Query<BalanceThresholdQuery>,
+) -> AdminResult<Json<crate::balance::AccountBalanceSnapshot>> {
+    let account = find_account(&state, &id).await?;
+    let threshold = query
+        .balance_threshold_usd
+        .filter(|v| v.is_finite())
+        .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
+    let snapshot = crate::balance::refresh_account(&state, &account, threshold, cny_per_usd).await;
+    audit(&state, &admin, "refresh_account_balance", &account.id).await;
+    Ok(Json(snapshot))
 }
 
 #[cfg(test)]

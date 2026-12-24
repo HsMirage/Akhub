@@ -1454,6 +1454,42 @@ export type ProfitAuditActionKind =
   | "open_settings"
   | "none";
 
+export type AccountBalanceStatus = "ok" | "unlimited" | "unavailable" | "pending";
+
+export interface AccountBalanceSnapshot {
+  account_id: string;
+  account_name: string;
+  group_id: string;
+  group_name: string;
+  status: AccountBalanceStatus;
+  amount: string | null;
+  used_amount: string | null;
+  quota_limit: string | null;
+  unit: string;
+  scope: "account" | "key" | "";
+  reason: string;
+  is_low: boolean;
+  fetched_at: number | null;
+  /** 服务端单调递增刷新修订号（未失效 pending 为 0，失效墓碑为更高修订号）。 */
+  revision?: number;
+  /** 服务端进程唯一实例 ID，用于识别重启后的修订号重置。 */
+  instance_id?: string;
+  /** 服务端进程启动时间戳（毫秒），用于丢弃旧实例迟到响应。 */
+  started_at_ms?: number;
+}
+
+export interface BalancesRefreshResult {
+  balances: AccountBalanceSnapshot[];
+  refreshed_at: number;
+}
+
+export interface ProfitPriceLine {
+  label: string;
+  sell: string;
+  cost: string;
+  is_loss: boolean;
+}
+
 export interface ProfitAuditCounts {
   loss_count: number;
   unpriced_count: number;
@@ -1461,6 +1497,7 @@ export interface ProfitAuditCounts {
   guardrail_count: number;
   thin_margin_count: number;
   blind_spot_count: number;
+  low_balance_count: number;
   groups_checked: number;
   accounts_checked: number;
   active_models_checked: number;
@@ -1481,6 +1518,7 @@ export interface ProfitAuditFinding {
   target_id: string;
   sell_display: string;
   cost_display: string;
+  price_lines: ProfitPriceLine[];
   margin_pct: number | null;
   cost_source: "manual" | "upstream" | "multiplier" | "config";
   action_kind: ProfitAuditActionKind;
@@ -1497,6 +1535,8 @@ export interface ProfitAuditReport {
   downstream_last_error: string | null;
   cny_per_usd: string;
   thin_margin_threshold_pct: number;
+  balance_threshold_usd: number;
   counts: ProfitAuditCounts;
+  account_balances: AccountBalanceSnapshot[];
   items: ProfitAuditFinding[];
 }

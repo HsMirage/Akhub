@@ -298,6 +298,8 @@ pub struct Runtime {
     pub downstream: Arc<crate::downstream::Registry>,
     /// 官方基准价目录（`models.dev` + 内置国模锚点兜底）。
     pub official_pricing: Arc<crate::official_pricing::Registry>,
+    /// 上游账号余额内存缓存（盈利总览非阻塞读取）。
+    pub balances: Arc<crate::balance::BalanceCache>,
     /// 分组级排队总容量。
     pub queues: queue::GroupQueues,
     /// 端点成功记录：供协议选择排序使用（§14.3）。
@@ -338,6 +340,7 @@ impl Default for Runtime {
             sub2api_sessions: Default::default(),
             downstream: Default::default(),
             official_pricing: Default::default(),
+            balances: Default::default(),
             queues: Default::default(),
             evidence: Default::default(),
             credentials: CredentialService::default(),

@@ -34,37 +34,36 @@ const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
   { value: "downstream", label: "下游定价门控" },
   { value: "sites", label: "站点凭据" },
   { value: "storage", label: "存储与维护" },
-  { value: "security", label: "安全、备份与关于" },
+  { value: "security", label: "安全与备份" },
 ];
 
 const SETTING_FIELDS: readonly {
   key: SettingsNumericField;
   label: string;
   unit: string;
-  /** 常用档位：点一下顶替手输原始数字。 */
   presets: number[];
   hint?: string;
 }[] = [
   {
     key: "request_timeout_secs",
-    label: "普通请求 / 流开始超时",
+    label: "请求 / 首字超时",
     unit: "秒",
     presets: [300, 600, 1800],
-    hint: "普通请求限总时长；推理流只限排队到开始输出，不截断长思考。",
+    hint: "流式仅限开始输出前。",
   },
   {
     key: "stream_idle_timeout_secs",
     label: "流式空闲超时",
     unit: "秒",
     presets: [60, 180, 300],
-    hint: "仅在收到真实上游字节时重置（心跳帧不续命）；超时结束本轮。",
+    hint: "无真实数据输出时超时。",
   },
   {
     key: "client_gone_drain_secs",
-    label: "客户端断开后读完上游时限",
+    label: "断连后继续读流",
     unit: "秒",
     presets: [0, 30, 60, 120],
-    hint: "0 = 立刻放弃；非 0 时继续读完流以补采真实 Token 用量。",
+    hint: "0 立即放弃；用于补采 Token 用量。",
   },
   {
     key: "max_request_bytes",
@@ -74,28 +73,28 @@ const SETTING_FIELDS: readonly {
   },
   {
     key: "retention_days",
-    label: "请求元数据保留",
+    label: "请求记录保留",
     unit: "天",
     presets: [0, 7, 30, 90],
-    hint: "0 = 不保留历史明细",
+    hint: "0 不保留历史明细",
   },
   {
     key: "response_state_days",
     label: "Responses 状态保留",
     unit: "天",
     presets: [0, 7, 30],
-    hint: "0 = 只存最小定位映射（正文已启用透明 Gzip 压缩）",
+    hint: "0 仅存最小映射",
   },
   {
     key: "shutdown_grace_secs",
-    label: "关闭服务时的在途等待上限",
+    label: "停机等待上限",
     unit: "秒",
     presets: [60, 180, 600],
     hint: "需重启生效",
   },
   {
     key: "multiplier_refresh_secs",
-    label: "自动倍率刷新间隔",
+    label: "倍率刷新间隔",
     unit: "秒",
     presets: [300, 900, 3600],
   },
@@ -300,11 +299,29 @@ export function Settings({
     }
   };
 
+  const zeroRetention = settingsPatch.retention_days === 0;
+  const zeroResponseState = settingsPatch.response_state_days === 0;
+  const formZeroRetention = parseSettingNumber(settingsForm.retention_days) === 0;
+  const formZeroResponseState = parseSettingNumber(settingsForm.response_state_days) === 0;
+  const zeroImpactParts = (ret: boolean, resp: boolean) => {
+    const parts: string[] = [];
+    if (ret) parts.push("请求记录不再落库，仅统计当天内存数据，重启清零");
+    if (resp) parts.push("Responses 状态仅存最小映射，不再保留正文");
+    return parts;
+  };
+  const inlineZeroImpacts = zeroImpactParts(formZeroRetention, formZeroResponseState);
+  const confirmZeroImpacts = zeroImpactParts(zeroRetention, zeroResponseState);
+  const confirmZeroTitle =
+    zeroRetention && zeroResponseState
+      ? "关闭历史数据保留"
+      : zeroRetention
+        ? "关闭请求记录保留"
+        : "关闭 Responses 状态保留";
+
   const saveSettings = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (settingsSaving || settingsInvalid || !hasSettingsChanges) return;
-    // 把保留期改为 0 会停止写入不可逆的历史口径，先要求二次确认。
-    if (settingsPatch.retention_days === 0 || settingsPatch.response_state_days === 0) {
+    if (zeroRetention || zeroResponseState) {
       setConfirmZero(true);
       return;
     }
@@ -759,7 +776,6 @@ export function Settings({
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">运行参数</h2>
-          <span className="section-desc">大多数字段保存后即时热生效，标记「需重启」的字段下次重启后生效</span>
           <div className="section-actions">
             {hasSettingsChanges && <span className="dirty-badge">未保存</span>}
             <Button
@@ -858,15 +874,14 @@ export function Settings({
               );
             })}
           </div>
-          {(parseSettingNumber(settingsForm.retention_days) === 0 ||
-            parseSettingNumber(settingsForm.response_state_days) === 0) && (
+          {inlineZeroImpacts.length > 0 && (
             <div className="callout callout-warn" role="status">
-              <span>保留天数填 0 会停止写入对应历史数据，且不可逆；保存前会再确认一次。</span>
+              <span>
+                {inlineZeroImpacts.join("；")}
+                {(zeroRetention || zeroResponseState) ? "。保存前会二次确认。" : "。"}
+              </span>
             </div>
           )}
-          <p className="settings-note">
-            请求体上限按 bytes 保存；只有发生变化的字段会提交。
-          </p>
         </form>
       </section>
       )}
@@ -876,7 +891,7 @@ export function Settings({
         <header className="section-head">
           <h2 className="section-title">下游 Sub2API 定价门控</h2>
           <span className="section-desc">
-            定时读取下游分组倍率与模型价格；高于下游售价的上游目标会在调度热路径自动停调（实时防倒挂）。
+            自动停调高于下游售价的上游目标
           </span>
         </header>
         <div className="section-body">
@@ -920,7 +935,7 @@ export function Settings({
 
           <form className="form-grid" onSubmit={saveDownstream}>
             <div className="form-row-2">
-              <Field label="启用门控" hint="关闭时仅按各分组手动倍率上限拦截。">
+              <Field label="启用门控" hint="关闭后仅校验分组手动倍率上限。">
                 {(id) => (
                   <select
                     id={id}
@@ -928,14 +943,14 @@ export function Settings({
                     value={dsEnabled ? "on" : "off"}
                     onChange={(e) => setDsEnabled(e.target.value === "on")}
                   >
-                    <option value="off">关闭（默认）</option>
-                    <option value="on">启用（按 Sub2API 售价实时停调超价渠道）</option>
+                    <option value="off">关闭</option>
+                    <option value="on">启用</option>
                   </select>
                 )}
               </Field>
               <Field
                 label="允许内网地址"
-                hint="下游 Sub2API 部署在同机/私网时开启，否则按 SSRF 策略拦截。"
+                hint="下游在同机或内网时开启。"
               >
                 {(id) => (
                   <select
@@ -954,7 +969,7 @@ export function Settings({
             <Field
               label="Sub2API 地址"
               error={dsUrlErr ?? undefined}
-              hint="填写下游站根地址（例如 https://your-sub2api.example.com），不要带 /api/v1。"
+              hint="填写站根地址，不含 /api/v1。"
             >
               {(id) => (
                 <input
@@ -988,7 +1003,7 @@ export function Settings({
               <Field
                 label="过期告警阈值（秒）"
                 error={dsStaleErr ?? undefined}
-                hint="超时仅告警并保留上次快照，不会因下游短暂重启中断全部请求。"
+                hint="超时后告警并保留上次快照。"
               >
                 {(id) => (
                   <input
@@ -1008,7 +1023,7 @@ export function Settings({
               <Field
                 label="CNY / USD 汇率"
                 error={dsRateErr ?? undefined}
-                hint="仅用于按 Token 计价的人民币模型折算为 USD；中转站按次 / 图片 / 视频口径按 1 CNY = 1 USD 直接对比。"
+                hint="用于人民币 Token 模型及人民币余额折算 USD"
               >
                 {(id) => (
                   <input
@@ -1023,7 +1038,7 @@ export function Settings({
               <Field
                 label="高峰时段时区偏移（小时）"
                 error={dsOffsetErr ?? undefined}
-                hint="UTC 偏移小时数；东八区填 8（与 Sub2API 默认时区一致）。"
+                hint="东八区填 8。"
               >
                 {(id) => (
                   <input
@@ -1041,8 +1056,8 @@ export function Settings({
 
             <div className="form-row-2">
               <Field
-                label="缺失上游或下游单价时严格停调"
-                hint="默认开启：当 Token、按次/生图或视频模型缺少上游基础单价（如受保护 Sub2API 站点未配会话）或下游未定价时拒绝放行，避免盲打亏本；可在模型管理中手动补填价格或配置站点会话后自动放行。"
+                label="缺价时停调"
+                hint="缺少上游或下游单价时拒绝放行。"
               >
                 {(id) => (
                   <select
@@ -1051,14 +1066,14 @@ export function Settings({
                     value={dsFailClosedMissing ? "on" : "off"}
                     onChange={(e) => setDsFailClosedMissing(e.target.value === "on")}
                   >
-                    <option value="on">开启（默认，严格防倒挂）</option>
-                    <option value="off">关闭（缺价时允许放行）</option>
+                    <option value="on">开启（推荐）</option>
+                    <option value="off">关闭</option>
                   </select>
                 )}
               </Field>
               <Field
-                label="下游快照过期或未就绪时严格拦截"
-                hint="开启后，启用门控但快照未同步或超过过期阈值时拒绝放行，避免价格漂移（推荐开启）。"
+                label="快照过期时拦截"
+                hint="快照未就绪或过期时拒绝放行。"
               >
                 {(id) => (
                   <select
@@ -1067,8 +1082,8 @@ export function Settings({
                     value={dsFailClosedStale ? "on" : "off"}
                     onChange={(e) => setDsFailClosedStale(e.target.value === "on")}
                   >
-                    <option value="on">开启（默认，快照异常时止损）</option>
-                    <option value="off">关闭（允许沿用旧快照或放行）</option>
+                    <option value="on">开启（推荐）</option>
+                    <option value="off">关闭</option>
                   </select>
                 )}
               </Field>
@@ -1076,7 +1091,7 @@ export function Settings({
 
             <Field
               label="管理员令牌（可选）"
-              hint="留空走公开 /api/v1/model-plaza；填入管理员 API Key 或 JWT 后走 /api/v1/admin/model-plaza（覆盖专属分组），使用主密钥密封落库且不进备份。"
+              hint="填写后覆盖专属分组，加密保存且不进备份。"
             >
               {(id) => (
                 <div className="row" style={{ gap: 8 }}>
@@ -1147,7 +1162,7 @@ export function Settings({
                 {!downstream || downstream.groups.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="text-faint">
-                      暂无已同步的下游分组快照。填写地址并保存后点击「立即刷新下游价格」即可预览（未启用时不影响线上流量）。
+                      暂无快照。保存地址后点击「立即刷新下游价格」。
                     </td>
                   </tr>
                 ) : (
@@ -1246,7 +1261,7 @@ export function Settings({
                               ) : (
                                 <span>{item.account_name}</span>
                               )}
-                              <span className="mono text-faint" style={{ fontSize: 11 }}>
+                              <span className="mono text-faint" style={{ fontSize: 12 }}>
                                 {item.upstream_model}
                               </span>
                             </div>
@@ -1389,18 +1404,13 @@ export function Settings({
 
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">Sub2API 站点会话凭据</h2>
-          <span className="section-desc">
-            供开启「登录后才可查看模型广场」或关闭模型广场（自动回退账单流水反推）的 Sub2API 上游自动同步按次/Token 单价，并通过{" "}
-            <code>/api/v1/auth/refresh</code> 自动续期。
-          </span>
+          <h2 className="section-title">Sub2API 站点会话</h2>
+          <span className="section-desc">用于需要登录的上游站点同步价格</span>
         </header>
         <div className="section-body stack" style={{ gap: 14 }}>
           <div className="callout">
             <span>
-              获取方式：在浏览器<b>无痕窗口</b>登录上游 Sub2API → 打开开发者工具（F12）→ Application /
-              Local Storage → 复制 <code>refresh_token</code> 粘贴到下方，保存后<b>直接关闭无痕窗口（不要点退出登录）</b>，避免与日常浏览器互相轮换顶失效。新版站点若支持个人静态密钥{" "}
-              <code>uak_...</code> 也可直接填入；若站方面板域名与 API 推理域名不同，点击「测试连接」会自动发现站方公开的关联域名。
+              无痕窗口登录上游 → DevTools Local Storage 复制 <code>refresh_token</code>（或 <code>uak_...</code> 密钥），粘贴后直接关闭窗口，勿点退出登录。
             </span>
           </div>
 
@@ -1419,7 +1429,7 @@ export function Settings({
                 {sub2Sites.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="text-faint">
-                      还没有配置 Sub2API 站点会话；公开模型广场无需配置，仅在上游强制登录或关闭模型广场时使用。
+                      暂无配置。仅在上游需要登录或关闭模型广场时填写。
                     </td>
                   </tr>
                 ) : (
@@ -1504,7 +1514,7 @@ export function Settings({
 
           <form className="form-grid" onSubmit={saveSub2Site}>
             <div className="form-row-2">
-              <Field label="管理地址" hint="填写上游 Sub2API 面板地址（自动剥离末尾 /v1）">
+              <Field label="管理地址" hint="自动去掉末尾 /v1">
                 {(id) => (
                   <input
                     id={id}
@@ -1528,8 +1538,8 @@ export function Settings({
                 label="Refresh Token（或 uak_ 密钥）"
                 hint={
                   editingExistingSub2Site
-                    ? "留空则仅更新关联推理域名，保持现有令牌不变；填写新值将覆盖并重新验证。"
-                    : "经主密钥加密保存；续期后新令牌自动轮换写回，不会明文回显。"
+                    ? "留空保持现有令牌不变。"
+                    : "加密保存，自动续期。"
                 }
               >
                 {(id) => (
@@ -1552,8 +1562,8 @@ export function Settings({
             </div>
             <div className="form-row-2">
               <Field
-                label="当前 Access Token（可选）"
-                hint="可选：同时粘贴 auth_token（JWT），在到期前可直接复用；留空则在首次拉取时自动通过 refresh_token 换取。"
+                label="Access Token（可选）"
+                hint="留空自动通过 Refresh Token 获取。"
               >
                 {(id) => (
                   <input
@@ -1570,7 +1580,7 @@ export function Settings({
               </Field>
               <Field
                 label="关联推理域名（可选）"
-                hint="面板域名与 API 推理域名不同（跨主域）时可填多个，逗号或换行分隔；点击「测试连接」也会自动发现。"
+                hint="逗号或换行分隔，测试连接时自动发现。"
               >
                 {(id) => (
                   <textarea
@@ -1617,8 +1627,7 @@ export function Settings({
       {tab === "storage" && (
       <section className="section">
         <header className="section-head">
-          <h2 className="section-title">SQLite 存储诊断与维护</h2>
-          <span className="section-desc">读写分离连接池 · 透明 Gzip 状态压缩 · 在线安全维护</span>
+          <h2 className="section-title">存储与维护</h2>
           <div className="section-actions">
             <Button
               size="sm"
@@ -1696,7 +1705,7 @@ export function Settings({
                   disabled={maintBusy !== null}
                   onClick={() => void runMaintenance("checkpoint")}
                 >
-                  {maintBusy === "checkpoint" ? "执行中…" : "执行 WAL Checkpoint (TRUNCATE)"}
+                  {maintBusy === "checkpoint" ? "执行中…" : "WAL 压缩"}
                 </Button>
                 <Button
                   size="sm"
@@ -1704,7 +1713,7 @@ export function Settings({
                   disabled={maintBusy !== null}
                   onClick={() => void runMaintenance("incremental_vacuum")}
                 >
-                  {maintBusy === "incremental_vacuum" ? "回收中…" : "增量回收空闲页"}
+                  {maintBusy === "incremental_vacuum" ? "回收中…" : "回收空闲页"}
                 </Button>
                 <Button
                   size="sm"
@@ -1712,7 +1721,7 @@ export function Settings({
                   disabled={maintBusy !== null}
                   onClick={() => void runMaintenance("optimize")}
                 >
-                  {maintBusy === "optimize" ? "优化中…" : "刷新规划器统计 (PRAGMA optimize)"}
+                  {maintBusy === "optimize" ? "优化中…" : "优化查询索引"}
                 </Button>
                 <Button
                   size="sm"
@@ -1720,7 +1729,7 @@ export function Settings({
                   disabled={maintBusy !== null || storageInfo.sticky_bindings === 0}
                   onClick={() => void clearAllSticky()}
                 >
-                  {maintBusy === "sticky" ? "清空中…" : `清空全部粘性会话 (${storageInfo.sticky_bindings})`}
+                  {maintBusy === "sticky" ? "清空中…" : `清空粘性绑定 (${storageInfo.sticky_bindings})`}
                 </Button>
               </div>
             </>
@@ -1839,13 +1848,11 @@ export function Settings({
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">配置备份</h2>
-          <span className="section-desc">
-            含分组、账号（含 Key）、模型与目标；不含请求记录，口令加密
-          </span>
+          <span className="section-desc">含分组、账号、模型与目标，不含请求记录</span>
         </header>
         <div className="stack" style={{ gap: 16 }}>
           <div className="form-row-2">
-            <Field label="导出：备份口令" hint="口令丢失即备份作废（Argon2id 加密）">
+            <Field label="导出备份" hint="口令丢失无法恢复">
               {(id) => (
                 <div className="row" style={{ gap: 8 }}>
                   <input
@@ -1952,10 +1959,10 @@ export function Settings({
 
       <ConfirmDialog
         open={confirmZero}
-        title="关闭历史数据保留"
+        title={confirmZeroTitle}
         danger
-        confirmLabel="确认关闭保留"
-        message="保留天数设为 0 会停止写入对应历史数据，运行指标只覆盖当天且重启清零。此变更不可逆，确定继续？"
+        confirmLabel="确认关闭"
+        message={`${confirmZeroImpacts.join("；")}。确定继续？`}
         onClose={() => setConfirmZero(false)}
         onConfirm={() => void applySettingsPatch()}
       />
@@ -1967,8 +1974,7 @@ export function Settings({
         confirmLabel="删除"
         message={
           <>
-            删除「{confirmSite?.base_url}」后，使用该站点且没有单独填写凭据的账号
-            将无法自动刷新倍率，直到重新配置为止。确定删除吗？
+            删除「{confirmSite?.base_url}」后，继承该站点的账号将无法自动刷新倍率。确定删除？
           </>
         }
         onClose={() => setConfirmSite(null)}
@@ -1984,7 +1990,7 @@ export function Settings({
         confirmLabel="删除"
         message={
           <>
-            删除「{confirmSub2Site?.base_url}」后，该站点下依赖登录态拉取模型广场的账号将回退为匿名拉取（若上游强制登录则会同步按次价格失败）。确定删除吗？
+            删除「{confirmSub2Site?.base_url}」后，相关账号将无法用登录态拉取价格。确定删除？
           </>
         }
         onClose={() => setConfirmSub2Site(null)}
@@ -1999,14 +2005,10 @@ export function Settings({
         danger
         confirmLabel={importing ? "恢复中…" : "恢复"}
         requireText="恢复"
-        requireLabel="请输入「恢复」以确认整体替换"
+        requireLabel="请输入「恢复」以确认"
         message={
           <>
-            恢复会<b>整体替换</b>当前全部分组、账号、下游模型与调度目标，现有配置不可找回。
-            恢复成功后当前页面的其它管理员会话依然有效。
-            <br />
-            <br />
-            确定要用「{importFile?.name}」恢复吗？
+            恢复会<b>覆盖</b>当前全部分组、账号、模型与目标，无法撤销。确定用「{importFile?.name}」恢复？
           </>
         }
         onClose={() => setConfirmImport(false)}

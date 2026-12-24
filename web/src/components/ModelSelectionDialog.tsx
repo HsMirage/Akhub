@@ -47,6 +47,7 @@ import {
 } from "./MediaCapabilitiesEditor";
 import {
   IconCheck,
+  IconChevronDown,
   IconEdit,
   IconPlug,
   IconPlus,
@@ -55,6 +56,7 @@ import {
   IconTrash,
   IconX,
 } from "./Icons";
+import "../styles/model-dialog.css";
 
 interface ModelManagerData {
   targets: TargetRef[];
@@ -177,8 +179,8 @@ function formatDownstreamPriceSummary(
 
 function downstreamPriceTitle(row: AccountModel): string {
   return row.downstream_price_status == null
-    ? "参考下游 Sub2API 售价（当前分组未启用下游价格门控，仅展示）"
-    : "已从下游 Sub2API 自动拉取并对比的模型生效售价";
+    ? "下游参考售价（未启用价格门控）"
+    : "下游实际售价";
 }
 
 export function ModelSelectionDialog({
@@ -359,7 +361,7 @@ export function ModelSelectionDialog({
             // 请求仍带着同一个过期版本号。
             window.setTimeout(() => void commitDraftRef.current(force), 0);
           } else {
-            toast.error("配置刚被其他会话改过，你的改动还留在这个弹窗里；请确认目录后再点「保存」");
+            toast.error("配置刚被其他会话修改，请核对目录后再保存");
           }
           return false;
         }
@@ -746,14 +748,14 @@ export function ModelSelectionDialog({
     const tokenChanged = inputChanged || outputChanged || cacheReadChanged || cacheWriteChanged;
     setNotice(
       manualPrice !== null
-        ? `已更新「${editing}」（按次基准价 ${manualPrice}/次），点右下角「保存」后生效。`
+        ? `已修改「${editing}」按次单价，点「保存」生效。`
         : tokenChanged
-          ? `已更新「${editing}」手动 Token 基准单价，点右下角「保存」后生效并重新核价。`
+          ? `已修改「${editing}」Token 单价，点「保存」生效。`
           : mediaChanged
-            ? `已更新「${editing}」的媒体能力覆盖，点右下角「保存」后生效。`
+            ? `已修改「${editing}」媒体能力，点「保存」生效。`
             : alias
-              ? `已把「${editing}」的下游模型名设为「${alias}」，点「保存」后生效。`
-              : `已更新「${editing}」配置，点「保存」后生效。`,
+              ? `已将「${editing}」命名为「${alias}」，点「保存」生效。`
+              : `已更新「${editing}」，点「保存」生效。`,
     );
   }, [
     account,
@@ -779,7 +781,7 @@ export function ModelSelectionDialog({
       await api.updateAccount(account.id, { hide_original: next });
       setHideOriginal(next);
       await load();
-      toast.success(next ? "已打开：只有设置了下游模型名的模型对下游可用" : "已关闭：下游也可以用上游模型名调用");
+      toast.success(next ? "已开启：仅暴露已设下游名的模型" : "已关闭：下游可用上游原名");
       await onChanged();
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "保存失败");
@@ -883,8 +885,8 @@ export function ModelSelectionDialog({
     conflictRetried.current = false;
     setNotice(
       rowsToRemove.length === 1
-        ? `已从目录移除「${rowsToRemove[0]!.upstream_model}」，点「保存」后生效；反悔可以点「撤销移除」。`
-        : `已从目录移除 ${rowsToRemove.length} 个模型，点「保存」后生效；反悔可以点「撤销移除」。`,
+        ? `已移除「${rowsToRemove[0]!.upstream_model}」，点「保存」生效。`
+        : `已移除 ${rowsToRemove.length} 个模型，点「保存」生效。`,
     );
   }, []);
 
@@ -931,7 +933,7 @@ export function ModelSelectionDialog({
     if (!account || testing) return;
     const target = (model ?? testModel ?? defaultTestModel).trim();
     if (!target) {
-      toast.error("这个账号还没有已启用的模型：先在列表里启用一个，再测试连接");
+      toast.error("请先启用至少一个模型再测试");
       return;
     }
     setTestOpen(true);
@@ -973,9 +975,9 @@ export function ModelSelectionDialog({
       const missing = list.filter((row) => row.missing).length;
       const priced = list.filter((row) => row.effective_call_price != null).length;
       setNotice(
-        `已从上游拉取 ${list.length} 个模型${created > 0 ? `，其中 ${created} 个是新增` : ""}${
-          priced > 0 ? `，识别到 ${priced} 个按次计费模型` : ""
-        }${missing > 0 ? `；${missing} 个已从上游消失` : ""}。`,
+        `已拉取 ${list.length} 个模型${created > 0 ? ` · 新增 ${created}` : ""}${
+          priced > 0 ? ` · 按次 ${priced}` : ""
+        }${missing > 0 ? ` · 消失 ${missing}` : ""}`,
       );
       toast.success(`已同步 ${list.length} 个模型`);
       await onChanged();
@@ -1112,14 +1114,15 @@ export function ModelSelectionDialog({
         className="model-selection-modal"
         footer={
           <>
-            <span className="text-faint tabular" style={{ fontSize: 12 }}>
+            <span className="model-foot-summary">
               {loading
                 ? "加载中…"
-                : `${rows.length} 个模型 · ${enabledCount} 个启用 · ${renamedCount} 个已设下游名`}
-              {pricedCount > 0 && ` · ${pricedCount} 个按次计费`}
-              {blockedCount > 0 && ` · ${blockedCount} 个未设下游名且被隐藏`}
+                : `${rows.length} 个 · ${enabledCount} 启用`}
+              {!loading && renamedCount > 0 && ` · ${renamedCount} 改名`}
+              {!loading && pricedCount > 0 && ` · ${pricedCount} 按次`}
+              {!loading && blockedCount > 0 && ` · ${blockedCount} 隐藏`}
               {removedCount > 0 &&
-                ` · 已移除 ${removedCount} 个模型（连带撤下 ${removedTargets} 个调度目标）`}
+                ` · 移除 ${removedCount} 项（${removedTargets} 个目标）`}
             </span>
             {removedCount > 0 && (
               <Button size="sm" variant="ghost" onClick={undoRemove} disabled={rowBusy}>
@@ -1131,57 +1134,45 @@ export function ModelSelectionDialog({
             <Button
               variant="primary"
               onClick={() => void commitDraft()}
-              // 托管账号下「保存」只可能承载改名（启用 / 停用 / 删除在托管下
-              // 不可用，服务端也会照样拒绝），所以这里不能按托管禁掉——那正是
-              // "改名与自动同步冲突"的旧行为（2026-10-15 修订）。
               disabled={draftCount === 0 || rowBusy}
-              title={draftCount === 0 ? "没有未保存的改动" : "保存本次改动"}
+              title={draftCount === 0 ? "暂无改动" : "保存全部改动"}
             >
               {saving ? "保存中…" : "保存"}
             </Button>
           </>
         }
       >
-        <div className="stack model-dialog-content">
+        <div className="model-dialog-content">
           {account?.group_id === null && (
-            <div className="callout callout-info">
-              未分配分组：可以整理目录与下游名，但<strong>不会生成调度目标</strong>。到「编辑」里选分组后立即生效。
+            <div className="model-strip is-info">
+              <span className="model-strip-text">未分配分组，暂不参与调度。</span>
             </div>
           )}
           {managed && (
-            <div className="callout callout-info">
-              已开启自动同步：调度哪些模型由后台接管；下游模型名仍可改。
+            <div className="model-strip is-info">
+              <span className="model-strip-text">自动同步已开启，仅可修改下游名与价格。</span>
             </div>
           )}
           {missingCount > 0 && (
-            <div className="callout callout-warn">
-              {missingCount} 个模型已从上游消失，目标已停用；上游重新提供会自动恢复。确认不再回来时用「移除消失模型」清理。
+            <div className="model-strip is-warn">
+              <span className="model-strip-text">
+                {missingCount} 个模型已从上游消失，已暂停调度。
+              </span>
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setConfirmRemoveMissing(true)}
+                disabled={rowBusy}
+              >
+                清理
+              </button>
             </div>
           )}
-
-          <div className="model-help">
-            <strong>下游模型名</strong>
-            <span>
-              留空用上游模型名；多个账号填同一个下游模型名，会作为同一个模型一起调度。
-            </span>
-          </div>
-
-          <Switch
-            checked={hideOriginal}
-            onChange={(next) => void saveHideOriginal(next)}
-            label="隐藏上游模型名（整个账号）"
-            hint={
-              hideOriginal
-                ? "已打开：只有填写了下游模型名的模型对下游可用；没填的模型下游无法调用。"
-                : "关闭时：下游既能用下游模型名，也能用上游模型名。"
-            }
-          />
-
           {notice && (
-            <div className="callout callout-info" role="status">
-              <span style={{ flex: 1 }}>{notice}</span>
+            <div className="model-strip is-notice" role="status">
+              <span className="model-strip-text">{notice}</span>
               <button type="button" className="link-button" onClick={() => setNotice(null)}>
-                知道了
+                关闭
               </button>
             </div>
           )}
@@ -1203,7 +1194,7 @@ export function ModelSelectionDialog({
                 checked={onlyEnabled}
                 onChange={(event) => setOnlyEnabled(event.target.checked)}
               />
-              只看已启用
+              仅启用
             </label>
             {(pricedCount > 0 || onlyPerCall) && (
               <label className="filter-toggle">
@@ -1212,7 +1203,7 @@ export function ModelSelectionDialog({
                   checked={onlyPerCall}
                   onChange={(event) => setOnlyPerCall(event.target.checked)}
                 />
-                只看按次{pricedCount > 0 ? ` (${pricedCount})` : ""}
+                仅按次{pricedCount > 0 ? ` (${pricedCount})` : ""}
               </label>
             )}
             <select
@@ -1224,106 +1215,113 @@ export function ModelSelectionDialog({
               }
             >
               <option value="name">按名称</option>
-              <option value="call_price_asc">按按次价从低到高</option>
-              <option value="call_price_desc">按按次价从高到低</option>
+              <option value="call_price_asc">按次价 ↑</option>
+              <option value="call_price_desc">按次价 ↓</option>
             </select>
-            <span className="spacer" />
-            <Button
-              variant="ghost"
-              icon={
-                busy === "call-prices" ? (
-                  <span className="spinner spinner-sm" aria-hidden="true" />
-                ) : (
-                  <IconRefresh size={13} />
-                )
-              }
-              title={
-                rows.length === 0
-                  ? "请先点击「获取上游模型」拉取目录，再同步按次价格"
-                  : "从上游 Sub2API（/v1/models 或模型广场）或 New API（/api/pricing）自动同步模型按次单价"
-              }
-              onClick={() => void refreshCallPrices()}
-              disabled={rows.length === 0 || fetching || busy !== null || saving}
+            <span className="model-toolbar-divider" aria-hidden="true" />
+            <span
+              className="model-toolbar-switch"
+              title="开启后仅暴露已填写下游模型名的模型"
             >
-              {busy === "call-prices" ? "同步单价中…" : "同步按次价格"}
-            </Button>
-            <Button
-              variant="ghost"
-              icon={
-                testing ? (
-                  <span className="spinner spinner-sm" aria-hidden="true" />
-                ) : (
-                  <IconPlug size={13} />
-                )
-              }
-              aria-expanded={testOpen}
-              title={
-                testableModels.length === 0
-                  ? "这个账号还没有已启用的模型：先启用一个，再测试连接"
-                  : "用已保存的凭据发一次真实请求，逐把 Key 报告结果"
-              }
-              onClick={() => {
-                if (!testOpen) setTestModel(defaultTestModel);
-                setTestOpen((current) => !current);
-              }}
-            >
-              {testing ? "测试中…" : "测试连接"}
-            </Button>
-            {!managed && (
+              <Switch
+                checked={hideOriginal}
+                onChange={(next) => void saveHideOriginal(next)}
+                label="隐藏上游名"
+              />
+            </span>
+            <div className="model-toolbar-actions">
               <Button
+                size="sm"
                 variant="ghost"
-                icon={<IconPlus size={13} />}
-                onClick={() => setAdding((current) => !current)}
-                disabled={adding || busy !== null}
-              >
-                添加模型
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              icon={
-                fetching ? (
-                  <span className="spinner spinner-sm" aria-hidden="true" />
-                ) : (
-                  <IconRefresh size={13} />
-                )
-              }
-              onClick={() => void refreshUpstream()}
-              disabled={fetching || busy !== null || saving}
-            >
-              {fetching ? "拉取中…" : "获取上游模型"}
-            </Button>
-            {missingCount > 0 && (
-              <Button
-                variant="danger"
-                icon={<IconTrash size={13} />}
-                onClick={() => setConfirmRemoveMissing(true)}
-                disabled={rowBusy}
-                title={`把 ${missingCount} 个上游已消失的模型连同调度目标一起从目录移除`}
-              >
-                移除消失模型（{missingCount}）
-              </Button>
-            )}
-            {managed && (
-              <Button
-                variant="primary"
                 icon={
-                  busy === "sync" ? (
+                  busy === "call-prices" ? (
                     <span className="spinner spinner-sm" aria-hidden="true" />
                   ) : (
                     <IconRefresh size={13} />
                   )
                 }
-                onClick={() => void syncManaged()}
-                disabled={busy !== null}
+                title={rows.length === 0 ? "请先拉取上游模型" : "从上游同步按次单价"}
+                onClick={() => void refreshCallPrices()}
+                disabled={rows.length === 0 || fetching || busy !== null || saving}
               >
-                {busy === "sync" ? "同步中…" : "立即同步"}
+                {busy === "call-prices" ? "同步中…" : "同步单价"}
               </Button>
-            )}
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={
+                  testing ? (
+                    <span className="spinner spinner-sm" aria-hidden="true" />
+                  ) : (
+                    <IconPlug size={13} />
+                  )
+                }
+                aria-expanded={testOpen}
+                title={testableModels.length === 0 ? "请先启用至少一个模型" : "逐 Key 测试连接"}
+                onClick={() => {
+                  if (!testOpen) setTestModel(defaultTestModel);
+                  setTestOpen((current) => !current);
+                }}
+              >
+                {testing ? "测试中…" : "测试连接"}
+              </Button>
+              {!managed && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<IconPlus size={13} />}
+                  onClick={() => setAdding((current) => !current)}
+                  disabled={adding || busy !== null}
+                >
+                  添加模型
+                </Button>
+              )}
+              {missingCount > 0 && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={<IconTrash size={13} />}
+                  onClick={() => setConfirmRemoveMissing(true)}
+                  disabled={rowBusy}
+                >
+                  清理消失 ({missingCount})
+                </Button>
+              )}
+              {managed && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={
+                    busy === "sync" ? (
+                      <span className="spinner spinner-sm" aria-hidden="true" />
+                    ) : (
+                      <IconRefresh size={13} />
+                    )
+                  }
+                  onClick={() => void syncManaged()}
+                  disabled={busy !== null}
+                >
+                  {busy === "sync" ? "同步中…" : "立即同步"}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                icon={
+                  fetching ? (
+                    <span className="spinner spinner-sm" aria-hidden="true" />
+                  ) : (
+                    <IconRefresh size={13} />
+                  )
+                }
+                onClick={() => void refreshUpstream()}
+                disabled={fetching || busy !== null || saving}
+              >
+                {fetching ? "拉取中…" : "获取上游模型"}
+              </Button>
+            </div>
           </div>
 
-          {/* 测试连接：New API 式，入口在模型管理里。测试打的是服务端已保存的
-              凭据，因此不受左下角「保存」影响，也不需要先保存草稿。 */}
           {testOpen && (
             <div className="test-panel" role="region" aria-label="测试连接">
               <div className="test-panel-head">
@@ -1336,7 +1334,7 @@ export function ModelSelectionDialog({
                     </Badge>
                   ) : (
                     <span className="text-faint" style={{ fontSize: 12 }}>
-                      发送一次真实 hi，不参与统计，也不改变调度状态。
+                      发送测试请求，不计入统计
                     </span>
                   )}
                 </div>
@@ -1348,7 +1346,7 @@ export function ModelSelectionDialog({
                     onChange={(event) => setTestModel(event.target.value)}
                     disabled={testing || testableModels.length === 0}
                   >
-                    {testableModels.length === 0 && <option value="">没有已启用的模型</option>}
+                    {testableModels.length === 0 && <option value="">无可用模型</option>}
                     {(testModel && !testableModels.includes(testModel)
                       ? [testModel, ...testableModels]
                       : testableModels
@@ -1410,26 +1408,22 @@ export function ModelSelectionDialog({
             </div>
           )}
 
-          {/* 选择列的落点：勾了行之后**一定**有动作可做，这正是「全选」的意义。
-              批量动作和单个动作一样只改草稿，点「保存」才提交。 */}
           {selectedRows.length > 0 && (
             <div className="model-batch-bar" role="toolbar" aria-label="批量操作">
-              <span className="tabular model-batch-count">已选 {selectedRows.length} 个模型</span>
+              <span className="tabular model-batch-count">已选 {selectedRows.length} 项</span>
               <Button
                 size="sm"
                 onClick={() => setRowsEnabled(selectedNames, true)}
                 disabled={managed || rowBusy}
-                title="把这批模型设为启用；点「保存」后生效"
               >
-                批量启用
+                启用
               </Button>
               <Button
                 size="sm"
                 onClick={() => setRowsEnabled(selectedNames, false)}
                 disabled={managed || rowBusy}
-                title="把这批模型设为停用；点「保存」后生效"
               >
-                批量停用
+                停用
               </Button>
               <Button
                 size="sm"
@@ -1437,13 +1431,12 @@ export function ModelSelectionDialog({
                 icon={<IconTrash size={13} />}
                 onClick={() => removeRows(selectedRows)}
                 disabled={managed || rowBusy}
-                title="把这批模型从目录移除会连带撤下它们的调度目标；点「保存」后生效，可撤销"
               >
-                批量删除
+                删除
               </Button>
               <span className="spacer" />
               <button type="button" className="link-button" onClick={clearSelection}>
-                清除选择
+                取消选择
               </button>
             </div>
           )}
@@ -1453,27 +1446,28 @@ export function ModelSelectionDialog({
               <input
                 className="input mono"
                 value={newUpstream}
-                placeholder="上游模型名，例如 gpt-5.6-sol-openai"
+                placeholder="上游模型名"
                 aria-label="上游模型名"
                 onChange={(event) => setNewUpstream(event.target.value)}
               />
               <input
                 className="input mono"
                 value={newAlias}
-                placeholder="下游模型名（可留空）"
+                placeholder="下游模型名（可选）"
                 aria-label="下游模型名"
                 list="akhub-group-model-names"
                 onChange={(event) => setNewAlias(event.target.value)}
               />
               <input
                 className="input mono"
-                style={{ maxWidth: 190 }}
+                inputMode="decimal"
                 value={newCallPrice}
-                placeholder="按次基准价（选填，如 0.45）"
+                placeholder="按次单价（可选）"
                 aria-label="按次基准单价"
                 onChange={(event) => setNewCallPrice(event.target.value)}
               />
               <Button
+                size="sm"
                 variant="primary"
                 icon={
                   busy === "add" ? (
@@ -1487,7 +1481,7 @@ export function ModelSelectionDialog({
               >
                 添加
               </Button>
-              <Button variant="ghost" onClick={() => setAdding(false)}>
+              <Button size="sm" variant="ghost" onClick={() => setAdding(false)}>
                 取消
               </Button>
             </div>
@@ -1500,19 +1494,19 @@ export function ModelSelectionDialog({
           </datalist>
 
           {rows.length === 0 ? (
-            <div className="empty" style={{ padding: 24 }}>
-              <div className="empty-title">还没有模型</div>
-              <p className="empty-desc">
-                点「获取上游模型」从站点拉取；接口不可用时也可以手动添加上游模型名。
-              </p>
-              {!managed && (
-                <Button variant="primary" icon={<IconPlus size={13} />} onClick={() => setAdding(true)}>
-                  手动添加
-                </Button>
-              )}
+            <div className="model-empty-wrap">
+              <div className="empty">
+                <div className="empty-title">还没有模型</div>
+                <p className="empty-desc">点「获取上游模型」拉取，或手动添加。</p>
+                {!managed && (
+                  <Button variant="primary" icon={<IconPlus size={13} />} onClick={() => setAdding(true)}>
+                    手动添加
+                  </Button>
+                )}
+              </div>
             </div>
           ) : (
-            <div className="table-wrap model-manager-wrap">
+            <div className="model-manager-wrap">
               <table className="data model-manager-table model-manager-table-wide">
                 <thead>
                   <tr>
@@ -1522,18 +1516,16 @@ export function ModelSelectionDialog({
                         checked={allVisibleSelected}
                         disabled={managed || rowBusy || selectable.length === 0}
                         aria-label="全选当前列表"
-                        title={`全选 / 取消全选当前列表里的 ${selectable.length} 个模型（受搜索与「只看已启用」筛选影响）`}
+                        title={`全选当前 ${selectable.length} 个模型`}
                         onChange={(event) => selectAllVisible(event.target.checked)}
                       />
                     </th>
-                    <th>上游模型名</th>
+                    <th>上游模型</th>
                     <th>下游模型名</th>
-                    <th>下游可用名称</th>
-                    <th title="模型折后实付价格（基础单价 × 账号有效倍率）与下游售价对比；点「编辑」可手动填写按次或 Token 单价">
-                      模型价格（折后实付）
-                    </th>
-                    <th>{managed ? "状态（后台托管）" : "状态（点击切换）"}</th>
-                    <th />
+                    <th>可用名称</th>
+                    <th title="折后成本与下游售价对比">价格</th>
+                    <th title={managed ? "由自动同步托管" : "点击切换启用状态"}>状态</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1708,20 +1700,70 @@ const ModelRow = memo(function ModelRow({
   testingModel: string | null;
 }) {
   const names = exposedNames(row, hideOriginal);
+  const [mediaOpen, setMediaOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+
+  useEffect(() => {
+    setMediaOpen(false);
+    setPickerOpen(false);
+  }, [isEditing]);
+
+  const selectableNames = useMemo(
+    () => existingNames.filter((name) => name !== row.public_name),
+    [existingNames, row.public_name],
+  );
+  const filteredPickerNames = useMemo(() => {
+    const needle = editAlias.trim().toLowerCase();
+    if (!needle) return selectableNames;
+    const matched = selectableNames.filter((name) => name.toLowerCase().includes(needle));
+    return matched.length > 0 ? matched : selectableNames;
+  }, [selectableNames, editAlias]);
+
+  const hasTokenOverride =
+    editTokenPrices.input.trim() !== "" ||
+    editTokenPrices.output.trim() !== "" ||
+    editTokenPrices.cacheRead.trim() !== "" ||
+    editTokenPrices.cacheWrite.trim() !== "" ||
+    row.manual_input_price != null ||
+    row.manual_output_price != null ||
+    row.manual_cache_read_price != null ||
+    row.manual_cache_write_price != null;
+
+  const mediaStatusLabel =
+    editMediaCaps === null
+      ? accountMediaCapabilities == null
+        ? "沿用账号"
+        : accountMediaCapabilities.length === 0
+          ? "沿用账号（已禁用）"
+          : `沿用账号（${accountMediaCapabilities.length} 项）`
+      : editMediaCaps.length === 0
+        ? "已禁用全部"
+        : `已覆盖 ${editMediaCaps.length} 项`;
+
+  const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter" && !event.nativeEvent.isComposing && !locked) {
+      event.preventDefault();
+      onSave();
+    }
+  };
+
   return (
     <>
-      <tr className={row.missing ? "is-missing" : undefined}>
+      <tr
+        className={[
+          row.missing ? "is-missing" : "",
+          isEditing ? "is-editing-parent" : "",
+        ]
+          .filter(Boolean)
+          .join(" ") || undefined}
+      >
         <td className="model-checkbox-cell">
           <input
             type="checkbox"
             checked={selected}
             disabled={managed || row.missing || locked}
             aria-label={`选择 ${row.upstream_model}`}
-            title={
-              row.missing
-                ? "上游已消失，重新出现后会自动恢复"
-                : "选中它，再用上方的「批量启用 / 批量停用 / 批量删除」"
-            }
+            title={row.missing ? "上游已消失" : "选中以批量操作"}
             onChange={(event) => onSelect(row.upstream_model, event.target.checked)}
           />
         </td>
@@ -1729,22 +1771,21 @@ const ModelRow = memo(function ModelRow({
           <div className="mono cell-strong cell-truncate" title={row.upstream_model}>
             {row.upstream_model}
           </div>
-          <div className="row model-row-badges">
-            {row.is_new && <Badge tone="info">本次新增</Badge>}
-            {row.media_capabilities != null && (
-              <Badge
-                tone="neutral"
-                title={formatMediaCapabilitiesTitle(
-                  row.media_capabilities,
-                  "模型独立媒体能力覆盖",
-                )}
-              >
-                {row.media_capabilities.length > 0
-                  ? `媒体覆盖 ${row.media_capabilities.length} 项`
-                  : "媒体覆盖（空）"}
-              </Badge>
-            )}
-          </div>
+          {(row.is_new || row.media_capabilities != null) && (
+            <div className="model-row-badges">
+              {row.is_new && <Badge tone="info">新增</Badge>}
+              {row.media_capabilities != null && (
+                <Badge
+                  tone="neutral"
+                  title={formatMediaCapabilitiesTitle(row.media_capabilities, "媒体能力覆盖")}
+                >
+                  {row.media_capabilities.length > 0
+                    ? `媒体 ${row.media_capabilities.length}`
+                    : "媒体禁用"}
+                </Badge>
+              )}
+            </div>
+          )}
         </td>
         <td>
           {renamed ? (
@@ -1752,35 +1793,31 @@ const ModelRow = memo(function ModelRow({
               {row.public_name}
             </div>
           ) : (
-            <span className="text-faint">未设置（使用上游模型名）</span>
+            <span className="text-faint">同上游</span>
           )}
         </td>
         <td>
           {names.length === 0 ? (
-            <Badge tone="warn">下游不可获取</Badge>
+            <Badge
+              tone="warn"
+              title={hiddenWithoutName ? "未设下游名，已被账号开关隐藏" : undefined}
+            >
+              不可用
+            </Badge>
           ) : (
             <div className="model-exposed-names">
               {names.map((name) => (
-                <span key={name} className="model-exposed-chip mono" title={`下游可用：${name}`}>
+                <span key={name} className="model-exposed-chip mono" title={name}>
                   {name}
                 </span>
               ))}
             </div>
           )}
-          <div className="field-hint" style={{ marginTop: 4 }}>
-            {hiddenWithoutName
-              ? "没有填写下游模型名，且账号已打开“隐藏上游模型名”。"
-              : hideOriginal
-                ? "下游只能用下游模型名。"
-                : renamed
-                  ? "下游模型名 + 上游模型名都能用。"
-                  : "下游使用上游模型名。"}
-          </div>
         </td>
         <td>
           {row.effective_call_price != null ? (
-            <div className="stack" style={{ gap: 2 }}>
-              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <div className="model-price-stack">
+              <div className="model-price-main">
                 <span className="mono cell-strong">{row.effective_call_price}/次</span>
                 <Badge tone={row.call_price_source === "manual" ? "accent" : "info"}>
                   {row.call_price_source === "manual" ? "手动" : "API"}
@@ -1790,7 +1827,7 @@ const ModelRow = memo(function ModelRow({
                 const base = row.manual_call_price ?? row.upstream_call_price;
                 const notes: string[] = [];
                 if (base && base !== row.effective_call_price) {
-                  notes.push(`基准 ${base} × 倍率 ${accountMultiplier}`);
+                  notes.push(`${base} × ${accountMultiplier}`);
                 }
                 if (
                   row.call_price_source === "manual" &&
@@ -1800,15 +1837,12 @@ const ModelRow = memo(function ModelRow({
                   notes.push(`上游 ${row.upstream_call_price}`);
                 }
                 return notes.length > 0 ? (
-                  <span className="text-faint mono" style={{ fontSize: 11 }}>
-                    {notes.join(" · ")}
-                  </span>
+                  <span className="mono model-price-meta">{notes.join(" · ")}</span>
                 ) : null;
               })()}
               {row.upstream_call_price_tiers &&
                 Object.keys(row.upstream_call_price_tiers).length > 0 && (
-                  <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                    档位{" "}
+                  <span className="mono model-price-meta">
                     {Object.entries(row.upstream_call_price_tiers)
                       .map(([tier, price]) => `${tier}: ${price}`)
                       .join(" · ")}
@@ -1817,19 +1851,15 @@ const ModelRow = memo(function ModelRow({
               {(() => {
                 const down = formatDownstreamPriceSummary(row, "call");
                 return down ? (
-                  <span
-                    className="text-faint mono"
-                    style={{ fontSize: 10.5 }}
-                    title={downstreamPriceTitle(row)}
-                  >
+                  <span className="mono model-price-sub" title={downstreamPriceTitle(row)}>
                     下游 {down}
                   </span>
                 ) : null;
               })()}
             </div>
           ) : row.effective_video_price != null || row.upstream_video_price != null ? (
-            <div className="stack" style={{ gap: 2 }}>
-              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <div className="model-price-stack">
+              <div className="model-price-main">
                 <span className="mono cell-strong">
                   {row.effective_video_price ?? row.upstream_video_price}/秒
                 </span>
@@ -1838,14 +1868,13 @@ const ModelRow = memo(function ModelRow({
               {row.upstream_video_price != null &&
                 row.effective_video_price != null &&
                 row.upstream_video_price !== row.effective_video_price && (
-                  <span className="text-faint mono" style={{ fontSize: 11 }}>
-                    基准 {row.upstream_video_price} × 倍率 {accountMultiplier}
+                  <span className="mono model-price-meta">
+                    {row.upstream_video_price} × {accountMultiplier}
                   </span>
                 )}
               {row.upstream_video_price_tiers &&
                 Object.keys(row.upstream_video_price_tiers).length > 0 && (
-                  <span className="text-faint mono" style={{ fontSize: 10.5 }}>
-                    档位{" "}
+                  <span className="mono model-price-meta">
                     {Object.entries(row.upstream_video_price_tiers)
                       .map(([tier, price]) => `${tier}: ${price}`)
                       .join(" · ")}
@@ -1854,11 +1883,7 @@ const ModelRow = memo(function ModelRow({
               {(() => {
                 const down = formatDownstreamPriceSummary(row, "video");
                 return down ? (
-                  <span
-                    className="text-faint mono"
-                    style={{ fontSize: 10.5 }}
-                    title={downstreamPriceTitle(row)}
-                  >
+                  <span className="mono model-price-sub" title={downstreamPriceTitle(row)}>
                     下游 {down}
                   </span>
                 ) : null;
@@ -1895,7 +1920,7 @@ const ModelRow = memo(function ModelRow({
                 cacheRead: row.official_cache_read_price,
                 cacheWrite: row.official_cache_write_price,
               }}
-              upstreamFallback="未获取到单价"
+              upstreamFallback="暂无单价"
               upstreamTitle={(() => {
                 const rawUpCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
                 const upCur = rawUpCur || "USD";
@@ -1906,8 +1931,8 @@ const ModelRow = memo(function ModelRow({
                 const usedNonUsd =
                   (row.manual_input_price == null && row.upstream_input_price != null && upCur !== "USD") ||
                   (row.manual_output_price == null && row.upstream_output_price != null && upCur !== "USD");
-                const fxNote = usedNonUsd ? ` · 上游 ${upCur} 按下游汇率折算为 USD` : "";
-                return `上游折后实付（USD/MTok）· 基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
+                const fxNote = usedNonUsd ? ` · ${upCur} 折算 USD` : "";
+                return `折后成本（USD/MTok）· 基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
               })()}
               upstreamManual={
                 row.manual_input_price != null ||
@@ -1935,7 +1960,7 @@ const ModelRow = memo(function ModelRow({
                 cacheRead: row.official_cache_read_price,
                 cacheWrite: row.official_cache_write_price,
               }}
-              upstreamFallback="未获取到单价"
+              upstreamFallback="暂无单价"
               officialSource={row.official_price_source}
               officialMatchedModel={row.official_matched_model}
               downstreamTitle={downstreamPriceTitle(row)}
@@ -1944,51 +1969,38 @@ const ModelRow = memo(function ModelRow({
           )}
         </td>
         <td>
-          <div className="row model-state-badges">
+          <div className="model-state-badges">
             {row.missing ? (
               <Badge tone="danger" dot>
-                上游已消失
+                已消失
               </Badge>
             ) : row.managed ? (
-              // 托管下"在不在调度"由后台决定：这里显示的是**有效状态**，不是
-              // 库里那份手动选择集标记（否则已经生效的模型会被显示成"已停用"）。
-              // 做成不可点的徽标：点它没有任何东西可改。
-              <span title="该账号已开启模型自动同步：上游有哪些模型就调度哪些，不需要在这里启用 / 停用">
-                <Badge tone="info" dot>
-                  托管启用
-                </Badge>
-              </span>
+              <Badge tone="info" dot title="由自动同步托管">
+                托管
+              </Badge>
             ) : (
               <button
                 type="button"
                 className={`model-state-toggle ${row.selected ? "is-on" : "is-off"}`}
                 aria-pressed={row.selected}
                 disabled={managed || locked}
-                title={
-                  locked
-                    ? "正在与后台交互，稍后再改"
-                    : "点击切换启用 / 停用（改完点右下角「保存」）"
-                }
+                title="点击切换启用状态"
                 onClick={() => onToggle(row.upstream_model, !row.selected)}
               >
                 <span className="model-state-dot" aria-hidden="true" />
                 {row.selected ? "已启用" : "已停用"}
               </button>
             )}
-            {row.excluded && !row.missing && <Badge tone="warn">你停用过</Badge>}
+            {row.excluded && !row.missing && <Badge tone="warn">手动停用</Badge>}
             {!row.missing && row.downstream_price_status === "missing_price" && (
-              <span title={row.downstream_price_reason ?? "缺价严格停调"}>
-                <Badge tone="danger" dot>
-                  缺价严格停调
-                </Badge>
-              </span>
+              <Badge tone="danger" dot title={row.downstream_price_reason ?? "缺价停调"}>
+                缺价停调
+              </Badge>
             )}
             {!row.missing && row.downstream_price_status === "price_exceeded" && (
-              <span title={row.downstream_price_reason ?? "实付价高于下游售价"}>
-                <Badge tone="warn" dot>
-                  超下游售价
-                </Badge>
-              </span>
+              <Badge tone="warn" dot title={row.downstream_price_reason ?? "高于下游售价"}>
+                超售价
+              </Badge>
             )}
           </div>
         </td>
@@ -1997,26 +2009,28 @@ const ModelRow = memo(function ModelRow({
             <Button
               size="sm"
               icon={<IconPlug size={13} />}
-              title="用已保存的凭据对这个模型发一次真实请求；结果在上方测试面板里"
+              title="测试此模型"
               aria-label={`测试模型 ${row.upstream_model}`}
               onClick={() => onTest(row.upstream_model)}
               disabled={locked || row.missing || testingModel !== null}
             />
             <Button
               size="sm"
-              icon={<IconEdit size={13} />}
-              onClick={() => onEdit(row.upstream_model)}
-              // 改名（下游模型名）与手动按次单价均为本地配置意图，与自动同步不冲突。
+              variant={isEditing ? "secondary" : "ghost"}
+              icon={isEditing ? <IconX size={13} /> : <IconEdit size={13} />}
+              onClick={() => (isEditing ? onCancelEdit() : onEdit(row.upstream_model))}
               disabled={locked}
-              title="设置下游模型名或手动覆盖按次单价"
+              aria-expanded={isEditing}
+              aria-label={isEditing ? "放弃当前行未保存的修改" : `编辑模型 ${row.upstream_model}`}
+              title={isEditing ? "放弃当前行未保存的修改" : "编辑名称与价格"}
             >
-              编辑
+              {isEditing ? "取消编辑" : "编辑"}
             </Button>
             <Button
               size="sm"
               variant="danger"
               icon={<IconTrash size={13} />}
-              title="从目录删除并移除目标"
+              title="移除模型"
               aria-label={`删除模型 ${row.upstream_model}`}
               onClick={() => onRemove([row])}
               disabled={managed || locked}
@@ -2026,73 +2040,123 @@ const ModelRow = memo(function ModelRow({
       </tr>
       {isEditing && (
         <tr className="model-edit-row">
-          <td />
-          <td colSpan={6}>
-            <div className="model-edit-form model-edit-form-plain">
-              <div className="model-edit-field">
-                <label className="field-label" htmlFor={`alias-${row.upstream_model}`}>
-                  下游模型名
-                </label>
-                <input
-                  id={`alias-${row.upstream_model}`}
-                  className="input mono"
-                  value={editAlias}
-                  list="akhub-group-model-names"
-                  placeholder={row.upstream_model}
-                  maxLength={100}
-                  onChange={(event) => onAliasChange(event.target.value)}
-                />
-                {existingNames.some((name) => name !== row.public_name) && (
-                  <select
-                    className="select"
-                    value=""
-                    aria-label="选用已有的下游模型名"
-                    onChange={(event) => {
-                      if (event.target.value) onAliasChange(event.target.value);
-                    }}
-                  >
-                    <option value="">选用已有的下游模型名…</option>
-                    {existingNames
-                      .filter((name) => name !== row.public_name)
-                      .map((name) => (
-                        <option key={name} value={name}>
+          <td colSpan={7} className="model-edit-cell">
+            <div className="model-edit-panel">
+              {/* Row 1: 下游模型名 | 按次单价 | 确定 / 取消 */}
+              <div className="model-edit-row-primary">
+                <div className="model-edit-field">
+                  <div className="model-edit-label-row">
+                    <label className="field-label" htmlFor={`alias-${row.upstream_model}`}>
+                      下游模型名
+                    </label>
+                    {editAlias !== "" && (
+                      <button
+                        type="button"
+                        className="link-button model-edit-inline-link"
+                        onClick={() => onAliasChange("")}
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                  <div className="model-edit-input-group">
+                    <input
+                      id={`alias-${row.upstream_model}`}
+                      className="input mono"
+                      value={editAlias}
+                      list="akhub-group-model-names"
+                      placeholder={row.upstream_model}
+                      maxLength={100}
+                      onKeyDown={handleInputKeyDown}
+                      onChange={(event) => onAliasChange(event.target.value)}
+                    />
+                    {selectableNames.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant={pickerOpen ? "secondary" : "ghost"}
+                        className={`model-edit-picker-trigger${pickerOpen ? " is-open" : ""}`}
+                        aria-expanded={pickerOpen}
+                        onClick={() => setPickerOpen((open) => !open)}
+                      >
+                        已有名称
+                        <IconChevronDown size={13} />
+                      </Button>
+                    )}
+                  </div>
+                  {mergeSuggestions.length > 0 && (
+                    <div className="model-merge-suggestions">
+                      <span>相似：</span>
+                      {mergeSuggestions.map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          className={`model-suggestion mono${editAlias === name ? " is-active" : ""}`}
+                          onClick={() => onAliasChange(name)}
+                        >
                           {name}
-                        </option>
+                        </button>
                       ))}
-                  </select>
-                )}
-                <span className="field-hint">
-                  留空用上游模型名；多个账号填同一个下游模型名会一起调度
-                </span>
-              </div>
-              <div className="model-edit-field">
-                <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
-                  <label className="field-label" htmlFor={`call-price-${row.upstream_model}`}>
-                    按次基准单价（可选）
-                  </label>
-                  {(editCallPrice.trim() !== "" || row.manual_call_price != null) && (
-                    <button
-                      type="button"
-                      className="link-button"
-                      style={{ fontSize: 11.5 }}
-                      onClick={() => onCallPriceChange("")}
+                    </div>
+                  )}
+                  {selectableNames.length > 0 && (
+                    <div
+                      className={`model-edit-chip-drawer${pickerOpen ? " is-open" : ""}`}
+                      aria-hidden={!pickerOpen}
                     >
-                      {row.upstream_call_price != null ? "恢复跟随上游" : "清除按次价"}
-                    </button>
+                      <div className="model-edit-chip-drawer-inner">
+                        {filteredPickerNames.length > 0 ? (
+                          <div className="model-edit-chip-list">
+                            {filteredPickerNames.map((name) => (
+                              <button
+                                key={name}
+                                type="button"
+                                tabIndex={pickerOpen ? 0 : -1}
+                                className={`model-suggestion mono${editAlias === name ? " is-active" : ""}`}
+                                onClick={() => {
+                                  onAliasChange(name);
+                                  setPickerOpen(false);
+                                }}
+                              >
+                                {name}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="model-edit-chip-empty">无匹配名称</div>
+                        )}
+                      </div>
+                    </div>
                   )}
                 </div>
-                <input
-                  id={`call-price-${row.upstream_model}`}
-                  className="input mono"
-                  value={editCallPrice}
-                  placeholder={
-                    row.upstream_call_price != null
-                      ? `留空跟随上游 API（${row.upstream_call_price}/次）`
-                      : "留空表示按倍率计费，如 0.45"
-                  }
-                  onChange={(event) => onCallPriceChange(event.target.value)}
-                />
-                <span className="field-hint">
+
+                <div className="model-edit-field">
+                  <div className="model-edit-label-row">
+                    <label className="field-label" htmlFor={`call-price-${row.upstream_model}`}>
+                      按次单价
+                    </label>
+                    {(editCallPrice.trim() !== "" || row.manual_call_price != null) && (
+                      <button
+                        type="button"
+                        className="link-button model-edit-inline-link"
+                        onClick={() => onCallPriceChange("")}
+                      >
+                        {row.upstream_call_price != null ? "恢复上游" : "清除"}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id={`call-price-${row.upstream_model}`}
+                    className="input mono"
+                    inputMode="decimal"
+                    value={editCallPrice}
+                    placeholder={
+                      row.upstream_call_price != null
+                        ? `跟随上游 ${row.upstream_call_price}`
+                        : "留空按 Token 计费"
+                    }
+                    onKeyDown={handleInputKeyDown}
+                    onChange={(event) => onCallPriceChange(event.target.value)}
+                  />
                   {(() => {
                     const candidateBase =
                       editCallPrice.trim() !== ""
@@ -2100,230 +2164,243 @@ const ModelRow = memo(function ModelRow({
                         : (row.upstream_call_price ?? null);
                     const preview = computeEffectiveCallPrice(candidateBase, accountMultiplier);
                     const down = formatDownstreamPriceSummary(row, "call", true);
-                    const downSuffix = down
-                      ? ` · ${row.downstream_price_status == null ? "参考下游" : "下游售价"}：${down}`
-                      : "";
+                    if (preview === null && !down) return null;
+                    const parts: string[] = [];
                     if (preview !== null && candidateBase !== null) {
-                      return `有效单次价 ${preview}/次（基准 ${candidateBase} × 当前有效倍率 ${accountMultiplier}）${downSuffix}`;
+                      parts.push(`折后 ${preview}/次（× ${accountMultiplier}）`);
                     }
-                    return `填写上游未乘倍率的单次基准价；调度与成本页会自动乘账号有效倍率横向比价${downSuffix}`;
+                    if (down) parts.push(`下游 ${down}`);
+                    return <span className="model-edit-preview mono">{parts.join(" · ")}</span>;
+                  })()}
+                </div>
+
+                <div className="model-edit-actions">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<IconCheck size={13} />}
+                    onClick={onSave}
+                    disabled={locked}
+                  >
+                    确定
+                  </Button>
+                  <Button size="sm" icon={<IconX size={13} />} onClick={onCancelEdit} disabled={locked}>
+                    取消
+                  </Button>
+                </div>
+              </div>
+
+              {/* Row 2: Token 基准单价 4 等列 */}
+              <div className="model-edit-row-tokens">
+                <div className="model-edit-label-row">
+                  <span className="field-label">Token 基准单价（$/MTok，倍率前）</span>
+                  {hasTokenOverride && (
+                    <button
+                      type="button"
+                      className="link-button model-edit-inline-link"
+                      onClick={() => onTokenPricesChange(EMPTY_TOKEN_DRAFT)}
+                    >
+                      {row.upstream_input_price != null || row.upstream_output_price != null
+                        ? "恢复上游"
+                        : "清除"}
+                    </button>
+                  )}
+                </div>
+                <div className="model-edit-token-grid">
+                  <div className="model-edit-token-cell">
+                    <label
+                      className="model-edit-token-label"
+                      htmlFor={`tok-in-${row.upstream_model}`}
+                    >
+                      输入
+                    </label>
+                    <input
+                      id={`tok-in-${row.upstream_model}`}
+                      className="input mono"
+                      inputMode="decimal"
+                      value={editTokenPrices.input}
+                      placeholder={row.upstream_input_price ?? "—"}
+                      onKeyDown={handleInputKeyDown}
+                      onChange={(e) =>
+                        onTokenPricesChange({ ...editTokenPrices, input: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="model-edit-token-cell">
+                    <label
+                      className="model-edit-token-label"
+                      htmlFor={`tok-out-${row.upstream_model}`}
+                    >
+                      输出
+                    </label>
+                    <input
+                      id={`tok-out-${row.upstream_model}`}
+                      className="input mono"
+                      inputMode="decimal"
+                      value={editTokenPrices.output}
+                      placeholder={row.upstream_output_price ?? "—"}
+                      onKeyDown={handleInputKeyDown}
+                      onChange={(e) =>
+                        onTokenPricesChange({ ...editTokenPrices, output: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="model-edit-token-cell">
+                    <label
+                      className="model-edit-token-label"
+                      htmlFor={`tok-cr-${row.upstream_model}`}
+                    >
+                      缓读
+                    </label>
+                    <input
+                      id={`tok-cr-${row.upstream_model}`}
+                      className="input mono"
+                      inputMode="decimal"
+                      value={editTokenPrices.cacheRead}
+                      placeholder={row.upstream_cache_read_price ?? "—"}
+                      onKeyDown={handleInputKeyDown}
+                      onChange={(e) =>
+                        onTokenPricesChange({ ...editTokenPrices, cacheRead: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="model-edit-token-cell">
+                    <label
+                      className="model-edit-token-label"
+                      htmlFor={`tok-cw-${row.upstream_model}`}
+                    >
+                      缓写
+                    </label>
+                    <input
+                      id={`tok-cw-${row.upstream_model}`}
+                      className="input mono"
+                      inputMode="decimal"
+                      value={editTokenPrices.cacheWrite}
+                      placeholder={row.upstream_cache_write_price ?? "—"}
+                      onKeyDown={handleInputKeyDown}
+                      onChange={(e) =>
+                        onTokenPricesChange({ ...editTokenPrices, cacheWrite: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+                <span className="model-edit-preview mono">
+                  {(() => {
+                    const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
+                    const upstreamIsUsd = upCur === "" || upCur === "USD";
+                    const multChanged =
+                      row.effective_multiplier != null &&
+                      row.effective_multiplier !== accountMultiplier;
+                    const previewDim = (
+                      draftRaw: string,
+                      prevManual: string | null | undefined,
+                      upstreamVal: string | null | undefined,
+                      serverEffective: string | null | undefined,
+                    ): string | null => {
+                      const trimmed = draftRaw.trim();
+                      if (trimmed !== "") {
+                        return computeEffectiveCallPrice(trimmed, accountMultiplier);
+                      }
+                      if (upstreamVal != null && upstreamIsUsd) {
+                        return computeEffectiveCallPrice(upstreamVal, accountMultiplier);
+                      }
+                      if (prevManual == null && !multChanged) {
+                        return serverEffective ?? null;
+                      }
+                      return null;
+                    };
+                    const effIn = previewDim(
+                      editTokenPrices.input,
+                      row.manual_input_price,
+                      row.upstream_input_price,
+                      row.effective_input_price,
+                    );
+                    const effOut = previewDim(
+                      editTokenPrices.output,
+                      row.manual_output_price,
+                      row.upstream_output_price,
+                      row.effective_output_price,
+                    );
+                    const effCr = previewDim(
+                      editTokenPrices.cacheRead,
+                      row.manual_cache_read_price,
+                      row.upstream_cache_read_price,
+                      row.effective_cache_read_price,
+                    );
+                    const effCw = previewDim(
+                      editTokenPrices.cacheWrite,
+                      row.manual_cache_write_price,
+                      row.upstream_cache_write_price,
+                      row.effective_cache_write_price,
+                    );
+                    const parts: string[] = [];
+                    if (effIn != null || effOut != null || effCr != null || effCw != null) {
+                      const effBits = [
+                        effIn != null || effOut != null
+                          ? `入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}`
+                          : null,
+                        effCr != null ? `缓读 $${effCr}` : null,
+                        effCw != null ? `缓写 $${effCw}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      parts.push(`折后 ×${accountMultiplier}：${effBits}`);
+                    } else if (
+                      !upstreamIsUsd &&
+                      (row.upstream_input_price != null ||
+                        row.upstream_output_price != null ||
+                        row.upstream_cache_read_price != null ||
+                        row.upstream_cache_write_price != null)
+                    ) {
+                      parts.push(`保存后按上游 ${upCur} 汇率折算`);
+                    }
+                    const down = formatDownstreamPriceSummary(row, "token", true);
+                    if (down) parts.push(`下游：${down}`);
+                    return parts.length > 0 ? parts.join(" · ") : "留空沿用上游价格";
                   })()}
                 </span>
               </div>
-              <div className="model-edit-actions">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<IconCheck size={13} />}
-                  onClick={onSave}
-                  disabled={locked}
+
+              {/* Row 3: 媒体能力覆盖（默认折叠） */}
+              <div className="model-edit-row-media">
+                <button
+                  type="button"
+                  className={`model-edit-disclosure-trigger${mediaOpen ? " is-open" : ""}`}
+                  aria-expanded={mediaOpen}
+                  onClick={() => setMediaOpen((open) => !open)}
                 >
-                  加入待保存
-                </Button>
-                <Button size="sm" icon={<IconX size={13} />} onClick={onCancelEdit} disabled={locked}>
-                  取消
-                </Button>
+                  <span className="model-edit-disclosure-status">
+                    <strong>媒体能力</strong>
+                    <span
+                      className={`model-edit-disclosure-summary${editMediaCaps !== null ? " is-custom" : ""}`}
+                    >
+                      {mediaStatusLabel}
+                    </span>
+                  </span>
+                  <span className="model-edit-disclosure-action">
+                    {mediaOpen ? "收起设置" : "展开设置"}
+                    <IconChevronDown size={13} />
+                  </span>
+                </button>
+                <div
+                  className={`model-edit-disclosure-body${mediaOpen ? " is-open" : ""}`}
+                  aria-hidden={!mediaOpen}
+                >
+                  <div className="model-edit-disclosure-inner">
+                    <div className="model-edit-disclosure-pad">
+                      <MediaCapabilitiesEditor
+                        mode="model"
+                        compact
+                        value={editMediaCaps}
+                        inherited={accountMediaCapabilities}
+                        onChange={onMediaCapsChange}
+                        disabled={locked || !mediaOpen}
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
-            <div style={{ marginTop: 10 }}>
-              <div className="row" style={{ justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
-                <span className="field-label">
-                  手动 Token 基准单价覆盖（USD/MTok，倍率前，可选）
-                </span>
-                {(editTokenPrices.input.trim() !== "" ||
-                  editTokenPrices.output.trim() !== "" ||
-                  editTokenPrices.cacheRead.trim() !== "" ||
-                  editTokenPrices.cacheWrite.trim() !== "" ||
-                  row.manual_input_price != null ||
-                  row.manual_output_price != null ||
-                  row.manual_cache_read_price != null ||
-                  row.manual_cache_write_price != null) && (
-                  <button
-                    type="button"
-                    className="link-button"
-                    style={{ fontSize: 11.5 }}
-                    onClick={() => onTokenPricesChange(EMPTY_TOKEN_DRAFT)}
-                  >
-                    {row.upstream_input_price != null || row.upstream_output_price != null
-                      ? "恢复跟随上游"
-                      : "清空手动 Token 价"}
-                  </button>
-                )}
-              </div>
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(4, minmax(110px, 1fr))",
-                  gap: 8,
-                }}
-              >
-                <div>
-                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
-                    输入 ($/MTok)
-                  </label>
-                  <input
-                    className="input mono"
-                    value={editTokenPrices.input}
-                    placeholder={row.upstream_input_price ?? "如 2"}
-                    onChange={(e) =>
-                      onTokenPricesChange({ ...editTokenPrices, input: e.target.value })
-                    }
-                  />
-                </div>
-                <div>
-                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
-                    输出 ($/MTok)
-                  </label>
-                  <input
-                    className="input mono"
-                    value={editTokenPrices.output}
-                    placeholder={row.upstream_output_price ?? "如 8"}
-                    onChange={(e) =>
-                      onTokenPricesChange({ ...editTokenPrices, output: e.target.value })
-                    }
-                  />
-                </div>
-                <div>
-                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
-                    缓存读 ($/MTok)
-                  </label>
-                  <input
-                    className="input mono"
-                    value={editTokenPrices.cacheRead}
-                    placeholder={row.upstream_cache_read_price ?? "可选"}
-                    onChange={(e) =>
-                      onTokenPricesChange({ ...editTokenPrices, cacheRead: e.target.value })
-                    }
-                  />
-                </div>
-                <div>
-                  <label className="text-faint" style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
-                    缓存写 ($/MTok)
-                  </label>
-                  <input
-                    className="input mono"
-                    value={editTokenPrices.cacheWrite}
-                    placeholder={row.upstream_cache_write_price ?? "可选"}
-                    onChange={(e) =>
-                      onTokenPricesChange({ ...editTokenPrices, cacheWrite: e.target.value })
-                    }
-                  />
-                </div>
-              </div>
-              <span className="field-hint" style={{ display: "block", marginTop: 4 }}>
-                {(() => {
-                  const upCur = (row.upstream_price_currency ?? "").trim().toUpperCase();
-                  const upstreamIsUsd = upCur === "" || upCur === "USD";
-                  const multChanged =
-                    row.effective_multiplier != null &&
-                    row.effective_multiplier !== accountMultiplier;
-                  const previewDim = (
-                    draftRaw: string,
-                    prevManual: string | null | undefined,
-                    upstreamVal: string | null | undefined,
-                    serverEffective: string | null | undefined,
-                  ): string | null => {
-                    const trimmed = draftRaw.trim();
-                    if (trimmed !== "") {
-                      return computeEffectiveCallPrice(trimmed, accountMultiplier);
-                    }
-                    if (upstreamVal != null && upstreamIsUsd) {
-                      return computeEffectiveCallPrice(upstreamVal, accountMultiplier);
-                    }
-                    if (prevManual == null && !multChanged) {
-                      return serverEffective ?? null;
-                    }
-                    return null;
-                  };
-                  const effIn = previewDim(
-                    editTokenPrices.input,
-                    row.manual_input_price,
-                    row.upstream_input_price,
-                    row.effective_input_price,
-                  );
-                  const effOut = previewDim(
-                    editTokenPrices.output,
-                    row.manual_output_price,
-                    row.upstream_output_price,
-                    row.effective_output_price,
-                  );
-                  const effCr = previewDim(
-                    editTokenPrices.cacheRead,
-                    row.manual_cache_read_price,
-                    row.upstream_cache_read_price,
-                    row.effective_cache_read_price,
-                  );
-                  const effCw = previewDim(
-                    editTokenPrices.cacheWrite,
-                    row.manual_cache_write_price,
-                    row.upstream_cache_write_price,
-                    row.effective_cache_write_price,
-                  );
-                  const parts: string[] = [];
-                  if (effIn != null || effOut != null || effCr != null || effCw != null) {
-                    const effBits = [
-                      effIn != null || effOut != null
-                        ? `入 $${effIn ?? "—"} / 出 $${effOut ?? "—"}`
-                        : null,
-                      effCr != null ? `缓读 $${effCr}` : null,
-                      effCw != null ? `缓写 $${effCw}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
-                    parts.push(`折后实付（× ${accountMultiplier}）：${effBits}/MTok`);
-                  } else if (
-                    !upstreamIsUsd &&
-                    (row.upstream_input_price != null ||
-                      row.upstream_output_price != null ||
-                      row.upstream_cache_read_price != null ||
-                      row.upstream_cache_write_price != null)
-                  ) {
-                    parts.push(
-                      multChanged
-                        ? `倍率已变更，保存后将按上游 ${upCur} 报价与下游汇率重新折算`
-                        : `清空后将按上游 ${upCur} 报价与下游汇率在保存时重新折算`,
-                    );
-                  }
-                  const down = formatDownstreamPriceSummary(row, "token", true);
-                  if (down) {
-                    parts.push(
-                      `${row.downstream_price_status == null ? "参考下游" : "下游售价"}：${down}`,
-                    );
-                  }
-                  return parts.length > 0
-                    ? parts.join(" · ")
-                    : "填写上游未乘倍率的 Token 基准单价；系统自动乘当前有效倍率与下游售价逐项比对，折后实付价 ≤ 下游售价即放行";
-                })()}
-              </span>
-            </div>
-            <div style={{ marginTop: 10 }}>
-              <span className="field-label" style={{ display: "block", marginBottom: 4 }}>
-                媒体端点能力覆盖（可选）
-              </span>
-              <MediaCapabilitiesEditor
-                mode="model"
-                compact
-                value={editMediaCaps}
-                inherited={accountMediaCapabilities}
-                onChange={onMediaCapsChange}
-                disabled={locked}
-              />
-            </div>
-            {mergeSuggestions.length > 0 && (
-              <div className="model-merge-suggestions">
-                <span className="text-faint">看起来是同一个模型，可直接选用：</span>
-                {mergeSuggestions.map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    className="model-suggestion"
-                    onClick={() => onAliasChange(name)}
-                  >
-                    用「{name}」
-                  </button>
-                ))}
-              </div>
-            )}
           </td>
         </tr>
       )}

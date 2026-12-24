@@ -676,34 +676,32 @@ export function Accounts({
       <section className="section">
         <header className="section-head">
           <span className="section-desc">
-            托管同步 {managed.length} 个账号 · 近 24 小时成功 {managed.length - overdue.size} 个
+            托管 {managed.length} 个 · 近 24h 成功 {managed.length - overdue.size} 个
             {overdue.size > 0 && <>{" · "}
               <button type="button" className="link-button text-warn" onClick={() => {
                 setSearch("");
                 setGroupFilter("all");
                 setProtocolFilter("all");
                 setStatusFilter("sync_overdue");
-              }}>{overdue.size} 个未同步成功</button>
+              }}>{overdue.size} 个未同步</button>
             </>}
           </span>
           <div className="section-actions">
-            {/* 批量同步：托管账号同步模型与上游单价、手动选模账号刷新上游单价，并同步下游 Sub2API 定价（§16.2）。 */}
             <Button
               size="sm"
               icon={<IconRefresh size={13} />}
               onClick={() => void syncAllModels()}
               disabled={syncingAllModels || data.accounts.length === 0}
-              title="同步所有已启用托管账号的模型与上游价格、刷新手动选模账号上游价格，并同步下游 Sub2API 定价"
+              title="同步模型与上下游价格"
             >
               {syncingAllModels ? "同步中…" : "同步全部模型"}
             </Button>
-            {/* 批量刷新：一次探测所有自动倍率账号（§11.3）。 */}
             <Button
               size="sm"
               icon={<IconRefresh size={13} />}
               onClick={() => void refreshAllMultipliers()}
               disabled={refreshingAll || data.accounts.length === 0}
-              title="重新探测所有自动倍率账号"
+              title="刷新所有自动倍率账号"
             >
               {refreshingAll ? "刷新中…" : "刷新全部倍率"}
             </Button>
@@ -722,7 +720,7 @@ export function Accounts({
           <EmptyState
             icon={<IconServer size={19} />}
             title="还没有上游账号"
-            description="填 Base URL 与上游 Key 即可；模型能力由真实调用自动判断。"
+            description="填写 Base URL 和上游 Key 即可接入。"
             action={
               <Button variant="primary" icon={<IconPlus />} onClick={() => setEditing("new")}>
                 新建账号
@@ -889,10 +887,10 @@ export function Accounts({
               </div>
             )}
             <div className="table-wrap">
-              <table className="data">
+              <table className="data accounts-table">
                 <thead>
                   <tr>
-                    <th className="model-checkbox-cell" style={{ width: 34 }}>
+                    <th className="model-checkbox-cell" style={{ width: 30 }}>
                       <input
                         ref={selectAllRef}
                         type="checkbox"
@@ -906,9 +904,9 @@ export function Accounts({
                     <th>账号</th>
                     <th>Key</th>
                     <th>分组</th>
-                    <th>调用 / 管理地址</th>
+                    <th>地址</th>
                     <th>优先级</th>
-                    <th>有效倍率</th>
+                    <th>倍率</th>
                     <th>限制</th>
                     <th>健康</th>
                     <th>状态</th>
@@ -1002,14 +1000,19 @@ export function Accounts({
                         <td>
                           <div
                             className="mono cell-dim cell-truncate"
-                            style={{ maxWidth: 145, fontSize: 12 }}
+                            style={{ maxWidth: 132, fontSize: 12 }}
                             title={account.base_url}
                           >
                             {account.base_url}
                           </div>
                           {account.management_url && account.management_url !== account.base_url && (
-                            <div className="text-faint cell-truncate" style={{ maxWidth: 160, fontSize: 11 }}
-                              title={`管理地址 · ${account.management_url}`}>管理 · {account.management_url}</div>
+                            <div
+                              className="text-faint cell-truncate"
+                              style={{ maxWidth: 132, fontSize: 12 }}
+                              title={`管理 · ${account.management_url}`}
+                            >
+                              管理 · {account.management_url}
+                            </div>
                           )}
                           {account.allow_private_network && <Badge tone="warn">内网</Badge>}
                         </td>
@@ -1024,7 +1027,7 @@ export function Accounts({
                         <td className="cell-dim" style={{ fontSize: 12 }}>
                           <div
                             className="cell-truncate"
-                            style={{ maxWidth: 140 }}
+                            style={{ maxWidth: 100 }}
                             title={formatLimits(account.limits)}
                           >
                             {formatLimits(account.limits)}
@@ -1038,7 +1041,7 @@ export function Accounts({
                         </td>
                         <td>
                           <button
-                            className="btn btn-ghost btn-sm"
+                            className="btn btn-ghost btn-sm accounts-status-btn"
                             onClick={() => void toggle(account)}
                             title={account.enabled ? "点击停用" : "点击启用"}
                           >
@@ -1199,12 +1202,11 @@ export function Accounts({
             <p style={{ margin: 0, lineHeight: 1.7 }}>
               {deleteDialog.kind === "single" ? (
                 <>
-                  删除「{deleteDialog.targets[0]?.name}」会同时移除它承担的全部调度目标；
-                  只由它提供的下游模型名会随之下架，下游再请求这些模型会失败。
+                  删除「{deleteDialog.targets[0]?.name}」将移除其全部调度目标，独占模型会随之下架。
                 </>
               ) : (
                 <>
-                  将删除已选中的 <strong>{deleteDialog.targets.length}</strong> 个账号（
+                  将删除已选 <strong>{deleteDialog.targets.length}</strong> 个账号（
                   {deleteDialog.targets
                     .slice(0, 5)
                     .map((item) => `${item.name}（${groupName(item.group_id)}）`)
@@ -1212,7 +1214,7 @@ export function Accounts({
                   {deleteDialog.targets.length > 5
                     ? ` 等 ${deleteDialog.targets.length} 个`
                     : ""}
-                  ），同时移除它们承担的全部调度目标；只由这些账号提供的下游模型名会随之下架。
+                  ）及其调度目标。
                 </>
               )}
             </p>
@@ -1447,7 +1449,7 @@ function KeyCountCell({ account }: { account: Account }) {
         {enabled}/{total}
       </span>
       {unhealthy > 0 && (
-        <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+        <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
           <Badge tone="danger">{unhealthy} 把异常</Badge>
         </div>
       )}
@@ -1497,12 +1499,12 @@ function AccountHealthBadge({
         {label}
       </Badge>
       {health.target_total > 0 && unhealthy > 0 && (
-        <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+        <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
           {health.target_total - unhealthy}/{health.target_total} 目标可用
         </div>
       )}
       {health.target_total === 0 && !inactive && (
-        <div className="text-faint" style={{ fontSize: 11, marginTop: 2 }}>
+        <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>
           无目标
         </div>
       )}
@@ -1528,32 +1530,45 @@ function MultiplierCell({
   const automatic = account.multiplier_mode !== "manual";
   return (
     <div className="stack" style={{ gap: 3 }}>
-      <div className="row" style={{ gap: 6 }}>
+      <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
         <span className="mono cell-strong">{account.effective_multiplier}</span>
         {account.multiplier_status === "multiplier_stale" && (
           <Badge tone="warn" dot>
-            已过期 {formatStaleFor(account.multiplier_stale_for ?? 0)}
+            过期 {formatStaleFor(account.multiplier_stale_for ?? 0)}
           </Badge>
         )}
         {account.multiplier_status === "multiplier_unknown" && (
           <Badge tone="danger" dot>
-            倍率未知，已暂停
+            未知·暂停
           </Badge>
         )}
       </div>
-      <div className="row" style={{ gap: 6 }}>
+      <div className="row" style={{ gap: 4 }}>
         <span
-          className="text-faint"
-          style={{ fontSize: 11.5 }}
-          title={account.multiplier_note ?? undefined}
+          className="text-faint cell-truncate"
+          style={{ fontSize: 12, maxWidth: 136 }}
+          title={
+            [
+              MULTIPLIER_MODE_LABELS[account.multiplier_mode],
+              account.multiplier_mode === "new_api" &&
+                account.multiplier_group &&
+                `分组 ${account.multiplier_group}`,
+              account.calibration !== "1" && `校准 ×${account.calibration}`,
+              (account.call_price_models ?? 0) > 0 &&
+                `${account.call_price_models} 个按次`,
+              account.multiplier_note,
+            ]
+              .filter(Boolean)
+              .join(" · ") || undefined
+          }
         >
           {MULTIPLIER_MODE_LABELS[account.multiplier_mode]}
           {account.multiplier_mode === "new_api" &&
             account.multiplier_group &&
-            ` · 分组 ${account.multiplier_group}`}
-          {account.calibration !== "1" && ` · 校准 ×${account.calibration}`}
+            ` · ${account.multiplier_group}`}
+          {account.calibration !== "1" && ` · ×${account.calibration}`}
           {(account.call_price_models ?? 0) > 0 &&
-            ` · ${account.call_price_models} 个按次`}
+            ` · ${account.call_price_models}按次`}
         </span>
         {automatic && (
           <button
@@ -1580,7 +1595,7 @@ function MultiplierCell({
         <div className="row" style={{ gap: 4, alignItems: "center" }}>
           <span
             className="text-faint cell-truncate"
-            style={{ fontSize: 11, maxWidth: 190 }}
+            style={{ fontSize: 12, maxWidth: 145 }}
             title={account.multiplier_error}
           >
             {account.multiplier_error}
@@ -2024,7 +2039,7 @@ function AccountDrawer({
       onClose={onClose}
       dirty={dirty}
       title={editing ? `编辑「${account.name}」` : "新建上游账号"}
-      description="连接上游、Key 池与倍率来源。"
+      description="配置连接、Key 池与倍率。"
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
@@ -2058,10 +2073,8 @@ function AccountDrawer({
               }
               hint={
                 syncSameName
-                  ? `受影响分组：${peerGroupNames}。将同步${isRenaming ? "名称、" : ""}URL、Key 池、协议、倍率/校准、限额与同步/隐藏开关；各分组的所属分组、启停、备用角色与优先级保持独立。`
-                  : isRenaming
-                    ? `受影响分组：${peerGroupNames}。关闭后仅修改当前账号，改名后将不再与上述分组的原同名账号联动。`
-                    : `受影响分组：${peerGroupNames}。关闭后仅修改当前账号。`
+                  ? `同步至：${peerGroupNames}（启停、备用与优先级保持独立）。`
+                  : "仅修改当前账号。"
               }
             />
             {scopeChangedNotice && (
@@ -2084,13 +2097,7 @@ function AccountDrawer({
         <FormSection title="基本信息">
         <Field
           label="所属分组"
-          hint={
-            form.group_id === ""
-              ? "未分配：可正常配置凭据与模型，但不参与调度。之后再选分组即可启用。"
-              : editing
-                ? "改分组会把模型按下游模型名一起迁过去；改成「未分配」则撤下全部调度目标，目录与凭据保留。"
-                : "决定它能被哪把下游 Key 使用；先留「未分配」也可以。"
-          }
+          hint={form.group_id === "" ? "未分配账号不参与调度。" : undefined}
         >
           {(id) => (
             <select
@@ -2148,7 +2155,7 @@ function AccountDrawer({
 
         <Field
           label="媒体端点能力（可选）"
-          hint="显式声明后，调度器严格按能力集选路并按需启用生图 / 视频跨协议适配（原生优先）。"
+          hint="用于指定生图、视频端点支持。"
         >
           {() => (
             <MediaCapabilitiesEditor
@@ -2164,7 +2171,7 @@ function AccountDrawer({
 
         <Field
           label="API 地址（Base URL）"
-          hint="用于模型调用和目录同步，支持 /v1 或 /v1beta 结尾。"
+          hint="支持 /v1 或 /v1beta 结尾。"
         >
           {(id) => (
             <input
@@ -2183,7 +2190,7 @@ function AccountDrawer({
 
         <Field
           label="管理地址（可选）"
-          hint="用于令牌、分组、倍率和站点定价查询。留空时跟随上方 API 地址。"
+          hint="留空跟随 API 地址。"
         >
           {(id) => (
             <input
@@ -2211,9 +2218,9 @@ function AccountDrawer({
         />
 
         <Field
-          label="默认人工优先级"
+          label="默认优先级"
           error={priorityError ?? undefined}
-          hint="越大越优先，默认 0；同值同层，层内按综合评分分配。"
+          hint="越大越优先，同值按评分分配。"
         >
           {(id) => (
             <input
@@ -2235,11 +2242,7 @@ function AccountDrawer({
             set("is_backup", value);
           }}
           label="设为分组备用账号"
-          hint={
-            form.is_backup
-              ? "日常不参与调度，仅当同分组其他正常账号全部无法使用时自动接管；正常账号恢复后立即切回并保持备用状态。有效倍率超过分组上限时仍禁止调用。"
-              : "关闭时作为正常账号参与调度；开启后退居分组备用，仅在正常账号全部不可用时兜底接管。"
-          }
+          hint="仅在同组正常账号全部不可用时接管。"
         />
 
         </FormSection>
@@ -2406,13 +2409,9 @@ function AccountDrawer({
           </Field>
         </div>
         <p className="field-hint" style={{ marginTop: -8 }}>
-          有效倍率必须不高于分组上限，否则目标不会被调度。
+          有效倍率高于分组上限时会暂停调度。
           <InfoTip label="什么是校准系数">
-            <p style={{ margin: "0 0 6px" }}>
-              上游倍率是站点的计费折扣；校准系数用来编码「站 A 的 x1 大约相当于站 B
-              的 x0.7」这类跨站点差异。
-            </p>
-            <p style={{ margin: "0" }}>有效倍率 = 上游倍率 × 校准系数。</p>
+            有效倍率 = 上游倍率 × 校准系数，用于对齐不同站点口径。
           </InfoTip>
         </p>
 
@@ -2440,7 +2439,7 @@ function AccountDrawer({
                 <label key={key} className="stack" style={{ gap: 4 }}>
                   <span
                     className={limitErrors[key] ? "field-error" : "text-faint"}
-                    style={{ fontSize: 11.5 }}
+                    style={{ fontSize: 12 }}
                   >
                     {label}
                   </span>
@@ -2462,40 +2461,28 @@ function AccountDrawer({
         <Switch
           checked={form.adaptive_protocol}
           onChange={(value) => set("adaptive_protocol", value)}
-          label="运行时自动适配端点"
-          hint={
-            form.adaptive_protocol
-              ? "在首选端点外按证据依次尝试，猜错自动回退"
-              : "只用首选端点。上游只认一种协议时关闭"
-          }
+          label="自动适配端点"
+          hint={form.adaptive_protocol ? "自动尝试兼容协议" : "仅使用首选协议"}
         />
 
         <Switch
           checked={form.allow_private_network}
           onChange={(value) => set("allow_private_network", value)}
-          label="允许访问内网地址"
-          hint="默认禁止环回、内网与云元数据地址；上游在局域网时才打开"
+          label="允许内网地址"
+          hint="上游部署在内网时开启"
         />
 
         <Switch
           checked={form.auto_sync}
           onChange={(value) => set("auto_sync", value)}
           label="模型自动同步"
-          hint={
-            form.auto_sync
-              ? "上游全部模型进入调度，忽略原选择集"
-              : "按设置页间隔（默认 30 分钟）全量托管上游模型"
-          }
+          hint="定时同步上游全部模型"
         />
         <Switch
           checked={form.hide_original}
           onChange={(value) => set("hide_original", value)}
           label="隐藏上游模型名"
-          hint={
-            form.hide_original
-              ? "只有填了下游模型名的模型对下游可用"
-              : "下游既可用下游模型名，也可用上游模型名"
-          }
+          hint={form.hide_original ? "仅暴露下游模型名" : "同时暴露上游与下游模型名"}
         />
         {editing && form.auto_sync && account?.model_synced_at != null && (
           <p className="field-hint" style={{ marginTop: -6 }}>
@@ -2513,30 +2500,21 @@ function AccountDrawer({
       danger={form.group_id === ""}
       message={
         editing && account ? (
-          form.group_id === "" ? (
-            <>
-              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」变成
-              <strong>未分配</strong>：它名下的全部调度目标会被撤下，正在服务
-              这些模型的下游 Key 会立刻取不到它们。
-              <br />
-              凭据、模型目录与选择集都保留；之后重新分配进分组时会按目录恢复。
-            </>
-          ) : (
-            <>
-              保存后「{confirmedScope.sourceName}」会从「{groupName(confirmedScope.sourceGroupId)}」迁到「
-              {groupName(form.group_id)}」。
-              <br />
-              模型目录按下游模型名一起迁过去：新分组里还没有的下游模型名会自动建好；
-              旧分组里只由这个账号提供的下游模型名会随之消失，旧分组的下游 Key
-              可能因此取不到这些模型。
-              {moveEligibilityNotice && (
-                <>
-                  <br />
-                  <strong>{moveEligibilityNotice}</strong>
-                </>
-              )}
-            </>
-          )
+            form.group_id === "" ? (
+              <>
+                「{confirmedScope.sourceName}」将转为<strong>未分配</strong>，其调度目标会被撤下。凭据和模型保留。
+              </>
+            ) : (
+              <>
+                「{confirmedScope.sourceName}」将从「{groupName(confirmedScope.sourceGroupId)}」迁到「{groupName(form.group_id)}」。模型会一并迁移，旧分组中仅由该账号提供的模型会下架。
+                {moveEligibilityNotice && (
+                  <>
+                    <br />
+                    <strong>{moveEligibilityNotice}</strong>
+                  </>
+                )}
+              </>
+            )
         ) : null
       }
       onClose={() => setPendingMove(null)}

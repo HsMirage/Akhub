@@ -10,6 +10,7 @@ interface PaletteItem {
   id: string;
   label: string;
   hint?: string;
+  keywords?: string;
   group: string;
   run: () => void;
 }
@@ -35,6 +36,7 @@ export function CommandPalette({
       id: `route-${route}`,
       label: ROUTE_META[route].title,
       hint: ROUTE_META[route].subtitle,
+      keywords: ROUTE_META[route].keywords,
       group: "页面",
       run: () => navigate(route),
     }));
@@ -85,6 +87,7 @@ export function CommandPalette({
         (item) =>
           item.label.toLowerCase().includes(needle) ||
           (item.hint ?? "").toLowerCase().includes(needle) ||
+          (item.keywords ?? "").toLowerCase().includes(needle) ||
           item.group.toLowerCase().includes(needle),
       )
       .slice(0, 20);

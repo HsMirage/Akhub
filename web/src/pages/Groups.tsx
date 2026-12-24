@@ -124,7 +124,7 @@ export function Groups({
     <>
       <section className="section">
         <header className="section-head">
-          <span className="section-desc">分组之间不共享账号、Key 与调度 · 支持独立倍率上限、调度权重与队列边界</span>
+          <span className="section-desc">每组独立账号、下游 Key 与限额</span>
           <div className="section-actions">
             <Button size="sm" variant="primary" icon={<IconPlus />} onClick={() => setEditing("new")}>
               新建分组
@@ -136,7 +136,7 @@ export function Groups({
           <EmptyState
             icon={<IconKey size={19} />}
             title="还没有分组"
-            description="分组持有下游 Key、倍率上限与调度权重。一个人用一个分组就够。"
+            description="创建分组后自动签发下游 API Key。"
             action={
               <Button variant="primary" icon={<IconPlus />} onClick={() => setEditing("new")}>
                 新建分组
@@ -214,21 +214,21 @@ export function Groups({
                         <td className="mono">
                           <div>{group.multiplier_limit}</div>
                           {group.call_price_limit != null && (
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               按次 ≤ {group.call_price_limit}
                             </div>
                           )}
                           {group.per_call_lowest_price_first && (
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               按次最低优先
                             </div>
                           )}
                           {group.enforce_downstream_price === false ? (
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               下游门控已关
                             </div>
                           ) : group.downstream_rate_multiplier !== null ? (
-                            <div className="text-faint" style={{ fontSize: 11 }}>
+                            <div className="text-faint" style={{ fontSize: 12 }}>
                               {group.downstream_rate_multiplier === group.multiplier_limit
                                 ? "自动同步自 Sub2API"
                                 : `自动同步 · 下游 ${group.downstream_rate_multiplier}`}
@@ -256,7 +256,7 @@ export function Groups({
                               </span>
                             ))}
                           </div>
-                          <div className="text-faint" style={{ fontSize: 11 }}>
+                          <div className="text-faint" style={{ fontSize: 12 }}>
                             {WEIGHT_FIELDS.map(({ key }) => group.weights[key]).join("·")}
                           </div>
                         </td>
@@ -343,8 +343,7 @@ export function Groups({
         requireLabel={`请输入分组名「${confirm?.group.name ?? ""}」以确认删除`}
         message={
           <>
-            删除「{confirm?.group.name}」后，它的账号会回到「未分配」（凭据与模型目录保留），
-            分组里的下游模型与调度目标随之移除，下游 Key 立即失效。此操作不可撤销。
+            删除「{confirm?.group.name}」后，组内账号回到「未分配」，下游 Key 立即失效。此操作不可撤销。
           </>
         }
         onClose={() => setConfirm(null)}
@@ -364,9 +363,7 @@ export function Groups({
         requireLabel="请输入「重置」以确认"
         message={
           <>
-            「{confirm?.group.name}」的旧 Key 会在新 Key 生成的同一刻失效，
-            正在使用它的客户端会立即收到 401。生成后请立刻保存新 Key，
-            关闭弹窗后无法再次查看。
+            旧 Key 会立即失效，新 Key 仅显示一次，请妥善保存。
           </>
         }
         onClose={() => setConfirm(null)}
@@ -542,22 +539,14 @@ function GroupDrawer({
     });
 
   const impactSummary = [
-    `倍率上限 ${limit.trim() || "—"}：有效倍率高于它的目标会被暂停`,
-    callPriceLimit.trim()
-      ? `按次单价上限 ${callPriceLimit.trim()}：有效单次价高于它的目标会被拦截（模型级可覆盖）`
-      : "不设分组级按次单价硬顶",
-    perCallLowestFirst
-      ? "按次模型同层严格优先选有效单次价最低目标"
-      : "按次模型同层沿用综合评分（上限余量与同层比价双基准）",
+    `倍率 ≤ ${limit.trim() || "—"}`,
+    callPriceLimit.trim() ? `按次 ≤ ${callPriceLimit.trim()}` : "按次不限",
+    perCallLowestFirst ? "按次最低价优先" : "综合评分",
     queueValue === 0
-      ? "队列容量 0：任何需要等待的请求都会被直接拒绝"
-      : queueValue === QUEUE_UNLIMITED
-        ? `队列容量不限，等待超过 ${maxWaitValue === 0 ? "请求总超时" : `${maxWaitValue}s`} 的请求返回 429`
-        : `队列容量 ${queueValue}，等待超过 ${maxWaitValue === 0 ? "请求总超时" : `${maxWaitValue}s`} 的请求返回 429`,
-    allowDegrade
-      ? "故障切换时允许丢弃 thinking 块等白名单能力"
-      : "故障切换时宁可失败，也不丢弃任何能力",
-  ].join("；");
+      ? "不排队"
+      : `队列 ${queueValue === QUEUE_UNLIMITED ? "不限" : queueValue} / 等待 ${maxWaitValue === 0 ? "跟随超时" : `${maxWaitValue}s`}`,
+    allowDegrade ? "允许降级" : "禁止降级",
+  ].join(" · ");
 
   const submit = async () => {
     if (invalid) return;
@@ -613,8 +602,8 @@ function GroupDrawer({
       title={editing ? `编辑「${group.name}」` : "新建分组"}
       description={
         editing
-          ? "修改会在保存的一刻对新请求生效，在途请求沿用旧配置。"
-          : "创建后会签发一把下游 Key，且只完整显示一次。"
+          ? "保存后对新请求生效。"
+          : "创建后签发下游 Key，仅显示一次。"
       }
       footer={
         <>
@@ -634,8 +623,7 @@ function GroupDrawer({
         <FormSection title="基本设置">
           <Field
             label="名称"
-            error={duplicateName ? "同一实例内已存在同名分组" : undefined}
-            hint="例如「主力」「备用」。同一实例内不可重名。"
+            error={duplicateName ? "已存在同名分组" : undefined}
           >
             {(id) => (
               <input
@@ -649,13 +637,13 @@ function GroupDrawer({
           </Field>
 
           <Field
-            label="分组倍率上限"
+            label="倍率上限"
             error={limitError ?? undefined}
             hint={
               <span>
-                硬红线：有效倍率高于它的目标会被暂停；开启下游价格门控且命中 Sub2API 同名/绑定分组时，倍率上限会自动拉取并跟随 Sub2API 更新。
+                超过此值的目标会被暂停。
                 <InfoTip label="什么是倍率上限">
-                  倍率是上游计费折扣；有效倍率 = 上游倍率 × 校准系数。
+                  有效倍率 = 上游倍率 × 校准系数。全局启用下游定价同步且匹配到 Sub2API 分组后，倍率上限自动跟随。
                 </InfoTip>
               </span>
             }
@@ -672,9 +660,9 @@ function GroupDrawer({
           </Field>
 
           <Field
-            label="分组按次单价上限（可选）"
+            label="按次单价上限（可选）"
             error={callPriceLimitError ?? undefined}
-            hint="独立硬红线，无需下游 Sub2API：有效按次单价高于此值的目标会暂停（模型级可覆盖）；留空表示不设固定硬顶。"
+            hint="留空不限；模型可单独覆盖。"
           >
             {(id) => (
               <input
@@ -682,14 +670,13 @@ function GroupDrawer({
                 className="input mono"
                 value={callPriceLimit}
                 onChange={(e) => setCallPriceLimit(e.target.value)}
-                placeholder="留空不限，例如 0.05"
+                placeholder="例如 0.05"
               />
             )}
           </Field>
 
           <Field
-            label="按次模型选路策略"
-            hint="中转站按次/图片/视频口径按 1 CNY = 1 USD 直接比较有效单次价。开启严格优先后，同优先级层只从最低价子桶中按评分与并发阻尼分配。"
+            label="按次模型选路"
           >
             {(id) => (
               <select
@@ -698,8 +685,8 @@ function GroupDrawer({
                 value={perCallLowestFirst ? "lowest" : "score"}
                 onChange={(e) => setPerCallLowestFirst(e.target.value === "lowest")}
               >
-                <option value="score">综合评分（双基准：有上限时余量与同层比价各半）</option>
-                <option value="lowest">按次最低价严格优先（同价再按综合评分与阻尼）</option>
+                <option value="score">综合评分</option>
+                <option value="lowest">最低价优先</option>
               </select>
             )}
           </Field>
@@ -707,7 +694,7 @@ function GroupDrawer({
 
         <FormSection
           title="调度权重"
-          description="Scoring v2：按活跃维度动态重归一，可靠度跌破 75% 时触发乘法软门控，再经 Softmax exp(10·Δs) 与实时并发削峰分配同层流量。"
+          description="五项之和须为 100。"
         >
           <Field label="五个维度的相对权重" error={weightsError ?? undefined}>
             {() => (
@@ -762,7 +749,7 @@ function GroupDrawer({
                 <div className="weights">
                   {WEIGHT_FIELDS.map(({ key, label }) => (
                     <label key={key} className="stack" style={{ gap: 4 }}>
-                      <span className="text-faint" style={{ fontSize: 11.5 }}>
+                      <span className="text-faint" style={{ fontSize: 12 }}>
                         {label}
                       </span>
                       <input
@@ -775,7 +762,7 @@ function GroupDrawer({
                           setWeights((current) => ({ ...current, [key]: e.target.value }))
                         }
                       />
-                      <span className="text-faint" style={{ fontSize: 11 }}>
+                      <span className="text-faint" style={{ fontSize: 12 }}>
                         {Number.isFinite(Number(weights[key])) ? `${Number(weights[key])}%` : "—"}
                       </span>
                     </label>
@@ -806,14 +793,13 @@ function GroupDrawer({
 
         <FormSection
           title="队列与降级"
-          description="请求等待上限，以及故障切换时能否牺牲白名单能力。"
           collapsible
           defaultOpen={false}
         >
           <Field
-            label="队列总容量"
+            label="队列容量"
             error={queueError ?? undefined}
-            hint="所有目标队列加起来的上限，超出返回 429 queue_full。留空表示不限（默认）；填 0 表示任何需要等待的请求都直接拒绝。"
+            hint="留空不限；填 0 拒绝排队。"
           >
             {(id) => (
               <input
@@ -829,9 +815,9 @@ function GroupDrawer({
           </Field>
 
           <Field
-            label="队列最长等待（秒）"
+            label="最长等待（秒）"
             error={maxWaitError ?? undefined}
-            hint="层内目标全忙时最多等这么久，超时返回可重试的 429；填 0 表示跟随请求总超时。"
+            hint="超时返回 429；填 0 跟随请求超时。"
           >
             {(id) => (
               <input
@@ -848,7 +834,7 @@ function GroupDrawer({
 
           <Field
             label="能力降级"
-            hint="只在故障切换时丢弃 thinking 块与协议独有采样参数；工具、图片与结构化输出永不丢弃，表达不了就直接报错。"
+            hint="故障切换时是否允许丢弃思考块等非核心参数。"
           >
             {(id) => (
               <select
@@ -857,16 +843,15 @@ function GroupDrawer({
                 value={allowDegrade ? "on" : "off"}
                 onChange={(e) => setAllowDegrade(e.target.value === "on")}
               >
-                <option value="on">允许（发生时返回 X-Akhub-Degraded 并标红记录）</option>
-                <option value="off">禁止（宁可失败，也不丢任何能力）</option>
+                <option value="on">允许</option>
+                <option value="off">禁止</option>
               </select>
             )}
           </Field>
         </FormSection>
 
         <FormSection
-          title="下游 Sub2API 定价门控"
-          description="全局启用下游定价同步后，匹配到的分组会对高出下游售价的上游目标立即停调。"
+          title="下游定价门控"
           collapsible
           defaultOpen={
             group !== null &&
@@ -877,7 +862,7 @@ function GroupDrawer({
         >
           <Field
             label="门控开关"
-            hint="关闭后本组仅按上方手动倍率上限拦截，不再对比下游 Sub2API 分组倍率与模型价格。"
+            hint="关闭后仅校验本组倍率上限。"
           >
             {(id) => (
               <select
@@ -886,8 +871,8 @@ function GroupDrawer({
                 value={enforceDownstream ? "on" : "off"}
                 onChange={(e) => setEnforceDownstream(e.target.value === "on")}
               >
-                <option value="on">启用（推荐：低于或等于下游售价才允许调用）</option>
-                <option value="off">关闭（仅校验本组手动倍率上限）</option>
+                <option value="on">启用</option>
+                <option value="off">关闭</option>
               </select>
             )}
           </Field>
@@ -895,7 +880,7 @@ function GroupDrawer({
           <Field
             label="下游分组 ID（可选）"
             error={downIdError ?? undefined}
-            hint="填写 Sub2API 侧对应分组的数字 ID（优先级高于名称匹配）；留空表示不按 ID 绑定。"
+            hint="优先于名称匹配。"
           >
             {(id) => (
               <input
@@ -911,14 +896,14 @@ function GroupDrawer({
           </Field>
 
           <Field
-            label="下游分组名称（可选）"
-            hint="ID 与名称都留空时，默认按 Akhub 分组名（忽略大小写）自动匹配。"
+            label="下游分组名（可选）"
+            hint="留空则按同名自动匹配。"
           >
             {(id) => (
               <input
                 id={id}
                 className="input"
-                placeholder={name.trim() || "与 Akhub 分组名相同"}
+                placeholder={name.trim() || "与分组名相同"}
                 value={downstreamGroupName}
                 onChange={(e) => setDownstreamGroupName(e.target.value)}
               />
@@ -994,8 +979,7 @@ function KeyRevealModal({
       <div className="stack">
         <div className="callout callout-warn">
           <span>
-            这是唯一一次显示完整 Key。关闭后服务端只保留它的 HMAC 摘要与前缀，
-            无法再取回明文；丢失只能重新生成。
+            完整 Key 仅显示一次，关闭后无法找回。
           </span>
         </div>
         <div>
@@ -1015,7 +999,7 @@ function KeyRevealModal({
             checked={saved}
             onChange={(event) => setSaved(event.target.checked)}
           />
-          我已复制或下载 Key，并知道关闭后无法找回
+          我已复制或下载此 Key
         </label>
       </div>
     </Modal>

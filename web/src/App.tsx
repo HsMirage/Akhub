@@ -129,10 +129,7 @@ function Root() {
         <div className="gate-card gate-loading">
           <div className="brand-mark brand-mark-lg">A</div>
           <div className="stack" style={{ alignItems: "center", gap: 8 }}>
-            <h1 style={{ fontSize: 17 }}>正在连接 Akhub</h1>
-            <p className="card-desc" style={{ margin: 0 }}>
-              正在读取会话状态，请稍候…
-            </p>
+            <h1 style={{ fontSize: 16 }}>正在连接…</h1>
             <span className="spinner" aria-hidden="true" />
           </div>
         </div>
@@ -169,7 +166,7 @@ function FreshnessBadge({
 }) {
   const now = useNow(30_000);
   return (
-    <span className="freshness tabular hide-md" title="数据的最近成功更新时间">
+    <span className="freshness tabular hide-md" title="最近更新时间">
       {autoRefreshSecs > 0 && <span className="live-dot" aria-hidden="true" />}
       {formatUpdatedAgo(lastUpdated, now)}
     </span>
@@ -181,7 +178,7 @@ const NAV_GROUPS: {
   items: { route: Route; icon: React.ReactNode }[];
 }[] = [
   {
-    label: "监控与分析",
+    label: "监控",
     items: [
       { route: "overview", icon: <IconGauge /> },
       { route: "profit", icon: <IconShield /> },
@@ -191,7 +188,7 @@ const NAV_GROUPS: {
     ],
   },
   {
-    label: "资源与配置",
+    label: "配置",
     items: [
       { route: "groups", icon: <IconKey /> },
       { route: "accounts", icon: <IconServer /> },
@@ -199,17 +196,6 @@ const NAV_GROUPS: {
     ],
   },
 ];
-
-const NAV_HINTS: Partial<Record<Route, string>> = {
-  overview: "配置状态与近期流量",
-  profit: "仅统计已启用账号的亏本、漏定价与风控体检",
-  groups: "调度硬边界与下游 Key",
-  accounts: "上游凭据、模型命名与限制",
-  targets: "按模型查看账号评分与可用性",
-  requests: "请求元数据与调度诊断",
-  cost: "按下游模型名查看倍率与用量",
-  settings: "系统口径、管理员与备份",
-};
 
 function Console({
   theme,
@@ -226,7 +212,7 @@ function Console({
   // useData 的 refresh 依赖这个回调；必须是稳定引用，否则每次渲染都会触发
   // "拉数据 → setState → 重新渲染 → 新的回调 → 再拉数据"的无限循环。
   const handleUnauthorized = useCallback(
-    () => onSignedOut("登录状态已过期，请重新登录。"),
+    () => onSignedOut("登录已过期，请重新登录。"),
     [onSignedOut],
   );
   const { data, loading, error, truncated, lastUpdated, refresh, patch, refreshSoon } = useData(
@@ -387,7 +373,7 @@ function Console({
               aria-label="版本与更新"
               title={
                 updateStatus?.has_update
-                  ? `有新版本 v${updateStatus.latest}，点开查看如何升级`
+                  ? `有新版本 v${updateStatus.latest}`
                   : "版本与更新"
               }
             >
@@ -418,7 +404,6 @@ function Console({
                     key={item}
                     className="nav-item"
                     aria-current={route === item ? "page" : undefined}
-                    title={NAV_HINTS[item]}
                     onMouseEnter={() => prefetchRoute(item)}
                     onFocus={() => prefetchRoute(item)}
                     onClick={() => navigate(item)}
@@ -493,7 +478,6 @@ function Console({
           </button>
           <div className="topbar-heading">
             <h1 className="topbar-title">{meta.title}</h1>
-            <p className="topbar-sub">{meta.subtitle}</p>
           </div>
           <div className="topbar-actions">
             <FreshnessBadge
@@ -553,9 +537,7 @@ function Console({
             {error && (
               <div className="callout callout-warn" role="alert">
                 <span style={{ flex: 1 }}>
-                  {data
-                    ? "刷新失败，当前展示的是上次成功加载的数据。"
-                    : "加载失败。"}
+                  {data ? "刷新失败，当前显示上次数据。" : "加载失败。"}
                   {error}
                 </span>
                 <Button
@@ -571,9 +553,7 @@ function Console({
             {truncated.length > 0 && (
               <div className="callout callout-warn">
                 <span style={{ flex: 1 }}>
-                  服务端未能返回完整数据：{truncated.join("、")}（已加载 / 总数）。
-                  界面已按服务端上限自动翻页；请点「重新加载」重试，
-                  若持续出现请查看服务端日志。
+                  部分数据未加载完整：{truncated.join("、")}。
                 </span>
                 <Button
                   size="sm"
@@ -662,9 +642,9 @@ function Console({
       )}
       <ConfirmDialog
         open={conflictOpen}
-        title="这份配置已经变了"
-        confirmLabel="取回最新配置"
-        message="配置在你这轮编辑期间被改过。点「取回最新配置」只刷新后台数据，不重载页面，已填内容与弹窗都保留；确认后再点一次保存即可。"
+        title="配置已被修改"
+        confirmLabel="刷新配置"
+        message="刷新后台数据以获取最新配置，已填内容会保留。"
         onClose={() => setConflictOpen(false)}
         onConfirm={() => {
           void refresh();

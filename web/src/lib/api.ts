@@ -1,8 +1,10 @@
 import type {
   Account,
+  AccountBalanceSnapshot,
   AccountKeyInput,
   AccountModel,
   AvailableModel,
+  BalancesRefreshResult,
   BatchAccountAction,
   BatchAccountsResult,
   CallPriceRefreshResult,
@@ -117,6 +119,8 @@ interface RequestOptions {
    * 只会让用户以为刚做的改动要丢了——而它其实已经自动存下来了。
    */
   quietConflict?: boolean;
+  /** 跳过全局配置写队列（用于不改配置的慢速探测接口，避免阻塞配置保存）。 */
+  bypassWriteQueue?: boolean;
 }
 
 async function request<T>(
@@ -125,9 +129,9 @@ async function request<T>(
   options: RequestOptions = {},
 ): Promise<T> {
   const method = init.method ?? "GET";
-  // 写操作排队，读操作直发。
+  // 配置写操作排队；读操作与显式跳过队列的非配置 POST 直发。
   const send = () => sendOnce<T>(path, init, method, options);
-  return method === "GET" ? send() : enqueueWrite(send);
+  return method === "GET" || options.bypassWriteQueue ? send() : enqueueWrite(send);
 }
 
 async function sendOnce<T>(
@@ -178,7 +182,7 @@ async function sendOnce<T>(
   // 后台版本检查、记录查询和调度评分不能替正在编辑的旧表单确认版本。
   // 概览随配置整批拉取。目录对话框则在冲突后显式重读自己的编辑基线。
   const readsConfig = path === "/overview" || /^\/accounts\/[^/]+\/models$/.test(path);
-  if (method !== "GET" || readsConfig) {
+  if ((method !== "GET" && !options.bypassWriteQueue) || readsConfig) {
     const parsed = Number(response.headers.get(CONFIG_VERSION_HEADER));
     // 允许重启后版本重置，但不能让在途旧响应倒退已保存的版本。
     if (Number.isSafeInteger(parsed) && parsed > 0 &&
@@ -614,11 +618,37 @@ export const api = {
     put<DownstreamPricing>("/downstream-pricing", values),
   refreshDownstreamPricing: () => post<DownstreamPricing>("/downstream-pricing/refresh"),
   /** 盈利总览体检（仅统计已启用且已分配分组的账号）。 */
-  profitAudit: (thinMarginPct?: number) => {
+  profitAudit: (thinMarginPct?: number, balanceThresholdUsd?: number) => {
+    const params = new URLSearchParams();
+    if (thinMarginPct !== undefined && Number.isFinite(thinMarginPct)) {
+      params.set("thin_margin_pct", String(thinMarginPct));
+    }
+    if (balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)) {
+      params.set("balance_threshold_usd", String(balanceThresholdUsd));
+    }
+    const query = params.toString();
+    return request<ProfitAuditReport>(`/profit-audit${query ? `?${query}` : ""}`);
+  },
+  /** 刷新全部已启用账号的上游余额（不走配置写队列，避免阻塞停模型/停账号）。 */
+  refreshBalances: (balanceThresholdUsd?: number) => {
     const query =
-      thinMarginPct !== undefined && Number.isFinite(thinMarginPct)
-        ? `?thin_margin_pct=${encodeURIComponent(String(thinMarginPct))}`
+      balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)
+        ? `?balance_threshold_usd=${encodeURIComponent(String(balanceThresholdUsd))}`
         : "";
-    return request<ProfitAuditReport>(`/profit-audit${query}`);
+    return post<BalancesRefreshResult>(`/balances/refresh${query}`, undefined, {
+      bypassWriteQueue: true,
+    });
+  },
+  /** 刷新单个账号的上游余额（不走配置写队列，避免阻塞配置写操作）。 */
+  refreshAccountBalance: (id: string, balanceThresholdUsd?: number) => {
+    const query =
+      balanceThresholdUsd !== undefined && Number.isFinite(balanceThresholdUsd)
+        ? `?balance_threshold_usd=${encodeURIComponent(String(balanceThresholdUsd))}`
+        : "";
+    return post<AccountBalanceSnapshot>(
+      `/accounts/${id}/refresh-balance${query}`,
+      undefined,
+      { bypassWriteQueue: true },
+    );
   },
 };

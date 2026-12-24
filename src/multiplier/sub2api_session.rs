@@ -409,6 +409,15 @@ async fn persist_pending_rotation(
     Err(err)
 }
 
+/// 仅按规范键做精确查询（不做主域回退与别名扫描）。
+async fn find_exact_sub2api_site(
+    state: &SharedState,
+    raw_key: &str,
+) -> Result<Option<Sub2ApiSiteRecord>> {
+    let canonical_target = canonical_sub2api_site_key(raw_key);
+    state.store.sub2api_site(&canonical_target).await
+}
+
 /// 按优先级匹配账号对应的 Sub2API 站点会话（调用方传入已规范化的 `site_key`）：
 ///
 /// 1. 精确匹配 `sub2api_sites.base_url`；
@@ -612,6 +621,102 @@ async fn resolve_plaza_bearer(
             )
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SiteSessionBearer {
+    pub site_base_url: String,
+    pub token: String,
+    pub generation: i64,
+    pub can_refresh: bool,
+}
+
+/// 为余额采集等非模型广场场景复用站点会话解析、轮换暂存（`PendingRotation`）、
+/// 密封落库与 `generation` CAS 重试路径。
+///
+/// - `allow_refresh == false`（无人值守后台刷新）：仅复用未过期的缓存 `access_token` 或静态
+///   `uak_` 密钥，绝不触发 `refresh_token` 轮换（避免干扰前台业务或消耗单次轮换令牌）；
+/// - `allow_refresh == true`（显式手动刷新）：走共享 `resolve_plaza_bearer` 路径并支持传入
+///   `failed_token` 在遭遇 401 后单次续期；
+/// - 安全边界：调用前与返回前均执行传输安全校验（公网拒绝明文 HTTP，内网 HTTP 需显式开启
+///   `allow_private`），且返回的 `site_base_url` 始终是管理员显式配置的站点根地址。
+pub(crate) async fn resolve_site_session_bearer(
+    state: &SharedState,
+    raw_base_url: &str,
+    allow_private: bool,
+    allow_refresh: bool,
+    failed_token: Option<&str>,
+) -> Result<Option<SiteSessionBearer>> {
+    // 1. 优先对保留挂载前缀的规范键（如 `/proxy/v1`）做精确匹配；
+    // 2. 再对剥离末尾 `/v1` 后的规范键（如 `/proxy`）做精确匹配；
+    // 3. 只有两次精确查找均未命中时，才回退到主域与别名匹配。
+    let canonical = canonical_sub2api_site_key(raw_base_url);
+    let normalized = normalize_sub2api_site(raw_base_url);
+    let record = if let Some(rec) = find_exact_sub2api_site(state, &canonical).await? {
+        rec
+    } else if normalized != canonical
+        && let Some(rec) = find_exact_sub2api_site(state, &normalized).await?
+    {
+        rec
+    } else if let Some(rec) = find_matching_sub2api_site(state, &canonical).await? {
+        rec
+    } else {
+        return Ok(None);
+    };
+    let site_url = reqwest::Url::parse(&record.base_url)?;
+    validate_site_transport(&site_url, Some(allow_private))?;
+
+    if !allow_refresh {
+        let rt_plain = state
+            .cipher
+            .open(&record.sealed_refresh_token)
+            .context("解密 Sub2API 站点会话令牌失败")?;
+        let rt = String::from_utf8_lossy(&rt_plain).trim().to_string();
+        if rt.is_empty() {
+            return Ok(None);
+        }
+        if is_static_personal_key(&rt) {
+            return Ok(Some(SiteSessionBearer {
+                site_base_url: record.base_url,
+                token: rt,
+                generation: record.generation,
+                can_refresh: false,
+            }));
+        }
+        let has_same_gen_pending = state
+            .runtime
+            .sub2api_sessions
+            .get_pending(&record.base_url)
+            .is_some_and(|p| p.generation == record.generation);
+        if has_same_gen_pending {
+            return Ok(None);
+        }
+        let now = now_unix();
+        return Ok(
+            open_cached_access_token(state, &record, now, failed_token).map(|cached| {
+                SiteSessionBearer {
+                    site_base_url: record.base_url,
+                    token: cached,
+                    generation: record.generation,
+                    can_refresh: false,
+                }
+            }),
+        );
+    }
+
+    let Some(resolved) =
+        resolve_plaza_bearer(state, &record.base_url, allow_private, failed_token).await?
+    else {
+        return Ok(None);
+    };
+    let resolved_url = reqwest::Url::parse(&resolved.site_base_url)?;
+    validate_site_transport(&resolved_url, Some(allow_private))?;
+    Ok(Some(SiteSessionBearer {
+        site_base_url: resolved.site_base_url,
+        token: resolved.token,
+        generation: resolved.generation,
+        can_refresh: resolved.can_refresh,
+    }))
 }
 
 /// 若该站点配置了 Sub2API 会话凭据，使用会话 JWT（含 401 自动续期重试）拉取 `/api/v1/model-plaza`；
@@ -1069,5 +1174,123 @@ mod tests {
             wrong_case.is_none(),
             "URL 路径大小写不同不得误命中另一站点别名"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_site_session_bearer_reuses_pending_rotation_and_enforces_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+
+        let site = "https://balance-sess.example.com";
+        let sealed_old = state.cipher.seal(b"rt_old_consumed_bal").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(site, &sealed_old, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let generation = state
+            .store
+            .sub2api_site(site)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let now = now_unix();
+        state.runtime.sub2api_sessions.set_pending(
+            site,
+            PendingRotation {
+                generation,
+                refresh_token: Zeroizing::new("rt_new_bal".to_string()),
+                access_token: Zeroizing::new("at_new_bal".to_string()),
+                expires_at: Some(now + 3600),
+                refreshed_at: now,
+            },
+        );
+
+        // allow_refresh=false 遇到过期/缺失 access_token 且非 uak_ 时绝不触发续期轮换。
+        let uncached_site = "https://no-rotate.example.com";
+        let sealed_uncached = state.cipher.seal(b"rt_never_rotate").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(uncached_site, &sealed_uncached, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            resolve_site_session_bearer(&state, uncached_site, false, false, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "allow_refresh=false 必须跳过无缓存令牌的续期轮换"
+        );
+
+        let resolved = resolve_site_session_bearer(&state, site, false, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.site_base_url, site);
+        assert_eq!(resolved.token, "at_new_bal");
+        assert!(resolved.can_refresh);
+        assert!(state.runtime.sub2api_sessions.get_pending(site).is_none());
+
+        // 缓存已就绪后 allow_refresh=false 可直接复用且不轮换。
+        let reused = resolve_site_session_bearer(&state, site, false, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.token, "at_new_bal");
+        assert!(!reused.can_refresh);
+
+        let persisted = state.store.sub2api_site(site).await.unwrap().unwrap();
+        let persisted_rt = state.cipher.open(&persisted.sealed_refresh_token).unwrap();
+        assert_eq!(persisted_rt.as_slice(), b"rt_new_bal");
+
+        // 内网 HTTP 未显式开启 allow_private 时必须拒绝发送会话令牌。
+        let http_site = "http://127.0.0.1:18080";
+        let sealed_http = state.cipher.seal(b"uak_static_local").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(http_site, &sealed_http, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            resolve_site_session_bearer(&state, http_site, false, true, None)
+                .await
+                .is_err()
+        );
+        let local = resolve_site_session_bearer(&state, http_site, true, true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.token, "uak_static_local");
+        assert!(!local.can_refresh);
+
+        // 精确路径 `/proxy` 必须优先于主域 `example.com` 回退（输入 `/proxy/v1`）。
+        let apex = "https://sub.prefer-exact.example.com";
+        let exact_path = "https://sub.prefer-exact.example.com/proxy";
+        let sealed_apex = state.cipher.seal(b"uak_apex").unwrap();
+        let sealed_exact = state.cipher.seal(b"uak_exact_proxy").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(apex, &sealed_apex, None, None, None)
+            .await
+            .unwrap();
+        tx.upsert_sub2api_site(exact_path, &sealed_exact, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let picked = resolve_site_session_bearer(
+            &state,
+            "https://sub.prefer-exact.example.com/proxy/v1",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(picked.site_base_url, exact_path);
+        assert_eq!(picked.token, "uak_exact_proxy");
     }
 }

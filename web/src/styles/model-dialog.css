@@ -1,0 +1,1064 @@
+/*
+ * 模型管理弹窗 / 行内编辑面板 / 媒体能力编辑器 / Token 三行价格样式
+ *
+ * 仅消费 tokens.css 变量，深浅色主题统一自适应。
+ * 由 ModelSelectionDialog.tsx、MediaCapabilitiesEditor.tsx、TokenPriceLines.tsx 直接引入，
+ * 避免依赖懒加载 chunk。
+ */
+
+/* ----------------------------------------------------------- 弹窗主体尺寸 */
+
+.modal.model-selection-modal {
+  width: calc(100vw - 32px);
+  height: calc(100vh - 32px);
+  height: calc(100dvh - 32px);
+  max-width: none;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  animation: model-modal-in 180ms var(--ease-spring);
+}
+
+.modal.model-selection-modal .modal-head {
+  align-items: center;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.modal.model-selection-modal .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.modal.model-selection-modal .modal-foot {
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.model-dialog-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+/* ------------------------------------------------------- 顶部精简通知条 */
+
+.model-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 7px var(--space-5);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  flex-shrink: 0;
+  animation: model-strip-in 150ms var(--ease-out);
+}
+
+.model-strip.is-info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.model-strip.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.model-strip.is-notice {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.model-strip-text {
+  min-width: 0;
+  flex: 1;
+}
+
+/* --------------------------------------------------------- 单行工具栏 */
+
+.model-manager-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.model-manager-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.model-manager-toolbar .list-search {
+  min-width: 180px;
+  max-width: 280px;
+  flex: 1 1 200px;
+}
+
+.model-manager-toolbar .list-search .input {
+  height: 30px;
+  font-size: 12.5px;
+}
+
+.model-manager-toolbar .filter-toggle,
+.model-manager-toolbar .select,
+.model-manager-toolbar .btn,
+.model-toolbar-switch {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.model-toolbar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.model-toolbar-switch {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.model-toolbar-switch .switch {
+  gap: 6px;
+  align-items: center;
+}
+
+.model-toolbar-switch .switch > span:last-child > span:first-child {
+  font-size: 12px !important;
+  color: var(--text-dim);
+}
+
+.model-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* ---------------------------------------- 顶部内联条（批量/测试/添加） */
+
+.modal.model-selection-modal .model-batch-bar {
+  padding: 7px var(--space-5);
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  flex-shrink: 0;
+  animation: model-strip-in 140ms var(--ease-out);
+}
+
+.modal.model-selection-modal .test-panel {
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: var(--space-3) var(--space-5);
+  gap: var(--space-2);
+  flex-shrink: 0;
+  animation: model-strip-in 160ms var(--ease-out);
+}
+
+.modal.model-selection-modal .test-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.modal.model-selection-modal .test-panel-body {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.model-add-row,
+.model-add-row.model-add-row-plain {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.3fr) minmax(160px, 1fr) minmax(140px, 0.7fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  flex-shrink: 0;
+  animation: model-strip-in 150ms var(--ease-out);
+}
+
+.model-add-row .input {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.model-empty-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-7) var(--space-5);
+}
+
+/* ----------------------------------------------------- 主表格滚动区 */
+
+.model-manager-wrap {
+  flex: 1 1 auto;
+  min-height: 200px;
+  overflow: auto;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.model-manager-table,
+.model-manager-table-wide {
+  width: 100%;
+  min-width: 960px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+}
+
+.model-manager-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  font-size: 12px;
+  font-weight: 560;
+  padding: 9px 12px;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: none;
+  box-shadow: inset 0 -1px 0 var(--border-strong);
+}
+
+.model-manager-table tbody td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.model-manager-table tbody tr:not(.model-edit-row):hover > td {
+  background: var(--surface-hover);
+}
+
+.model-manager-table tbody tr.is-editing-parent > td {
+  background: var(--surface-2);
+  border-bottom-color: transparent;
+}
+
+.model-manager-table tbody tr.is-missing > td {
+  opacity: 0.62;
+}
+
+.model-manager-table th:first-child,
+.model-manager-table tbody tr:not(.model-edit-row) > td:first-child {
+  width: 44px;
+  padding-left: var(--space-5);
+  padding-right: 8px;
+  text-align: center;
+}
+
+.model-manager-table th:nth-child(2),
+.model-manager-table tbody tr:not(.model-edit-row) > td:nth-child(2) {
+  min-width: 220px;
+  max-width: 340px;
+}
+
+.model-manager-table th:nth-child(3),
+.model-manager-table tbody tr:not(.model-edit-row) > td:nth-child(3) {
+  min-width: 160px;
+  max-width: 260px;
+}
+
+.model-manager-table th:nth-child(4),
+.model-manager-table tbody tr:not(.model-edit-row) > td:nth-child(4) {
+  min-width: 190px;
+  max-width: 290px;
+}
+
+.model-manager-table th:nth-child(5),
+.model-manager-table tbody tr:not(.model-edit-row) > td:nth-child(5) {
+  min-width: 250px;
+}
+
+.model-manager-table th:nth-child(6),
+.model-manager-table tbody tr:not(.model-edit-row) > td:nth-child(6) {
+  min-width: 120px;
+}
+
+.model-manager-table th:last-child,
+.model-manager-table tbody tr:not(.model-edit-row) > td:last-child {
+  width: 184px;
+  padding-right: var(--space-5);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.model-manager-table tbody tr:not(.model-edit-row) > td:last-child .cell-actions {
+  justify-content: flex-end;
+}
+
+.model-row-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.model-exposed-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-state-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-state-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+
+.model-state-toggle:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.model-state-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.model-state-toggle .model-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.model-state-toggle.is-on {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.model-price-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.model-price-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.model-price-meta {
+  font-size: 12px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-price-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ----------------------------------------------------- 全宽行内编辑面板 */
+
+.modal.model-selection-modal table.data.model-manager-table tbody tr.model-edit-row > td.model-edit-cell {
+  position: static;
+  left: auto;
+  z-index: auto;
+  width: auto;
+  padding: 0;
+  text-align: left;
+  white-space: normal;
+  border-bottom: 1px solid var(--border-strong);
+  background: transparent;
+  box-shadow: none;
+}
+
+.model-edit-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  text-align: left;
+  background: var(--surface-2);
+  border-left: 3px solid var(--accent);
+  box-shadow: inset 0 1px 0 var(--border);
+  animation: model-edit-reveal 160ms var(--ease-out);
+}
+
+/* Row 1: 下游模型名 | 按次单价 | 确定 / 取消 */
+.model-edit-row-primary {
+  display: grid;
+  grid-template-columns: minmax(260px, 1.45fr) minmax(220px, 1fr) auto;
+  align-items: start;
+  gap: var(--space-4);
+}
+
+.model-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.model-edit-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 18px;
+}
+
+.model-edit-label-row .field-label {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text-dim);
+}
+
+.model-edit-inline-link {
+  font-size: 12px;
+  padding: 0;
+}
+
+.model-edit-input-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.model-edit-input-group .input,
+.model-edit-field > .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  font-size: 12.5px;
+  background: var(--surface);
+}
+
+.model-edit-picker-trigger {
+  height: 34px;
+  flex-shrink: 0;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.model-edit-picker-trigger.is-open svg {
+  transform: rotate(180deg);
+}
+
+.model-edit-picker-trigger svg {
+  transition: transform var(--transition);
+}
+
+.model-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: 23px;
+  flex-shrink: 0;
+}
+
+.model-edit-actions .btn {
+  height: 34px;
+  padding-left: 14px;
+  padding-right: 14px;
+}
+
+.model-edit-preview {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-edit-chip-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 180ms var(--ease-out),
+    opacity 150ms var(--ease-out),
+    visibility 180ms;
+}
+
+.model-edit-chip-drawer.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.model-edit-chip-drawer-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.model-edit-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  padding-top: 6px;
+}
+
+.model-edit-chip-empty {
+  padding-top: 6px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.model-merge-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.model-suggestion {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color var(--transition), background var(--transition), color var(--transition);
+}
+
+.model-suggestion:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.model-suggestion.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 560;
+}
+
+/* Row 2: Token 基准单价 4 等列 */
+.model-edit-row-tokens {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.model-edit-token-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.model-edit-token-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.model-edit-token-label {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.model-edit-token-cell .input {
+  height: 32px;
+  font-size: 12.5px;
+  background: var(--surface);
+}
+
+/* Row 3: 媒体能力覆盖（默认折叠） */
+.model-edit-row-media {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.model-edit-disclosure-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 5px 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: color var(--transition);
+}
+
+.model-edit-disclosure-trigger:hover {
+  color: var(--text);
+}
+
+.model-edit-disclosure-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.model-edit-disclosure-status strong {
+  color: var(--text-dim);
+  font-weight: 560;
+}
+
+.model-edit-disclosure-summary {
+  color: var(--text-faint);
+}
+
+.model-edit-disclosure-summary.is-custom {
+  color: var(--accent);
+}
+
+.model-edit-disclosure-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.model-edit-disclosure-action svg {
+  transition: transform 200ms var(--ease-out);
+}
+
+.model-edit-disclosure-trigger.is-open .model-edit-disclosure-action svg {
+  transform: rotate(180deg);
+}
+
+.model-edit-disclosure-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 220ms var(--ease-out),
+    opacity 180ms var(--ease-out),
+    visibility 220ms;
+}
+
+.model-edit-disclosure-body.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.model-edit-disclosure-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.model-edit-disclosure-pad {
+  padding-top: var(--space-2);
+  padding-bottom: 2px;
+}
+
+/* ------------------------------------------- 媒体端点能力选择器（共用） */
+
+.media-caps-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.media-caps-compact {
+  gap: 6px;
+}
+
+.media-caps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.media-caps-mode {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.media-caps-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 11px;
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+
+.media-caps-mode-btn + .media-caps-mode-btn {
+  border-left: 1px solid var(--border);
+}
+
+.media-caps-mode-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.media-caps-mode-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 560;
+}
+
+.media-caps-hint {
+  font-size: 12px;
+  color: var(--text-faint);
+  line-height: 1.45;
+}
+
+.media-caps-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.media-caps-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.media-caps-group-label {
+  flex: none;
+  width: 32px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.media-caps-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.media-cap-chip {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color var(--transition), background var(--transition), color var(--transition);
+}
+
+.media-cap-chip:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--text);
+}
+
+.media-cap-chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 540;
+}
+
+.media-cap-chip.is-inherited.is-selected {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.media-cap-chip:disabled,
+.media-caps-mode-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+/* ------------------------------------------- Token 三行价格对齐（共用） */
+
+.price-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.price-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  line-height: 1.38;
+}
+
+.price-line-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  font-weight: 580;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.price-line-tag.is-upstream {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.price-line-tag.is-downstream {
+  background: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.price-line-tag.is-official {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-faint);
+}
+
+.price-line-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-line-val.is-strong {
+  font-weight: 580;
+  color: var(--text);
+}
+
+.price-line-val.is-dim {
+  color: var(--text-dim);
+}
+
+.price-line-val.is-faint,
+.price-line-val.is-muted {
+  color: var(--text-faint);
+}
+
+/* ----------------------------------------------------------- Footer 状态 */
+
+.model-foot-summary {
+  font-size: 12px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- 动画 */
+
+@keyframes model-modal-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -49%) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes model-strip-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes model-edit-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* -------------------------------------------------------------- 响应式 */
+
+@media (max-width: 1180px) {
+  .model-manager-toolbar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+
+  .model-toolbar-actions {
+    margin-left: 0;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 900px) {
+  .model-edit-row-primary {
+    grid-template-columns: 1fr;
+    gap: var(--space-3);
+  }
+
+  .model-edit-actions {
+    padding-top: 0;
+    justify-content: flex-end;
+  }
+
+  .model-edit-token-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .model-add-row,
+  .model-add-row.model-add-row-plain {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .modal.model-selection-modal {
+    width: calc(100vw - 12px);
+    height: calc(100vh - 12px);
+    height: calc(100dvh - 12px);
+    max-height: calc(100vh - 12px);
+    max-height: calc(100dvh - 12px);
+    border-radius: var(--radius-md);
+  }
+
+  .modal.model-selection-modal .modal-head,
+  .modal.model-selection-modal .modal-foot,
+  .model-strip,
+  .model-manager-toolbar,
+  .model-edit-panel,
+  .model-add-row,
+  .model-add-row.model-add-row-plain,
+  .modal.model-selection-modal .test-panel,
+  .modal.model-selection-modal .model-batch-bar {
+    padding-left: var(--space-3);
+    padding-right: var(--space-3);
+  }
+
+  .model-manager-table th:first-child,
+  .model-manager-table tbody tr:not(.model-edit-row) > td:first-child {
+    padding-left: var(--space-3);
+  }
+
+  .model-manager-table th:last-child,
+  .model-manager-table tbody tr:not(.model-edit-row) > td:last-child {
+    padding-right: var(--space-3);
+  }
+}
+
+@media (max-width: 560px) {
+  .model-add-row,
+  .model-add-row.model-add-row-plain {
+    grid-template-columns: 1fr;
+  }
+
+  .media-caps-group {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal.model-selection-modal,
+  .model-strip,
+  .model-edit-panel,
+  .modal.model-selection-modal .test-panel,
+  .modal.model-selection-modal .model-batch-bar,
+  .model-add-row,
+  .model-edit-chip-drawer,
+  .model-edit-disclosure-body,
+  .model-edit-disclosure-action svg,
+  .model-edit-picker-trigger svg {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
