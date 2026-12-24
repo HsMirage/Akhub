@@ -177,6 +177,25 @@ function shouldAcceptIncomingBalance(
   return false;
 }
 
+function shouldAutoRefreshPending(
+  existing: AccountBalanceSnapshot | undefined,
+  incoming: AccountBalanceSnapshot,
+): boolean {
+  if (incoming.status !== "pending") return false;
+  if (!existing) return true;
+  const existingInst = balanceInstance(existing);
+  const incomingInst = balanceInstance(incoming);
+  if (existingInst && incomingInst && existingInst.id !== incomingInst.id) {
+    return incomingInst.startedAtMs >= existingInst.startedAtMs;
+  }
+  const existingRev = balanceRevision(existing);
+  const incomingRev = balanceRevision(incoming);
+  if (incomingRev > existingRev) return true;
+  if (incomingRev < existingRev) return false;
+  // 同实例同修订号且仍为 pending（如上次自动刷新瞬时失败已移除去重键），允许重试。
+  return existing.status === "pending";
+}
+
 function parseUsdEquivalent(
   snap: AccountBalanceSnapshot,
   cnyPerUsd?: string | null,
@@ -606,7 +625,7 @@ export function ProfitOverview({
           for (const incoming of next.account_balances) {
             if (incoming.status !== "pending") continue;
             const existing = currentById.get(incoming.account_id);
-            if (!shouldAcceptIncomingBalance(existing, incoming)) continue;
+            if (!shouldAutoRefreshPending(existing, incoming)) continue;
             const key = pendingAutoRefreshKey(incoming);
             if (!autoRefreshedPendingKeysRef.current.has(key)) {
               pendingKeysToRefresh.push(key);

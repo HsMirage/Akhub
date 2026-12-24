@@ -941,17 +941,12 @@ async fn refresh_account_inner(
     account: &Account,
     revision: u64,
     allow_session_refresh: bool,
-) -> (ProbeAccountMeta, CachedBalance, u64) {
+) -> ProbeAccountMeta {
     let _permit = state.runtime.balances.acquire_permit().await;
     // 获取并发许可后再在单个 SQLite 只读事务快照内重读账号与凭据，绑定目标 URL 与凭据。
     let Some(snap) = load_probe_snapshot(state, &account.id, allow_session_refresh).await else {
         state.runtime.balances.invalidate(&account.id);
-        let tombstone = state.runtime.balances.tombstone_revision(&account.id);
-        return (
-            ProbeAccountMeta::from_account(account),
-            unavailable("账号已停用或不存在"),
-            tombstone,
-        );
+        return ProbeAccountMeta::from_account(account);
     };
 
     let bal = probe_account_snapshot(state, &snap, allow_session_refresh).await;
@@ -965,17 +960,11 @@ async fn refresh_account_inner(
             snap.account.id.clone(),
             revision,
             snap.fingerprint,
-            bal.clone(),
+            bal,
         );
     }
 
-    match state.runtime.balances.get_record(&snap.account.id) {
-        Some(rec) => (snap.account, rec.balance, rec.revision),
-        None => {
-            let tombstone = state.runtime.balances.tombstone_revision(&snap.account.id);
-            (snap.account, bal, tombstone)
-        }
-    }
+    snap.account
 }
 
 /// 刷新单个账号余额并写入 `state.runtime.balances`（共享全局并发信号量、修订号与指纹校验）。
@@ -986,8 +975,8 @@ pub async fn refresh_account(
     cny_per_usd: f64,
 ) -> AccountBalanceSnapshot {
     let revision = state.runtime.balances.begin_refresh(&account.id);
-    let (fresh_acc, latest, applied_rev) =
-        refresh_account_inner(state, account, revision, true).await;
+    let fresh_acc = refresh_account_inner(state, account, revision, true).await;
+    let view = state.runtime.balances.view();
     let config = state.config.current();
     let group_name = fresh_acc
         .group_id
@@ -1000,15 +989,15 @@ pub async fn refresh_account(
                 .map(|g| g.group.name.as_str())
         })
         .unwrap_or("");
-    let has_entry = state.runtime.balances.get_record(&fresh_acc.id).is_some();
-    let cached = has_entry.then_some(&latest);
+    let rec = view.entries.get(&fresh_acc.id);
+    let snapshot_rev = rec.map_or_else(|| view.revision_for(&fresh_acc.id), |r| r.revision);
     build_snapshot_from_meta(
         &fresh_acc,
         group_name,
-        cached,
-        applied_rev,
-        state.runtime.balances.instance_id(),
-        state.runtime.balances.started_at_ms(),
+        rec.map(|r| &r.balance),
+        snapshot_rev,
+        &view.instance_id,
+        view.started_at_ms,
         threshold_usd,
         cny_per_usd,
     )
@@ -1048,7 +1037,7 @@ pub async fn refresh_all_enabled(
         })
         .collect();
 
-    let results: Vec<(ProbeAccountMeta, CachedBalance, u64)> =
+    let results: Vec<ProbeAccountMeta> =
         stream::iter(planned.into_iter().map(|(acc, revision)| {
             let state = Arc::clone(state);
             async move { refresh_account_inner(&state, &acc, revision, allow_session_refresh).await }
@@ -1075,21 +1064,18 @@ pub async fn refresh_all_enabled(
         .collect();
     let mut snapshots: Vec<AccountBalanceSnapshot> = results
         .iter()
-        .map(|(acc, bal, rev)| {
+        .map(|acc| {
             let gname = acc
                 .group_id
                 .as_deref()
                 .and_then(|gid| group_names.get(gid).copied())
                 .unwrap_or("");
             let rec = view.entries.get(&acc.id);
-            let cached = rec
-                .map(|r| &r.balance)
-                .or_else(|| (*rev > 0 && rec.is_some()).then_some(bal));
-            let snapshot_rev = rec.map_or(*rev, |r| r.revision);
+            let snapshot_rev = rec.map_or_else(|| view.revision_for(&acc.id), |r| r.revision);
             build_snapshot_from_meta(
                 acc,
                 gname,
-                cached,
+                rec.map(|r| &r.balance),
                 snapshot_rev,
                 &view.instance_id,
                 view.started_at_ms,
