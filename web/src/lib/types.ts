@@ -1470,8 +1470,12 @@ export interface AccountBalanceSnapshot {
   reason: string;
   is_low: boolean;
   fetched_at: number | null;
-  /** 服务端单调递增刷新修订号（pending 为 0）；用于防乱序覆盖。 */
+  /** 服务端单调递增刷新修订号（未失效 pending 为 0，失效墓碑为更高修订号）。 */
   revision?: number;
+  /** 服务端进程唯一实例 ID，用于识别重启后的修订号重置。 */
+  instance_id?: string;
+  /** 服务端进程启动时间戳（毫秒），用于丢弃旧实例迟到响应。 */
+  started_at_ms?: number;
 }
 
 export interface BalancesRefreshResult {

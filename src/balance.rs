@@ -24,12 +24,15 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use sqlx::Row as _;
 
 use crate::app::SharedState;
 use crate::domain::{Account, Multiplier, MultiplierMode};
-use crate::multiplier::refresh::{self, interleave_by_site};
+use crate::multiplier::probe::derive_apex_origin;
+use crate::multiplier::refresh::interleave_by_site;
 use crate::multiplier::sub2api_session::{self, SiteSessionBearer, validate_site_transport};
 use crate::security::url_guard;
+use crate::storage::config::{canonical_sub2api_site_key, normalize_sub2api_site};
 use crate::storage::now_unix;
 use crate::upstream::UpstreamClient;
 
@@ -102,8 +105,12 @@ pub struct AccountBalanceSnapshot {
     pub reason: String,
     pub is_low: bool,
     pub fetched_at: Option<i64>,
-    /// 单调递增的缓存修订号（`pending` 为 `0`），用于前端严格比较新旧快照。
+    /// 单调递增的缓存修订号（未失效 `pending` 为 `0`，失效后为墓碑水位线）。
     pub revision: u64,
+    /// 当前进程余额缓存实例 ID，用于区分服务重启前后的响应。
+    pub instance_id: String,
+    /// 当前进程余额缓存启动时间（Unix 毫秒），用于判定新旧实例。
+    pub started_at_ms: i64,
 }
 
 /// 余额缓存读取快照（含单调递增修订号）。
@@ -113,11 +120,71 @@ pub struct BalanceCacheRecord {
     pub revision: u64,
 }
 
+/// 余额缓存只读视图（含实例标识与失效墓碑水位线）。
+#[derive(Debug, Clone)]
+pub struct BalanceCacheView {
+    pub instance_id: String,
+    pub started_at_ms: i64,
+    pub entries: HashMap<String, BalanceCacheRecord>,
+    applied_gen: HashMap<String, u64>,
+    global_fence: u64,
+}
+
+impl BalanceCacheView {
+    pub fn empty() -> Self {
+        Self {
+            instance_id: String::new(),
+            started_at_ms: 0,
+            entries: HashMap::new(),
+            applied_gen: HashMap::new(),
+            global_fence: 0,
+        }
+    }
+
+    /// 返回该账号当前应携带的修订号（命中条目取其修订号，未命中取失效墓碑水位线）。
+    pub fn revision_for(&self, account_id: &str) -> u64 {
+        if let Some(rec) = self.entries.get(account_id) {
+            return rec.revision;
+        }
+        self.applied_gen
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_fence)
+    }
+
+    /// 构造带实例 ID、启动时间与墓碑修订号的快照。
+    pub fn build_snapshot(
+        &self,
+        account: &Account,
+        group_name: &str,
+        threshold_usd: f64,
+        cny_per_usd: f64,
+    ) -> AccountBalanceSnapshot {
+        let rec = self.entries.get(&account.id);
+        let revision = rec
+            .map(|r| r.revision)
+            .unwrap_or_else(|| self.revision_for(&account.id));
+        build_snapshot(
+            account,
+            group_name,
+            rec.map(|r| &r.balance),
+            revision,
+            &self.instance_id,
+            self.started_at_ms,
+            threshold_usd,
+            cny_per_usd,
+        )
+    }
+}
+
 /// 批量刷新余额响应载荷。
 #[derive(Debug, Clone, Serialize)]
 pub struct BalanceRefreshResult {
     pub balances: Vec<AccountBalanceSnapshot>,
     pub refreshed_at: i64,
+    pub instance_id: String,
+    pub started_at_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -140,11 +207,14 @@ struct BalanceCacheState {
 /// 线程安全的内存余额缓存，供盈利体检非阻塞读取。
 ///
 /// 内置：
+/// - 进程级唯一 `instance_id` + `started_at_ms`（重启后前端可识别新实例）；
 /// - 缓存级单调递增的 `AtomicU64` 修订号（永不随 `retain` 或失效重置，避免停用/删除/重启用
 ///   引发旧在途请求覆盖新刷新结果）；
 /// - 按账号与全局失效水位线 + 源配置指纹双重校验；
 /// - 进程级共享并发信号量（后台 + 手动批量 + 单号合计 ≤ `MAX_CONCURRENT_BALANCE_REFRESHES`）。
 pub struct BalanceCache {
+    instance_id: String,
+    started_at_ms: i64,
     global_seq: AtomicU64,
     state: RwLock<BalanceCacheState>,
     semaphore: Arc<tokio::sync::Semaphore>,
@@ -152,7 +222,11 @@ pub struct BalanceCache {
 
 impl Default for BalanceCache {
     fn default() -> Self {
+        let started_at_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         Self {
+            instance_id: ulid::Ulid::generate().to_string(),
+            started_at_ms,
             global_seq: AtomicU64::new(1),
             state: RwLock::new(BalanceCacheState::default()),
             semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -163,6 +237,14 @@ impl Default for BalanceCache {
 }
 
 impl BalanceCache {
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
     /// 分配一个缓存级严格单调递增的刷新修订号（从 1 起，永不重置）。
     pub fn begin_refresh(&self, _account_id: &str) -> u64 {
         self.global_seq.fetch_add(1, Ordering::Relaxed)
@@ -215,6 +297,42 @@ impl BalanceCache {
         guard.global_fence = guard.global_fence.max(fence);
     }
 
+    /// 返回该账号当前失效墓碑水位线（未失效且无缓存时为 `0`）。
+    pub fn tombstone_revision(&self, account_id: &str) -> u64 {
+        let guard = crate::sync::read(&self.state);
+        guard
+            .applied_gen
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+            .max(guard.global_fence)
+    }
+
+    /// 导出只读快照视图（含 `instance_id`、`started_at_ms` 与失效墓碑水位线）。
+    pub fn view(&self) -> BalanceCacheView {
+        let guard = crate::sync::read(&self.state);
+        let entries = guard
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    BalanceCacheRecord {
+                        balance: entry.balance.clone(),
+                        revision: entry.revision,
+                    },
+                )
+            })
+            .collect();
+        BalanceCacheView {
+            instance_id: self.instance_id.clone(),
+            started_at_ms: self.started_at_ms,
+            entries,
+            applied_gen: guard.applied_gen.clone(),
+            global_fence: guard.global_fence,
+        }
+    }
+
     /// 获取全局共享的余额刷新并发许可。
     pub async fn acquire_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
         Arc::clone(&self.semaphore)
@@ -246,19 +364,7 @@ impl BalanceCache {
     }
 
     pub fn snapshot(&self) -> HashMap<String, BalanceCacheRecord> {
-        crate::sync::read(&self.state)
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                (
-                    id.clone(),
-                    BalanceCacheRecord {
-                        balance: entry.balance.clone(),
-                        revision: entry.revision,
-                    },
-                )
-            })
-            .collect()
+        self.view().entries
     }
 
     /// 仅移除非活跃账号的缓存条目，绝不重置 `global_seq` / `global_fence` / `applied_gen` 水位线。
@@ -310,11 +416,14 @@ pub async fn current_cny_per_usd(state: &SharedState) -> f64 {
 }
 
 /// 把账号元数据与可选缓存条目标注成前端快照。
+#[allow(clippy::too_many_arguments)]
 pub fn build_snapshot(
     account: &Account,
     group_name: &str,
     cached: Option<&CachedBalance>,
     revision: u64,
+    instance_id: &str,
+    started_at_ms: i64,
     threshold_usd: f64,
     cny_per_usd: f64,
 ) -> AccountBalanceSnapshot {
@@ -344,6 +453,8 @@ pub fn build_snapshot(
                 is_low,
                 fetched_at: Some(entry.fetched_at),
                 revision,
+                instance_id: instance_id.to_string(),
+                started_at_ms,
             }
         }
         None => AccountBalanceSnapshot {
@@ -360,7 +471,71 @@ pub fn build_snapshot(
             reason: "等待查询".into(),
             is_low: false,
             fetched_at: None,
-            revision: 0,
+            revision,
+            instance_id: instance_id.to_string(),
+            started_at_ms,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_from_meta(
+    account: &ProbeAccountMeta,
+    group_name: &str,
+    cached: Option<&CachedBalance>,
+    revision: u64,
+    instance_id: &str,
+    started_at_ms: i64,
+    threshold_usd: f64,
+    cny_per_usd: f64,
+) -> AccountBalanceSnapshot {
+    let threshold = normalize_threshold(threshold_usd);
+    let group_id = account.group_id.clone().unwrap_or_default();
+    match cached {
+        Some(entry) => {
+            let is_low = entry.status == "ok"
+                && entry
+                    .amount
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(|val| balance_to_usd(val, &entry.unit, cny_per_usd))
+                    .is_some_and(|usd| usd < threshold);
+            AccountBalanceSnapshot {
+                account_id: account.id.clone(),
+                account_name: account.name.clone(),
+                group_id,
+                group_name: group_name.to_string(),
+                status: entry.status.clone(),
+                amount: entry.amount.clone(),
+                used_amount: entry.used_amount.clone(),
+                quota_limit: entry.quota_limit.clone(),
+                unit: entry.unit.clone(),
+                scope: entry.scope.clone(),
+                reason: entry.reason.clone(),
+                is_low,
+                fetched_at: Some(entry.fetched_at),
+                revision,
+                instance_id: instance_id.to_string(),
+                started_at_ms,
+            }
+        }
+        None => AccountBalanceSnapshot {
+            account_id: account.id.clone(),
+            account_name: account.name.clone(),
+            group_id,
+            group_name: group_name.to_string(),
+            status: "pending".into(),
+            amount: None,
+            used_amount: None,
+            quota_limit: None,
+            unit: "USD".into(),
+            scope: String::new(),
+            reason: "等待查询".into(),
+            is_low: false,
+            fetched_at: None,
+            revision,
+            instance_id: instance_id.to_string(),
+            started_at_ms,
         },
     }
 }
@@ -423,9 +598,44 @@ fn validate_credential_transport(url: &Url, allow_private: bool) -> Result<(), &
     })
 }
 
+/// 同一 SQLite 读事务快照内读取出的最小账号元数据。
+#[derive(Debug, Clone)]
+struct ProbeAccountMeta {
+    id: String,
+    group_id: Option<String>,
+    name: String,
+    base_url: String,
+    management_url: Option<String>,
+    multiplier_mode: MultiplierMode,
+    new_api_user_id: Option<String>,
+    allow_private_network: bool,
+}
+
+impl ProbeAccountMeta {
+    fn from_account(account: &Account) -> Self {
+        Self {
+            id: account.id.clone(),
+            group_id: account.group_id.clone(),
+            name: account.name.clone(),
+            base_url: account.base_url.clone(),
+            management_url: account.management_url.clone(),
+            multiplier_mode: account.multiplier_mode,
+            new_api_user_id: account.new_api_user_id.clone(),
+            allow_private_network: account.allow_private_network,
+        }
+    }
+
+    fn management_url(&self) -> &str {
+        self.management_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.base_url)
+    }
+}
+
 /// 单次余额探测绑定的一致的账号快照、凭据与源配置指纹（不含明文凭据）。
 struct ProbeSnapshot {
-    account: Account,
+    account: ProbeAccountMeta,
     api_key: Option<String>,
     new_api_creds: Option<(String, String)>,
     sub2api_session: Option<SiteSessionBearer>,
@@ -433,7 +643,7 @@ struct ProbeSnapshot {
 }
 
 fn compute_source_fingerprint(
-    account: &Account,
+    account: &ProbeAccountMeta,
     api_key: Option<&str>,
     new_api_creds: Option<&(String, String)>,
     sub2api_session: Option<&SiteSessionBearer>,
@@ -471,65 +681,256 @@ fn compute_source_fingerprint(
     hex::encode(hasher.finalize())
 }
 
+struct ConsistentReadSnapshot {
+    account: ProbeAccountMeta,
+    api_key: Option<String>,
+    new_api_creds: Option<(String, String)>,
+    sub2api_site_ref: Option<(String, i64)>,
+}
+
+async fn find_sub2api_site_ref_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    raw_url: &str,
+) -> anyhow::Result<Option<(String, i64)>> {
+    let canonical = canonical_sub2api_site_key(raw_url);
+    let normalized = normalize_sub2api_site(raw_url);
+    if let Some((base_url, generation)) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT base_url, generation FROM sub2api_sites WHERE base_url = ?",
+    )
+    .bind(&canonical)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Ok(Some((base_url, generation)));
+    }
+    if normalized != canonical
+        && let Some((base_url, generation)) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT base_url, generation FROM sub2api_sites WHERE base_url = ?",
+        )
+        .bind(&normalized)
+        .fetch_optional(&mut **tx)
+        .await?
+    {
+        return Ok(Some((base_url, generation)));
+    }
+    let apex_key = derive_apex_origin(&canonical).map(|o| normalize_sub2api_site(&o));
+    if let Some(ref apex) = apex_key
+        && let Some((base_url, generation)) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT base_url, generation FROM sub2api_sites WHERE base_url = ?",
+        )
+        .bind(apex)
+        .fetch_optional(&mut **tx)
+        .await?
+    {
+        return Ok(Some((base_url, generation)));
+    }
+    let rows =
+        sqlx::query("SELECT base_url, generation, alias_urls FROM sub2api_sites ORDER BY base_url")
+            .fetch_all(&mut **tx)
+            .await?;
+    for row in rows {
+        let base_url: String = row.try_get("base_url")?;
+        let generation: i64 = row.try_get("generation")?;
+        let alias_raw: Option<String> = row.try_get("alias_urls")?;
+        let Some(text) = alias_raw.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let aliases: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+        if aliases.iter().any(|raw| {
+            let alias = canonical_sub2api_site_key(raw);
+            alias == canonical
+                || alias == normalized
+                || apex_key.as_deref().is_some_and(|a| alias == a)
+        }) {
+            return Ok(Some((base_url, generation)));
+        }
+    }
+    Ok(None)
+}
+
+/// 在单个 SQLite 只读事务快照内原子读取账号、首把启用 API Key、New API 令牌与匹配的
+/// Sub2API 站点 `(base_url, generation)`，彻底消除跨事务混用旧 URL 与新密钥的风险（CWE-200）。
+async fn read_consistent_account_credentials(
+    state: &SharedState,
+    account_id: &str,
+) -> anyhow::Result<Option<ConsistentReadSnapshot>> {
+    let mut tx = state.store.reader_pool().begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT a.id, a.group_id, a.name, a.base_url, m.management_url,
+                a.multiplier_mode, a.new_api_user_id, a.allow_private_network, a.enabled
+         FROM upstream_accounts a
+         LEFT JOIN account_management_urls m ON m.account_id = a.id
+         WHERE a.id = ?",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let enabled: bool = row.try_get("enabled")?;
+    if !enabled {
+        return Ok(None);
+    }
+    let mode_raw: String = row.try_get("multiplier_mode")?;
+    let multiplier_mode =
+        MultiplierMode::parse(&mode_raw).ok_or_else(|| anyhow::anyhow!("无法识别的倍率模式"))?;
+    let account = ProbeAccountMeta {
+        id: row.try_get("id")?,
+        group_id: row.try_get("group_id")?,
+        name: row.try_get("name")?,
+        base_url: row.try_get("base_url")?,
+        management_url: row.try_get("management_url")?,
+        multiplier_mode,
+        new_api_user_id: row.try_get("new_api_user_id")?,
+        allow_private_network: row.try_get("allow_private_network")?,
+    };
+
+    // 首把启用的非空 API Key。
+    let sealed_keys: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT sealed_key FROM upstream_account_keys
+         WHERE account_id = ? AND enabled = 1
+         ORDER BY created_at, id",
+    )
+    .bind(&account.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut api_key = None;
+    for sealed in sealed_keys {
+        if let Ok(plain) = state.cipher.open(&sealed)
+            && let Ok(text) = String::from_utf8(plain.to_vec())
+            && !text.trim().is_empty()
+        {
+            api_key = Some(text);
+            break;
+        }
+    }
+
+    // 账号级或站点级 New API 凭据（与 `refresh::new_api_credentials` 保持一致）。
+    let new_api_creds = if account.multiplier_mode != MultiplierMode::Sub2Api {
+        let acct_sealed: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT new_api_token FROM upstream_secrets WHERE account_id = ?")
+                .bind(&account.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        if let Some(sealed) = acct_sealed {
+            let uid = account
+                .new_api_user_id
+                .clone()
+                .filter(|id| !id.trim().is_empty());
+            if let (Ok(plain), Some(uid)) = (state.cipher.open(&sealed), uid)
+                && let Ok(tok) = String::from_utf8(plain.to_vec())
+                && !tok.trim().is_empty()
+            {
+                Some((tok, uid))
+            } else {
+                None
+            }
+        } else {
+            let site_key = account
+                .management_url()
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let site_row = sqlx::query_as::<_, (String, Vec<u8>)>(
+                "SELECT user_id, sealed_token FROM new_api_sites WHERE base_url = ?",
+            )
+            .bind(&site_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((site_uid, sealed)) = site_row
+                && let Ok(plain) = state.cipher.open(&sealed)
+                && let Ok(tok) = String::from_utf8(plain.to_vec())
+                && !tok.trim().is_empty()
+            {
+                let uid = account
+                    .new_api_user_id
+                    .clone()
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or(site_uid);
+                (!uid.trim().is_empty()).then_some((tok, uid))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 同一读事务内绑定匹配的 Sub2API 站点根地址与 generation。
+    let sub2api_site_ref = if account.multiplier_mode != MultiplierMode::NewApi {
+        let first = find_sub2api_site_ref_in_tx(&mut tx, account.management_url()).await?;
+        if first.is_some() || account.management_url() == account.base_url {
+            first
+        } else {
+            find_sub2api_site_ref_in_tx(&mut tx, &account.base_url).await?
+        }
+    } else {
+        None
+    };
+
+    // 只读事务在任何网络请求前结束，绝不跨 I/O 持有连接。
+    let _ = tx.commit().await;
+    Ok(Some(ConsistentReadSnapshot {
+        account,
+        api_key,
+        new_api_creds,
+        sub2api_site_ref,
+    }))
+}
+
 async fn load_probe_snapshot(
     state: &SharedState,
     account_id: &str,
     allow_session_refresh: bool,
 ) -> Option<ProbeSnapshot> {
-    let account = state
-        .store
-        .account(account_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|a| a.enabled)?;
-    let refresh_ctx = refresh::Context {
-        store: state.store.clone(),
-        cipher: state.cipher.clone(),
-        upstream: state.upstream.clone(),
-        registry: Arc::clone(&state.runtime.multipliers),
-    };
-    let api_key = match refresh::account_api_key(&refresh_ctx, &account).await {
-        Ok(k) => k,
+    let read_snap = match read_consistent_account_credentials(state, account_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
         Err(err) => {
-            tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "解密账号 API Key 失败");
-            None
+            tracing::debug!(account_id = %account_id, error = %sanitize_reason(&err.to_string(), &[]), "读取一致性余额探测快照失败");
+            return None;
         }
     };
-    let new_api_creds = if account.multiplier_mode != MultiplierMode::Sub2Api {
-        match refresh::new_api_credentials(&refresh_ctx, &account).await {
-            Ok(creds) => creds,
-            Err(err) => {
-                tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "读取 New API 凭据失败，降级使用 API Key 探测");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let sub2api_session = if account.multiplier_mode != MultiplierMode::NewApi {
-        match resolve_sub2api_session_for_balance(state, &account, allow_session_refresh, None)
-            .await
+
+    // 仅当解析出的站点地址与代次仍与读事务快照完全一致时才采用该会话令牌。
+    let sub2api_session = if let Some((expected_base, expected_gen)) = read_snap.sub2api_site_ref {
+        match sub2api_session::resolve_site_session_bearer(
+            state,
+            &expected_base,
+            read_snap.account.allow_private_network,
+            allow_session_refresh,
+            None,
+        )
+        .await
         {
-            Ok(sess) => sess,
+            Ok(Some(sess))
+                if sess.site_base_url == expected_base && sess.generation == expected_gen =>
+            {
+                Some(sess)
+            }
+            Ok(Some(_)) => None,
+            Ok(None) => None,
             Err(err) => {
-                tracing::debug!(account_id = %account.id, error = %sanitize_reason(&err.to_string(), &[]), "读取 Sub2API 站点会话失败，降级使用其他协议探测");
+                tracing::debug!(account_id = %read_snap.account.id, error = %sanitize_reason(&err.to_string(), &[]), "读取 Sub2API 站点会话失败，降级使用其他协议探测");
                 None
             }
         }
     } else {
         None
     };
+
     let fingerprint = compute_source_fingerprint(
-        &account,
-        api_key.as_deref(),
-        new_api_creds.as_ref(),
+        &read_snap.account,
+        read_snap.api_key.as_deref(),
+        read_snap.new_api_creds.as_ref(),
         sub2api_session.as_ref(),
     );
     Some(ProbeSnapshot {
-        account,
-        api_key,
-        new_api_creds,
+        account: read_snap.account,
+        api_key: read_snap.api_key,
+        new_api_creds: read_snap.new_api_creds,
         sub2api_session,
         fingerprint,
     })
@@ -539,15 +940,18 @@ async fn refresh_account_inner(
     state: &SharedState,
     account: &Account,
     revision: u64,
-    threshold_usd: f64,
-    cny_per_usd: f64,
     allow_session_refresh: bool,
-) -> (Account, CachedBalance, u64) {
+) -> (ProbeAccountMeta, CachedBalance, u64) {
     let _permit = state.runtime.balances.acquire_permit().await;
-    // 获取并发许可后再重读同一份最新账号与凭据快照，绑定目标 URL 与凭据。
+    // 获取并发许可后再在单个 SQLite 只读事务快照内重读账号与凭据，绑定目标 URL 与凭据。
     let Some(snap) = load_probe_snapshot(state, &account.id, allow_session_refresh).await else {
         state.runtime.balances.invalidate(&account.id);
-        return (account.clone(), unavailable("账号已停用或不存在"), 0);
+        let tombstone = state.runtime.balances.tombstone_revision(&account.id);
+        return (
+            ProbeAccountMeta::from_account(account),
+            unavailable("账号已停用或不存在"),
+            tombstone,
+        );
     };
 
     let bal = probe_account_snapshot(state, &snap, allow_session_refresh).await;
@@ -565,10 +969,12 @@ async fn refresh_account_inner(
         );
     }
 
-    let _ = (threshold_usd, cny_per_usd);
     match state.runtime.balances.get_record(&snap.account.id) {
         Some(rec) => (snap.account, rec.balance, rec.revision),
-        None => (snap.account, bal, 0),
+        None => {
+            let tombstone = state.runtime.balances.tombstone_revision(&snap.account.id);
+            (snap.account, bal, tombstone)
+        }
     }
 }
 
@@ -581,7 +987,7 @@ pub async fn refresh_account(
 ) -> AccountBalanceSnapshot {
     let revision = state.runtime.balances.begin_refresh(&account.id);
     let (fresh_acc, latest, applied_rev) =
-        refresh_account_inner(state, account, revision, threshold_usd, cny_per_usd, true).await;
+        refresh_account_inner(state, account, revision, true).await;
     let config = state.config.current();
     let group_name = fresh_acc
         .group_id
@@ -594,12 +1000,15 @@ pub async fn refresh_account(
                 .map(|g| g.group.name.as_str())
         })
         .unwrap_or("");
-    let cached = (applied_rev > 0).then_some(&latest);
-    build_snapshot(
+    let has_entry = state.runtime.balances.get_record(&fresh_acc.id).is_some();
+    let cached = has_entry.then_some(&latest);
+    build_snapshot_from_meta(
         &fresh_acc,
         group_name,
         cached,
         applied_rev,
+        state.runtime.balances.instance_id(),
+        state.runtime.balances.started_at_ms(),
         threshold_usd,
         cny_per_usd,
     )
@@ -639,20 +1048,10 @@ pub async fn refresh_all_enabled(
         })
         .collect();
 
-    let results: Vec<(Account, CachedBalance, u64)> =
+    let results: Vec<(ProbeAccountMeta, CachedBalance, u64)> =
         stream::iter(planned.into_iter().map(|(acc, revision)| {
             let state = Arc::clone(state);
-            async move {
-                refresh_account_inner(
-                    &state,
-                    &acc,
-                    revision,
-                    threshold_usd,
-                    cny_per_usd,
-                    allow_session_refresh,
-                )
-                .await
-            }
+            async move { refresh_account_inner(&state, &acc, revision, allow_session_refresh).await }
         }))
         .buffer_unordered(MAX_CONCURRENT_BALANCE_REFRESHES)
         .collect()
@@ -667,6 +1066,7 @@ pub async fn refresh_all_enabled(
         state.runtime.balances.retain(&latest_live);
     }
 
+    let view = state.runtime.balances.view();
     let config = state.config.current();
     let group_names: HashMap<&str, &str> = config
         .groups
@@ -681,11 +1081,18 @@ pub async fn refresh_all_enabled(
                 .as_deref()
                 .and_then(|gid| group_names.get(gid).copied())
                 .unwrap_or("");
-            build_snapshot(
+            let rec = view.entries.get(&acc.id);
+            let cached = rec
+                .map(|r| &r.balance)
+                .or_else(|| (*rev > 0 && rec.is_some()).then_some(bal));
+            let snapshot_rev = rec.map_or(*rev, |r| r.revision);
+            build_snapshot_from_meta(
                 acc,
                 gname,
-                (*rev > 0).then_some(bal),
-                *rev,
+                cached,
+                snapshot_rev,
+                &view.instance_id,
+                view.started_at_ms,
                 threshold_usd,
                 cny_per_usd,
             )
@@ -696,6 +1103,8 @@ pub async fn refresh_all_enabled(
     Ok(BalanceRefreshResult {
         balances: snapshots,
         refreshed_at,
+        instance_id: view.instance_id,
+        started_at_ms: view.started_at_ms,
     })
 }
 
@@ -751,8 +1160,16 @@ async fn probe_account_snapshot(
         if allow_session_refresh
             && sess.can_refresh
             && res.status == Some(StatusCode::UNAUTHORIZED)
-            && let Ok(Some(refreshed)) =
-                resolve_sub2api_session_for_balance(state, account, true, Some(&sess.token)).await
+            && let Ok(Some(refreshed)) = sub2api_session::resolve_site_session_bearer(
+                state,
+                &sess.site_base_url,
+                account.allow_private_network,
+                true,
+                Some(&sess.token),
+            )
+            .await
+            && refreshed.site_base_url == sess.site_base_url
+            && refreshed.generation == sess.generation
         {
             extra_secret_storage = Some(refreshed.token.clone());
             let mut retry_secrets = all_secrets.clone();
@@ -815,38 +1232,6 @@ async fn probe_account_snapshot(
     }
     result.reason = sanitize_reason(&result.reason, &all_secrets);
     result
-}
-
-/// 复用 `sub2api_session::resolve_site_session_bearer`（共享 `PendingRotation`、
-/// 密封落库与 `generation` CAS 重试路径）。
-async fn resolve_sub2api_session_for_balance(
-    state: &SharedState,
-    account: &Account,
-    allow_refresh: bool,
-    failed_token: Option<&str>,
-) -> anyhow::Result<Option<SiteSessionBearer>> {
-    if let Some(hit) = sub2api_session::resolve_site_session_bearer(
-        state,
-        account.management_url(),
-        account.allow_private_network,
-        allow_refresh,
-        failed_token,
-    )
-    .await?
-    {
-        return Ok(Some(hit));
-    }
-    if account.management_url() != account.base_url {
-        return sub2api_session::resolve_site_session_bearer(
-            state,
-            &account.base_url,
-            account.allow_private_network,
-            allow_refresh,
-            failed_token,
-        )
-        .await;
-    }
-    Ok(None)
 }
 
 /// 保留反向代理挂载前缀（如 `/proxy/v1`）并拼接 `/api/v1/auth/me`。
@@ -2129,6 +2514,8 @@ mod tests {
                 is_low,
                 fetched_at: (status != "pending").then_some(100),
                 revision: u64::from(status != "pending"),
+                instance_id: "inst-test".into(),
+                started_at_ms: 1_000,
             }
         };
         let mut items = vec![
@@ -2200,7 +2587,7 @@ mod tests {
             model_synced_at: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
         };
-        assert!(build_snapshot(&acc, "G", Some(&s2a), 1, 10.0, 7.2).is_low);
+        assert!(build_snapshot(&acc, "G", Some(&s2a), 1, "inst", 1, 10.0, 7.2).is_low);
 
         // ¥50 CNY ÷ 7.2 ≈ $6.94 < $10 → 低余额；¥100 RMB ÷ 7.2 ≈ $13.89 >= $10 → 正常。
         let cny_low = CachedBalance {
@@ -2215,7 +2602,7 @@ mod tests {
             fetched_at: 100,
         };
         assert!(
-            build_snapshot(&acc, "G", Some(&cny_low), 2, 10.0, 7.2).is_low,
+            build_snapshot(&acc, "G", Some(&cny_low), 2, "inst", 1, 10.0, 7.2).is_low,
             "CNY 50 at 7.2 should convert to ~6.94 USD (< 10)"
         );
         let rmb_ok = CachedBalance {
@@ -2223,7 +2610,7 @@ mod tests {
             unit: "RMB".into(),
             ..cny_low.clone()
         };
-        assert!(!build_snapshot(&acc, "G", Some(&rmb_ok), 3, 10.0, 7.2).is_low);
+        assert!(!build_snapshot(&acc, "G", Some(&rmb_ok), 3, "inst", 1, 10.0, 7.2).is_low);
 
         let eur_bal = CachedBalance {
             amount: Some("5.00".into()),
@@ -2231,7 +2618,7 @@ mod tests {
             ..cny_low.clone()
         };
         assert!(
-            !build_snapshot(&acc, "G", Some(&eur_bal), 4, 10.0, 7.2).is_low,
+            !build_snapshot(&acc, "G", Some(&eur_bal), 4, "inst", 1, 10.0, 7.2).is_low,
             "unsupported non-USD/CNY unit must skip USD threshold comparison"
         );
         let empty_unit_bal = CachedBalance {
@@ -2239,7 +2626,155 @@ mod tests {
             unit: String::new(),
             ..cny_low
         };
-        assert!(build_snapshot(&acc, "G", Some(&empty_unit_bal), 5, 10.0, 7.2).is_low);
+        assert!(build_snapshot(&acc, "G", Some(&empty_unit_bal), 5, "inst", 1, 10.0, 7.2).is_low);
+    }
+
+    #[test]
+    fn tombstone_revision_and_instance_id_on_invalidated_pending_snapshots() {
+        let cache = BalanceCache::default();
+        assert!(!cache.instance_id().is_empty());
+        assert!(cache.started_at_ms() > 0);
+
+        let acc = Account {
+            id: "acc-tomb".into(),
+            group_id: Some("g1".into()),
+            name: "墓碑号".into(),
+            base_url: "https://example.com".into(),
+            management_url: None,
+            preferred_protocol: crate::domain::Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: crate::domain::Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: crate::domain::Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        // 从未失效/刷新过的账号 revision 为 0。
+        let init_snap = cache.view().build_snapshot(&acc, "G", 10.0, 7.2);
+        assert_eq!(init_snap.status, "pending");
+        assert_eq!(init_snap.revision, 0);
+        assert_eq!(init_snap.instance_id, cache.instance_id());
+        assert_eq!(init_snap.started_at_ms, cache.started_at_ms());
+
+        let rev = cache.begin_refresh(&acc.id);
+        assert!(cache.put_if_current(
+            acc.id.clone(),
+            rev,
+            "fp".into(),
+            CachedBalance {
+                status: "ok".into(),
+                amount: Some("50.00".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "account".into(),
+                source_protocol: "sub2api_auth_me".into(),
+                reason: String::new(),
+                fetched_at: 100,
+            },
+        ));
+        cache.invalidate(&acc.id);
+        let tomb = cache.view().build_snapshot(&acc, "G", 10.0, 7.2);
+        assert_eq!(tomb.status, "pending");
+        assert!(
+            tomb.revision > rev,
+            "失效后的 pending 快照必须携带更高墓碑修订号"
+        );
+
+        cache.invalidate_all();
+        let global_tomb = cache.view().build_snapshot(&acc, "G", 10.0, 7.2);
+        assert_eq!(global_tomb.status, "pending");
+        assert!(global_tomb.revision > tomb.revision);
+    }
+
+    #[tokio::test]
+    async fn read_consistent_account_credentials_reads_single_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let group = crate::domain::Group {
+            id: "g_snap".into(),
+            name: "Snap".into(),
+            key_prefix: "ak_s".into(),
+            key_digest_hex: "2".repeat(64),
+            multiplier_limit: crate::domain::Multiplier::ONE,
+            weights: crate::domain::SchedulingWeights::default(),
+            queue_capacity: 10,
+            max_wait_secs: 0,
+            allow_degrade: false,
+            allow_managed_background: false,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: true,
+            call_price_limit: None,
+            per_call_lowest_price_first: false,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let acc = Account {
+            id: "a_snap".into(),
+            group_id: Some("g_snap".into()),
+            name: "快照号".into(),
+            base_url: "https://snap.example.com".into(),
+            management_url: None,
+            preferred_protocol: crate::domain::Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: crate::domain::Multiplier::ONE,
+            multiplier_mode: MultiplierMode::NewApi,
+            manual_multiplier: crate::domain::Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: Some("42".into()),
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let sealed_key = state.cipher.seal(b"sk-consistent-key").unwrap();
+        let sealed_na = state.cipher.seal(b"na-consistent-token").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.insert_group(&group).await.unwrap();
+        tx.insert_account(&acc, Some(&sealed_na)).await.unwrap();
+        tx.replace_account_keys(
+            &acc.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "k1".into(),
+                label: "主密钥".into(),
+                sealed_key,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let snap = read_consistent_account_credentials(&state, &acc.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.account.base_url, "https://snap.example.com");
+        assert_eq!(snap.api_key.as_deref(), Some("sk-consistent-key"));
+        assert_eq!(
+            snap.new_api_creds,
+            Some(("na-consistent-token".into(), "42".into()))
+        );
     }
 
     #[test]
@@ -2367,7 +2902,7 @@ mod tests {
             "https://gateway.example.com/proxy/v1/api/v1/auth/me"
         );
 
-        let mut acc = Account {
+        let acc = Account {
             id: "a1".into(),
             group_id: Some("g1".into()),
             name: "测试号".into(),
@@ -2405,12 +2940,13 @@ mod tests {
             generation: 2,
             ..sess_a.clone()
         };
-        let fp1 = compute_source_fingerprint(&acc, Some("sk-1"), None, Some(&sess_a));
-        let fp_rot = compute_source_fingerprint(&acc, Some("sk-1"), None, Some(&sess_rotated));
-        let fp_rep = compute_source_fingerprint(&acc, Some("sk-1"), None, Some(&sess_replaced));
-        let fp_key = compute_source_fingerprint(&acc, Some("sk-2"), None, Some(&sess_a));
-        acc.base_url = "https://other.example.com".into();
-        let fp_url = compute_source_fingerprint(&acc, Some("sk-1"), None, Some(&sess_a));
+        let mut meta = ProbeAccountMeta::from_account(&acc);
+        let fp1 = compute_source_fingerprint(&meta, Some("sk-1"), None, Some(&sess_a));
+        let fp_rot = compute_source_fingerprint(&meta, Some("sk-1"), None, Some(&sess_rotated));
+        let fp_rep = compute_source_fingerprint(&meta, Some("sk-1"), None, Some(&sess_replaced));
+        let fp_key = compute_source_fingerprint(&meta, Some("sk-2"), None, Some(&sess_a));
+        meta.base_url = "https://other.example.com".into();
+        let fp_url = compute_source_fingerprint(&meta, Some("sk-1"), None, Some(&sess_a));
         assert_eq!(
             fp1, fp_rot,
             "normal token rotation must preserve fingerprint"

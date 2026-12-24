@@ -89,17 +89,63 @@ function pickInitialFilter(report: ProfitAuditReport): ProfitFilter {
   return "all";
 }
 
+interface BalanceServerInstance {
+  id: string;
+  startedAtMs: number;
+}
+
 function balanceRevision(snap: AccountBalanceSnapshot): number {
   return typeof snap.revision === "number" && Number.isFinite(snap.revision)
     ? snap.revision
     : 0;
 }
 
+function balanceInstance(
+  snap: AccountBalanceSnapshot,
+): BalanceServerInstance | null {
+  if (!snap.instance_id) return null;
+  const startedAtMs =
+    typeof snap.started_at_ms === "number" &&
+    Number.isFinite(snap.started_at_ms)
+      ? snap.started_at_ms
+      : 0;
+  return { id: snap.instance_id, startedAtMs };
+}
+
+function resolveServerInstance(
+  current: BalanceServerInstance | null,
+  incomingList: AccountBalanceSnapshot[],
+): {
+  status: "same" | "switched" | "stale";
+  next: BalanceServerInstance | null;
+} {
+  let candidate: BalanceServerInstance | null = null;
+  for (const snap of incomingList) {
+    const inst = balanceInstance(snap);
+    if (!inst) continue;
+    if (!candidate || inst.startedAtMs >= candidate.startedAtMs) {
+      candidate = inst;
+    }
+  }
+  if (!candidate) return { status: "same", next: current };
+  if (!current) return { status: "switched", next: candidate };
+  if (candidate.id === current.id) return { status: "same", next: current };
+  if (candidate.startedAtMs >= current.startedAtMs) {
+    return { status: "switched", next: candidate };
+  }
+  return { status: "stale", next: current };
+}
+
+function pendingAutoRefreshKey(snap: AccountBalanceSnapshot): string {
+  const inst = snap.instance_id ?? "default";
+  return `${inst}:${snap.account_id}:${balanceRevision(snap)}`;
+}
+
 /**
- * 统一按服务端单调 `revision` 判断是否采纳新余额快照：
- * - `incomingRev > existingRev` 一定采纳（同一秒内刷新也生效）；
- * - `incomingRev < existingRev` 一定丢弃；
- * - `pending` / `revision === 0` 绝不覆盖 `revision > 0` 的已得结果；
+ * 统一按服务端实例与单调 `revision` 判断是否采纳新余额快照：
+ * - 不同 `instance_id`：仅采纳启动时间不早于当前实例的新实例，丢弃旧实例迟到响应；
+ * - 同一 `instance_id`：`incomingRev > existingRev` 一定采纳（含失效墓碑 `pending`），
+ *   `incomingRev < existingRev` 一定丢弃，`incomingRev === existingRev` 时 `pending` 不覆盖非 `pending`；
  * - 若新旧双方均为无修订号的旧响应（都为 0），仅在显式主动刷新且未回退为 `pending` 时按前端 seq 采纳。
  */
 function shouldAcceptIncomingBalance(
@@ -108,6 +154,11 @@ function shouldAcceptIncomingBalance(
   activeRefreshTieBreak?: { startedSeq: number; prevSeq: number },
 ): boolean {
   if (!existing) return true;
+  const existingInst = balanceInstance(existing);
+  const incomingInst = balanceInstance(incoming);
+  if (existingInst && incomingInst && existingInst.id !== incomingInst.id) {
+    return incomingInst.startedAtMs >= existingInst.startedAtMs;
+  }
   const existingRev = balanceRevision(existing);
   const incomingRev = balanceRevision(incoming);
   if (incomingRev > existingRev) return true;
@@ -314,7 +365,8 @@ export function ProfitOverview({
   const hasReportRef = useRef(false);
   hasReportRef.current = report !== null;
   const userPickedFilterRef = useRef(false);
-  const autoBalanceTriggeredRef = useRef(false);
+  const activeInstanceRef = useRef<BalanceServerInstance | null>(null);
+  const autoRefreshedPendingKeysRef = useRef<Set<string>>(new Set());
   const balanceSeqRef = useRef(0);
   const accountBalanceSeqRef = useRef<Map<string, number>>(new Map());
   const latestBalancesRef = useRef<AccountBalanceSnapshot[]>([]);
@@ -332,7 +384,11 @@ export function ProfitOverview({
   }, []);
 
   const refreshAllBalances = useCallback(
-    async (options?: { silentSuccess?: boolean; isAuto?: boolean }) => {
+    async (options?: {
+      silentSuccess?: boolean;
+      isAuto?: boolean;
+      pendingKeys?: string[];
+    }) => {
       if (options?.isAuto && balancesRefreshingRef.current) return;
       const startedSeq = ++balanceSeqRef.current;
       const requestedThreshold = balanceThresholdRef.current;
@@ -342,6 +398,19 @@ export function ProfitOverview({
       try {
         const res = await api.refreshBalances(requestedThreshold);
         if (!mountedRef.current) return;
+        const instCheck = resolveServerInstance(
+          activeInstanceRef.current,
+          res.balances,
+        );
+        if (instCheck.status === "stale") {
+          return;
+        }
+        const instanceSwitched = instCheck.status === "switched";
+        if (instanceSwitched) {
+          activeInstanceRef.current = instCheck.next;
+          accountBalanceSeqRef.current.clear();
+          autoRefreshedPendingKeysRef.current.clear();
+        }
         const threshold = balanceThresholdRef.current;
         const incomingById = new Map(
           res.balances.map((b) => [b.account_id, b]),
@@ -352,8 +421,9 @@ export function ProfitOverview({
         const acceptedIds = res.balances.filter((incoming) => {
           const existing = currentById.get(incoming.account_id);
           if (!existing) return false;
-          const prevSeq =
-            accountBalanceSeqRef.current.get(incoming.account_id) ?? 0;
+          const prevSeq = instanceSwitched
+            ? 0
+            : (accountBalanceSeqRef.current.get(incoming.account_id) ?? 0);
           return shouldAcceptIncomingBalance(existing, incoming, {
             startedSeq,
             prevSeq,
@@ -368,8 +438,9 @@ export function ProfitOverview({
             if (!incoming) {
               return applyBalanceThreshold(existing, threshold, rate);
             }
-            const prevSeq =
-              accountBalanceSeqRef.current.get(existing.account_id) ?? 0;
+            const prevSeq = instanceSwitched
+              ? 0
+              : (accountBalanceSeqRef.current.get(existing.account_id) ?? 0);
             if (
               !shouldAcceptIncomingBalance(existing, incoming, {
                 startedSeq,
@@ -396,8 +467,10 @@ export function ProfitOverview({
         }
       } catch (cause) {
         if (!mountedRef.current) return;
-        if (options?.isAuto) {
-          autoBalanceTriggeredRef.current = false;
+        if (options?.pendingKeys) {
+          for (const key of options.pendingKeys) {
+            autoRefreshedPendingKeysRef.current.delete(key);
+          }
         }
         const msg = cause instanceof Error ? cause.message : "刷新余额失败";
         setBalanceError(msg);
@@ -429,7 +502,21 @@ export function ProfitOverview({
         balanceThresholdRef.current,
       );
       if (!mountedRef.current) return;
-      const prevSeq = accountBalanceSeqRef.current.get(accountId) ?? 0;
+      const instCheck = resolveServerInstance(activeInstanceRef.current, [
+        updatedRaw,
+      ]);
+      if (instCheck.status === "stale") {
+        return;
+      }
+      const instanceSwitched = instCheck.status === "switched";
+      if (instanceSwitched) {
+        activeInstanceRef.current = instCheck.next;
+        accountBalanceSeqRef.current.clear();
+        autoRefreshedPendingKeysRef.current.clear();
+      }
+      const prevSeq = instanceSwitched
+        ? 0
+        : (accountBalanceSeqRef.current.get(accountId) ?? 0);
       const existingSnap = latestBalancesRef.current.find(
         (item) => item.account_id === accountId,
       );
@@ -501,14 +588,31 @@ export function ProfitOverview({
       try {
         const next = await api.profitAudit(thinPct, balUsd);
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        const currentById = new Map(
-          latestBalancesRef.current.map((b) => [b.account_id, b]),
+        const instCheck = resolveServerInstance(
+          activeInstanceRef.current,
+          next.account_balances,
         );
-        const shouldAutoRefresh = next.account_balances.some((incoming) => {
-          if (incoming.status !== "pending") return false;
-          const existing = currentById.get(incoming.account_id);
-          return !existing || existing.status === "pending";
-        });
+        const balanceResponseStale = instCheck.status === "stale";
+        if (instCheck.status === "switched") {
+          activeInstanceRef.current = instCheck.next;
+          accountBalanceSeqRef.current.clear();
+          autoRefreshedPendingKeysRef.current.clear();
+        }
+        const pendingKeysToRefresh: string[] = [];
+        if (!balanceResponseStale) {
+          const currentById = new Map(
+            latestBalancesRef.current.map((b) => [b.account_id, b]),
+          );
+          for (const incoming of next.account_balances) {
+            if (incoming.status !== "pending") continue;
+            const existing = currentById.get(incoming.account_id);
+            if (!shouldAcceptIncomingBalance(existing, incoming)) continue;
+            const key = pendingAutoRefreshKey(incoming);
+            if (!autoRefreshedPendingKeysRef.current.has(key)) {
+              pendingKeysToRefresh.push(key);
+            }
+          }
+        }
         setReport((prev) => {
           const rate = next.cny_per_usd;
           const prevById = new Map(
@@ -520,7 +624,10 @@ export function ProfitOverview({
               if (!existing) {
                 return applyBalanceThreshold(incoming, balUsd, rate);
               }
-              if (!shouldAcceptIncomingBalance(existing, incoming)) {
+              if (
+                balanceResponseStale ||
+                !shouldAcceptIncomingBalance(existing, incoming)
+              ) {
                 return applyBalanceThreshold(
                   {
                     ...existing,
@@ -548,9 +655,15 @@ export function ProfitOverview({
           setFilter(pickInitialFilter(next));
           setCacheOnly(false);
         }
-        if (!autoBalanceTriggeredRef.current && shouldAutoRefresh) {
-          autoBalanceTriggeredRef.current = true;
-          void refreshAllBalances({ silentSuccess: true, isAuto: true });
+        if (pendingKeysToRefresh.length > 0 && !balancesRefreshingRef.current) {
+          for (const key of pendingKeysToRefresh) {
+            autoRefreshedPendingKeysRef.current.add(key);
+          }
+          void refreshAllBalances({
+            silentSuccess: true,
+            isAuto: true,
+            pendingKeys: pendingKeysToRefresh,
+          });
         }
       } catch (cause) {
         if (!mountedRef.current || seq !== requestSeqRef.current) return;

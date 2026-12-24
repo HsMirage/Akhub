@@ -409,6 +409,15 @@ async fn persist_pending_rotation(
     Err(err)
 }
 
+/// 仅按规范键做精确查询（不做主域回退与别名扫描）。
+async fn find_exact_sub2api_site(
+    state: &SharedState,
+    raw_key: &str,
+) -> Result<Option<Sub2ApiSiteRecord>> {
+    let canonical_target = canonical_sub2api_site_key(raw_key);
+    state.store.sub2api_site(&canonical_target).await
+}
+
 /// 按优先级匹配账号对应的 Sub2API 站点会话（调用方传入已规范化的 `site_key`）：
 ///
 /// 1. 精确匹配 `sub2api_sites.base_url`；
@@ -638,20 +647,21 @@ pub(crate) async fn resolve_site_session_bearer(
     allow_refresh: bool,
     failed_token: Option<&str>,
 ) -> Result<Option<SiteSessionBearer>> {
-    // 优先用保留挂载前缀的规范键精确匹配（如 `/proxy/v1`），未命中再剥离一次末尾 `/v1`。
+    // 1. 优先对保留挂载前缀的规范键（如 `/proxy/v1`）做精确匹配；
+    // 2. 再对剥离末尾 `/v1` 后的规范键（如 `/proxy`）做精确匹配；
+    // 3. 只有两次精确查找均未命中时，才回退到主域与别名匹配。
     let canonical = canonical_sub2api_site_key(raw_base_url);
-    let record = match find_matching_sub2api_site(state, &canonical).await? {
-        Some(rec) => rec,
-        None => {
-            let normalized = normalize_sub2api_site(raw_base_url);
-            if normalized == canonical {
-                return Ok(None);
-            }
-            let Some(rec) = find_matching_sub2api_site(state, &normalized).await? else {
-                return Ok(None);
-            };
-            rec
-        }
+    let normalized = normalize_sub2api_site(raw_base_url);
+    let record = if let Some(rec) = find_exact_sub2api_site(state, &canonical).await? {
+        rec
+    } else if normalized != canonical
+        && let Some(rec) = find_exact_sub2api_site(state, &normalized).await?
+    {
+        rec
+    } else if let Some(rec) = find_matching_sub2api_site(state, &canonical).await? {
+        rec
+    } else {
+        return Ok(None);
     };
     let site_url = reqwest::Url::parse(&record.base_url)?;
     validate_site_transport(&site_url, Some(allow_private))?;
@@ -1256,5 +1266,31 @@ mod tests {
             .unwrap();
         assert_eq!(local.token, "uak_static_local");
         assert!(!local.can_refresh);
+
+        // 精确路径 `/proxy` 必须优先于主域 `example.com` 回退（输入 `/proxy/v1`）。
+        let apex = "https://sub.prefer-exact.example.com";
+        let exact_path = "https://sub.prefer-exact.example.com/proxy";
+        let sealed_apex = state.cipher.seal(b"uak_apex").unwrap();
+        let sealed_exact = state.cipher.seal(b"uak_exact_proxy").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(apex, &sealed_apex, None, None, None)
+            .await
+            .unwrap();
+        tx.upsert_sub2api_site(exact_path, &sealed_exact, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let picked = resolve_site_session_bearer(
+            &state,
+            "https://sub.prefer-exact.example.com/proxy/v1",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(picked.site_base_url, exact_path);
+        assert_eq!(picked.token, "uak_exact_proxy");
     }
 }
