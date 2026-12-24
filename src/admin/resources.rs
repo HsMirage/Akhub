@@ -162,7 +162,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                 .waiting(&group.group.id, group.group.queue_capacity)
         })
         .sum();
-    let success_rate = (stats.total > 0).then(|| stats.success as f64 / stats.total as f64);
+    let success_rate = (stats.total > 0).then_some(stats.success as f64 / stats.total as f64);
 
     Ok(Json(json!({
         "config_version": config.version,

@@ -1147,7 +1147,7 @@ fn settle_one(
     // 此前流式落库恒为 NULL，补齐后记录页与 SQL 审计可统一比对。
     record.output_tps = accounting.output_tokens().and_then(|tokens| {
         let secs = total_elapsed.as_secs_f64();
-        (tokens > 0 && secs > 0.0).then(|| tokens as f64 / secs)
+        (tokens > 0 && secs > 0.0).then_some(tokens as f64 / secs)
     });
     // Token 细分同样只有流结束才拿得到（§11.6）。
     let breakdown = accounting.usage_breakdown();
