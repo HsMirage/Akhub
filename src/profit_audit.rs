@@ -38,6 +38,123 @@ pub struct ProfitPriceLine {
     pub is_loss: bool,
 }
 
+/// 账号级综合问题摘要（汇总盈利体检、低余额、倍率状态与运行时健康）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AccountIssuesDto {
+    /// `"danger"` | `"warn"` | `"none"`
+    pub severity: &'static str,
+    pub loss_count: usize,
+    pub unpriced_count: usize,
+    pub missing_cost_count: usize,
+    pub low_balance: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+/// 由盈利审计计数、余额状态、倍率状态与运行时健康合成账号级问题摘要。
+pub fn summarize_account_issues(
+    enabled: bool,
+    health_status: &str,
+    multiplier_status: &str,
+    loss_count: usize,
+    unpriced_count: usize,
+    missing_cost_count: usize,
+    low_balance: bool,
+) -> AccountIssuesDto {
+    if !enabled {
+        return AccountIssuesDto {
+            severity: "none",
+            loss_count: 0,
+            unpriced_count: 0,
+            missing_cost_count: 0,
+            low_balance: false,
+            reasons: Vec::new(),
+        };
+    }
+
+    let mut reasons = Vec::new();
+    if loss_count > 0 {
+        reasons.push(format!("{loss_count} 项倒挂"));
+    }
+    if unpriced_count > 0 {
+        reasons.push(format!("{unpriced_count} 项漏定价"));
+    }
+    if low_balance {
+        reasons.push("低余额".into());
+    }
+    if multiplier_status == "multiplier_unknown" {
+        reasons.push("倍率未知".into());
+    }
+    match health_status {
+        "no_key" => reasons.push("无可用 Key".into()),
+        "key_invalid" => reasons.push("Key 失效".into()),
+        "quota_exhausted" => reasons.push("额度耗尽".into()),
+        "cooldown" => reasons.push("冷却中".into()),
+        _ => {}
+    }
+    if missing_cost_count > 0 {
+        reasons.push(format!("{missing_cost_count} 项缺成本价"));
+    }
+    if multiplier_status == "multiplier_stale" {
+        reasons.push("倍率过期".into());
+    }
+
+    let is_danger = loss_count > 0
+        || unpriced_count > 0
+        || low_balance
+        || multiplier_status == "multiplier_unknown"
+        || matches!(
+            health_status,
+            "no_key" | "key_invalid" | "quota_exhausted" | "cooldown"
+        );
+    let is_warn = !is_danger
+        && (missing_cost_count > 0
+            || multiplier_status == "multiplier_stale"
+            || health_status == "half_open");
+    let severity = if is_danger {
+        "danger"
+    } else if is_warn {
+        "warn"
+    } else {
+        "none"
+    };
+
+    AccountIssuesDto {
+        severity,
+        loss_count,
+        unpriced_count,
+        missing_cost_count,
+        low_balance,
+        reasons,
+    }
+}
+
+/// 从盈利审计报告提取每个账号的 `(loss_count, unpriced_count, missing_cost_count, low_balance)`。
+/// 显式排除 `blind|mult_unknown|*` 与 `blind|mult_stale|*`，避免倍率问题重复计入 `missing_cost_count`。
+pub fn collect_account_issue_counts(
+    report: &ProfitAuditReport,
+) -> HashMap<String, (usize, usize, usize, bool)> {
+    let mut out: HashMap<String, (usize, usize, usize, bool)> = HashMap::new();
+    for item in &report.items {
+        if item.account_id.is_empty() {
+            continue;
+        }
+        let entry = out.entry(item.account_id.clone()).or_default();
+        match item.kind {
+            "loss" | "cache_loss" => entry.0 += 1,
+            "unpriced" => entry.1 += 1,
+            "blind_spot" if !item.id.starts_with("blind|mult_") => entry.2 += 1,
+            _ => {}
+        }
+    }
+    for bal in &report.account_balances {
+        if bal.is_low {
+            out.entry(bal.account_id.clone()).or_default().3 = true;
+        }
+    }
+    out
+}
+
 /// 盈利总览各分类统计（仅统计已启用范围）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfitAuditCounts {
@@ -590,7 +707,19 @@ pub fn evaluate_with_balances(
 
     // 4. 统计与排序。
     balance::sort_snapshots(&mut account_balances);
-    counts.low_balance_count = account_balances.iter().filter(|b| b.is_low).count();
+    // 按归一化站点键去重统计低余额网站数，与前端去重后的余额条 1:1 对齐。
+    let low_sites: HashSet<&str> = account_balances
+        .iter()
+        .filter(|b| b.is_low)
+        .map(|b| {
+            if !b.site_key.is_empty() {
+                b.site_key.as_str()
+            } else {
+                b.account_id.as_str()
+            }
+        })
+        .collect();
+    counts.low_balance_count = low_sites.len();
 
     for it in &items {
         match it.kind {
@@ -2341,6 +2470,166 @@ mod tests {
         assert_eq!(report.account_balances[0].revision, 0);
         assert_eq!(report.account_balances[0].fetched_at, None);
         assert_eq!(report.account_balances[0].amount, None);
+    }
+
+    #[test]
+    fn low_balance_count_deduplicates_accounts_sharing_same_site_key() {
+        let now = 1_700_000_000;
+        let g1 = make_group("g1", "Main", "1.0", true);
+        let g2 = make_group("g2", "Backup", "1.0", true);
+        let mut a1 = make_account("a1", Some("g1"), "同站主号", true, "0.5", false);
+        a1.base_url = "https://API.SMZ6.COM/v1/".into();
+        let mut a2 = make_account("a2", Some("g2"), "同站备号", true, "0.5", false);
+        a2.base_url = "https://api.smz6.com".into();
+
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![
+                Arc::new(GroupView {
+                    group: g1,
+                    models: HashMap::new(),
+                }),
+                Arc::new(GroupView {
+                    group: g2,
+                    models: HashMap::new(),
+                }),
+            ],
+        };
+        let cfg = downstream::Config::default();
+        let snap = downstream::Snapshot::disabled();
+        let mult_reg = multiplier::Registry::new();
+        let balance_cache = balance::BalanceCache::default();
+        for (id, amt) in [("a1", "3.00"), ("a2", "5.00")] {
+            balance_cache.put(
+                id.into(),
+                balance::CachedBalance {
+                    status: "ok".into(),
+                    amount: Some(amt.into()),
+                    used_amount: None,
+                    quota_limit: None,
+                    unit: "USD".into(),
+                    scope: "account".into(),
+                    source_protocol: "sub2api_auth_me".into(),
+                    reason: String::new(),
+                    fetched_at: now,
+                },
+            );
+        }
+        let balances = balance_cache.view();
+        let report = evaluate_with_balances(
+            &config,
+            &[a1, a2],
+            &mult_reg.view(),
+            &cfg,
+            &snap,
+            10.0,
+            &balances,
+            10.0,
+            now,
+        );
+        assert_eq!(report.account_balances.len(), 2);
+        assert!(report.account_balances.iter().all(|b| b.is_low));
+        assert!(
+            report
+                .account_balances
+                .iter()
+                .all(|b| b.site_key == "https://api.smz6.com" && b.site_label == "api.smz6.com")
+        );
+        assert_eq!(report.counts.low_balance_count, 1);
+    }
+
+    #[test]
+    fn summarize_and_collect_account_issues_classify_severity_and_skip_duplicate_mult_blind_spots()
+    {
+        let disabled =
+            summarize_account_issues(false, "key_invalid", "multiplier_unknown", 3, 2, 1, true);
+        assert_eq!(disabled.severity, "none");
+        assert_eq!(disabled.loss_count, 0);
+        assert!(disabled.reasons.is_empty());
+
+        let healthy = summarize_account_issues(true, "active", "known", 0, 0, 0, false);
+        assert_eq!(healthy.severity, "none");
+        assert!(healthy.reasons.is_empty());
+
+        let danger_loss = summarize_account_issues(true, "active", "known", 2, 1, 0, true);
+        assert_eq!(danger_loss.severity, "danger");
+        assert_eq!(
+            danger_loss.reasons,
+            vec!["2 项倒挂", "1 项漏定价", "低余额"]
+        );
+
+        let danger_health = summarize_account_issues(true, "key_invalid", "known", 0, 0, 0, false);
+        assert_eq!(danger_health.severity, "danger");
+        assert_eq!(danger_health.reasons, vec!["Key 失效"]);
+
+        let danger_mult =
+            summarize_account_issues(true, "active", "multiplier_unknown", 0, 0, 0, false);
+        assert_eq!(danger_mult.severity, "danger");
+        assert_eq!(danger_mult.reasons, vec!["倍率未知"]);
+
+        let warn_cost =
+            summarize_account_issues(true, "active", "multiplier_stale", 0, 0, 2, false);
+        assert_eq!(warn_cost.severity, "warn");
+        assert_eq!(warn_cost.reasons, vec!["2 项缺成本价", "倍率过期"]);
+
+        let warn_half_open = summarize_account_issues(true, "half_open", "known", 0, 0, 0, false);
+        assert_eq!(warn_half_open.severity, "warn");
+
+        // 构造含 blind|mult_stale 与 blind|up_tok 的报告，确保倍率盲区不被重复计入 missing_cost_count。
+        let now = 1_700_000_000;
+        let g = make_group("g1", "Main", "1.0", true);
+        let mut a = make_account("a1", Some("g1"), "过期缺价号", true, "0.5", false);
+        a.multiplier_mode = MultiplierMode::Sub2Api;
+        let a_arc = Arc::new(a.clone());
+        let t_miss = make_target(
+            "t1",
+            "m1",
+            a_arc,
+            "gpt-5",
+            true,
+            None,
+            None,
+            ManualTokenPrices::default(),
+            ModelPriceQuote::default(),
+        );
+        let mut models = HashMap::new();
+        models.insert(
+            "gpt-5".into(),
+            make_model_view("m1", "g1", "gpt-5", true, vec![t_miss]),
+        );
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView { group: g, models })],
+        };
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "Main",
+                "1.0",
+                vec![("gpt-5", token_quote("2", "8", None, None))],
+            )],
+            now,
+        );
+        let mult_reg = multiplier::Registry::new();
+        mult_reg.seed(
+            std::slice::from_ref(&a),
+            &[MultiplierSnapshotRow {
+                account_id: "a1".into(),
+                multiplier: m("0.5"),
+                source: MultiplierMode::Sub2Api,
+                observed_at: Some(now - 600),
+                refreshed_at: now - 600,
+                status: "multiplier_stale".into(),
+                stale_since: Some(now - 60),
+                last_error: Some("timeout".into()),
+            }],
+            now,
+        );
+        let report = evaluate(&config, &[a], &mult_reg.view(), &cfg, &snap, 10.0, now);
+        let counts = collect_account_issue_counts(&report);
+        assert_eq!(counts.get("a1").copied(), Some((0, 0, 1, false)));
     }
 
     #[test]

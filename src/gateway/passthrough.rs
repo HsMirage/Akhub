@@ -4451,7 +4451,7 @@ impl Walk<'_> {
     fn output_tps(&self) -> Option<f64> {
         let output = self.usage_parts.1? as f64;
         let elapsed = self.forward.started_at.elapsed().as_secs_f64();
-        (elapsed > 0.0 && output > 0.0).then(|| output / elapsed)
+        (elapsed > 0.0 && output > 0.0).then_some(output / elapsed)
     }
 
     /// 记一次上游尝试的明细（§6.6）。`endpoint` 取当前尝试真正用到的端点。

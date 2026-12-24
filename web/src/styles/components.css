@@ -1268,6 +1268,71 @@ table.data.accounts-table td:last-child {
   border-radius: var(--radius-full);
 }
 
+.account-name-danger {
+  color: var(--danger);
+}
+
+.accounts-table tbody tr.is-account-danger td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger), 1px 0 0 var(--border);
+}
+
+.accounts-table tbody tr.is-account-warn td:first-child {
+  box-shadow: inset 3px 0 0 var(--warn), 1px 0 0 var(--border);
+}
+
+.account-issue-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.account-issue-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.account-issue-tag.is-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.account-issue-tag.is-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.account-issue-tag.is-clickable {
+  cursor: pointer;
+  transition: filter var(--transition), border-color var(--transition);
+}
+
+.account-issue-tag.is-clickable:hover {
+  filter: brightness(1.08);
+}
+
+.account-issue-tag.is-clickable:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+.account-issue-more {
+  font-size: 12px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
 /* 弹窗里的表格没有"页面底色"可借，用浮层底色 */
 .modal table.data th,
 .drawer table.data th,

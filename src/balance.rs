@@ -94,6 +94,10 @@ pub struct AccountBalanceSnapshot {
     pub account_name: String,
     pub group_id: String,
     pub group_name: String,
+    /// 归一化后的上游站点键（按 API 地址归并同一网站，避免重复显示）。
+    pub site_key: String,
+    /// 面向展示的站点标签（剥离协议前缀；空值时回退账号名）。
+    pub site_label: String,
     /// `"ok"` | `"unlimited"` | `"unavailable"` | `"pending"`
     pub status: String,
     pub amount: Option<String>,
@@ -113,11 +117,13 @@ pub struct AccountBalanceSnapshot {
     pub started_at_ms: i64,
 }
 
-/// 余额缓存读取快照（含单调递增修订号）。
+/// 余额缓存读取快照（含单调递增修订号及产出该余额时的站点归属）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceCacheRecord {
     pub balance: CachedBalance,
     pub revision: u64,
+    pub site_key: Option<String>,
+    pub site_label: Option<String>,
 }
 
 /// 余额缓存只读视图（含实例标识与失效墓碑水位线）。
@@ -165,10 +171,10 @@ impl BalanceCacheView {
         let revision = rec
             .map(|r| r.revision)
             .unwrap_or_else(|| self.revision_for(&account.id));
-        build_snapshot(
+        build_snapshot_with_record(
             account,
             group_name,
-            rec.map(|r| &r.balance),
+            rec,
             revision,
             &self.instance_id,
             self.started_at_ms,
@@ -193,6 +199,8 @@ struct CacheEntry {
     revision: u64,
     #[allow(dead_code)]
     source_fingerprint: String,
+    site_key: Option<String>,
+    site_label: Option<String>,
 }
 
 #[derive(Default)]
@@ -258,6 +266,26 @@ impl BalanceCache {
         source_fingerprint: String,
         balance: CachedBalance,
     ) -> bool {
+        self.put_if_current_with_site(
+            account_id,
+            revision,
+            source_fingerprint,
+            None,
+            None,
+            balance,
+        )
+    }
+
+    /// 写入余额并绑定产出该余额时的归一化站点键与标签，防止并发改址后响应混用旧站点元数据。
+    pub fn put_if_current_with_site(
+        &self,
+        account_id: String,
+        revision: u64,
+        source_fingerprint: String,
+        site_key: Option<String>,
+        site_label: Option<String>,
+        balance: CachedBalance,
+    ) -> bool {
         let mut guard = crate::sync::write(&self.state);
         if revision == 0 || revision < guard.global_fence {
             return false;
@@ -273,6 +301,8 @@ impl BalanceCache {
                 balance,
                 revision,
                 source_fingerprint,
+                site_key,
+                site_label,
             },
         );
         true
@@ -320,6 +350,8 @@ impl BalanceCache {
                     BalanceCacheRecord {
                         balance: entry.balance.clone(),
                         revision: entry.revision,
+                        site_key: entry.site_key.clone(),
+                        site_label: entry.site_label.clone(),
                     },
                 )
             })
@@ -355,6 +387,8 @@ impl BalanceCache {
             .map(|entry| BalanceCacheRecord {
                 balance: entry.balance.clone(),
                 revision: entry.revision,
+                site_key: entry.site_key.clone(),
+                site_label: entry.site_label.clone(),
             })
     }
 
@@ -415,6 +449,32 @@ pub async fn current_cny_per_usd(state: &SharedState) -> f64 {
     Multiplier::from_raw(crate::downstream::DEFAULT_CNY_PER_USD_RAW).to_f64()
 }
 
+/// 归一化站点过滤参数（剥离 query/fragment、小写 scheme/host、去末尾 `/`），不再二次剥离 `/v1`。
+pub fn normalize_site_filter(raw: &str) -> String {
+    strip_url_query_fragment(raw)
+}
+
+/// 将账号 API 地址归一化为站点键（小写 scheme + host，剥离 query/fragment 及末尾 `/v1`、`/v1beta`）。
+pub fn site_key_of(base_url: &str) -> String {
+    origin_of(base_url)
+}
+
+/// 由归一化站点键生成简洁展示标签（剥离 `https://` / `http://`；为空时回退账号名）。
+pub fn site_label_of(site_key: &str, fallback_name: &str) -> String {
+    let trimmed = site_key.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = ["https://", "http://"]
+        .into_iter()
+        .find_map(|prefix| lower.starts_with(prefix).then(|| &trimmed[prefix.len()..]))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        fallback_name.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
 /// 把账号元数据与可选缓存条目标注成前端快照。
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot(
@@ -429,6 +489,8 @@ pub fn build_snapshot(
 ) -> AccountBalanceSnapshot {
     let threshold = normalize_threshold(threshold_usd);
     let group_id = account.group_id.clone().unwrap_or_default();
+    let site_key = site_key_of(&account.base_url);
+    let site_label = site_label_of(&site_key, &account.name);
     match cached {
         Some(entry) => {
             let is_low = entry.status == "ok"
@@ -443,6 +505,8 @@ pub fn build_snapshot(
                 account_name: account.name.clone(),
                 group_id,
                 group_name: group_name.to_string(),
+                site_key,
+                site_label,
                 status: entry.status.clone(),
                 amount: entry.amount.clone(),
                 used_amount: entry.used_amount.clone(),
@@ -462,6 +526,8 @@ pub fn build_snapshot(
             account_name: account.name.clone(),
             group_id,
             group_name: group_name.to_string(),
+            site_key,
+            site_label,
             status: "pending".into(),
             amount: None,
             used_amount: None,
@@ -479,10 +545,42 @@ pub fn build_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_snapshot_with_record(
+    account: &Account,
+    group_name: &str,
+    cached: Option<&BalanceCacheRecord>,
+    revision: u64,
+    instance_id: &str,
+    started_at_ms: i64,
+    threshold_usd: f64,
+    cny_per_usd: f64,
+) -> AccountBalanceSnapshot {
+    let mut snapshot = build_snapshot(
+        account,
+        group_name,
+        cached.map(|r| &r.balance),
+        revision,
+        instance_id,
+        started_at_ms,
+        threshold_usd,
+        cny_per_usd,
+    );
+    if let Some(rec) = cached {
+        if let Some(ref sk) = rec.site_key {
+            snapshot.site_key = sk.clone();
+        }
+        if let Some(ref sl) = rec.site_label {
+            snapshot.site_label = sl.clone();
+        }
+    }
+    snapshot
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_from_meta(
     account: &ProbeAccountMeta,
     group_name: &str,
-    cached: Option<&CachedBalance>,
+    cached: Option<&BalanceCacheRecord>,
     revision: u64,
     instance_id: &str,
     started_at_ms: i64,
@@ -491,7 +589,15 @@ fn build_snapshot_from_meta(
 ) -> AccountBalanceSnapshot {
     let threshold = normalize_threshold(threshold_usd);
     let group_id = account.group_id.clone().unwrap_or_default();
-    match cached {
+    let fallback_site_key = site_key_of(&account.base_url);
+    let fallback_site_label = site_label_of(&fallback_site_key, &account.name);
+    let site_key = cached
+        .and_then(|r| r.site_key.clone())
+        .unwrap_or(fallback_site_key);
+    let site_label = cached
+        .and_then(|r| r.site_label.clone())
+        .unwrap_or(fallback_site_label);
+    match cached.map(|r| &r.balance) {
         Some(entry) => {
             let is_low = entry.status == "ok"
                 && entry
@@ -505,6 +611,8 @@ fn build_snapshot_from_meta(
                 account_name: account.name.clone(),
                 group_id,
                 group_name: group_name.to_string(),
+                site_key,
+                site_label,
                 status: entry.status.clone(),
                 amount: entry.amount.clone(),
                 used_amount: entry.used_amount.clone(),
@@ -524,6 +632,8 @@ fn build_snapshot_from_meta(
             account_name: account.name.clone(),
             group_id,
             group_name: group_name.to_string(),
+            site_key,
+            site_label,
             status: "pending".into(),
             amount: None,
             used_amount: None,
@@ -941,13 +1051,24 @@ async fn refresh_account_inner(
     account: &Account,
     revision: u64,
     allow_session_refresh: bool,
-) -> ProbeAccountMeta {
+    expected_site_key: Option<&str>,
+) -> Option<ProbeAccountMeta> {
     let _permit = state.runtime.balances.acquire_permit().await;
     // 获取并发许可后再在单个 SQLite 只读事务快照内重读账号与凭据，绑定目标 URL 与凭据。
     let Some(snap) = load_probe_snapshot(state, &account.id, allow_session_refresh).await else {
         state.runtime.balances.invalidate(&account.id);
-        return ProbeAccountMeta::from_account(account);
+        return expected_site_key
+            .is_none()
+            .then(|| ProbeAccountMeta::from_account(account));
     };
+
+    let snap_site_key = site_key_of(&snap.account.base_url);
+    if let Some(expected) = expected_site_key
+        && snap_site_key != expected
+    {
+        return None;
+    }
+    let snap_site_label = site_label_of(&snap_site_key, &snap.account.name);
 
     let bal = probe_account_snapshot(state, &snap, allow_session_refresh).await;
 
@@ -956,15 +1077,17 @@ async fn refresh_account_inner(
         .await
         .is_some_and(|fresh| fresh.fingerprint == snap.fingerprint);
     if commit_allowed {
-        let _ = state.runtime.balances.put_if_current(
+        let _ = state.runtime.balances.put_if_current_with_site(
             snap.account.id.clone(),
             revision,
             snap.fingerprint,
+            Some(snap_site_key),
+            Some(snap_site_label),
             bal,
         );
     }
 
-    snap.account
+    Some(snap.account)
 }
 
 /// 刷新单个账号余额并写入 `state.runtime.balances`（共享全局并发信号量、修订号与指纹校验）。
@@ -975,7 +1098,9 @@ pub async fn refresh_account(
     cny_per_usd: f64,
 ) -> AccountBalanceSnapshot {
     let revision = state.runtime.balances.begin_refresh(&account.id);
-    let fresh_acc = refresh_account_inner(state, account, revision, true).await;
+    let fresh_acc = refresh_account_inner(state, account, revision, true, None)
+        .await
+        .unwrap_or_else(|| ProbeAccountMeta::from_account(account));
     let view = state.runtime.balances.view();
     let config = state.config.current();
     let group_name = fresh_acc
@@ -994,7 +1119,7 @@ pub async fn refresh_account(
     build_snapshot_from_meta(
         &fresh_acc,
         group_name,
-        rec.map(|r| &r.balance),
+        rec,
         snapshot_rev,
         &view.instance_id,
         view.started_at_ms,
@@ -1003,15 +1128,41 @@ pub async fn refresh_account(
     )
 }
 
-/// 并发刷新全部已启用账号余额（共享全局并发上限 6，按站点交错排布）并写入缓存。
+fn select_accounts_for_site_filter(
+    enabled_accounts: Vec<Account>,
+    raw_filter: &str,
+) -> Vec<Account> {
+    let exact = normalize_site_filter(raw_filter);
+    let exact_matches: Vec<Account> = enabled_accounts
+        .iter()
+        .filter(|a| site_key_of(&a.base_url) == exact)
+        .cloned()
+        .collect();
+    if !exact_matches.is_empty() {
+        return exact_matches;
+    }
+    let stripped = site_key_of(&exact);
+    if stripped == exact {
+        return Vec::new();
+    }
+    enabled_accounts
+        .into_iter()
+        .filter(|a| site_key_of(&a.base_url) == stripped)
+        .collect()
+}
+
+/// 并发刷新全部已启用账号余额（或按 `site_key_filter` 仅刷新匹配站点的启用账号），
+/// 共享全局并发上限 6 并写入缓存；按站点刷新时不会驱逐其他站点的缓存条目。
 pub async fn refresh_all_enabled(
     state: &SharedState,
     threshold_usd: f64,
     cny_per_usd: f64,
     allow_session_refresh: bool,
+    site_key_filter: Option<&str>,
 ) -> anyhow::Result<BalanceRefreshResult> {
     let refreshed_at = now_unix();
-    let accounts: Vec<Account> = state
+    let filter_raw = site_key_filter.map(str::trim).filter(|s| !s.is_empty());
+    let enabled_accounts: Vec<Account> = state
         .store
         .list_accounts()
         .await?
@@ -1019,8 +1170,14 @@ pub async fn refresh_all_enabled(
         .filter(|a| a.enabled)
         .collect();
 
-    let live_ids: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
-    state.runtime.balances.retain(&live_ids);
+    let has_filter = filter_raw.is_some();
+    let accounts: Vec<Account> = if let Some(raw) = filter_raw {
+        select_accounts_for_site_filter(enabled_accounts, raw)
+    } else {
+        let live_ids: HashSet<String> = enabled_accounts.iter().map(|a| a.id.clone()).collect();
+        state.runtime.balances.retain(&live_ids);
+        enabled_accounts
+    };
 
     let borrowed: Vec<&Account> = accounts.iter().collect();
     let interleaved: Vec<Account> = interleave_by_site(&borrowed, borrowed.len())
@@ -1029,24 +1186,36 @@ pub async fn refresh_all_enabled(
         .collect();
 
     // 在启动流式并发前先分配缓存级单调修订号，确保排队期间发起的新单号刷新拥有更高修订号。
-    let planned: Vec<(Account, u64)> = interleaved
+    let planned: Vec<(Account, u64, Option<String>)> = interleaved
         .into_iter()
         .map(|acc| {
             let revision = state.runtime.balances.begin_refresh(&acc.id);
-            (acc, revision)
+            let expected_site_key = has_filter.then(|| site_key_of(&acc.base_url));
+            (acc, revision, expected_site_key)
         })
         .collect();
 
-    let results: Vec<ProbeAccountMeta> =
-        stream::iter(planned.into_iter().map(|(acc, revision)| {
+    let results: Vec<ProbeAccountMeta> = stream::iter(planned.into_iter().map(
+        |(acc, revision, expected_site_key)| {
             let state = Arc::clone(state);
-            async move { refresh_account_inner(&state, &acc, revision, allow_session_refresh).await }
-        }))
-        .buffer_unordered(MAX_CONCURRENT_BALANCE_REFRESHES)
-        .collect()
-        .await;
+            async move {
+                refresh_account_inner(
+                    &state,
+                    &acc,
+                    revision,
+                    allow_session_refresh,
+                    expected_site_key.as_deref(),
+                )
+                .await
+            }
+        },
+    ))
+    .buffer_unordered(MAX_CONCURRENT_BALANCE_REFRESHES)
+    .filter_map(|item| async move { item })
+    .collect()
+    .await;
 
-    if let Ok(latest) = state.store.list_accounts().await {
+    if !has_filter && let Ok(latest) = state.store.list_accounts().await {
         let latest_live: HashSet<String> = latest
             .into_iter()
             .filter(|a| a.enabled)
@@ -1075,7 +1244,7 @@ pub async fn refresh_all_enabled(
             build_snapshot_from_meta(
                 acc,
                 gname,
-                rec.map(|r| &r.balance),
+                rec,
                 snapshot_rev,
                 &view.instance_id,
                 view.started_at_ms,
@@ -1470,9 +1639,9 @@ impl FetchResult {
     }
 }
 
-fn origin_of(base_url: &str) -> String {
+fn strip_url_query_fragment(base_url: &str) -> String {
     let trimmed = base_url.trim();
-    let cleaned = if let Ok(mut parsed) = Url::parse(trimmed) {
+    if let Ok(mut parsed) = Url::parse(trimmed) {
         parsed.set_query(None);
         parsed.set_fragment(None);
         parsed.as_str().trim_end_matches('/').to_string()
@@ -1483,11 +1652,20 @@ fn origin_of(base_url: &str) -> String {
             .next()
             .unwrap_or(no_frag)
             .trim_end_matches('/')
-            .to_string()
-    };
-    cleaned
-        .strip_suffix("/v1beta")
-        .or_else(|| cleaned.strip_suffix("/v1"))
+            .to_ascii_lowercase()
+    }
+}
+
+fn origin_of(base_url: &str) -> String {
+    let cleaned = strip_url_query_fragment(base_url);
+    let lower = cleaned.to_ascii_lowercase();
+    ["/v1beta", "/v1"]
+        .into_iter()
+        .find_map(|suffix| {
+            lower
+                .ends_with(suffix)
+                .then(|| &cleaned[..cleaned.len() - suffix.len()])
+        })
         .unwrap_or(&cleaned)
         .trim_end_matches('/')
         .to_string()
@@ -2490,6 +2668,8 @@ mod tests {
                 account_name: name.into(),
                 group_id: "g1".into(),
                 group_name: "G".into(),
+                site_key: format!("https://{id}.example.com"),
+                site_label: format!("{id}.example.com"),
                 status: status.into(),
                 amount: amount.map(str::to_string),
                 used_amount: None,
@@ -3107,6 +3287,352 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn site_key_filter_refreshes_only_matching_site_without_evicting_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_a_ref = Arc::clone(&hits_a);
+        let site_a = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(move || {
+                hits_a_ref.fetch_add(1, Ordering::SeqCst);
+                async {
+                    axum::Json(serde_json::json!({
+                        "isValid": true,
+                        "remaining": 4.25
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_ref = Arc::clone(&hits_b);
+        let site_b = spawn_mock(Router::new().route(
+            "/v1/usage",
+            get(move || {
+                hits_b_ref.fetch_add(1, Ordering::SeqCst);
+                async {
+                    axum::Json(serde_json::json!({
+                        "isValid": true,
+                        "remaining": 99.0
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let group = crate::domain::Group {
+            id: "g_site".into(),
+            name: "SiteGroup".into(),
+            key_prefix: "ak_f".into(),
+            key_digest_hex: "3".repeat(64),
+            multiplier_limit: crate::domain::Multiplier::ONE,
+            weights: crate::domain::SchedulingWeights::default(),
+            queue_capacity: 10,
+            max_wait_secs: 0,
+            allow_degrade: false,
+            allow_managed_background: false,
+            downstream_group_id: None,
+            downstream_group_name: None,
+            enforce_downstream_price: true,
+            call_price_limit: None,
+            per_call_lowest_price_first: false,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let mk_acc = |id: &str, name: &str, url: String| Account {
+            id: id.into(),
+            group_id: Some("g_site".into()),
+            name: name.into(),
+            base_url: url,
+            management_url: None,
+            preferred_protocol: crate::domain::Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: crate::domain::Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: crate::domain::Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: true,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let acc_a = mk_acc("acc_a", "站点A号", format!("{site_a}/v1"));
+        let acc_b = mk_acc("acc_b", "站点B号", format!("{site_b}/v1"));
+        let sealed_a = state.cipher.seal(b"sk-site-a").unwrap();
+        let sealed_b = state.cipher.seal(b"sk-site-b").unwrap();
+
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.insert_group(&group).await.unwrap();
+        tx.insert_account(&acc_a, None).await.unwrap();
+        tx.insert_account(&acc_b, None).await.unwrap();
+        tx.replace_account_keys(
+            &acc_a.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "ka".into(),
+                label: "ka".into(),
+                sealed_key: sealed_a,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.replace_account_keys(
+            &acc_b.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "kb".into(),
+                label: "kb".into(),
+                sealed_key: sealed_b,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // 预先在缓存中存入站点 B 的余额。
+        state.runtime.balances.put(
+            acc_b.id.clone(),
+            CachedBalance {
+                status: "ok".into(),
+                amount: Some("88.00".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "key".into(),
+                source_protocol: "sub2api_usage".into(),
+                reason: String::new(),
+                fetched_at: 100,
+            },
+        );
+
+        let filtered =
+            refresh_all_enabled(&state, 10.0, 7.2, false, Some(&format!("{site_a}/v1/")))
+                .await
+                .unwrap();
+        assert_eq!(filtered.balances.len(), 1);
+        assert_eq!(filtered.balances[0].account_id, "acc_a");
+        assert_eq!(filtered.balances[0].site_key, site_a);
+        assert_eq!(filtered.balances[0].amount.as_deref(), Some("4.25"));
+        assert!(filtered.balances[0].is_low);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        // 站点 B 缓存不得被部分刷新驱逐。
+        assert_eq!(
+            state
+                .runtime
+                .balances
+                .get(&acc_b.id)
+                .and_then(|b| b.amount)
+                .as_deref(),
+            Some("88.00")
+        );
+
+        // 含重复 /proxy/v1/v1 路径的站点：其 site_key 为 /proxy/v1，按该 site_key 回传刷新
+        // 必须精确命中嵌套站点且不得顺带刷新同前缀的 /proxy/v1（key 为 /proxy）账号。
+        let nested_hits = Arc::new(AtomicUsize::new(0));
+        let nested_hits_ref = Arc::clone(&nested_hits);
+        let sibling_hits = Arc::new(AtomicUsize::new(0));
+        let sibling_hits_ref = Arc::clone(&sibling_hits);
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_ref = Arc::clone(&fallback_hits);
+        let site_nested = spawn_mock(
+            Router::new()
+                .route(
+                    "/proxy/v1/v1/usage",
+                    get(move || {
+                        nested_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 15.5
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/proxy/v1/usage",
+                    get(move || {
+                        sibling_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 33.0
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/only-b/v1/usage",
+                    get(move || {
+                        fallback_hits_ref.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            axum::Json(serde_json::json!({
+                                "isValid": true,
+                                "remaining": 22.0
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let acc_nested = mk_acc(
+            "acc_nested",
+            "嵌套V1号",
+            format!("{site_nested}/proxy/v1/v1"),
+        );
+        let acc_sibling = mk_acc("acc_sibling", "单层V1号", format!("{site_nested}/proxy/v1"));
+        let acc_only_b = mk_acc("acc_only_b", "回退V1号", format!("{site_nested}/only-b/v1"));
+        let nested_site_key = site_key_of(&acc_nested.base_url);
+        assert_eq!(nested_site_key, format!("{site_nested}/proxy/v1"));
+        assert_eq!(
+            site_key_of(&acc_sibling.base_url),
+            format!("{site_nested}/proxy")
+        );
+        let sealed_nested = state.cipher.seal(b"sk-nested").unwrap();
+        let sealed_sibling = state.cipher.seal(b"sk-sibling").unwrap();
+        let sealed_only_b = state.cipher.seal(b"sk-only-b").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.insert_account(&acc_nested, None).await.unwrap();
+        tx.insert_account(&acc_sibling, None).await.unwrap();
+        tx.insert_account(&acc_only_b, None).await.unwrap();
+        tx.replace_account_keys(
+            &acc_nested.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "kn".into(),
+                label: "kn".into(),
+                sealed_key: sealed_nested,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.replace_account_keys(
+            &acc_sibling.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "ks".into(),
+                label: "ks".into(),
+                sealed_key: sealed_sibling,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.replace_account_keys(
+            &acc_only_b.id,
+            &[crate::storage::config::AccountKeyWrite {
+                id: "kb2".into(),
+                label: "kb2".into(),
+                sealed_key: sealed_only_b,
+                credential_digest: String::new(),
+                limits: crate::domain::Limits::default(),
+                enabled: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let nested_res = refresh_all_enabled(&state, 10.0, 7.2, false, Some(&nested_site_key))
+            .await
+            .unwrap();
+        assert_eq!(nested_res.balances.len(), 1);
+        assert_eq!(nested_res.balances[0].account_id, "acc_nested");
+        assert_eq!(nested_res.balances[0].site_key, nested_site_key);
+        assert_eq!(nested_res.balances[0].amount.as_deref(), Some("15.50"));
+        assert_eq!(nested_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // 无精确匹配时仍回退到剥离 /v1 后的站点键。
+        let fallback_res = refresh_all_enabled(
+            &state,
+            10.0,
+            7.2,
+            false,
+            Some(&format!("{site_nested}/only-b/v1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_res.balances.len(), 1);
+        assert_eq!(fallback_res.balances[0].account_id, "acc_only_b");
+        assert_eq!(
+            fallback_res.balances[0].site_key,
+            format!("{site_nested}/only-b")
+        );
+        assert_eq!(fallback_res.balances[0].amount.as_deref(), Some("22.00"));
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
+
+        // 并发改址期间，expected_site_key 不一致时必须跳过探测与覆盖。
+        let rev_skip = state.runtime.balances.begin_refresh(&acc_nested.id);
+        let skipped = refresh_account_inner(
+            &state,
+            &acc_nested,
+            rev_skip,
+            false,
+            Some("https://other.example.com"),
+        )
+        .await;
+        assert!(skipped.is_none());
+        assert_eq!(nested_hits.load(Ordering::SeqCst), 1);
+
+        // 缓存条目绑定的 site_key/site_label 优先于陈旧的 ProbeAccountMeta。
+        let stale_meta = ProbeAccountMeta::from_account(&acc_a);
+        let rec_b = BalanceCacheRecord {
+            balance: CachedBalance {
+                status: "ok".into(),
+                amount: Some("99.00".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "key".into(),
+                source_protocol: "sub2api_usage".into(),
+                reason: String::new(),
+                fetched_at: 200,
+            },
+            revision: 99,
+            site_key: Some(site_b.clone()),
+            site_label: Some(site_label_of(&site_b, "站点B号")),
+        };
+        let snap = build_snapshot_from_meta(
+            &stale_meta,
+            "SiteGroup",
+            Some(&rec_b),
+            99,
+            "inst",
+            1,
+            10.0,
+            7.2,
+        );
+        assert_eq!(snap.site_key, site_b);
+        assert_eq!(snap.site_label, site_label_of(&site_b, "站点B号"));
+        assert_eq!(snap.amount.as_deref(), Some("99.00"));
+    }
+
+    #[tokio::test]
     async fn openai_billing_allows_negative_remaining_and_uses_tomorrow_end_date() {
         let captured_end = Arc::new(std::sync::Mutex::new(String::new()));
         let captured_ref = Arc::clone(&captured_end);
@@ -3170,6 +3696,40 @@ mod tests {
             origin_of("https://api.example.com/sub/v1#section"),
             "https://api.example.com/sub"
         );
+        assert_eq!(
+            site_key_of("https://API.SMZ6.COM/v1/"),
+            "https://api.smz6.com"
+        );
+        assert_eq!(site_key_of("https://api.smz6.com"), "https://api.smz6.com");
+        assert_eq!(
+            site_key_of("https://api.smz6.com/v1beta?x=1"),
+            "https://api.smz6.com"
+        );
+        assert_eq!(
+            site_key_of("https://api.smz6.com/V1"),
+            "https://api.smz6.com"
+        );
+        assert_eq!(
+            site_key_of("https://api.smz6.com/V1BETA?x=1"),
+            "https://api.smz6.com"
+        );
+        assert_eq!(
+            origin_of("https://api.example.com/Sub/V1"),
+            "https://api.example.com/Sub"
+        );
+        assert_eq!(
+            site_label_of(&site_key_of("https://API.SMZ6.COM/v1/"), "fallback"),
+            "api.smz6.com"
+        );
+        assert_eq!(
+            site_label_of("HTTPS://API.SMZ6.COM/V1/", "fallback"),
+            "API.SMZ6.COM/V1"
+        );
+        assert_eq!(
+            site_label_of(&site_key_of("https://relay.example.com/sub/v1"), "fallback"),
+            "relay.example.com/sub"
+        );
+        assert_eq!(site_label_of("", "fallback-name"), "fallback-name");
 
         let cur = Url::parse("https://api.example.com/v1/usage").unwrap();
         for loc in ["/oauth/authorize", "/auth/oauth2", "/sso/login", "/sso"] {

@@ -162,7 +162,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
                 .waiting(&group.group.id, group.group.queue_capacity)
         })
         .sum();
-    let success_rate = (stats.total > 0).then(|| stats.success as f64 / stats.total as f64);
+    let success_rate = (stats.total > 0).then_some(stats.success as f64 / stats.total as f64);
 
     Ok(Json(json!({
         "config_version": config.version,
@@ -1204,6 +1204,8 @@ pub struct AccountDto {
     pub call_price_models: usize,
     /// 账号级健康摘要（§6.9）。账号列表行内徽标直接用它，不必点进目标页。
     pub health: AccountHealthDto,
+    /// 账号级综合问题摘要（盈利倒挂/漏定价/缺成本价/低余额/倍率/健康）。
+    pub issues: crate::profit_audit::AccountIssuesDto,
     /// Key 池的元数据（§4.2.1）。**不含明文**，只有标签、限额与摘要前缀。
     pub keys: Vec<AccountKeyDto>,
     /// 本次保存一并同步更新的其他分组同名账号；未触发同步时不输出。
@@ -1352,12 +1354,15 @@ struct AccountListContext<'a> {
     now: i64,
     site_urls: std::collections::HashSet<String>,
     targets_by_account: HashMap<&'a str, Vec<(&'a str, &'a crate::config::TargetView)>>,
+    issue_counts: HashMap<String, (usize, usize, usize, bool)>,
 }
 
 impl<'a> AccountListContext<'a> {
     fn build(
         state: &SharedState,
         config: &'a crate::config::RuntimeConfig,
+        accounts: &[Account],
+        downstream_cfg: &crate::downstream::Config,
         site_urls: std::collections::HashSet<String>,
     ) -> Self {
         let mut targets_by_account: HashMap<
@@ -1374,28 +1379,84 @@ impl<'a> AccountListContext<'a> {
                 }
             }
         }
+        let multipliers = state.runtime.multipliers.view();
+        let now = crate::storage::now_unix();
+        let down_view = state.runtime.downstream.view();
+        let down_snap = down_view.snapshot();
+        let balances = state.runtime.balances.view();
+        let report = crate::profit_audit::evaluate_with_balances(
+            config,
+            accounts,
+            &multipliers,
+            downstream_cfg,
+            down_snap,
+            crate::profit_audit::DEFAULT_THIN_MARGIN_PCT,
+            &balances,
+            crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+            now,
+        );
+        let mut issue_counts = crate::profit_audit::collect_account_issue_counts(&report);
+        // 盈利体检仅覆盖已分组账号；这里为已启用但未分配分组的账号补齐缓存中的低余额标记，
+        // 避免它们在「仅看异常」筛选下漏掉余额告警。
+        let cny_per_usd = if down_snap.groups.is_empty() {
+            downstream_cfg.cny_per_usd
+        } else {
+            down_snap.cny_per_usd
+        }
+        .to_f64();
+        for account in accounts {
+            if !account.enabled || account.group_id.is_some() {
+                continue;
+            }
+            if balances
+                .build_snapshot(
+                    account,
+                    "",
+                    crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+                    cny_per_usd,
+                )
+                .is_low
+            {
+                issue_counts.entry(account.id.clone()).or_default().3 = true;
+            }
+        }
         Self {
             config,
-            multipliers: state.runtime.multipliers.view(),
+            multipliers,
             credentials: std::sync::Arc::clone(&state.runtime.credentials.current()),
-            now: crate::storage::now_unix(),
+            now,
             site_urls,
             targets_by_account,
+            issue_counts,
         }
     }
 }
 
 async fn account_dto(state: &SharedState, account: &Account, has_token: bool) -> AccountDto {
     let config = state.config.current();
-    let uses_site = account.multiplier_mode == MultiplierMode::NewApi
-        && !has_token
-        && state
-            .store
-            .new_api_site(account.management_url())
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+    let (uses_site, downstream_cfg) = tokio::join!(
+        async {
+            account.multiplier_mode == MultiplierMode::NewApi
+                && !has_token
+                && state
+                    .store
+                    .new_api_site(account.management_url())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+        },
+        async {
+            match crate::downstream::load_config(&state.store, &state.cipher).await {
+                Ok((cfg, _)) => cfg,
+                Err(err) => {
+                    let safe = crate::security::redact::text(&format!("{err:#}"));
+                    tracing::warn!(account_id = %account.id, error = %safe, "读取下游定价配置失败，账号异常标记可能不完整");
+                    crate::downstream::Config::default()
+                }
+            }
+        }
+    );
     let mut site_urls = std::collections::HashSet::new();
     if uses_site {
         site_urls.insert(
@@ -1405,7 +1466,13 @@ async fn account_dto(state: &SharedState, account: &Account, has_token: bool) ->
                 .to_ascii_lowercase(),
         );
     }
-    let ctx = AccountListContext::build(state, &config, site_urls);
+    let ctx = AccountListContext::build(
+        state,
+        &config,
+        std::slice::from_ref(account),
+        &downstream_cfg,
+        site_urls,
+    );
     account_dto_in_context(state, &ctx, account, has_token)
 }
 
@@ -1495,6 +1562,20 @@ fn account_dto_in_context(
         key_healths,
         best_key.map(|(_, s)| s),
     );
+    let (loss_count, unpriced_count, missing_cost_count, low_balance) = ctx
+        .issue_counts
+        .get(&account.id)
+        .copied()
+        .unwrap_or_default();
+    let issues = crate::profit_audit::summarize_account_issues(
+        account.enabled,
+        health.status,
+        effective.status.as_str(),
+        loss_count,
+        unpriced_count,
+        missing_cost_count,
+        low_balance,
+    );
 
     AccountDto {
         id: account.id.clone(),
@@ -1529,6 +1610,7 @@ fn account_dto_in_context(
         model_synced_at: account.model_synced_at,
         call_price_models,
         health,
+        issues,
         keys,
         synced_accounts: Vec::new(),
     }
@@ -1786,18 +1868,22 @@ pub async fn list_accounts(
     _: Admin,
     Query(page): Query<Pagination>,
 ) -> AdminResult<Json<Value>> {
-    let (accounts, token_accounts, sites) = tokio::try_join!(
+    let (accounts, token_accounts, sites, downstream_res) = tokio::join!(
         state.store.list_accounts(),
         state.store.accounts_with_new_api_token(),
         state.store.list_new_api_sites(),
-    )
-    .map_err(AdminError::internal)?;
+        crate::downstream::load_config(&state.store, &state.cipher),
+    );
+    let accounts = accounts.map_err(AdminError::internal)?;
+    let token_accounts = token_accounts.map_err(AdminError::internal)?;
+    let sites = sites.map_err(AdminError::internal)?;
+    let downstream_cfg = downstream_res.map_err(AdminError::internal)?.0;
     let site_urls: std::collections::HashSet<String> = sites
         .into_iter()
         .map(|(url, _)| url.trim_end_matches('/').to_string())
         .collect();
     let config = state.config.current();
-    let ctx = AccountListContext::build(&state, &config, site_urls);
+    let ctx = AccountListContext::build(&state, &config, &accounts, &downstream_cfg, site_urls);
     let dtos: Vec<AccountDto> = accounts
         .iter()
         .map(|account| {
@@ -6247,6 +6333,7 @@ pub async fn refresh_account_call_prices(
     Path(id): Path<String>,
 ) -> AdminResult<Json<Value>> {
     let account = find_account(&state, &id).await?;
+    // 先执行上游按次价格同步；上游失败或触发 409 时绝不副作用发布共享的下游定价快照。
     let report = match discovery::refresh_call_prices(&state, &account, admin.revision).await {
         Ok(report) => report,
         Err(error) => {
@@ -6256,6 +6343,52 @@ pub async fn refresh_account_call_prices(
             }));
         }
     };
+
+    let (downstream_synced, downstream_error) = match crate::downstream::load_config(
+        &state.store,
+        &state.cipher,
+    )
+    .await
+    {
+        Err(err) => {
+            let safe = crate::security::redact::text(&format!("{err:#}"));
+            tracing::warn!(account_id = %id, error = %safe, "读取下游定价配置失败，跳过下游刷新");
+            (Some(false), Some(format!("读取配置失败：{safe}")))
+        }
+        Ok((cfg, _)) if !cfg.enabled => (None, None),
+        Ok(_) => match crate::downstream::refresh_for_preview_or_live_detailed(
+            &state.store,
+            &state.cipher,
+            &state.upstream,
+            &state.runtime.downstream,
+        )
+        .await
+        {
+            Ok(crate::downstream::RefreshOutcome::Committed(_)) => {
+                // 放在上游价格写入完成之后再同步分组倍率，避免触发乐观锁 409。
+                let synced_groups =
+                    crate::downstream::sync_group_multipliers_from_downstream(&state).await;
+                tracing::debug!(account_id = %id, synced_groups, "下游分组倍率上限同步完成");
+                (Some(true), None)
+            }
+            Ok(crate::downstream::RefreshOutcome::KeptStale(reason)) => {
+                let safe = crate::security::redact::text(&reason);
+                tracing::warn!(account_id = %id, error = %safe, "下游定价刷新未覆盖原快照");
+                (Some(false), Some(safe))
+            }
+            Ok(crate::downstream::RefreshOutcome::GenerationMismatch) => {
+                let msg = "下游配置已变更，本次未覆盖快照".to_string();
+                tracing::warn!(account_id = %id, "{msg}");
+                (Some(false), Some(msg))
+            }
+            Err(err) => {
+                let safe = crate::security::redact::text(&format!("{err:#}"));
+                tracing::warn!(account_id = %id, error = %safe, "刷新下游定价失败（非致命）");
+                (Some(false), Some(safe))
+            }
+        },
+    };
+
     audit(&state, &admin, "refresh_account_call_prices", &id).await;
     let models = account_models_json(&state, &id).await?.0;
     let source_label = match report.source {
@@ -6266,20 +6399,36 @@ pub async fn refresh_account_call_prices(
         "sub2api_models+jixu_openapi_models" => "模型列表 + 极序模型目录",
         other => other,
     };
-    let notice = if report.total_models == 0 {
-        format!("已连接 {source_label}，但当前账号目录为空，请先点击「获取上游模型」")
+    let mut notice = if report.total_models == 0 {
+        if downstream_synced == Some(true) {
+            format!(
+                "已连接 {source_label}（当前账号目录为空，请先点击「获取上游模型」），下游单价已同步"
+            )
+        } else {
+            format!("已连接 {source_label}，但当前账号目录为空，请先点击「获取上游模型」")
+        }
+    } else if downstream_synced == Some(true) {
+        format!(
+            "已从 {source_label} 同步上游与下游单价：识别 {} 个模型（更新 {} 项）",
+            report.priced_models, report.updated_models
+        )
     } else {
         format!(
             "已从 {source_label} 同步按次价格：共识别 {} 个按次模型（更新 {} 项）",
             report.priced_models, report.updated_models
         )
     };
+    if let Some(ref err) = downstream_error {
+        notice.push_str(&format!("；下游刷新失败：{err}"));
+    }
     Ok(Json(json!({
         "models": models,
         "total_models": report.total_models,
         "priced_models": report.priced_models,
         "updated_models": report.updated_models,
         "source": report.source,
+        "downstream_synced": downstream_synced,
+        "downstream_error": downstream_error,
         "notice": notice,
     })))
 }
@@ -8663,6 +8812,14 @@ pub struct BalanceThresholdQuery {
     pub balance_threshold_usd: Option<f64>,
 }
 
+#[derive(Deserialize)]
+pub struct BalanceRefreshQuery {
+    #[serde(default)]
+    pub balance_threshold_usd: Option<f64>,
+    #[serde(default)]
+    pub site_key: Option<String>,
+}
+
 /// 盈利总览体检接口：仅统计已启用且已分配分组的账号及其生效模型，非阻塞读取余额缓存。
 pub async fn profit_audit(
     State(state): State<SharedState>,
@@ -8683,21 +8840,52 @@ pub async fn profit_audit(
     Ok(Json(report))
 }
 
-/// 手动并发刷新全部已启用账号的上游余额（全局并发上限 6）。
+const MAX_BALANCE_AUDIT_OBJECT_CHARS: usize = 200;
+
+fn normalize_balance_site_key(raw: Option<&str>) -> AdminResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = crate::balance::normalize_site_filter(trimmed);
+    if normalized.is_empty() {
+        return Err(AdminError::new(StatusCode::BAD_REQUEST, "无效的站点标识"));
+    }
+    Ok(Some(normalized))
+}
+
+fn balance_refresh_audit_object(site_key: Option<&str>) -> String {
+    match site_key {
+        Some(key) => crate::security::redact::text(key)
+            .chars()
+            .take(MAX_BALANCE_AUDIT_OBJECT_CHARS)
+            .collect(),
+        None => "all".to_string(),
+    }
+}
+
+/// 手动并发刷新全部已启用账号（或指定 `site_key` 下账号）的上游余额（全局并发上限 6）。
 pub async fn refresh_balances(
     State(state): State<SharedState>,
     admin: Admin,
-    Query(query): Query<BalanceThresholdQuery>,
+    Query(query): Query<BalanceRefreshQuery>,
 ) -> AdminResult<Json<crate::balance::BalanceRefreshResult>> {
     let threshold = query
         .balance_threshold_usd
         .filter(|v| v.is_finite())
         .unwrap_or(crate::balance::DEFAULT_BALANCE_THRESHOLD_USD);
+    let site_key = normalize_balance_site_key(query.site_key.as_deref())?;
     let cny_per_usd = crate::balance::current_cny_per_usd(&state).await;
-    let result = crate::balance::refresh_all_enabled(&state, threshold, cny_per_usd, true)
-        .await
-        .map_err(AdminError::internal)?;
-    audit(&state, &admin, "refresh_balances", "all").await;
+    let result = crate::balance::refresh_all_enabled(
+        &state,
+        threshold,
+        cny_per_usd,
+        true,
+        site_key.as_deref(),
+    )
+    .await
+    .map_err(AdminError::internal)?;
+    let audit_object = balance_refresh_audit_object(site_key.as_deref());
+    audit(&state, &admin, "refresh_balances", &audit_object).await;
     Ok(Json(result))
 }
 
@@ -8832,5 +9020,121 @@ mod tests {
         assert_eq!(url.as_str(), "https://api.anthropic.com/v1/messages");
         assert_eq!(body["messages"][0]["content"], "hi");
         assert_eq!(body["max_tokens"], 8);
+    }
+
+    #[test]
+    fn balance_refresh_site_key_normalizes_redacts_and_caps_audit_object() {
+        assert_eq!(normalize_balance_site_key(None).unwrap(), None);
+        assert_eq!(normalize_balance_site_key(Some("   ")).unwrap(), None);
+        assert_eq!(balance_refresh_audit_object(None), "all");
+
+        let key = normalize_balance_site_key(Some(
+            "https://API.SMZ6.COM/V1?key=sk-1234567890abcdef123456#frag",
+        ))
+        .unwrap();
+        assert_eq!(key.as_deref(), Some("https://api.smz6.com/V1"));
+        let audited = balance_refresh_audit_object(key.as_deref());
+        assert_eq!(audited, "https://api.smz6.com/V1");
+        assert!(!audited.contains("sk-1234567890"));
+        assert!(!audited.contains('?'));
+
+        // 含 /proxy/v1 的站点键回传时不二次剥离 /v1，仍会剥离查询串。
+        let nested_key = normalize_balance_site_key(Some(
+            "https://relay.example.com/proxy/v1?key=sk-1234567890abcdef#x",
+        ))
+        .unwrap();
+        assert_eq!(
+            nested_key.as_deref(),
+            Some("https://relay.example.com/proxy/v1")
+        );
+        assert_eq!(
+            balance_refresh_audit_object(nested_key.as_deref()),
+            "https://relay.example.com/proxy/v1"
+        );
+
+        // 非 URL 且包含密钥片段时仍会剥离查询串、脱敏并截断到 200 字符。
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+        let raw_non_url = format!("{secret} {}?token=topsecret", "site ".repeat(60));
+        let non_url_key = normalize_balance_site_key(Some(&raw_non_url)).unwrap();
+        let non_url_audit = balance_refresh_audit_object(non_url_key.as_deref());
+        assert!(!non_url_audit.contains(secret));
+        assert!(!non_url_audit.contains("topsecret"));
+        assert_eq!(
+            non_url_audit.chars().count(),
+            MAX_BALANCE_AUDIT_OBJECT_CHARS
+        );
+
+        // 仅含查询串的非法输入应直接拒绝，不能退化为刷新全部账号。
+        assert!(normalize_balance_site_key(Some("?key=sk-1234567890abcdef")).is_err());
+    }
+
+    #[tokio::test]
+    async fn unassigned_enabled_account_keeps_low_balance_issue_outside_profit_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let unassigned = Account {
+            id: "acc_unassigned".into(),
+            group_id: None,
+            name: "未分配低余额".into(),
+            base_url: "https://relay.example.com/v1".into(),
+            management_url: None,
+            preferred_protocol: Protocol::OpenAiChat,
+            adaptive_protocol: false,
+            media_capabilities: None,
+            default_priority: 10,
+            calibration: Multiplier::ONE,
+            multiplier_mode: MultiplierMode::Manual,
+            manual_multiplier: Multiplier::ONE,
+            hide_original: false,
+            auto_sync: false,
+            is_backup: false,
+            limits: crate::domain::Limits::default(),
+            enabled: true,
+            new_api_group: None,
+            new_api_user_id: None,
+            allow_private_network: false,
+            model_synced_at: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        state.runtime.balances.put(
+            unassigned.id.clone(),
+            crate::balance::CachedBalance {
+                status: "ok".into(),
+                amount: Some("1.50".into()),
+                used_amount: None,
+                quota_limit: None,
+                unit: "USD".into(),
+                scope: "account".into(),
+                source_protocol: "sub2api_auth_me".into(),
+                reason: String::new(),
+                fetched_at: crate::storage::now_unix(),
+            },
+        );
+        let config = state.config.current();
+        let down_cfg = crate::downstream::Config::default();
+        let balances = state.runtime.balances.view();
+        let down_view = state.runtime.downstream.view();
+        let mult_view = state.runtime.multipliers.view();
+        let report = crate::profit_audit::evaluate_with_balances(
+            &config,
+            std::slice::from_ref(&unassigned),
+            &mult_view,
+            &down_cfg,
+            down_view.snapshot(),
+            crate::profit_audit::DEFAULT_THIN_MARGIN_PCT,
+            &balances,
+            crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
+            crate::storage::now_unix(),
+        );
+        // profit_audit 仍严格排除未分配账号。
+        assert!(report.account_balances.is_empty());
+        assert_eq!(report.counts.low_balance_count, 0);
+
+        // 账号列表 DTO 仍保留未分配启用账号的低余额危险告警。
+        let dto = account_dto(&state, &unassigned, false).await;
+        assert!(dto.issues.low_balance);
+        assert_eq!(dto.issues.severity, "danger");
     }
 }
