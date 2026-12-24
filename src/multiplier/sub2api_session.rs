@@ -614,29 +614,99 @@ async fn resolve_plaza_bearer(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SiteSessionBearer {
+    pub site_base_url: String,
+    pub token: String,
+    pub generation: i64,
+    pub can_refresh: bool,
+}
+
 /// 为余额采集等非模型广场场景复用站点会话解析、轮换暂存（`PendingRotation`）、
 /// 密封落库与 `generation` CAS 重试路径。
 ///
-/// 安全边界：调用前与返回前均执行传输安全校验（公网拒绝明文 HTTP，内网 HTTP 需显式开启
-/// `allow_private`），且返回的 `site_base_url` 始终是管理员显式配置的站点根地址。
+/// - `allow_refresh == false`（无人值守后台刷新）：仅复用未过期的缓存 `access_token` 或静态
+///   `uak_` 密钥，绝不触发 `refresh_token` 轮换（避免干扰前台业务或消耗单次轮换令牌）；
+/// - `allow_refresh == true`（显式手动刷新）：走共享 `resolve_plaza_bearer` 路径并支持传入
+///   `failed_token` 在遭遇 401 后单次续期；
+/// - 安全边界：调用前与返回前均执行传输安全校验（公网拒绝明文 HTTP，内网 HTTP 需显式开启
+///   `allow_private`），且返回的 `site_base_url` 始终是管理员显式配置的站点根地址。
 pub(crate) async fn resolve_site_session_bearer(
     state: &SharedState,
     raw_base_url: &str,
     allow_private: bool,
-) -> Result<Option<(String, String)>> {
-    let site_key = normalize_sub2api_site(raw_base_url);
-    if let Some(record) = find_matching_sub2api_site(state, &site_key).await? {
-        let site_url = reqwest::Url::parse(&record.base_url)?;
-        validate_site_transport(&site_url, Some(allow_private))?;
-    } else {
-        return Ok(None);
+    allow_refresh: bool,
+    failed_token: Option<&str>,
+) -> Result<Option<SiteSessionBearer>> {
+    // 优先用保留挂载前缀的规范键精确匹配（如 `/proxy/v1`），未命中再剥离一次末尾 `/v1`。
+    let canonical = canonical_sub2api_site_key(raw_base_url);
+    let record = match find_matching_sub2api_site(state, &canonical).await? {
+        Some(rec) => rec,
+        None => {
+            let normalized = normalize_sub2api_site(raw_base_url);
+            if normalized == canonical {
+                return Ok(None);
+            }
+            let Some(rec) = find_matching_sub2api_site(state, &normalized).await? else {
+                return Ok(None);
+            };
+            rec
+        }
+    };
+    let site_url = reqwest::Url::parse(&record.base_url)?;
+    validate_site_transport(&site_url, Some(allow_private))?;
+
+    if !allow_refresh {
+        let rt_plain = state
+            .cipher
+            .open(&record.sealed_refresh_token)
+            .context("解密 Sub2API 站点会话令牌失败")?;
+        let rt = String::from_utf8_lossy(&rt_plain).trim().to_string();
+        if rt.is_empty() {
+            return Ok(None);
+        }
+        if is_static_personal_key(&rt) {
+            return Ok(Some(SiteSessionBearer {
+                site_base_url: record.base_url,
+                token: rt,
+                generation: record.generation,
+                can_refresh: false,
+            }));
+        }
+        let has_same_gen_pending = state
+            .runtime
+            .sub2api_sessions
+            .get_pending(&record.base_url)
+            .is_some_and(|p| p.generation == record.generation);
+        if has_same_gen_pending {
+            return Ok(None);
+        }
+        let now = now_unix();
+        return Ok(
+            open_cached_access_token(state, &record, now, failed_token).map(|cached| {
+                SiteSessionBearer {
+                    site_base_url: record.base_url,
+                    token: cached,
+                    generation: record.generation,
+                    can_refresh: false,
+                }
+            }),
+        );
     }
-    let Some(resolved) = resolve_plaza_bearer(state, &site_key, allow_private, None).await? else {
+
+    let Some(resolved) =
+        resolve_plaza_bearer(state, &record.base_url, allow_private, failed_token).await?
+    else {
         return Ok(None);
     };
     let resolved_url = reqwest::Url::parse(&resolved.site_base_url)?;
     validate_site_transport(&resolved_url, Some(allow_private))?;
-    Ok(Some((resolved.site_base_url, resolved.token)))
+    Ok(Some(SiteSessionBearer {
+        site_base_url: resolved.site_base_url,
+        token: resolved.token,
+        generation: resolved.generation,
+        can_refresh: resolved.can_refresh,
+    }))
 }
 
 /// 若该站点配置了 Sub2API 会话凭据，使用会话 JWT（含 401 自动续期重试）拉取 `/api/v1/model-plaza`；
@@ -1130,13 +1200,38 @@ mod tests {
             },
         );
 
-        let (resolved_url, token) = resolve_site_session_bearer(&state, site, false)
+        // allow_refresh=false 遇到过期/缺失 access_token 且非 uak_ 时绝不触发续期轮换。
+        let uncached_site = "https://no-rotate.example.com";
+        let sealed_uncached = state.cipher.seal(b"rt_never_rotate").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(uncached_site, &sealed_uncached, None, None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            resolve_site_session_bearer(&state, uncached_site, false, false, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "allow_refresh=false 必须跳过无缓存令牌的续期轮换"
+        );
+
+        let resolved = resolve_site_session_bearer(&state, site, false, true, None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(resolved_url, site);
-        assert_eq!(token, "at_new_bal");
+        assert_eq!(resolved.site_base_url, site);
+        assert_eq!(resolved.token, "at_new_bal");
+        assert!(resolved.can_refresh);
         assert!(state.runtime.sub2api_sessions.get_pending(site).is_none());
+
+        // 缓存已就绪后 allow_refresh=false 可直接复用且不轮换。
+        let reused = resolve_site_session_bearer(&state, site, false, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.token, "at_new_bal");
+        assert!(!reused.can_refresh);
 
         let persisted = state.store.sub2api_site(site).await.unwrap().unwrap();
         let persisted_rt = state.cipher.open(&persisted.sealed_refresh_token).unwrap();
@@ -1151,14 +1246,15 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         assert!(
-            resolve_site_session_bearer(&state, http_site, false)
+            resolve_site_session_bearer(&state, http_site, false, true, None)
                 .await
                 .is_err()
         );
-        let (_, local_tok) = resolve_site_session_bearer(&state, http_site, true)
+        let local = resolve_site_session_bearer(&state, http_site, true, true, None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(local_tok, "uak_static_local");
+        assert_eq!(local.token, "uak_static_local");
+        assert!(!local.can_refresh);
     }
 }

@@ -89,6 +89,43 @@ function pickInitialFilter(report: ProfitAuditReport): ProfitFilter {
   return "all";
 }
 
+function balanceRevision(snap: AccountBalanceSnapshot): number {
+  return typeof snap.revision === "number" && Number.isFinite(snap.revision)
+    ? snap.revision
+    : 0;
+}
+
+/**
+ * 统一按服务端单调 `revision` 判断是否采纳新余额快照：
+ * - `incomingRev > existingRev` 一定采纳（同一秒内刷新也生效）；
+ * - `incomingRev < existingRev` 一定丢弃；
+ * - `pending` / `revision === 0` 绝不覆盖 `revision > 0` 的已得结果；
+ * - 若新旧双方均为无修订号的旧响应（都为 0），仅在显式主动刷新且未回退为 `pending` 时按前端 seq 采纳。
+ */
+function shouldAcceptIncomingBalance(
+  existing: AccountBalanceSnapshot | undefined,
+  incoming: AccountBalanceSnapshot,
+  activeRefreshTieBreak?: { startedSeq: number; prevSeq: number },
+): boolean {
+  if (!existing) return true;
+  const existingRev = balanceRevision(existing);
+  const incomingRev = balanceRevision(incoming);
+  if (incomingRev > existingRev) return true;
+  if (incomingRev < existingRev) return false;
+  if (incoming.status === "pending" && existing.status !== "pending") {
+    return false;
+  }
+  if (incomingRev === 0 && existingRev === 0) {
+    if (existing.status === "pending" && incoming.status !== "pending") {
+      return true;
+    }
+    if (activeRefreshTieBreak && incoming.status !== "pending") {
+      return activeRefreshTieBreak.startedSeq >= activeRefreshTieBreak.prevSeq;
+    }
+  }
+  return false;
+}
+
 function parseUsdEquivalent(
   snap: AccountBalanceSnapshot,
   cnyPerUsd?: string | null,
@@ -282,8 +319,6 @@ export function ProfitOverview({
   const accountBalanceSeqRef = useRef<Map<string, number>>(new Map());
   const latestBalancesRef = useRef<AccountBalanceSnapshot[]>([]);
   latestBalancesRef.current = report?.account_balances ?? [];
-  const cnyPerUsdRef = useRef<string | null>(null);
-  cnyPerUsdRef.current = report?.cny_per_usd ?? null;
   const balancesRefreshingRef = useRef(false);
   balancesRefreshingRef.current = balancesRefreshing;
   const requestSeqRef = useRef(0);
@@ -311,13 +346,18 @@ export function ProfitOverview({
         const incomingById = new Map(
           res.balances.map((b) => [b.account_id, b]),
         );
-        const currentIds = new Set(
-          latestBalancesRef.current.map((b) => b.account_id),
+        const currentById = new Map(
+          latestBalancesRef.current.map((b) => [b.account_id, b]),
         );
-        const acceptedIds = res.balances.filter((b) => {
-          if (!currentIds.has(b.account_id)) return false;
-          const prevSeq = accountBalanceSeqRef.current.get(b.account_id) ?? 0;
-          return startedSeq >= prevSeq;
+        const acceptedIds = res.balances.filter((incoming) => {
+          const existing = currentById.get(incoming.account_id);
+          if (!existing) return false;
+          const prevSeq =
+            accountBalanceSeqRef.current.get(incoming.account_id) ?? 0;
+          return shouldAcceptIncomingBalance(existing, incoming, {
+            startedSeq,
+            prevSeq,
+          });
         });
         setReport((prev) => {
           if (!prev) return prev;
@@ -330,15 +370,11 @@ export function ProfitOverview({
             }
             const prevSeq =
               accountBalanceSeqRef.current.get(existing.account_id) ?? 0;
-            const olderSeq = startedSeq < prevSeq;
-            const olderFetch =
-              existing.fetched_at !== null &&
-              incoming.fetched_at !== null &&
-              incoming.fetched_at < existing.fetched_at;
             if (
-              olderSeq ||
-              olderFetch ||
-              (incoming.status === "pending" && existing.status !== "pending")
+              !shouldAcceptIncomingBalance(existing, incoming, {
+                startedSeq,
+                prevSeq,
+              })
             ) {
               return applyBalanceThreshold(existing, threshold, rate);
             }
@@ -353,17 +389,7 @@ export function ProfitOverview({
           };
         });
         for (const b of acceptedIds) {
-          const prev = latestBalancesRef.current.find(
-            (item) => item.account_id === b.account_id,
-          );
-          const olderFetch =
-            prev !== undefined &&
-            prev.fetched_at !== null &&
-            b.fetched_at !== null &&
-            b.fetched_at < prev.fetched_at;
-          if (!olderFetch && !(b.status === "pending" && prev?.status !== "pending")) {
-            accountBalanceSeqRef.current.set(b.account_id, startedSeq);
-          }
+          accountBalanceSeqRef.current.set(b.account_id, startedSeq);
         }
         if (!options?.silentSuccess) {
           toast.success(`已刷新 ${acceptedIds.length} 个账号余额`);
@@ -403,45 +429,33 @@ export function ProfitOverview({
         balanceThresholdRef.current,
       );
       if (!mountedRef.current) return;
-      const updated = applyBalanceThreshold(
-        updatedRaw,
-        balanceThresholdRef.current,
-        cnyPerUsdRef.current,
-      );
       const prevSeq = accountBalanceSeqRef.current.get(accountId) ?? 0;
       const existingSnap = latestBalancesRef.current.find(
         (item) => item.account_id === accountId,
       );
-      const canAdvanceSeq =
+      if (
         existingSnap !== undefined &&
-        startedSeq >= prevSeq &&
-        !(
-          existingSnap.fetched_at !== null &&
-          updated.fetched_at !== null &&
-          updated.fetched_at < existingSnap.fetched_at
-        ) &&
-        !(updated.status === "pending" && existingSnap.status !== "pending");
-      if (canAdvanceSeq) {
+        shouldAcceptIncomingBalance(existingSnap, updatedRaw, {
+          startedSeq,
+          prevSeq,
+        })
+      ) {
         accountBalanceSeqRef.current.set(accountId, startedSeq);
       }
       setReport((prev) => {
         if (!prev) return prev;
         const rate = prev.cny_per_usd;
         const exists = prev.account_balances.some(
-          (b) => b.account_id === updated.account_id,
+          (b) => b.account_id === updatedRaw.account_id,
         );
         if (!exists) return prev;
         const merged = prev.account_balances.map((existing) => {
-          if (existing.account_id !== updated.account_id) return existing;
-          const olderSeq = startedSeq < prevSeq;
-          const olderFetch =
-            existing.fetched_at !== null &&
-            updated.fetched_at !== null &&
-            updated.fetched_at < existing.fetched_at;
+          if (existing.account_id !== updatedRaw.account_id) return existing;
           if (
-            olderSeq ||
-            olderFetch ||
-            (updated.status === "pending" && existing.status !== "pending")
+            !shouldAcceptIncomingBalance(existing, updatedRaw, {
+              startedSeq,
+              prevSeq,
+            })
           ) {
             return applyBalanceThreshold(
               existing,
@@ -506,13 +520,7 @@ export function ProfitOverview({
               if (!existing) {
                 return applyBalanceThreshold(incoming, balUsd, rate);
               }
-              const keepExistingBalance =
-                (incoming.status === "pending" &&
-                  existing.status !== "pending") ||
-                (existing.fetched_at !== null &&
-                  (incoming.fetched_at === null ||
-                    incoming.fetched_at <= existing.fetched_at));
-              if (keepExistingBalance) {
+              if (!shouldAcceptIncomingBalance(existing, incoming)) {
                 return applyBalanceThreshold(
                   {
                     ...existing,
@@ -844,16 +852,32 @@ export function ProfitOverview({
     return "全部正常，0 项倒挂";
   }, [report, tabCounts, lowBalanceCount]);
 
-  const statusTone =
-    report?.health_status === "critical" ||
-    tabCounts.lossGroup > 0 ||
-    lowBalanceCount > 0
-      ? "is-critical"
-      : report?.health_status === "warning" ||
-          tabCounts.unpriced > 0 ||
-          tabCounts.thinMargin > 0
-        ? "is-warning"
-        : "is-healthy";
+  const derivedHealthStatus = useMemo<"critical" | "warning" | "healthy">(() => {
+    if (!report) return "healthy";
+    const c = report.counts;
+    if (
+      tabCounts.lossGroup > 0 ||
+      c.loss_count > 0 ||
+      c.cache_loss_count > 0 ||
+      tabCounts.unpriced > 0 ||
+      c.unpriced_count > 0
+    ) {
+      return "critical";
+    }
+    if (
+      tabCounts.thinMargin > 0 ||
+      c.thin_margin_count > 0 ||
+      tabCounts.riskBlind > 0 ||
+      c.guardrail_count > 0 ||
+      c.blind_spot_count > 0 ||
+      lowBalanceCount > 0
+    ) {
+      return "warning";
+    }
+    return "healthy";
+  }, [report, tabCounts, lowBalanceCount]);
+
+  const statusTone = `is-${derivedHealthStatus}`;
 
   const latestBalanceFetch = useMemo(() => {
     let max: number | null = null;

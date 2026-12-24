@@ -643,7 +643,7 @@ function GroupDrawer({
               <span>
                 超过此值的目标会被暂停。
                 <InfoTip label="什么是倍率上限">
-                  有效倍率 = 上游倍率 × 校准系数。启用下游定价门控后自动跟随 Sub2API。
+                  有效倍率 = 上游倍率 × 校准系数。全局启用下游定价同步且匹配到 Sub2API 分组后，倍率上限自动跟随。
                 </InfoTip>
               </span>
             }

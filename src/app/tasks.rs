@@ -879,6 +879,7 @@ async fn balance_refresh(state: Weak<AppState>) {
             &state,
             crate::balance::DEFAULT_BALANCE_THRESHOLD_USD,
             cny_per_usd,
+            false,
         )
         .await
         {

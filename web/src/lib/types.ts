@@ -1470,6 +1470,8 @@ export interface AccountBalanceSnapshot {
   reason: string;
   is_low: boolean;
   fetched_at: number | null;
+  /** 服务端单调递增刷新修订号（pending 为 0）；用于防乱序覆盖。 */
+  revision?: number;
 }
 
 export interface BalancesRefreshResult {

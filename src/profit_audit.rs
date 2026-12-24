@@ -13,7 +13,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::app::SharedState;
-use crate::balance::{self, AccountBalanceSnapshot, CachedBalance, DEFAULT_BALANCE_THRESHOLD_USD};
+use crate::balance::{
+    self, AccountBalanceSnapshot, BalanceCacheRecord, DEFAULT_BALANCE_THRESHOLD_USD,
+};
 use crate::config::{RuntimeConfig, TargetView};
 use crate::domain::{Account, Multiplier};
 use crate::downstream::{
@@ -157,7 +159,7 @@ pub fn evaluate_with_balances(
     downstream_cfg: &downstream::Config,
     downstream_snap: &downstream::Snapshot,
     thin_margin_pct: f64,
-    balances: &HashMap<String, CachedBalance>,
+    balances: &HashMap<String, BalanceCacheRecord>,
     balance_threshold_usd: f64,
     now_unix: i64,
 ) -> ProfitAuditReport {
@@ -359,10 +361,12 @@ pub fn evaluate_with_balances(
 
         // 3.2 逐已启用账号体检。
         for acc in group_accounts {
+            let cached = balances.get(&acc.id);
             account_balances.push(balance::build_snapshot(
                 acc,
                 &group.name,
-                balances.get(&acc.id),
+                cached.map(|rec| &rec.balance),
+                cached.map_or(0, |rec| rec.revision),
                 balance_threshold,
                 cny_per_usd.to_f64(),
             ));
@@ -1499,10 +1503,11 @@ fn build_missing_downstream_price_lines(
         } else {
             "/次"
         };
+        let effective_base = target.manual_call_price.unwrap_or(price);
         lines.push(ProfitPriceLine {
             label: tier.to_ascii_uppercase(),
             sell: "未定价".into(),
-            cost: format!("{}{unit}", fmt_usd_short(price.mul_ceil(eff_mult))),
+            cost: format!("{}{unit}", fmt_usd_short(effective_base.mul_ceil(eff_mult))),
             is_loss: false,
         });
     }
@@ -2225,16 +2230,19 @@ mod tests {
         let mut balances = HashMap::new();
         balances.insert(
             "a1".into(),
-            CachedBalance {
-                status: "ok".into(),
-                amount: Some("3.50".into()),
-                used_amount: None,
-                quota_limit: None,
-                unit: "USD".into(),
-                scope: "account".into(),
-                source_protocol: "sub2api_auth_me".into(),
-                reason: String::new(),
-                fetched_at: now,
+            BalanceCacheRecord {
+                balance: balance::CachedBalance {
+                    status: "ok".into(),
+                    amount: Some("3.50".into()),
+                    used_amount: None,
+                    quota_limit: None,
+                    unit: "USD".into(),
+                    scope: "account".into(),
+                    source_protocol: "sub2api_auth_me".into(),
+                    reason: String::new(),
+                    fetched_at: now,
+                },
+                revision: 7,
             },
         );
         let report = evaluate_with_balances(
@@ -2252,6 +2260,7 @@ mod tests {
         assert_eq!(report.counts.low_balance_count, 1);
         assert_eq!(report.account_balances.len(), 1);
         assert!(report.account_balances[0].is_low);
+        assert_eq!(report.account_balances[0].revision, 7);
 
         // 所有 thin_margin 必须严格 >= 0.0 且不包含 cache_loss/loss
         for it in report.items.iter().filter(|i| i.kind == "thin_margin") {
@@ -2315,8 +2324,38 @@ mod tests {
         assert_eq!(report.counts.low_balance_count, 0);
         assert_eq!(report.account_balances.len(), 1);
         assert_eq!(report.account_balances[0].status, "pending");
+        assert_eq!(report.account_balances[0].revision, 0);
         assert_eq!(report.account_balances[0].fetched_at, None);
         assert_eq!(report.account_balances[0].amount, None);
+    }
+
+    #[test]
+    fn missing_downstream_tiered_price_lines_prefer_manual_call_price() {
+        let a = Arc::new(make_account("a1", Some("g1"), "手填号", true, "1.0", false));
+        let mut tiers = BTreeMap::new();
+        tiers.insert("1k".into(), m("0.04"));
+        tiers.insert("4k".into(), m("0.20"));
+        let target = make_target(
+            "t_manual",
+            "m1",
+            a,
+            "img-manual",
+            true,
+            Some(m("0.04")),
+            Some(m("0.08")),
+            ManualTokenPrices::default(),
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(m("0.04")),
+                call_price_tiers: tiers,
+                ..ModelPriceQuote::default()
+            },
+        );
+        let lines = build_missing_downstream_price_lines(&target, m("1.0"), m("7.2"));
+        let line_1k = lines.iter().find(|l| l.label == "1K").unwrap();
+        let line_4k = lines.iter().find(|l| l.label == "4K").unwrap();
+        assert_eq!(line_1k.cost, "$0.080/张");
+        assert_eq!(line_4k.cost, "$0.080/张");
     }
 
     #[test]

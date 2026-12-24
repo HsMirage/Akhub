@@ -2506,7 +2506,7 @@ function AccountDrawer({
               </>
             ) : (
               <>
-                「{confirmedScope.sourceName}」将从「{groupName(confirmedScope.sourceGroupId)}」迁到「{groupName(form.group_id)}」。
+                「{confirmedScope.sourceName}」将从「{groupName(confirmedScope.sourceGroupId)}」迁到「{groupName(form.group_id)}」。模型会一并迁移，旧分组中仅由该账号提供的模型会下架。
                 {moveEligibilityNotice && (
                   <>
                     <br />

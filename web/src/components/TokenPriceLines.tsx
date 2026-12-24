@@ -68,7 +68,7 @@ export function TokenPriceLines({
 
   const officialTitle = hasOff
     ? [
-        `官方价（${officialSourceLabel(officialSource)}）`,
+        `官方参考价（USD/MTok，来源：${officialSourceLabel(officialSource)}）`,
         officialMatchedModel || null,
       ]
         .filter(Boolean)

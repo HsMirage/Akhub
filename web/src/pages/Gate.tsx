@@ -31,9 +31,10 @@ export function Gate({
       .catch(() => setDataDir(null));
   }, [needsSetup]);
 
+  const passwordDraftLength = [...passwordDraft].length;
   const liveLengthError =
-    needsSetup && passwordDraft.length > 0 && passwordDraft.length < MIN_PASSWORD_LENGTH
-      ? `至少 ${MIN_PASSWORD_LENGTH} 个字符（当前 ${passwordDraft.length}）`
+    needsSetup && passwordDraftLength > 0 && passwordDraftLength < MIN_PASSWORD_LENGTH
+      ? `至少 ${MIN_PASSWORD_LENGTH} 个字符（当前 ${passwordDraftLength}）`
       : null;
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -43,7 +44,7 @@ export function Gate({
     const password = String(data.get("password") ?? "");
     const setupToken = String(data.get("setup_token") ?? "").trim();
 
-    if (needsSetup && password.length < MIN_PASSWORD_LENGTH) {
+    if (needsSetup && [...password].length < MIN_PASSWORD_LENGTH) {
       setFieldError(`密码至少 ${MIN_PASSWORD_LENGTH} 个字符`);
       setFormError(null);
       formRef.current?.querySelector<HTMLInputElement>('input[name="password"]')?.focus();

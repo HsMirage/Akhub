@@ -1932,7 +1932,7 @@ const ModelRow = memo(function ModelRow({
                   (row.manual_input_price == null && row.upstream_input_price != null && upCur !== "USD") ||
                   (row.manual_output_price == null && row.upstream_output_price != null && upCur !== "USD");
                 const fxNote = usedNonUsd ? ` · ${upCur} 折算 USD` : "";
-                return `基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
+                return `折后成本（USD/MTok）· 基准 ${inVal} ${inCur}/${outVal} ${outCur} × ${accountMultiplier}${fxNote}`;
               })()}
               upstreamManual={
                 row.manual_input_price != null ||

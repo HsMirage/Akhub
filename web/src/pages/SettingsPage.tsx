@@ -1023,7 +1023,7 @@ export function Settings({
               <Field
                 label="CNY / USD 汇率"
                 error={dsRateErr ?? undefined}
-                hint="仅用于人民币 Token 模型折算 USD。"
+                hint="用于人民币 Token 模型及人民币余额折算 USD"
               >
                 {(id) => (
                   <input
