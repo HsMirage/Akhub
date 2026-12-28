@@ -6566,6 +6566,39 @@ async fn classify_upstream_error(
             public: Some(public),
         });
     }
+    // 上游以 400/422 返回临时服务异常文案（如 New-API 中转站后端渠道异常时返回
+    // `模型服务暂时异常，请稍后重试。`）：属于上游故障而非客户端参数错误，按
+    // `Switchable`（`structural: false`）结算为常规 `Fault`，换健康渠道重试。
+    // 必须放在 `is_session_unroutable` / `is_content_filtered` 之后以保留明确拒绝的
+    // 专用处置（中性结算、清粘性、内容审核单次切换上限）；同时排除无幂等键的不可重放
+    // 计费创建，避免在未确认首渠道未接单时二次下单。判定使用未截断的完整消息。
+    if !is_non_idempotent_paid_create(forward, prepared)
+        && is_transient_service_error(status, full_message.as_deref().unwrap_or(&message))
+    {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %message,
+            "上游以 4xx 返回临时服务异常，换渠道重试"
+        );
+        return Err(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：{}",
+                target.account.name,
+                status.as_u16(),
+                message
+            ),
+            upstream_status: Some(status),
+            retry_after: retry_after.map(Duration::from_secs),
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+            quota_exhausted: false,
+        });
+    }
     // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
     // 不罚该渠道健康分（纯文本流量仍正常）。客户端自身损坏/超长音频已在谓词内排除。
     // 必须放在 `is_content_filtered` 等更高优先级分类之后，避免审核拒绝绕过单次换站限制。
@@ -6993,6 +7026,107 @@ fn is_channel_missing_model(status: StatusCode, message: &str) -> bool {
         || lower.contains("model_not_found")
         || (lower.contains("model") && lower.contains("does not exist"))
         || message.contains("无可用渠道")
+}
+
+/// 判断上游以 HTTP 400/422 返回的报错是否属于明确的上游临时服务故障。
+///
+/// 部分兼容 OpenAI / New-API 的中转站在后端渠道临时异常时会返回 400（如
+/// `模型服务暂时异常，请稍后重试。`）。若不在此识别，会被归为客户端参数错误
+/// 直接终止，既不换渠道重试也不计目标故障。
+///
+/// 先排除客户端可归因错误，且严禁匹配裸的"请稍后重试 / please retry / try again"，
+/// 避免误判图片下载中断等客户端请求问题。
+fn is_transient_service_error(status: StatusCode, message: &str) -> bool {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    const ATTRIBUTABLE: &[&str] = &[
+        "prompt is too long",
+        "too long",
+        "too many tokens",
+        "context length",
+        "maximum context",
+        "invalid",
+        "must be",
+        "cannot be",
+        "unsupported",
+        "not supported",
+        "exceeds",
+        "exceed",
+        "required",
+        "missing",
+        "unknown",
+        "parameter",
+        "image_download",
+        "failed to download",
+        "could not download",
+        "image",
+        "audio",
+        "video",
+        "tool",
+        "file",
+    ];
+    if ATTRIBUTABLE.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    const ATTRIBUTABLE_ZH: &[&str] = &[
+        "参数错误",
+        "参数无效",
+        "无效参数",
+        "不能为空",
+        "长度超限",
+        "超出上下文",
+        "不支持",
+        "音频",
+        "视频",
+    ];
+    if ATTRIBUTABLE_ZH
+        .iter()
+        .any(|needle| message.contains(needle))
+    {
+        return false;
+    }
+    const TRANSIENT_ZH: &[&str] = &[
+        "模型服务暂时异常",
+        "模型服务异常",
+        "模型服务暂时不可用",
+        "服务暂时异常",
+        "服务暂时不可用",
+        "服务繁忙，请稍后重试",
+        "服务繁忙,请稍后重试",
+        "系统繁忙，请稍后重试",
+        "系统繁忙,请稍后重试",
+        "上游服务暂时不可用",
+        "上游服务异常",
+    ];
+    if TRANSIENT_ZH.iter().any(|needle| message.contains(needle)) {
+        return true;
+    }
+    const TRANSIENT_EN: &[&str] = &[
+        "service temporarily unavailable",
+        "service is temporarily unavailable",
+        "model service temporarily",
+        "server is overloaded",
+        "server is currently overloaded",
+        "service is overloaded",
+        "system is busy",
+        "service unavailable",
+        "internal server error",
+        "bad gateway",
+        "gateway timeout",
+    ];
+    let subject_temporarily_unavailable = lower.contains("temporarily unavailable")
+        && (lower.contains("service")
+            || lower.contains("server")
+            || lower.contains("model")
+            || lower.contains("upstream")
+            || lower.contains("backend")
+            || lower.contains("system"));
+    subject_temporarily_unavailable || TRANSIENT_EN.iter().any(|needle| lower.contains(needle))
 }
 
 /// 上游把"历史里有别的渠道的状态"说成了笼统的"检查你的消息历史"。
@@ -9631,6 +9765,71 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "unknown parameter: foo"
         ));
+    }
+
+    #[test]
+    fn a_transient_service_error_400_is_switched_away_from() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+            for message in [
+                "模型服务暂时异常，请稍后重试。 (request id: 202612280603361234567890123456789012345)",
+                "模型服务异常，请稍后重试",
+                "服务暂时不可用，请稍后重试",
+                "系统繁忙，请稍后重试",
+                "Service temporarily unavailable",
+                "The model is temporarily unavailable, please try again later",
+                "The model gpt-6.3-astra is temporarily unavailable",
+                "Upstream backend is temporarily unavailable",
+                "Server is overloaded, please retry later",
+                "Internal server error",
+            ] {
+                assert!(
+                    is_transient_service_error(status, message),
+                    "应当判为临时服务异常（status={status}）：{message}"
+                );
+            }
+        }
+        for message in [
+            "prompt is too long",
+            "field ReasoningEffort invalid",
+            "max_tokens must be greater than 0",
+            "参数错误，请稍后重试",
+            "prompt 不能为空",
+            "invalid parameter: temperature, service temporarily unavailable",
+            "Failed to download the provided image (image_download_error=image_download_interrupted): the connection dropped while downloading the image. Please retry or host the image on a more reliable endpoint.",
+            "The requested image is temporarily unavailable",
+            "The requested audio is temporarily unavailable",
+            "The requested video is temporarily unavailable",
+            "请求的音频暂时不可用",
+            "该模型已停用，请换一个模型",
+            "请稍后重试",
+            "Please retry",
+        ] {
+            assert!(
+                !is_transient_service_error(StatusCode::BAD_REQUEST, message),
+                "不该判为临时服务异常：{message}"
+            );
+        }
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                !is_transient_service_error(status, "模型服务暂时异常，请稍后重试。"),
+                "非 400/422 状态码不应由此谓词处理：{status}"
+            );
+        }
+        assert_eq!(
+            classify_outcome(
+                ErrorCode::UpstreamExhausted,
+                Some(StatusCode::BAD_REQUEST),
+                None,
+                false,
+                false,
+            ),
+            health::Outcome::Fault
+        );
     }
 
     #[test]
