@@ -813,3 +813,116 @@ async fn pinned_resource_413_does_not_leak_internal_account_name() {
         "固定资源 413 响应应保留 request_too_large 错误码：{body}"
     );
 }
+
+fn transient_service_error_400() -> Behavior {
+    Behavior::Json(
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "模型服务暂时异常，请稍后重试。 (request id: 202612280603361234567890123456789012345)"
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn transient_service_error_400_switches_to_healthy_target_and_records_fault() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+
+    // 预热将会话粘性绑定到 site-a，确保后续请求确定性地先命中 site-a。
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    let warmup = send_responses(&akhub, Some("sess-transient-400"), "warmup").await;
+    assert_eq!(warmup.status(), 200);
+    assert_eq!(site_a.requests(), 1);
+
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    site_a.fallback(transient_service_error_400());
+    site_b.fallback(Behavior::Ok);
+
+    let resp = send_responses(&akhub, Some("sess-transient-400"), "trigger-transient-400").await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "上游以 400 返回临时服务异常后应自动切换到健康渠道"
+    );
+    assert_eq!(site_a.requests(), 2);
+    assert_eq!(site_b.requests(), 1);
+
+    akhub.state.recorder.flush().await;
+    let record = &akhub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(record.http_status, 200);
+    assert_eq!(record.attempts_detail.len(), 2);
+    assert_eq!(record.attempts_detail[0].outcome, "failed");
+    assert_eq!(record.attempts_detail[0].upstream_status, Some(400));
+    assert_eq!(
+        record.attempts_detail[0].error_code.as_deref(),
+        Some("upstream_exhausted")
+    );
+}
+
+#[tokio::test]
+async fn transient_service_error_400_on_all_targets_returns_503_with_redacted_detail() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+    let internal_a = "internal-upstream-a";
+    let internal_b = "internal-upstream-b";
+    let raw_request_id = "202612280603361234567890123456789012345";
+
+    wire_target(
+        &akhub,
+        TargetSpec::new(internal_a, &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new(internal_b, &site_b.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    site_a.fallback(transient_service_error_400());
+    site_b.fallback(transient_service_error_400());
+
+    let resp = send_responses(&akhub, None, "all-transient-400").await;
+    assert_eq!(
+        resp.status(),
+        503,
+        "全部候选都以 400 返回临时服务异常时应返回 503"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("upstream_exhausted"),
+        "响应应包含 upstream_exhausted 错误码：{body}"
+    );
+    assert!(
+        body.contains("模型服务暂时异常"),
+        "响应应包含脱敏后的上游故障原因：{body}"
+    );
+    assert!(
+        !body.contains(raw_request_id),
+        "响应不得泄露原始 39 位 request id：{body}"
+    );
+    assert!(
+        !body.contains(internal_a) && !body.contains(internal_b),
+        "响应不得泄露内部账号名：{body}"
+    );
+
+    akhub.state.recorder.flush().await;
+    let record = &akhub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(record.http_status, 503);
+    assert_eq!(record.upstream_status, Some(400));
+    assert_eq!(record.error_code.as_deref(), Some("upstream_exhausted"));
+    assert_eq!(record.attempts_detail.len(), 2);
+}
