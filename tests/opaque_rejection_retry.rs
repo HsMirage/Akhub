@@ -826,6 +826,18 @@ fn transient_service_error_400() -> Behavior {
     )
 }
 
+fn transient_service_error_400_with_account(account: &str) -> Behavior {
+    Behavior::Json(
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": format!("模型服务暂时异常 [{account}]，请稍后重试。 (request id: 202612280603361234567890123456789012345)")
+            }
+        }),
+    )
+}
+
 #[tokio::test]
 async fn transient_service_error_400_switches_to_healthy_target_and_records_fault() {
     let akhub = spawn_akhub().await;
@@ -833,7 +845,7 @@ async fn transient_service_error_400_switches_to_healthy_target_and_records_faul
     let site_b = FakeUpstream::spawn().await;
 
     // 预热将会话粘性绑定到 site-a，确保后续请求确定性地先命中 site-a。
-    wire_target(
+    let site_a_1 = wire_target(
         &akhub,
         TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
     )
@@ -870,6 +882,17 @@ async fn transient_service_error_400_switches_to_healthy_target_and_records_faul
         record.attempts_detail[0].error_code.as_deref(),
         Some("upstream_exhausted")
     );
+
+    let target_state = akhub.state.runtime.health.target(&site_a_1.target_id);
+    let account_state = akhub.state.runtime.health.account(&site_a_1.account_id);
+    let diag = target_state.diagnostics();
+    assert_eq!(diag.consecutive_failures, 1);
+    assert_eq!(diag.last_error_code.as_deref(), Some("upstream_exhausted"));
+    assert_eq!(diag.last_upstream_status, Some(400));
+    assert_eq!(
+        target_state.status(&account_state, None),
+        akhub::health::TargetStatus::Active
+    );
 }
 
 #[tokio::test]
@@ -892,8 +915,8 @@ async fn transient_service_error_400_on_all_targets_returns_503_with_redacted_de
     )
     .await;
 
-    site_a.fallback(transient_service_error_400());
-    site_b.fallback(transient_service_error_400());
+    site_a.fallback(transient_service_error_400_with_account(internal_a));
+    site_b.fallback(transient_service_error_400_with_account(internal_b));
 
     let resp = send_responses(&akhub, None, "all-transient-400").await;
     assert_eq!(
@@ -925,4 +948,154 @@ async fn transient_service_error_400_on_all_targets_returns_503_with_redacted_de
     assert_eq!(record.upstream_status, Some(400));
     assert_eq!(record.error_code.as_deref(), Some("upstream_exhausted"));
     assert_eq!(record.attempts_detail.len(), 2);
+}
+
+#[tokio::test]
+async fn http_400_content_filtered_and_transient_service_text_keeps_content_filtered() {
+    let akhub = spawn_akhub().await;
+    let site_a = FakeUpstream::spawn().await;
+    let site_b = FakeUpstream::spawn().await;
+    let site_c = FakeUpstream::spawn().await;
+
+    let site_a_1 = wire_target(
+        &akhub,
+        TargetSpec::new("site-a-1", &site_a.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-1", &site_b.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-c-1", &site_c.base_url, RESPONSES, MODEL, MODEL, 100),
+    )
+    .await;
+
+    let mixed = Behavior::Json(
+        400,
+        json!({
+            "error": {
+                "message": "Request was blocked by upstream content filtering; 模型服务暂时异常，请稍后重试。"
+            }
+        }),
+    );
+    site_a.fallback(mixed.clone());
+    site_b.fallback(mixed.clone());
+    site_c.fallback(mixed);
+
+    let resp = send_responses(&akhub, None, "mixed-content-and-transient").await;
+    assert_eq!(
+        resp.status(),
+        422,
+        "混合内容审核与临时服务异常文案时应保留 content_filtered 的 422"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("content_filtered"),
+        "混合文案不得被临时服务故障覆盖为 upstream_exhausted：{body}"
+    );
+    assert_eq!(
+        site_a.requests() + site_b.requests() + site_c.requests(),
+        2,
+        "content_filtered 仍只允许换站一次（共 2 次尝试）"
+    );
+    assert_eq!(
+        akhub
+            .state
+            .runtime
+            .health
+            .target(&site_a_1.target_id)
+            .diagnostics()
+            .consecutive_failures,
+        0,
+        "混合内容审核拒绝应保持中性结算，不得计为 Fault"
+    );
+}
+
+async fn spawn_image_mock(
+    status: u16,
+    body: Value,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::{Router, http::StatusCode, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v1/images/generations",
+        post(move || {
+            let hits = Arc::clone(&hits_clone);
+            let body = body.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn non_idempotent_image_create_transient_400_does_not_failover() {
+    use std::sync::atomic::Ordering;
+    let akhub = spawn_akhub().await;
+    let (url_a, hits_a) = spawn_image_mock(
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "模型服务暂时异常，请稍后重试。 (request id: 202612280603361234567890123456789012345)"
+            }
+        }),
+    )
+    .await;
+    let (url_b, hits_b) = spawn_image_mock(
+        200,
+        json!({"created": 123, "data": [{"url": "https://images.example/test.png"}]}),
+    )
+    .await;
+
+    wire_target(
+        &akhub,
+        TargetSpec::new(
+            "site-a-img",
+            &url_a,
+            Protocol::OpenAiChat,
+            MODEL,
+            MODEL,
+            100,
+        ),
+    )
+    .await;
+    wire_target(
+        &akhub,
+        TargetSpec::new("site-b-img", &url_b, Protocol::OpenAiChat, MODEL, MODEL, 50),
+    )
+    .await;
+
+    let resp = common::client()
+        .post(format!("{}/v1/images/generations", akhub.base_url))
+        .header("authorization", format!("Bearer {}", akhub.key))
+        .json(&json!({
+            "model": MODEL,
+            "prompt": "a cat"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "无幂等键的不可重放生图创建收到临时服务异常 400 时不得自动重发"
+    );
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0);
 }

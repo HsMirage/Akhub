@@ -6519,35 +6519,6 @@ async fn classify_upstream_error(
             quota_exhausted: false,
         });
     }
-    // 上游以 400/422 返回临时服务异常文案（如 New-API 中转站后端渠道异常时返回
-    // `模型服务暂时异常，请稍后重试。`）：属于上游故障而非客户端参数错误，按
-    // `Switchable`（`structural: false`）结算为常规 `Fault`，换健康渠道重试。
-    // 判定必须使用未截断的完整消息，避免截断点后的排除词或故障词丢失。
-    if is_transient_service_error(status, full_message.as_deref().unwrap_or(&message)) {
-        tracing::warn!(
-            request_id = forward.request_id,
-            account = target.account.name,
-            model = target.target.upstream_model,
-            upstream_status = status.as_u16(),
-            detail = %message,
-            "上游以 4xx 返回临时服务异常，换渠道重试"
-        );
-        return Err(AttemptFailure::Switchable {
-            code: ErrorCode::UpstreamExhausted,
-            message: format!(
-                "账号「{}」返回 {}：{}",
-                target.account.name,
-                status.as_u16(),
-                message
-            ),
-            upstream_status: Some(status),
-            retry_after: retry_after.map(Duration::from_secs),
-            upstream_body: Some(bytes.to_vec()),
-            structural: false,
-            key_invalid: false,
-            quota_exhausted: false,
-        });
-    }
     // 会话被上游钉在别的渠道上（§13.3）：换账号可能就过，且不是账号故障。
     // 必须同样先于 `is_opaque_rejection`：这句话里没有可归因的参数名，
     // 落进 opaque 会被当成"上游抽了"，走不到"换渠道"这条正确路径。
@@ -6593,6 +6564,39 @@ async fn classify_upstream_error(
             status,
             message,
             public: Some(public),
+        });
+    }
+    // 上游以 400/422 返回临时服务异常文案（如 New-API 中转站后端渠道异常时返回
+    // `模型服务暂时异常，请稍后重试。`）：属于上游故障而非客户端参数错误，按
+    // `Switchable`（`structural: false`）结算为常规 `Fault`，换健康渠道重试。
+    // 必须放在 `is_session_unroutable` / `is_content_filtered` 之后以保留明确拒绝的
+    // 专用处置（中性结算、清粘性、内容审核单次切换上限）；同时排除无幂等键的不可重放
+    // 计费创建，避免在未确认首渠道未接单时二次下单。判定使用未截断的完整消息。
+    if !is_non_idempotent_paid_create(forward, prepared)
+        && is_transient_service_error(status, full_message.as_deref().unwrap_or(&message))
+    {
+        tracing::warn!(
+            request_id = forward.request_id,
+            account = target.account.name,
+            model = target.target.upstream_model,
+            upstream_status = status.as_u16(),
+            detail = %message,
+            "上游以 4xx 返回临时服务异常，换渠道重试"
+        );
+        return Err(AttemptFailure::Switchable {
+            code: ErrorCode::UpstreamExhausted,
+            message: format!(
+                "账号「{}」返回 {}：{}",
+                target.account.name,
+                status.as_u16(),
+                message
+            ),
+            upstream_status: Some(status),
+            retry_after: retry_after.map(Duration::from_secs),
+            upstream_body: Some(bytes.to_vec()),
+            structural: false,
+            key_invalid: false,
+            quota_exhausted: false,
         });
     }
     // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
@@ -7061,6 +7065,8 @@ fn is_transient_service_error(status: StatusCode, message: &str) -> bool {
         "failed to download",
         "could not download",
         "image",
+        "audio",
+        "video",
         "tool",
         "file",
     ];
@@ -7075,6 +7081,8 @@ fn is_transient_service_error(status: StatusCode, message: &str) -> bool {
         "长度超限",
         "超出上下文",
         "不支持",
+        "音频",
+        "视频",
     ];
     if ATTRIBUTABLE_ZH
         .iter()
@@ -7102,7 +7110,6 @@ fn is_transient_service_error(status: StatusCode, message: &str) -> bool {
         "service temporarily unavailable",
         "service is temporarily unavailable",
         "model service temporarily",
-        "temporarily unavailable",
         "server is overloaded",
         "server is currently overloaded",
         "service is overloaded",
@@ -7112,7 +7119,14 @@ fn is_transient_service_error(status: StatusCode, message: &str) -> bool {
         "bad gateway",
         "gateway timeout",
     ];
-    TRANSIENT_EN.iter().any(|needle| lower.contains(needle))
+    let subject_temporarily_unavailable = lower.contains("temporarily unavailable")
+        && (lower.contains("service")
+            || lower.contains("server")
+            || lower.contains("model")
+            || lower.contains("upstream")
+            || lower.contains("backend")
+            || lower.contains("system"));
+    subject_temporarily_unavailable || TRANSIENT_EN.iter().any(|needle| lower.contains(needle))
 }
 
 /// 上游把"历史里有别的渠道的状态"说成了笼统的"检查你的消息历史"。
@@ -9763,6 +9777,8 @@ mod tests {
                 "系统繁忙，请稍后重试",
                 "Service temporarily unavailable",
                 "The model is temporarily unavailable, please try again later",
+                "The model gpt-6.3-astra is temporarily unavailable",
+                "Upstream backend is temporarily unavailable",
                 "Server is overloaded, please retry later",
                 "Internal server error",
             ] {
@@ -9781,6 +9797,9 @@ mod tests {
             "invalid parameter: temperature, service temporarily unavailable",
             "Failed to download the provided image (image_download_error=image_download_interrupted): the connection dropped while downloading the image. Please retry or host the image on a more reliable endpoint.",
             "The requested image is temporarily unavailable",
+            "The requested audio is temporarily unavailable",
+            "The requested video is temporarily unavailable",
+            "请求的音频暂时不可用",
             "该模型已停用，请换一个模型",
             "请稍后重试",
             "Please retry",
@@ -9801,6 +9820,16 @@ mod tests {
                 "非 400/422 状态码不应由此谓词处理：{status}"
             );
         }
+        assert_eq!(
+            classify_outcome(
+                ErrorCode::UpstreamExhausted,
+                Some(StatusCode::BAD_REQUEST),
+                None,
+                false,
+                false,
+            ),
+            health::Outcome::Fault
+        );
     }
 
     #[test]
