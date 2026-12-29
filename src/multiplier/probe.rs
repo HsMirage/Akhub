@@ -3506,13 +3506,16 @@ fn extract_sub2api_audio_pricing_tiers(
     tiers
 }
 
+const CANONICAL_AUDIO_TIER_KEYS: &[&str] = &[
+    "audio_generation",
+    "video_dubbing",
+    "video_translation_dubbing",
+    "audio_separation",
+];
+
 fn extract_sub2api_call_price_tiers(
     pricing: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, Multiplier> {
-    let audio_tiers = extract_sub2api_audio_pricing_tiers(pricing);
-    if !audio_tiers.is_empty() {
-        return audio_tiers;
-    }
     let mut tiers = std::collections::BTreeMap::new();
     for nested_key in ["per_request_pricing", "image_pricing"] {
         if let Some(nested) = pricing.get(nested_key) {
@@ -3520,6 +3523,15 @@ fn extract_sub2api_call_price_tiers(
         }
     }
     collect_call_price_tiers_from_obj(pricing, &mut tiers);
+    let audio_tiers = extract_sub2api_audio_pricing_tiers(pricing);
+    if !audio_tiers.is_empty() {
+        // 先保留其他来源中属于 4 个规范音频键的档位，再用结构化 audio_pricing 覆盖同名键；
+        // 同时过滤非规范展示标签（如“每800字”），避免门控与利润审计出现重复行。
+        tiers.retain(|key, _| CANONICAL_AUDIO_TIER_KEYS.contains(&key.as_str()));
+        for (key, price) in audio_tiers {
+            tiers.insert(key, price);
+        }
+    }
     tiers
 }
 
@@ -6615,6 +6627,54 @@ mod tests {
         assert_eq!(
             quote_labels.call_price_tiers.get("audio_separation"),
             Some(&multiplier("0.12"))
+        );
+
+        // 4) 部分结构化 audio_pricing（含无效字段）与有效 intervals 共存：
+        //    缺失/无效字段从 intervals 补齐，同名键以结构化价格为准，并过滤中文展示标签。
+        let pricing_partial = json!({
+            "billing_mode": "per_request",
+            "per_request_price": 0.08,
+            "pricing_currency": "USD",
+            "audio_pricing": {
+                "step_characters": 800,
+                "step_price": 0.09,
+                "dubbing_price_per_minute": null,
+                "translation_price_per_minute": "not-a-number"
+            },
+            "intervals": [
+                {"tier_label": "每800字", "per_request_price": 0.08},
+                {"tier_label": "audio_generation", "per_request_price": 0.07},
+                {"tier_label": "video_dubbing", "per_request_price": 0.18},
+                {"tier_label": "翻译配音/分/语种", "per_request_price": 0.30},
+                {"tier_label": "音频分轨/分", "per_request_price": 0.12}
+            ]
+        });
+        let partial_default = extract_sub2api_pricing_object(&pricing_partial);
+        let quote_partial = extract_sub2api_model_quote(&pricing_partial, partial_default).unwrap();
+        assert_eq!(quote_partial.call_price_tiers.len(), 4);
+        assert_eq!(
+            quote_partial.call_price_tiers.get("audio_generation"),
+            Some(&multiplier("0.09"))
+        );
+        assert_eq!(
+            quote_partial.call_price_tiers.get("video_dubbing"),
+            Some(&multiplier("0.18"))
+        );
+        assert_eq!(
+            quote_partial
+                .call_price_tiers
+                .get("video_translation_dubbing"),
+            Some(&multiplier("0.30"))
+        );
+        assert_eq!(
+            quote_partial.call_price_tiers.get("audio_separation"),
+            Some(&multiplier("0.12"))
+        );
+        assert!(!quote_partial.call_price_tiers.contains_key("每800字"));
+        assert!(
+            !quote_partial
+                .call_price_tiers
+                .contains_key("翻译配音/分/语种")
         );
     }
 }
