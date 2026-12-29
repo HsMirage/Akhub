@@ -233,6 +233,14 @@ impl GroupView {
         })
     }
 
+    /// 按目标的 `logical_model_id` 反查所属逻辑模型主名（供 `model_less` 路径在投递前复核与资源强钉资格检查时还原模型名）。
+    pub fn logical_model_name_for_target(&self, target: &TargetView) -> Option<&str> {
+        self.models
+            .values()
+            .find(|model| model.model.id == target.target.logical_model_id)
+            .map(|model| model.model.name.as_str())
+    }
+
     /// 严格在本分组内解析异步资源定位指向的目标（只允许启用中的账号）。
     ///
     /// 优先精确匹配 `target_id`，找不到时退回本分组内同 `account_id` 的目标
