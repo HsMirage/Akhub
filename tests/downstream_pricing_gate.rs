@@ -3537,3 +3537,617 @@ async fn disabled_uncataloged_target_not_backfilled_and_unconfirmed_plaza_ignore
         "即使同账号有确认价补写，停用的无目录行目标也绝不能被写入: {rows_confirmed:?}"
     );
 }
+
+async fn spawn_mock_sub2api_models(group_id: i64, models: Value) -> String {
+    let app = Router::new().route(
+        "/api/v1/admin/model-plaza",
+        get(move |headers: HeaderMap| {
+            let models = models.clone();
+            async move {
+                let auth_ok = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "adm-secret-token");
+                if !auth_ok {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "unauthorized"})),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "data": {
+                            "groups": [
+                                {
+                                    "id": group_id,
+                                    "name": "media-test-group",
+                                    "platform": "openai",
+                                    "rate_multiplier": 1.0,
+                                    "models": models
+                                }
+                            ]
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn spawn_mock_model_less_upstream() -> (String, Arc<AtomicUsize>) {
+    use axum::routing::post;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_media = Arc::clone(&hits);
+    let hits_import = Arc::clone(&hits);
+    let hits_files = Arc::clone(&hits);
+    let hits_batches = Arc::clone(&hits);
+    let app = Router::new()
+        .route(
+            "/v1/media",
+            post(move || {
+                let hits = Arc::clone(&hits_media);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"id": "med_up_1", "durationMs": 4200})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/media/import",
+            post(move || {
+                let hits = Arc::clone(&hits_import);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"mediaId": "med_imp_1", "durationMs": 5500})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/files",
+            post(move || {
+                let hits = Arc::clone(&hits_files);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "id": "file_alias_1",
+                            "object": "file",
+                            "purpose": "batch",
+                            "filename": "input.jsonl",
+                            "bytes": 12
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/batches",
+            post(move || {
+                let hits = Arc::clone(&hits_batches);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "id": "batch_alias_1",
+                            "object": "batch",
+                            "endpoint": "/v1/chat/completions",
+                            "status": "validating",
+                            "input_file_id": "file_alias_1"
+                        })),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), hits)
+}
+
+async fn setup_strict_downstream_pricing(
+    hub: &common::Akhub,
+    sub2api_url: String,
+    expected_groups: usize,
+) {
+    let cfg = downstream::Config {
+        enabled: true,
+        base_url: sub2api_url,
+        allow_private_network: true,
+        refresh_secs: 300,
+        cny_per_usd: Multiplier::parse("1").unwrap(),
+        max_stale_secs: 3600,
+        peak_tz_offset_hours: 8,
+        fail_closed_on_missing_price: true,
+        fail_closed_on_stale: true,
+    };
+    downstream::save_config(
+        &hub.state.store,
+        &hub.state.cipher,
+        &cfg,
+        Some(Some("adm-secret-token")),
+    )
+    .await
+    .unwrap();
+    let synced = downstream::refresh_once(
+        &hub.state.store,
+        &hub.state.cipher,
+        &hub.state.upstream,
+        &hub.state.runtime.downstream,
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced, expected_groups);
+}
+
+fn multipart_file_request(boundary: &str, name: &str, filename: &str, data: &str) -> Vec<u8> {
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{data}\r\n--{boundary}--\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn model_less_media_upload_and_import_pass_downstream_gate_with_aliased_upstream_model() {
+    let (upstream_url, upstream_hits) = spawn_mock_model_less_upstream().await;
+    // 下游仅公开逻辑模型名 seed-audio-1.5，不包含上游真实模型名 echo-seed-audio-1.5。
+    let sub2api_url = spawn_mock_sub2api_models(
+        76,
+        json!([
+            {
+                "name": "seed-audio-1.5",
+                "pricing": {
+                    "billing_mode": "per_request",
+                    "per_request_price": 0.08
+                }
+            }
+        ]),
+    )
+    .await;
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+        g.downstream_group_id = Some(76);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+    setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "audio-aliased-ok",
+            &upstream_url,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            100,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "echo-seed-audio-1.5".into(),
+                public_name: "seed-audio-1.5".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let boundary = "akhub-media-boundary";
+    let up_resp = client()
+        .post(format!("{}/v1/media", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_file_request(
+            boundary, "file", "demo.mp4", "fake-mp4",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), reqwest::StatusCode::OK);
+    let up_json: Value = up_resp.json().await.unwrap();
+    assert_eq!(up_json["id"], "med_up_1");
+
+    let imp_resp = client()
+        .post(format!("{}/v1/media/import", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"url": "https://example.com/demo.mp4", "type": "video"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_resp.status(), reqwest::StatusCode::OK);
+    let imp_json: Value = imp_resp.json().await.unwrap();
+    assert_eq!(imp_json["mediaId"], "med_imp_1");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn model_less_media_upload_still_fail_closes_when_upstream_overpriced_or_unpriced() {
+    // 场景 1：上游按次价 0.12 高于下游售价 0.08，仍应返回 403 且不得请求上游。
+    {
+        let (upstream_url, upstream_hits) = spawn_mock_model_less_upstream().await;
+        let sub2api_url = spawn_mock_sub2api_models(
+            76,
+            json!([
+                {
+                    "name": "seed-audio-1.5",
+                    "pricing": {
+                        "billing_mode": "per_request",
+                        "per_request_price": 0.08
+                    }
+                }
+            ]),
+        )
+        .await;
+
+        let hub = spawn_akhub_with(Settings::default(), |g| {
+            g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+            g.downstream_group_id = Some(76);
+            g.enforce_downstream_price = true;
+        })
+        .await;
+        setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+        let wired = wire_target(
+            &hub,
+            TargetSpec::new(
+                "audio-aliased-overpriced",
+                &upstream_url,
+                Protocol::OpenAiChat,
+                "seed-audio-1.5",
+                "echo-seed-audio-1.5",
+                100,
+            )
+            .multiplier(MultiplierMode::Manual, "1.0"),
+        )
+        .await;
+        hub.state
+            .store
+            .upsert_account_model(
+                &wired.account_id,
+                &AccountModelRow {
+                    upstream_model: "echo-seed-audio-1.5".into(),
+                    public_name: "seed-audio-1.5".into(),
+                    selected: true,
+                    excluded: false,
+                    missing: false,
+                    upstream_call_price: Some(Multiplier::parse("0.12").unwrap()),
+                    manual_call_price: None,
+                    manual_token_prices: Default::default(),
+                    media_capabilities: None,
+                    upstream_price: ModelPriceQuote {
+                        billing_mode: PriceBillingMode::PerRequest,
+                        currency: Some("USD".into()),
+                        call_price: Some(Multiplier::parse("0.12").unwrap()),
+                        ..Default::default()
+                    },
+                    discovered_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        hub.state.reload_config().await.unwrap();
+
+        let boundary = "akhub-media-over";
+        let resp = client()
+            .post(format!("{}/v1/media", hub.base_url))
+            .bearer_auth(&hub.key)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(multipart_file_request(
+                boundary, "file", "demo.mp4", "fake-mp4",
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "multiplier_exceeded");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // 场景 2：下游分组完全缺失该模型售价，fail_closed_on_missing_price=true 仍应返回 403 且不打上游。
+    {
+        let (upstream_url, upstream_hits) = spawn_mock_model_less_upstream().await;
+        let sub2api_url = spawn_mock_sub2api_models(76, json!([])).await;
+
+        let hub = spawn_akhub_with(Settings::default(), |g| {
+            g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+            g.downstream_group_id = Some(76);
+            g.enforce_downstream_price = true;
+        })
+        .await;
+        setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+        let wired = wire_target(
+            &hub,
+            TargetSpec::new(
+                "audio-downstream-missing",
+                &upstream_url,
+                Protocol::OpenAiChat,
+                "seed-audio-1.5",
+                "echo-seed-audio-1.5",
+                100,
+            )
+            .multiplier(MultiplierMode::Manual, "1.0"),
+        )
+        .await;
+        hub.state
+            .store
+            .upsert_account_model(
+                &wired.account_id,
+                &AccountModelRow {
+                    upstream_model: "echo-seed-audio-1.5".into(),
+                    public_name: "seed-audio-1.5".into(),
+                    selected: true,
+                    excluded: false,
+                    missing: false,
+                    upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    manual_call_price: None,
+                    manual_token_prices: Default::default(),
+                    media_capabilities: None,
+                    upstream_price: ModelPriceQuote {
+                        billing_mode: PriceBillingMode::PerRequest,
+                        currency: Some("USD".into()),
+                        call_price: Some(Multiplier::parse("0.04").unwrap()),
+                        ..Default::default()
+                    },
+                    discovered_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        hub.state.reload_config().await.unwrap();
+
+        let boundary = "akhub-media-missing";
+        let resp = client()
+            .post(format!("{}/v1/media", hub.base_url))
+            .bearer_auth(&hub.key)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(multipart_file_request(
+                boundary, "file", "demo.mp4", "fake-mp4",
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "multiplier_exceeded");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn model_less_media_upload_selects_priced_target_when_account_also_has_unpriced_model() {
+    let (upstream_url, upstream_hits) = spawn_mock_model_less_upstream().await;
+    let sub2api_url = spawn_mock_sub2api_models(
+        76,
+        json!([
+            {
+                "name": "seed-audio-1.5",
+                "pricing": {
+                    "billing_mode": "per_request",
+                    "per_request_price": 0.08
+                }
+            }
+        ]),
+    )
+    .await;
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+        g.downstream_group_id = Some(76);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+    setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "audio-mixed-account",
+            &upstream_url,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            100,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    common::wire_extra_target(&hub, &wired.account_id, "unpriced-model", "echo-unpriced").await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "echo-seed-audio-1.5".into(),
+                public_name: "seed-audio-1.5".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let boundary = "akhub-media-mixed";
+    let resp = client()
+        .post(format!("{}/v1/media", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_file_request(
+            boundary, "file", "demo.mp4", "fake-mp4",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["id"], "med_up_1");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn model_less_pinned_resource_passes_downstream_gate_with_aliased_upstream_model() {
+    let (upstream_url, upstream_hits) = spawn_mock_model_less_upstream().await;
+    let sub2api_url = spawn_mock_sub2api_models(
+        76,
+        json!([
+            {
+                "name": "batch-public",
+                "pricing": {
+                    "billing_mode": "per_request",
+                    "per_request_price": 0.08
+                }
+            }
+        ]),
+    )
+    .await;
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+        g.downstream_group_id = Some(76);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+    setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "batch-aliased-ok",
+            &upstream_url,
+            Protocol::OpenAiChat,
+            "batch-public",
+            "upstream-batch-alias",
+            100,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "upstream-batch-alias".into(),
+                public_name: "batch-public".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    // 先上传无模型文件，登记归属资源 file_alias_1。
+    let boundary = "akhub-files-boundary";
+    let file_resp = client()
+        .post(format!("{}/v1/files", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_file_request(
+            boundary,
+            "file",
+            "input.jsonl",
+            "{\"id\":1}\n",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), reqwest::StatusCode::OK);
+    let file_json: Value = file_resp.json().await.unwrap();
+    assert_eq!(file_json["id"], "file_alias_1");
+
+    // 省略 model、仅凭 input_file_id 创建批处理，命中 model_less + resolve_pinned_resource_candidate + recheck_multiplier。
+    let batch_resp = client()
+        .post(format!("{}/v1/batches", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "input_file_id": "file_alias_1",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), reqwest::StatusCode::OK);
+    let batch_json: Value = batch_resp.json().await.unwrap();
+    assert_eq!(batch_json["id"], "batch_alias_1");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+}

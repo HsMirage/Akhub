@@ -1119,7 +1119,8 @@ async fn forward_inner(
         perf: &forward.state.runtime.perf,
         multipliers: &multipliers,
         downstream: Some(&downstream),
-        logical_model: Some(&forward.logical_model),
+        logical_model: (!forward.chain.meta.model_less && !forward.logical_model.is_empty())
+            .then_some(forward.logical_model.as_str()),
         pricing_hint: Some(&pricing_hint),
         credentials: &credentials,
         evidence: &forward.state.runtime.evidence,
@@ -1653,7 +1654,8 @@ async fn forward_inner(
         &routing::Context {
             multipliers: &forward.state.runtime.multipliers.view(),
             downstream: Some(&forward.state.runtime.downstream.view()),
-            logical_model: Some(&forward.logical_model),
+            logical_model: (!forward.chain.meta.model_less && !forward.logical_model.is_empty())
+            .then_some(forward.logical_model.as_str()),
             pricing_hint: Some(&pricing_hint),
             now: Instant::now(),
             now_unix: crate::storage::now_unix(),
@@ -4177,10 +4179,11 @@ impl Walk<'_> {
     ) -> Result<Multiplier, (ErrorCode, String)> {
         let now = crate::storage::now_unix();
         let downstream = self.forward.state.runtime.downstream.view();
+        let logical_model = effective_logical_model_for_pricing(self.forward, &candidate.target);
         let limit = downstream.effective_multiplier_limit_for_target(
             &self.forward.group.group,
             &candidate.target,
-            &self.forward.logical_model,
+            logical_model,
             now,
         );
         let effective = self.forward.state.runtime.multipliers.view().effective(
@@ -4206,7 +4209,7 @@ impl Walk<'_> {
                 ),
             ));
         }
-        if let Some(model_view) = self.forward.group.find_model(&self.forward.logical_model)
+        if let Some(model_view) = self.forward.group.find_model(logical_model)
             && let Some(reason) = routing::check_call_price_limit(
                 &self.forward.group.group,
                 &model_view.model,
@@ -4220,7 +4223,7 @@ impl Walk<'_> {
         if let Some(decision) = downstream.evaluate_target_detailed(
             &self.forward.group.group,
             &candidate.target,
-            &self.forward.logical_model,
+            logical_model,
             effective.value,
             Some(&self.pricing_hint),
             now,
@@ -7619,6 +7622,22 @@ fn neutral_score() -> score::Score {
     }
 }
 
+/// 解析价格/倍率复核使用的逻辑模型名：
+/// - 有模型请求：沿用 `forward.logical_model`；
+/// - 无模型请求（`model_less == true` 或 `forward.logical_model` 为空，如 `POST /v1/media`、
+///   `POST /v1/media/import`、`POST /v1/files` 及无模型资源强钉）：按候选目标的
+///   `logical_model_id` 反查所属逻辑模型主名，与 `plan_model_less` 保持同一口径。
+fn effective_logical_model_for_pricing<'a>(forward: &'a Forward, target: &TargetView) -> &'a str {
+    if !forward.chain.meta.model_less && !forward.logical_model.is_empty() {
+        forward.logical_model.as_str()
+    } else {
+        forward
+            .group
+            .logical_model_name_for_target(target)
+            .unwrap_or(forward.logical_model.as_str())
+    }
+}
+
 /// 为资源强钉请求（如 `POST /v1/batches` 通过 `input_file_id` 或 `POST /v1/audio/tasks`
 /// 通过 `mediaId` 关联原账号）构造单候选。
 fn resolve_pinned_resource_candidate(
@@ -7663,15 +7682,18 @@ fn resolve_pinned_resource_candidate(
         ));
     };
     let target = Arc::new(target_ref.clone());
+    let resolved_model = effective_logical_model_for_pricing(forward, &target);
+    let logical_model_arg = (!resolved_model.is_empty()).then_some(resolved_model);
     let scoped = context.with_bound_credential(pin.key_digest.clone());
     let eligibility = if pin.key_digest.is_some() {
-        routing::check_eligibility(&forward.group, &target, &scoped)
+        routing::check_eligibility_for_model(&forward.group, &target, logical_model_arg, &scoped)
     } else {
-        routing::check_eligibility(&forward.group, &target, context)
+        routing::check_eligibility_for_model(&forward.group, &target, logical_model_arg, context)
     };
     let (multiplier, endpoints) = eligibility.map_err(|reason| {
         let code = match reason {
             routing::Ineligible::MultiplierExceeded
+            | routing::Ineligible::CallPriceExceeded(_)
             | routing::Ineligible::DownstreamPriceExceeded(_)
             | routing::Ineligible::DownstreamMissingPrice { .. } => ErrorCode::MultiplierExceeded,
             routing::Ineligible::MultiplierUnknown => ErrorCode::MultiplierUnknown,
