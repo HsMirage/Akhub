@@ -16,7 +16,7 @@ Akhub 在 Claude Code、Codex CLI 或其他客户端与模型服务之间转发�
 
 | 运行环境 | 从这里开始 |
 | --- | --- |
-| Docker · x86_64 | 按下方步骤启动，数据保存在命名卷 `akhub-data` |
+| Docker · x86_64 | 按下方步骤启动，数据保存在 Compose 项目的 `akhub-data` 卷中 |
 | Linux · x86_64 | 使用[安装脚本](install.sh)或查看 [systemd 部署说明](deploy/README.md) |
 | Windows · x86_64 | 从[最新版本](https://github.com/HsMirage/Akhub/releases/latest)下载 `*-setup.exe`，启动后自动打开管理后台 |
 
@@ -355,6 +355,7 @@ React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单�
 > [!IMPORTANT]
 > 备份时一起保存 SQLite 数据库和 `master.key`。如果自行设置了 `AKHUB_MASTER_KEY`，请另行妥善保管。丢失主密钥将无法恢复上游凭据。
 
+- **定位数据卷**　Compose 默认会给卷名加上项目名前缀，即 `<项目名>_akhub-data`。可用 `docker volume ls` 核对实际名称。
 - **升级**　点击后台左上角的版本号，按当前部署方式查看更新操作。容器内升级前先确认 `/data` 可写且持久化。
 - **重启**　容器停止宽限建议至少 200 秒，给正在输出的长请求留出时间。
 - **回滚**　先核对数据库结构版本。旧程序遇到更新的数据结构会拒绝启动，详见[部署手册](deploy/README.md)。
