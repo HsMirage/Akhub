@@ -1,49 +1,139 @@
-# Akhub
+<p align="center"><img src="desktop/icons/128x128.png" width="76" alt="Akhub 图标"></p>
 
-**一个简单、可靠、高性能的 AI 协议网关与组内负载均衡工具。**
+<h1 align="center">Akhub</h1>
 
-[![最新版本](https://img.shields.io/github/v/release/HsMirage/Akhub?label=release&color=7c6cff)](https://github.com/HsMirage/Akhub/releases)
-[![CI](https://github.com/HsMirage/Akhub/actions/workflows/ci.yml/badge.svg)](https://github.com/HsMirage/Akhub/actions/workflows/ci.yml)
-[![许可](https://img.shields.io/badge/license-%E9%9D%9E%E5%95%86%E4%B8%9A%E7%BD%B2%E5%90%8D%E8%AE%B8%E5%8F%AF-orange.svg)](#许可与来源)
+<p align="center"><strong>用一个地址接入多个 AI 服务，按分组控制成本、分配请求和切换故障账号。</strong></p>
 
-把 Claude Code、Codex CLI 和任意 OpenAI 客户端接到 Akhub 上，由它统一分发到多个
-上游账号：**同协议原样透传，跨协议自动互转，组内按严格优先级与实时评分分流，
-失败时在不重复浪费的前提下换一个账号**。
+<p align="center"><a href="https://github.com/HsMirage/Akhub/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/HsMirage/Akhub?label=release&amp;color=7065D5"></a> <a href="https://github.com/HsMirage/Akhub/actions/workflows/ci.yml"><img src="https://github.com/HsMirage/Akhub/actions/workflows/ci.yml/badge.svg" alt="持续集成"></a> <a href="LICENSE"><img alt="非商业署名许可" src="https://img.shields.io/badge/license-NC%20Attribution-297D73"></a></p>
 
-- 单文件二进制或一个容器就能跑，不需要额外的数据库、队列或 Redis。
-- 管理后台内嵌在二进制里，打开 `/admin` 设置管理员密码即可开始用（首次设置需要启动日志里、
-  或数据目录 `setup-token` 文件中的一次性口令，防止同一网络里的其他人抢先占用管理员）。
-- 上游凭据加密落库、日志脱敏、请求正文不落盘，默认拒绝访问内网与云元数据地址。
-- **只发布 Linux 与 Windows**：Linux 出单文件二进制，Windows 出桌面安装器。
-  **macOS 自 2026-10-20 起不再构建也不再发布**；历史 Release 上的 `.dmg` 仍可下载但不更新。
+<p align="center"><a href="#快速开始">快速开始</a> &nbsp;·&nbsp; <a href="#客户端接入">客户端接入</a> &nbsp;·&nbsp; <a href="#调度规则">调度规则</a> &nbsp;·&nbsp; <a href="deploy/README.md">部署手册</a> &nbsp;·&nbsp; <a href="#english">English</a></p>
 
-![管理后台概览](docs/images/overview.png)
+Akhub 在 Claude Code、Codex CLI 或其他客户端与模型服务之间转发请求。Chat Completions、Responses、Messages 三种协议可以互转。管理后台和 SQLite 已内置，无需另装数据库或 Redis。
 
----
+![管理后台概览，展示请求趋势、成功率和上游状态](docs/images/overview.png)
 
-## 目录
+## 快速开始
 
-- [核心能力](#核心能力)
-- [快速开始](#快速开始)
-- [客户端接入](#客户端接入)
-- [支持的接口](#支持的接口)
-- [版本检查与升级](#版本检查与升级)
-- [环境变量](#环境变量)
-- [必须知道的行为](#必须知道的行为)
-- [开发](#开发)
-- [部署](#部署)
-- [桌面端（Windows）](#桌面端windows)
-- [许可与来源](#许可与来源)
+| 运行环境 | 从这里开始 |
+| --- | --- |
+| Docker · x86_64 | 按下方步骤启动，数据保存在 Compose 项目的 `akhub-data` 卷中 |
+| Linux · x86_64 | 使用[安装脚本](install.sh)或查看 [systemd 部署说明](deploy/README.md) |
+| Windows · x86_64 | 从[最新版本](https://github.com/HsMirage/Akhub/releases/latest)下载 `*-setup.exe`，启动后自动打开管理后台 |
 
----
+当前发行版支持 Linux 和 Windows 的 x86_64 平台。历史 macOS 和 Linux ARM64 安装包已停止更新。
 
-## 核心能力
+### 用 Docker 启动
 
-### 三个协议入口，同协议零改动透传
+准备好 Git 和 Docker Compose，在新目录中运行以下命令。
+
+```bash
+git clone https://github.com/HsMirage/Akhub.git
+cd Akhub
+docker compose up -d
+docker compose ps
+```
+
+看到 `akhub` 状态为 `healthy` 后，打开 [本机管理后台](http://127.0.0.1:8080/admin)。首次设置管理员密码时，使用启动日志中的一次性口令，或在同一目录读取它。
+
+```bash
+docker compose exec akhub cat /data/setup-token
+```
+
+Compose 默认只允许本机访问。远程部署请先配置 [HTTPS 反向代理](deploy/README.md)，避免通过明文连接传递密钥。
+
+<details>
+<summary>Linux 单文件与 Windows 桌面端</summary>
+
+**Linux**　先查看 [install.sh](install.sh)。脚本会下载对应版本、核验 SHA-256 并安装到 `/usr/local/bin`。下面的命令用本机地址启动。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh -o install.sh
+sh install.sh
+AKHUB_LISTEN=127.0.0.1:8080 akhub
+```
+
+需要交给 systemd 管理时，请参照[部署手册](deploy/README.md)使用 `--service`，不要同时启动两份服务。
+
+**Windows**　桌面端使用本机空闲端口，重启后端口可能改变。关闭窗口会同时停止服务。数据位于 `%APPDATA%\com.hsmirage.akhub\data`。安装包未签名，请核实来源。详见[桌面端说明](desktop/README.md)。
+
+</details>
+
+### 接通第一个模型
+
+1. **建分组**。在后台创建分组，保存只完整显示一次的下游 Key。客户端使用这把密钥。
+2. **加账号**。填入服务商的 API 地址、上游 Key 和协议，把账号分到刚才的组。留在「未分配」的账号不会接收请求。
+3. **启用模型**。进入「模型管理」→「获取上游模型」，选择模型并保存。记下「对外名」，留空时使用上游原名。
+
+<details>
+<summary>批量添加密钥、合并模型与撤销删除</summary>
+
+一个账号可以配置多把 Key，粘贴时用换行或逗号分隔。不同上游的模型使用相同对外名时，客户端只看到一个名字，网关自动建立对应的调度目标。
+
+在模型列表勾选多行可批量启用、停用或删除。删除没有二次确认，保存前可用「撤销移除」恢复。记得点右下角的「保存」。
+
+![上游账号与模型管理](docs/images/accounts.png)
+
+</details>
+
+## 客户端接入
+
+同一分组的三个协议共用一把下游 Key。以下示例按本机默认端口填写，Windows 桌面端请换成实际端口。
+
+| 客户端 | 服务地址 | 密钥变量 |
+| --- | --- | --- |
+| OpenAI SDK / Codex CLI | `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` | `OPENAI_API_KEY` |
+| Anthropic SDK / Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` | `ANTHROPIC_AUTH_TOKEN` |
+
+**先查模型目录**。在 Bash 中运行下面的命令，按提示粘贴分组 Key。返回列表应包含刚启用的模型对外名。
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+read -rs -p "分组 Key: " OPENAI_API_KEY && echo
+export OPENAI_API_KEY
+curl -fsS "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"
+```
+
+模型列表为空时，先检查账号归属、模型是否保存，以及分组的倍率和价格限制。返回模型名表示目录可见，实际推理还需要一次成功的模型请求。
+
+<details>
+<summary>在同一终端接入 Claude Code，或发送一条测试消息</summary>
+
+Claude Code 使用不带 `/v1` 的地址。
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN="$OPENAI_API_KEY"
+```
+
+测试 Chat Completions 时，把 `MODEL_NAME` 换成上一步返回的对外名。此请求可能产生上游费用。
+
+```bash
+curl "$OPENAI_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_NAME","messages":[{"role":"user","content":"hi"}]}'
+```
+
+在后台「请求记录」核对选中的账号、模型和完成状态。
+
+</details>
+
+## 调度规则
+
+| 想达到的效果 | 如何配置 |
+| --- | --- |
+| 多个账号一起承担流量 | 放在同一分组，设置相同优先级和模型对外名 |
+| 主账号失效后再启用备用账号 | 分设优先级。高优先级还有合格目标时，即使忙也先在本层排队 |
+| 限制高价渠道 | 设定分组倍率上限。需要按下游售价筛选时，再配置 Sub2API 定价同步 |
+| 尽量复用上下文 | 保留会话标识。流式响应开始输出有效内容后，网关不会拼接另一个上游的结果 |
+
+<details>
+<summary>协议互转、能力降级与思考参数</summary>
+
+### 三个协议入口
 
 `POST /v1/chat/completions`、`POST /v1/messages` 与 `POST /v1/responses`
-各走各的原生通路：请求体、SSE 事件、错误对象都按上游原本的形状收发，不解析、
-不重排、不补齐，因此不会因为"网关多懂了一点"而丢字段。
+在协议匹配时优先走原生通路，保留上游的请求格式、流式事件和错误结构。
 
 ### 跨协议六方向互转
 
@@ -69,6 +159,11 @@
 网关把这一档记在（账号，上游模型）上，重发一次时**升到该账号已确认可用的更高档，或者干脆
 不指定档位**（把强度交回上游自己的默认）。**绝不发更低的一档**——那等于替客户端降智，
 用户会直接感觉到。实测结果带 24 小时有效期，中转站放宽之后自动回到乐观发射。
+
+</details>
+
+<details>
+<summary>五项评分、调度视图与会话粘性</summary>
 
 ### 严格优先级阶梯 + 层内五维评分
 
@@ -101,6 +196,11 @@ system prompt 与工具定义命中的所有会话都落在一个键上，它只
 但每次请求都重新抽一次签；同时真正保住缓存的那把 **Key** 仍优先复用。留存率按当前层内候选数
 反解成权重倍数——写死 4 倍在 5 个候选时只剩一半留存，缓存每两轮就要重建。
 
+</details>
+
+<details>
+<summary>故障切换、限流与密钥失效</summary>
+
 ### 熔断、限流与故障切换边界
 
 - 60 秒窗口内连续或高比例故障进入指数冷却，冷却后只放行一个半开试运行请求。
@@ -113,6 +213,11 @@ system prompt 与工具定义命中的所有会话都落在一个键上，它只
   后台「测试连接」通过或手动点那一行的「清除失效标记」都会立刻解除。
 - 廉价失败（连接失败、明确的 4xx）不计入任何次数上限；流式响应在第一个有语义的事件
   之前仍可切换，之后**禁止拼接第二个上游**；慢请求与总超时不重放。
+
+</details>
+
+<details>
+<summary>模型同步、倍率与下游定价</summary>
 
 ### 模型发现、别名与自动倍率
 
@@ -138,6 +243,11 @@ Akhub 聚焦于 **API 协议转发、实时调度与实时价格止损**；上�
    - 非按次/图片模型：`上游有效倍率 > 下游分组生效倍率` 时立即停止调用；
    - 按次/图片及 Token 模型：当上下游均具备同口径价格时，按折算 USD 绝对单价（成本向上取整、售价向下取整）逐维对比，高于下游售价立即停止调用，捕获“低倍率但基准价虚高”的倒挂渠道。
 
+</details>
+
+<details>
+<summary>管理后台与请求记录</summary>
+
 ### 内嵌管理后台
 
 React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单独部署前端：
@@ -148,92 +258,14 @@ React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单�
 流式响应即使已返回 200，后续中断也不会计为成功。客户端断开单列，重试后成功可独立筛选。
 请求记录按时间、耗时或状态码对全部结果排序，再分页显示。
 
-![上游账号](docs/images/accounts.png)
-
 ![请求记录](docs/images/requests.png)
 
----
+</details>
 
-## 快速开始
+## 接口与配置
 
-### Docker（推荐）
-
-```bash
-docker compose up -d
-# 打开 http://127.0.0.1:8080/admin 设置管理员密码（首次设置口令见启动日志或 ./data/setup-token）
-# （compose 默认只把端口发布到环回；要让同网段别的机器连，用
-#   AKHUB_BIND=0.0.0.0 docker compose up -d）
-```
-
-### 一键脚本（Linux）
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh | sh
-```
-
-脚本只服务 Linux：识别平台 → 下载对应资产 → 用 `checksums.txt` 校验 sha256 → 安装到
-`/usr/local/bin`；`--service` 会顺带装好 systemd 单元。**Windows 请装桌面端**（见下面的
-「桌面端」一节）——Windows 不发命令行二进制；要跑命令行版，从源码构建即可。
-**macOS 自 2026-10-20 起不再支持**（详见 [docs/BUILD.md](docs/BUILD.md) §1）。
-
-### 本地运行
-
-```bash
-cargo run --release
-# 默认监听 0.0.0.0:8080（所有网卡），数据目录 ./data
-# 只想本机使用：AKHUB_LISTEN=127.0.0.1:8080 cargo run --release
-```
-
-### 配置一条可用链路
-
-在 `/admin` 里依次做三步：
-
-1. **建分组**，记下只显示一次的下游 Key（形如 `akh-...`）。
-2. **建账号**：填 Base URL、上游 API Key 与首选协议，按需设置优先级与限流。
-   还没想好归属就先选「未分配」——账号可以正常配置凭据与模型，但不参与调度，
-   之后在编辑里分配进分组即可，模型会按对外名一起带过去。
-   一个账号可以放多把 Key（同一凭据池做负载均衡）：把整批 Key 粘进最上面那个
-   多行框即可，**一行一把，换行或逗号都会自动分开**，不用逐行添加。
-3. **配置模型**：打开账号的「模型管理」，点「获取上游模型」并启用要用的模型。
-   每行的**对外名**就是下游看到的模型名，留空则跟随上游真名；把不同上游站的同一个模型
-   设成相同对外名即可自动归并。模型启用后会自动生成调度目标，不需要手工绑定。
-
-   最左列是**选择列**：勾上几行（表头可全选）之后，表格上方会出现「批量启用 /
-   批量停用 / 批量删除」；单个模型的启用与停用点「状态」列里的状态徽标。勾选、改名
-   与删除都只改本地草稿，底部会显示还有几项未保存——点右下角「保存」才一次性提交
-   （服务端只调和一遍目标）。带着未保存的改动关窗会先确认一次；**删除不再弹二次
-   确认**，误删点底部的「撤销移除」即可还原。
-
----
-
-## 客户端接入
-
-下游 Key 是分组级的，三个协议共用同一把。下面写的 `127.0.0.1` 是「客户端与
-Akhub 在同一台机器上」的形态；客户端在别的机器时换成 Akhub 主机的地址（默认监听
-`0.0.0.0:8080`）。要跨公网就先把 HTTPS 反代配好，别用明文直连。
-
-```bash
-# Claude Code / Anthropic SDK
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-export ANTHROPIC_AUTH_TOKEN=akh-你的分组Key
-
-# Codex CLI / OpenAI SDK
-export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
-export OPENAI_API_KEY=akh-你的分组Key
-
-# 直接 curl
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer akh-你的分组Key" \
-  -H "content-type: application/json" \
-  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}'
-```
-
-`GET /v1/models` 的响应形状会按鉴权头自动切换：`Authorization` 得到 OpenAI 形状，
-`x-api-key` 得到 Anthropic 形状，同一份模型目录两种客户端都能读。
-
----
-
-## 支持的接口
+<details>
+<summary>支持的接口与流式响应</summary>
 
 | 接口 | 说明 |
 |---|---|
@@ -250,31 +282,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 未知的顶层字段会原样带给原生协议的上游，只有跨协议时才明确拒绝。
 
----
+模型目录按鉴权头返回对应格式。`Authorization` 使用 OpenAI 格式，`x-api-key` 使用 Anthropic 格式。
 
-## 版本检查与升级
+</details>
 
-管理后台左上角的版本号可以点开：它会读取 GitHub Release，告诉你**当前版本、最新版本、
-这台机器的部署方式**，并在有新版本时给出升级入口。
-
-![版本与更新](docs/images/version.png)
-
-- **原生二进制部署**（`install.sh` / systemd）：点「立即更新」即可。服务端会下载对应平台的
-  资产、用 `checksums.txt` 校验 sha256、把旧二进制备份成 `akhub.bak-<时间戳>`，
-  再原子替换；随后点「重启服务」生效（重启按钮只在检测到 systemd 之类的监督进程时出现）。
-- **systemd 加固部署**：服务进程按 `ProtectSystem=strict` 运行，通常没有写 `/usr/local/bin` 的
-  权限，这时面板会给出 `sudo akhub --update`——同一个二进制自带更新能力，不需要 curl 管道。
-- **容器部署**：升级的是镜像，面板会给出带目标版本的重建命令，形如
-  `AKHUB_IMAGE=ghcr.io/hsmirage/akhub:<tag> docker compose up -d`。
-- **Windows / 源码构建**：给出去哪儿装桌面端（Windows 只发桌面应用，没有可自动
-  更新的命令行资产），源码构建则给出 `git pull && cargo build --release`。
-
-更新检查在服务端缓存 30 分钟，不会频繁打扰 GitHub；需要完全关闭时设
-`AKHUB_UPDATE_DISABLED=1`。
-
----
-
-## 环境变量
+<details>
+<summary>环境变量和命令行参数</summary>
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -298,9 +311,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 命令行：`akhub --version`、`akhub --healthcheck`、`akhub --update [--version vX.Y.Z]`、
 `akhub --help`，都不需要配置文件。
 
----
+</details>
 
-## 必须知道的行为
+<details>
+<summary>数据保护、超时、用量和探针行为</summary>
 
 - **主密钥丢失后，数据库里的上游 Key 无法恢复。** 备份数据目录时务必包含 `master.key`，
   或改用 `AKHUB_MASTER_KEY` 自行托管。
@@ -334,9 +348,34 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   `effective_multiplier` / `observed_at`），已兼容现场 `sub2api.key_billing` 形状；
   接入新站点前建议用它的实际响应核对一次——校验不过时探针只报错，不会退回默认倍率。
 
----
+</details>
 
-## 开发
+## 部署与维护
+
+> [!IMPORTANT]
+> 备份时一起保存 SQLite 数据库和 `master.key`。如果自行设置了 `AKHUB_MASTER_KEY`，请另行妥善保管。丢失主密钥将无法恢复上游凭据。
+
+- **定位数据卷**　Compose 默认会给卷名加上项目名前缀，即 `<项目名>_akhub-data`。可用 `docker volume ls` 核对实际名称。
+- **升级**　点击后台左上角的版本号，按当前部署方式查看更新操作。容器内升级前先确认 `/data` 可写且持久化。
+- **重启**　容器停止宽限建议至少 200 秒，给正在输出的长请求留出时间。
+- **回滚**　先核对数据库结构版本。旧程序遇到更新的数据结构会拒绝启动，详见[部署手册](deploy/README.md)。
+
+<details>
+<summary>版本检查、更新方式与后台截图</summary>
+
+- 原生部署可从后台下载并校验更新。旧程序会备份为 `akhub.bak-<时间戳>`，重启后生效。
+- 使用受限 systemd 单元时，按面板提示使用 `sudo akhub --update`。
+- 容器既可通过持久卷内的程序更新，也可按目标镜像重建。核对实际运行版本和镜像版本，避免重建后回退。
+- Windows 请从发行页下载桌面安装包。源码构建参阅[构建说明](docs/BUILD.md)。
+
+服务端将检查结果缓存 30 分钟。设 `AKHUB_UPDATE_DISABLED=1` 可关闭检查。
+
+![版本检查与更新](docs/images/version.png)
+
+</details>
+
+<details>
+<summary>开发、测试与构建</summary>
 
 管理后台是独立的 Vite 应用，构建产物在编译期嵌入 Rust 二进制。
 
@@ -357,47 +396,9 @@ cd web && npm install && npm run build && cd ..
 端到端测试会拉起一个假上游站点和一台完整的 Akhub，覆盖鉴权、模型改写、故障切换、
 跨协议矩阵、流式结算、Responses 生命周期、后台 CRUD 与静态资源服务——这些都在 CI 里跑。
 
----
+正式产物由[发布流程](.github/workflows/release.yml)生成。
 
-## 部署
-
-四种部署方式（Docker / 一键脚本 / systemd / Windows）的完整步骤、升级回滚与反向代理
-示例见 **[deploy/README.md](deploy/README.md)**。最短路径：
-
-```bash
-docker compose up -d                       # 或
-curl -fsSL https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh | sh
-```
-
-每个 `v*` 标签会触发 [release.yml](.github/workflows/release.yml)：Linux 的 runner 上构建
-`linux-x86_64` / `linux-aarch64` 两个单文件二进制，Windows 的 runner 上构建桌面安装包
-（见「桌面端」），再合成多架构镜像推送到 GHCR，附 `checksums.txt`。Release 上只有这几个
-文件——**Windows 的裸二进制不再单独发布**，它的形态是桌面应用。**macOS 自 2026-10-20 起
-不再构建**（见 [docs/BUILD.md](docs/BUILD.md) §1）。本地发版用 `scripts/release.sh`，打包规则由
-[scripts/package.sh](scripts/package.sh) 统一定义，与 CI 共用。
-
-容器侧记得给足停止宽限（compose 的 `stop_grace_period` 或 `docker run --stop-timeout` ≥ 200 秒），
-否则 Docker 默认的 10 秒会强杀在途的长流式请求。
-
----
-
-## 桌面端（Windows）
-
-不想开终端、也不想操心端口的话，可以直接装桌面应用：双击打开就是同一个管理后台。
-
-- 应用在 `127.0.0.1` 上自动挑一个空闲端口拉起内置的 akhub（sidecar），数据目录固定在
-  系统应用数据目录下（`%APPDATA%\com.hsmirage.akhub\data`），窗口打开的就是
-  `http://127.0.0.1:<port>/admin`，与管理后台的功能完全一致。
-- 关掉窗口时 sidecar 一起退出，不会留下后台进程；端口每次启动都可能不同，不需要手工配置，
-  也不会和本机已有的 akhub / 其它服务抢端口。
-- Release 页面上一共三个文件：Windows 的 `akhub-desktop-<tag>-windows-x86_64-setup.exe`
-  （NSIS 安装器），加上 Linux 服务端的 `akhub-v<tag>-linux-x86_64.tar.gz` 与
-  `akhub-v<tag>-linux-aarch64.tar.gz`。
-
-安装包没有做代码签名：Windows 首次运行要在 SmartScreen 弹窗里点「更多信息 → 仍要运行」。
-构建、调试与打包的完整说明见 [desktop/README.md](desktop/README.md)。
-
----
+</details>
 
 ## 许可与来源
 
@@ -417,20 +418,10 @@ AxonHub（Apache-2.0 / LGPL-3.0）与 LiteLLM（MIT），未直接复制其实�
 - **安全问题上请不要公开提交**：优先使用 GitHub 仓库的 Security → Advisories →
   「Report a vulnerability」私下报告；该入口不可用时，先开一个不含细节的 Issue 说明希望私下联系。
 
----
-
 ## English
 
-**Akhub** is a small, reliable gateway and in-group load balancer for AI APIs: it accepts
-Chat Completions, Anthropic Messages and Responses traffic, forwards it natively when the
-protocol matches, translates between the three protocols when it does not, and picks an
-upstream account by strict priority layers with four-dimension scoring inside a layer.
-Session stickiness, circuit breaking, rate limits, automatic multiplier probes, model
-aliasing and an embedded admin console (`/admin`) are included. It ships as a single
-binary or a container, and SQLite is the only state.
+Akhub routes Chat Completions, Responses and Anthropic Messages across upstream accounts in the same group. It supports protocol translation, priority tiers, session affinity and price limits. The admin console and SQLite storage are built in.
 
-Quick start: `docker compose up -d`, or
-`curl -fsSL https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh | sh`.
-Deployment guide: [deploy/README.md](deploy/README.md) (Chinese).
+Run `docker compose up -d` from the repository root on x86_64, then open [the admin console](http://127.0.0.1:8080/admin). Retrieve the first-run token with `docker compose exec akhub cat /data/setup-token`. Create a group, assign an upstream account and enable a model.
 
-License: source-available, non-commercial with attribution — see [LICENSE](LICENSE).
+[Deployment guide](deploy/README.md) · [Windows installer](https://github.com/HsMirage/Akhub/releases/latest) · [Non-commercial attribution license](LICENSE)
