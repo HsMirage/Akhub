@@ -420,7 +420,17 @@ impl RequestPricingHint {
         }
 
         // 极序音频任务模式：仅接纳受支持的音频模式白名单，且仅进入非图片按次候选。
-        if let Some(mode) = body.get("mode").and_then(serde_json::Value::as_str) {
+        if let Some(mode) = body
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                body.get("parameters")
+                    .and_then(|p| p.get("mode"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
             let norm_mode = normalize_tier_label(mode);
             if SUPPORTED_AUDIO_MODES.contains(&norm_mode.as_str()) {
                 push_unique(&mut per_req_tiers, norm_mode);
@@ -3581,16 +3591,32 @@ mod tests {
             ("video_dubbing", "0.13"),
             ("video_translation_dubbing", "0.21"),
             ("audio_separation", "0.09"),
+            ("reference-to-audio", "0.04"),
         ] {
             let hint = RequestPricingHint::from_request_body(&json!({ "mode": mode }));
+            let expected_tier = if mode == "reference-to-audio" {
+                "audio_generation"
+            } else {
+                mode
+            };
             assert_eq!(
                 audio_quote.call_price_for_candidates(
                     hint.call_candidates_for(PriceBillingMode::PerRequest)
                 ),
-                Some((Some(mode), m(expected))),
+                Some((Some(expected_tier), m(expected))),
                 "mode={mode}"
             );
         }
+        let nested_mode_hint = RequestPricingHint::from_request_body(&json!({
+            "mode": "   ",
+            "parameters": { "mode": "video_dubbing" }
+        }));
+        assert_eq!(
+            audio_quote.call_price_for_candidates(
+                nested_mode_hint.call_candidates_for(PriceBillingMode::PerRequest)
+            ),
+            Some((Some("video_dubbing"), m("0.13")))
+        );
     }
 
     #[test]

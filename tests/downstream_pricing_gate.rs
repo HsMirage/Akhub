@@ -4151,3 +4151,281 @@ async fn model_less_pinned_resource_passes_downstream_gate_with_aliased_upstream
     assert_eq!(batch_json["id"], "batch_alias_1");
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn audio_tasks_all_modes_match_sub2api_audio_pricing_tiers_and_block_real_inversion() {
+    use axum::routing::post;
+    use std::collections::BTreeMap;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let media_hits = Arc::clone(&hits);
+    let task_hits = Arc::clone(&hits);
+    let app = Router::new()
+        .route(
+            "/v1/media",
+            post(move || {
+                let hits = Arc::clone(&media_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"id": "video:media_audio_1", "durationMs": 5000})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tasks",
+            post(move || {
+                let hits = Arc::clone(&task_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::ACCEPTED,
+                        Json(json!({"id": "task_audio_1", "status": "queued"})),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 模拟 Sub2API 模型广场下发结构化 audio_pricing + 中文展示 intervals。
+    let sub2api_url = spawn_mock_sub2api_models(
+        76,
+        json!([
+            {
+                "name": "seed-audio-1.5",
+                "pricing": {
+                    "billing_mode": "per_request",
+                    "per_request_price": 0.08,
+                    "pricing_currency": "USD",
+                    "audio_pricing": {
+                        "step_characters": 800,
+                        "step_price": 0.08,
+                        "dubbing_price_per_minute": 0.18,
+                        "translation_price_per_minute": 0.30,
+                        "separation_price_per_minute": 0.12
+                    },
+                    "intervals": [
+                        {"tier_label": "每800字", "per_request_price": 0.08},
+                        {"tier_label": "视频重配音/分", "per_request_price": 0.18},
+                        {"tier_label": "翻译配音/分/语种", "per_request_price": 0.30},
+                        {"tier_label": "音频分轨/分", "per_request_price": 0.12}
+                    ]
+                }
+            }
+        ]),
+    )
+    .await;
+
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.multiplier_limit = Multiplier::parse("1.0").unwrap();
+        g.downstream_group_id = Some(76);
+        g.enforce_downstream_price = true;
+    })
+    .await;
+    setup_strict_downstream_pricing(&hub, sub2api_url, 1).await;
+
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "audio-tiers-acc",
+            &upstream_url,
+            Protocol::OpenAiChat,
+            "seed-audio-1.5",
+            "echo-seed-audio-1.5",
+            100,
+        )
+        .multiplier(MultiplierMode::Manual, "1.0"),
+    )
+    .await;
+    let initial_tiers = BTreeMap::from([
+        (
+            "audio_generation".into(),
+            Multiplier::parse("0.04").unwrap(),
+        ),
+        ("video_dubbing".into(), Multiplier::parse("0.13").unwrap()),
+        (
+            "video_translation_dubbing".into(),
+            Multiplier::parse("0.20").unwrap(),
+        ),
+        (
+            "audio_separation".into(),
+            Multiplier::parse("0.08").unwrap(),
+        ),
+    ]);
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "echo-seed-audio-1.5".into(),
+                public_name: "seed-audio-1.5".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    call_price_tiers: initial_tiers,
+                    ..Default::default()
+                },
+                discovered_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    // 先经 /v1/media 上传并登记素材归属，再发起强钉 mediaId 的 video_dubbing 任务。
+    let boundary = "akhub-audio-tier-boundary";
+    let up_resp = client()
+        .post(format!("{}/v1/media", hub.base_url))
+        .bearer_auth(&hub.key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_file_request(
+            boundary, "file", "demo.mp4", "fake-mp4",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), reqwest::StatusCode::OK);
+
+    let payloads = [
+        json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "video_dubbing",
+            "prompt": "dubbing",
+            "inputs": {"videos": ["video:media_audio_1"]}
+        }),
+        json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "video_translation_dubbing",
+            "prompt": "translate",
+            "parameters": {"targetLanguages": ["en"]}
+        }),
+        json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_separation"
+        }),
+        json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "hello"
+        }),
+        json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "prompt": "nested dubbing",
+            "parameters": {"mode": "video_dubbing"}
+        }),
+    ];
+    for payload in &payloads {
+        let resp = client()
+            .post(format!("{}/v1/tasks", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::ACCEPTED,
+            "payload={payload}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1 + payloads.len());
+
+    // 将上游 video_dubbing 成本调高至 0.25（> 下游 0.18）：video_dubbing 必须严格拦截，audio_generation 仍放行。
+    let inverted_tiers = BTreeMap::from([
+        (
+            "audio_generation".into(),
+            Multiplier::parse("0.04").unwrap(),
+        ),
+        ("video_dubbing".into(), Multiplier::parse("0.25").unwrap()),
+        (
+            "video_translation_dubbing".into(),
+            Multiplier::parse("0.20").unwrap(),
+        ),
+        (
+            "audio_separation".into(),
+            Multiplier::parse("0.08").unwrap(),
+        ),
+    ]);
+    hub.state
+        .store
+        .upsert_account_model(
+            &wired.account_id,
+            &AccountModelRow {
+                upstream_model: "echo-seed-audio-1.5".into(),
+                public_name: "seed-audio-1.5".into(),
+                selected: true,
+                excluded: false,
+                missing: false,
+                upstream_call_price: Some(Multiplier::parse("0.04").unwrap()),
+                manual_call_price: None,
+                manual_token_prices: Default::default(),
+                media_capabilities: None,
+                upstream_price: ModelPriceQuote {
+                    billing_mode: PriceBillingMode::PerRequest,
+                    currency: Some("USD".into()),
+                    call_price: Some(Multiplier::parse("0.04").unwrap()),
+                    call_price_tiers: inverted_tiers,
+                    ..Default::default()
+                },
+                discovered_at: 2,
+            },
+        )
+        .await
+        .unwrap();
+    hub.state.reload_config().await.unwrap();
+
+    let hits_before_block = hits.load(Ordering::SeqCst);
+    let blocked_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "video_dubbing",
+            "prompt": "too expensive"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let blocked_json: Value = blocked_resp.json().await.unwrap();
+    assert_eq!(blocked_json["error"]["code"], "multiplier_exceeded");
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_block);
+
+    let ok_gen_resp = client()
+        .post(format!("{}/v1/tasks", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({
+            "type": "audio",
+            "model": "seed-audio-1.5",
+            "mode": "audio_generation",
+            "prompt": "still profitable"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_gen_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_block + 1);
+}
