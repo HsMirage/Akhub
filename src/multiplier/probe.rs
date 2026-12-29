@@ -1015,6 +1015,12 @@ pub(crate) fn normalize_tier_label(raw: &str) -> String {
         "1440" | "1440p" => "2k".to_string(),
         "2160" | "2160p" => "4k".to_string(),
         "std" => "standard".to_string(),
+        "text-to-audio" | "reference-to-audio" => "audio_generation".to_string(),
+        "视频重配音" | "视频重配音/分" => "video_dubbing".to_string(),
+        "翻译配音" | "翻译配音/分" | "翻译配音/分/语种" | "视频翻译配音" => {
+            "video_translation_dubbing".to_string()
+        }
+        "音频分轨" | "音频分轨/分" => "audio_separation".to_string(),
         _ => trimmed,
     }
 }
@@ -3000,6 +3006,13 @@ pub(crate) fn extract_sub2api_pricing_object(pricing: &serde_json::Value) -> Opt
             {
                 return Some(direct);
             }
+            if let Some(step) = pricing
+                .get("audio_pricing")
+                .and_then(|ap| ap.get("step_price"))
+                .and_then(parse_json_price)
+            {
+                return Some(step);
+            }
             if let Some(intervals) = pricing
                 .get("intervals")
                 .or_else(|| pricing.get("tiers"))
@@ -3108,7 +3121,17 @@ pub(crate) fn choose_preferred_tier(
         return None;
     }
     const PREFERRED: &[&str] = &[
-        "default", "std", "standard", "request", "1k", "normal", "base", "medium", "720p", "480p",
+        "default",
+        "std",
+        "standard",
+        "request",
+        "1k",
+        "audio_generation",
+        "normal",
+        "base",
+        "medium",
+        "720p",
+        "480p",
     ];
     for wanted in PREFERRED {
         if let Some((_, price)) = candidates
@@ -3460,9 +3483,36 @@ fn collect_call_price_tiers_from_obj(
     }
 }
 
+fn extract_sub2api_audio_pricing_tiers(
+    pricing: &serde_json::Value,
+) -> std::collections::BTreeMap<String, Multiplier> {
+    let mut tiers = std::collections::BTreeMap::new();
+    let Some(audio) = pricing
+        .get("audio_pricing")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return tiers;
+    };
+    for (field, tier_key) in [
+        ("step_price", "audio_generation"),
+        ("dubbing_price_per_minute", "video_dubbing"),
+        ("translation_price_per_minute", "video_translation_dubbing"),
+        ("separation_price_per_minute", "audio_separation"),
+    ] {
+        if let Some(price) = audio.get(field).and_then(parse_json_price) {
+            tiers.insert(tier_key.to_string(), price);
+        }
+    }
+    tiers
+}
+
 fn extract_sub2api_call_price_tiers(
     pricing: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, Multiplier> {
+    let audio_tiers = extract_sub2api_audio_pricing_tiers(pricing);
+    if !audio_tiers.is_empty() {
+        return audio_tiers;
+    }
     let mut tiers = std::collections::BTreeMap::new();
     for nested_key in ["per_request_pricing", "image_pricing"] {
         if let Some(nested) = pricing.get(nested_key) {
@@ -5697,6 +5747,18 @@ mod tests {
         assert_eq!(normalize_tier_label("1.5K"), "1.5k");
         assert_eq!(normalize_tier_label("image_price_1.5k"), "1.5k");
         assert_eq!(normalize_tier_label("1440p"), "2k");
+        assert_eq!(normalize_tier_label("text-to-audio"), "audio_generation");
+        assert_eq!(
+            normalize_tier_label("reference-to-audio"),
+            "audio_generation"
+        );
+        assert_eq!(normalize_tier_label("视频重配音"), "video_dubbing");
+        assert_eq!(normalize_tier_label("视频重配音/分"), "video_dubbing");
+        assert_eq!(
+            normalize_tier_label("翻译配音/分/语种"),
+            "video_translation_dubbing"
+        );
+        assert_eq!(normalize_tier_label("音频分轨/分"), "audio_separation");
         assert_eq!(size_to_image_tier("1.5K"), Some("1.5k"));
         assert_eq!(size_to_video_tier("2K"), Some("2k"));
         assert_eq!(size_to_video_tier("1440p"), Some("2k"));
@@ -6464,5 +6526,95 @@ mod tests {
         assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(404))));
         assert!(is_not_found_error(&anyhow::Error::new(HttpStatus(405))));
         assert!(!is_not_found_error(&anyhow::Error::new(HttpStatus(401))));
+    }
+
+    #[test]
+    fn sub2api_audio_pricing_tiers_parse_canonically_without_duplicate_labels() {
+        // 1) 同时包含 audio_pricing 与中文展示 intervals：仅保留 4 个规范英文键。
+        let pricing_full = json!({
+            "billing_mode": "per_request",
+            "per_request_price": 0.08,
+            "pricing_currency": "USD",
+            "audio_pricing": {
+                "step_characters": 800,
+                "step_price": 0.08,
+                "dubbing_price_per_minute": 0.18,
+                "translation_price_per_minute": 0.30,
+                "separation_price_per_minute": 0.12
+            },
+            "intervals": [
+                {"tier_label": "每800字", "per_request_price": 0.08},
+                {"tier_label": "视频重配音/分", "per_request_price": 0.18},
+                {"tier_label": "翻译配音/分/语种", "per_request_price": 0.30},
+                {"tier_label": "音频分轨/分", "per_request_price": 0.12}
+            ]
+        });
+        let direct = extract_sub2api_pricing_object(&pricing_full);
+        let quote_full = extract_sub2api_model_quote(&pricing_full, direct).unwrap();
+        assert_eq!(quote_full.call_price, Some(multiplier("0.08")));
+        assert_eq!(quote_full.call_price_tiers.len(), 4);
+        assert_eq!(
+            quote_full.call_price_tiers.get("audio_generation"),
+            Some(&multiplier("0.08"))
+        );
+        assert_eq!(
+            quote_full.call_price_tiers.get("video_dubbing"),
+            Some(&multiplier("0.18"))
+        );
+        assert_eq!(
+            quote_full.call_price_tiers.get("video_translation_dubbing"),
+            Some(&multiplier("0.30"))
+        );
+        assert_eq!(
+            quote_full.call_price_tiers.get("audio_separation"),
+            Some(&multiplier("0.12"))
+        );
+        assert!(!quote_full.call_price_tiers.contains_key("每800字"));
+        assert!(!quote_full.call_price_tiers.contains_key("视频重配音/分"));
+
+        // 2) 仅含 audio_pricing（无 per_request_price）：call_price 自动取 step_price。
+        let pricing_audio_only = json!({
+            "billing_mode": "per_request",
+            "pricing_currency": "USD",
+            "audio_pricing": {
+                "step_characters": 800,
+                "step_price": 0.06,
+                "dubbing_price_per_minute": 0.18
+            }
+        });
+        let step_default = extract_sub2api_pricing_object(&pricing_audio_only);
+        assert_eq!(step_default, Some(multiplier("0.06")));
+        let quote_audio_only =
+            extract_sub2api_model_quote(&pricing_audio_only, step_default).unwrap();
+        assert_eq!(quote_audio_only.call_price, Some(multiplier("0.06")));
+        assert_eq!(quote_audio_only.call_price_tiers.len(), 2);
+
+        // 3) 不含 audio_pricing，仅含中文 intervals：经 normalize_tier_label 归一为规范键。
+        let pricing_labels_only = json!({
+            "billing_mode": "per_request",
+            "pricing_currency": "USD",
+            "intervals": [
+                {"tier_label": "视频重配音/分", "per_request_price": 0.18},
+                {"tier_label": "翻译配音/分/语种", "per_request_price": 0.30},
+                {"tier_label": "音频分轨/分", "per_request_price": 0.12}
+            ]
+        });
+        let labels_default = extract_sub2api_pricing_object(&pricing_labels_only);
+        let quote_labels =
+            extract_sub2api_model_quote(&pricing_labels_only, labels_default).unwrap();
+        assert_eq!(
+            quote_labels.call_price_tiers.get("video_dubbing"),
+            Some(&multiplier("0.18"))
+        );
+        assert_eq!(
+            quote_labels
+                .call_price_tiers
+                .get("video_translation_dubbing"),
+            Some(&multiplier("0.30"))
+        );
+        assert_eq!(
+            quote_labels.call_price_tiers.get("audio_separation"),
+            Some(&multiplier("0.12"))
+        );
     }
 }
