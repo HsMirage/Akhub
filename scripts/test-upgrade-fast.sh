@@ -30,6 +30,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 仅校验发行包布局和配置，使用占位文件，不能覆盖本地已有的 dist。
+(
+    mkdir -p "$parent/package/scripts"
+    cd "$parent/package"
+    cp "$script_dir"/{package,upgrade-fast}.sh scripts/
+    cp -R "$script_dir"/../{Cargo.toml,docker-compose.yml,README.md,NOTICES.md,LICENSE,deploy,install.sh} .
+    version=$(sed -n -E 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -1)
+    if AKHUB_TAG=v0.0.0-invalid scripts/package.sh x86_64-unknown-linux-gnu linux-x86_64 /bin/true >/dev/null 2>&1; then
+        echo '发行标签不一致时仍生成了归档' >&2
+        exit 1
+    fi
+    AKHUB_TAG="v$version" scripts/package.sh x86_64-unknown-linux-gnu linux-x86_64 /bin/true
+    dir="akhub-v$version-linux-x86_64"
+    tar -xzf "dist/$dir.tar.gz"
+    [[ -x "$dir/upgrade-fast.sh" && -f "$dir/deploy/MCP.md" ]]
+    cmp -s "$script" "$dir/upgrade-fast.sh"
+    [[ $(docker compose -f "$dir/docker-compose.yml" config --images) == "$repo:$version" ]]
+    ! grep -q '^    build:' "$dir/docker-compose.yml" || exit 1
+)
+echo '发行包版本和容器配置已验证'
+
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 export HEALTH="http://127.0.0.1:$port/health/ready"
 mkdir -m 700 data

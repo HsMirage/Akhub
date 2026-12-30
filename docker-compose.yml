@@ -1,7 +1,7 @@
 # Akhub 部署编排（§25.1）。
 #
 # 三种用法：
-#   1. 开箱即用（推荐）：从 GHCR 拉预构建多架构镜像
+#   1. 开箱即用（推荐）：从 GHCR 拉预构建 linux/amd64 镜像
 #        AKHUB_IMAGE=ghcr.io/hsmirage/akhub:latest docker compose up -d
 #   2. 就地构建：`docker compose up -d --build`
 #   3. 配合反代：见 deploy/Caddyfile 与 deploy/nginx.conf（容器内已监听 0.0.0.0:8080，
