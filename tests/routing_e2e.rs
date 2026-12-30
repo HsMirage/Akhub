@@ -318,7 +318,7 @@ async fn a_long_cooldown_fails_fast_instead_of_burning_the_queue() {
 async fn exhausted_service_unavailable_preserves_bounded_retry_after_only_on_failure() {
     let up = FakeUpstream::spawn().await;
     let hub = spawn_akhub().await;
-    wire_target(
+    let wired = wire_target(
         &hub,
         TargetSpec::new("primary", &up.base_url, CHAT, MODEL, MODEL, 50),
     )
@@ -334,6 +334,22 @@ async fn exhausted_service_unavailable_preserves_bounded_retry_after_only_on_fai
         assert_eq!(response.status(), 503);
         assert_eq!(response.headers()["retry-after"], expected);
         assert_eq!(error_code(response).await, "upstream_exhausted");
+        if hint.is_some_and(|seconds| seconds > 0) {
+            let before = up.requests();
+            let blocked = chat(&hub, small_body("s", "u")).await;
+            assert_eq!(blocked.status(), 503);
+            assert_eq!(up.requests(), before, "指定的等待期内不能重复投递");
+            let wait = blocked.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!((1..=expected.parse::<u64>().unwrap()).contains(&wait));
+            hub.state
+                .runtime
+                .health
+                .clear_target_faults(&wired.target_id);
+        }
     }
 
     // 另一候选可用时立即切换，不能将前一跳的等待提示带到成功响应。

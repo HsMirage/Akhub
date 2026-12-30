@@ -249,6 +249,10 @@ pub enum Outcome {
     },
     /// 连接错误、5xx 或损坏响应。孤立出现只触发本次切换。
     Fault,
+    /// 单凭据推理目标明确给出的 503 重试时间，不连带同账号的其他模型。
+    ServiceUnavailable {
+        retry_after: Duration,
+    },
     /// 结构性目标故障：模型不存在（404/405）、模型级权限拒绝（403）或渠道无此模型（400）。
     /// 只作用于当前目标（账号 + 模型），2 次连续失败即触发长退避（60s..3600s），
     /// 彻底阻断"永久缺模型目标反复吃流量并重试"的风暴。
@@ -834,6 +838,12 @@ struct ProbeRoute {
     upstream: [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeDelay {
+    RejectedRoute,
+    ServiceUnavailable,
+}
+
 /// 目标级状态：熔断窗口、并发额度与限流窗口。
 pub struct TargetState {
     circuit: Mutex<Circuit>,
@@ -1168,12 +1178,24 @@ impl Admission {
         &mut self,
         downstream: Endpoint,
         resolve: impl FnOnce() -> [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
-    ) -> Result<(), Instant> {
-        if !self.bypassed_target_circuit
-            || self.shared_key
-            || !crate::sync::lock(&self.target.circuit).structural
-        {
+    ) -> Result<(), (Instant, ProbeDelay)> {
+        if !self.bypassed_target_circuit || self.shared_key {
             return Ok(());
+        }
+        {
+            let circuit = crate::sync::lock(&self.target.circuit);
+            if circuit.generation != self.target_generation {
+                return Ok(());
+            }
+            if let Some(until) = circuit
+                .service_retry_until
+                .filter(|&until| until > Instant::now())
+            {
+                return Err((until, ProbeDelay::ServiceUnavailable));
+            }
+            if !circuit.structural {
+                return Ok(());
+            }
         }
         // 协议转换可能需要解析请求体。只在结构性冷却时计算，且在锁外完成。
         let route = ProbeRoute {
@@ -1193,7 +1215,7 @@ impl Admission {
         {
             let retry_at = (at + ALL_COOLING_PROBE_INTERVAL).min(until);
             if retry_at > now {
-                return Err(retry_at);
+                return Err((retry_at, ProbeDelay::RejectedRoute));
             }
         }
         self.probe_route = Some(route);
@@ -1412,6 +1434,22 @@ impl Admission {
                             }
                         }
                     }
+                }
+            }
+            Outcome::ServiceUnavailable { retry_after } => {
+                self.release_account_half_open();
+                self.release_key_half_open();
+                let mut circuit = crate::sync::lock(&self.target.circuit);
+                if circuit.generation == self.target_generation {
+                    circuit.note_diag(error_code, upstream_status, now_unix);
+                    let until = now + retry_after.min(COOLDOWN_CAP);
+                    // 试探不能缩短已有的长冷却。仅在上游指定的时间内禁止提前试探。
+                    if circuit.cooldown_until.is_none_or(|old| old < until) {
+                        circuit.trip(now, Some(until - now));
+                    } else {
+                        circuit.undo_half_open(self.half_open);
+                    }
+                    circuit.service_retry_until = Some(until);
                 }
             }
             Outcome::Fault => {
@@ -2046,6 +2084,7 @@ enum Phase {
 #[derive(Debug)]
 struct Circuit {
     cooldown_until: Option<Instant>,
+    service_retry_until: Option<Instant>,
     /// 本轮冷却开始时刻，用于限制全池冷却时单飞紧急探活的最小等待间隔。
     cooldown_started_at: Option<Instant>,
     /// 上一次提前单飞紧急探活的触发时刻。
@@ -2074,6 +2113,7 @@ impl Default for Circuit {
     fn default() -> Self {
         Self {
             cooldown_until: None,
+            service_retry_until: None,
             cooldown_started_at: None,
             last_emergency_probe: None,
             level: 0,
@@ -2165,7 +2205,11 @@ impl Circuit {
         interval: Duration,
         min_remaining: Duration,
     ) -> bool {
-        if self.half_open_taken || self.rate_limited || self.structural {
+        if self.half_open_taken
+            || self.rate_limited
+            || self.structural
+            || self.service_retry_until.is_some_and(|until| until > now)
+        {
             return false;
         }
         if !matches!(self.phase(now), Phase::Cooling) {
@@ -2227,6 +2271,7 @@ impl Circuit {
 
     fn on_success(&mut self, now: Instant) {
         self.rejected_fallback = None;
+        self.service_retry_until = None;
         self.totals.try_consume(1, f64::INFINITY, now);
         self.consecutive = 0;
         self.consecutive_structural = 0;
@@ -3575,6 +3620,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn service_retry_window_is_bounded_and_does_not_pause_sibling_models() {
+        let registry = Registry::new();
+        let c = caller("service", "current");
+        let limits = Limits::default();
+        let now = Instant::now();
+        registry.try_admit(c, limits, 0).unwrap().settle(
+            Outcome::ServiceUnavailable {
+                retry_after: Duration::from_secs(86400),
+            },
+            None,
+        );
+        assert!(registry.check(caller("service", "other"), limits).is_ok());
+        tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
+        assert!(
+            !registry
+                .target("current")
+                .can_emergency_probe(Instant::now())
+        );
+        let mut fallback = registry.try_admit_fallback_probe(c, limits, 0).unwrap();
+        assert_eq!(
+            fallback
+                .check_fallback_route(Endpoint::Messages, || panic!("冷却期间无需解析转换计划")),
+            Err((now + COOLDOWN_CAP, ProbeDelay::ServiceUnavailable))
+        );
+        fallback.cancel_before_upstream();
+        tokio::time::advance(COOLDOWN_CAP - ALL_COOLING_PROBE_INTERVAL).await;
+        let trial = registry.try_admit(c, limits, 0).unwrap();
+        assert!(trial.is_half_open());
+        trial.settle(Outcome::Success, None);
+        assert_eq!(registry.check(c, limits), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn repeated_route_refusal_throttles_only_the_same_fallback_until_recovery() {
         let registry = Registry::new();
         let c = caller("acc", "tgt");
@@ -3602,7 +3680,10 @@ mod tests {
         let mut repeated = probe();
         assert_eq!(
             repeated.check_fallback_route(route, native),
-            Err(Instant::now() + ALL_COOLING_PROBE_INTERVAL)
+            Err((
+                Instant::now() + ALL_COOLING_PROBE_INTERVAL,
+                ProbeDelay::RejectedRoute
+            ))
         );
         repeated.cancel_before_upstream();
         for (entry, plan) in [(route, converted), (Endpoint::Messages, native())] {

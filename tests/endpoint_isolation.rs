@@ -186,6 +186,30 @@ async fn refused_native_only_fallback_does_not_block_a_convertible_request() {
 }
 
 #[tokio::test]
+async fn preferred_responses_recovery_tries_chat_only_for_lossless_adaptive_calls() {
+    for adaptive in [true, false] {
+        let up = FakeUpstream::spawn().await;
+        let hub = spawn_akhub().await;
+        let spec = TargetSpec::new("A", &up.base_url, Protocol::OpenAiResponses, GOOD, GOOD, 50);
+        wire_target(&hub, if adaptive { spec } else { spec.pinned() }).await;
+        up.script((0..3).map(|_| Behavior::Status(404, None)));
+        let payload = json!({"model": GOOD, "input": "hi"});
+        for _ in 0..2 {
+            assert_eq!(responses(&hub, payload.clone()).await.status(), 503);
+        }
+        let response = responses(&hub, payload).await;
+        assert_eq!(response.status(), if adaptive { 200 } else { 503 });
+        let seen = up.seen.lock().unwrap();
+        assert_eq!(seen.len(), if adaptive { 4 } else { 3 });
+        assert!(seen[..3].iter().all(|r| r.path == "/v1/responses"));
+        if adaptive {
+            assert_eq!(seen[3].path, "/v1/chat/completions");
+            assert_eq!(seen[3].body["model"], GOOD);
+        }
+    }
+}
+
+#[tokio::test]
 async fn conversion_is_local_to_the_request_and_each_endpoint_is_tried_once() {
     for status in [404, 405] {
         let up = FakeUpstream::spawn().await;

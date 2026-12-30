@@ -1638,7 +1638,9 @@ async fn forward_inner(
             Some((
                 ErrorCode::UpstreamExhausted
                     | ErrorCode::RateLimited
-                    | ErrorCode::UpstreamProtocolError,
+                    | ErrorCode::UpstreamProtocolError
+                    | ErrorCode::UpstreamAccessDenied
+                    | ErrorCode::UpstreamConnectionAborted,
                 _
             ))
         )
@@ -2278,7 +2280,7 @@ impl Walk<'_> {
                 && !self.forward.endpoint.is_native_only()
                 && self.forward.chain.reference.is_none()
                 && self.pinned_key_digest.is_none()
-                && let Err(retry_at) = current_admission
+                && let Err((retry_at, reason)) = current_admission
                     .check_fallback_route(self.forward.endpoint, || {
                         self.fallback_endpoints(candidate)
                     })
@@ -2293,7 +2295,14 @@ impl Walk<'_> {
                         if !details.is_empty() {
                             details.push('；');
                         }
-                        details.push_str("上游路由反复返回 404/405，暂缓重复试探");
+                        details.push_str(match reason {
+                            health::ProbeDelay::RejectedRoute => {
+                                "上游路由反复返回 404/405，暂缓重复试探"
+                            }
+                            health::ProbeDelay::ServiceUnavailable => {
+                                "上游 503 已指定重试时间，暂缓重复试探"
+                            }
+                        });
                     }
                     self.local_retry_at = Some(
                         self.local_retry_at
@@ -2301,7 +2310,7 @@ impl Walk<'_> {
                     );
                     self.last = Some((
                         ErrorCode::UpstreamExhausted,
-                        "上游路由连续拒绝，等待再次试探".into(),
+                        "上游暂不可用，等待再次试探".into(),
                     ));
                 }
                 return Flow::Continue;
@@ -3086,6 +3095,16 @@ impl Walk<'_> {
                     outcome = health::Outcome::KeyInvalid;
                 } else if quota_exhausted {
                     outcome = health::Outcome::QuotaExhausted { retry_after: None };
+                } else if !shared_key
+                    && !self.forward.endpoint.is_native_only()
+                    && self.forward.chain.reference.is_none()
+                    && self.pinned_key_digest.is_none()
+                    && matches!(outcome, health::Outcome::Fault)
+                    && code == ErrorCode::UpstreamExhausted
+                    && upstream_status == Some(StatusCode::SERVICE_UNAVAILABLE)
+                    && let Some(wait) = retry_after.filter(|d| !d.is_zero())
+                {
+                    outcome = health::Outcome::ServiceUnavailable { retry_after: wait };
                 } else if !structural
                     && !matches!(outcome, health::Outcome::RateLimited { .. })
                     && let Some(status) = upstream_status
@@ -3346,6 +3365,31 @@ impl Walk<'_> {
                         );
                         continue;
                     }
+                    Err(
+                        failure @ AttemptFailure::Switchable {
+                            code: ErrorCode::UpstreamExhausted,
+                            upstream_status:
+                                Some(
+                                    status @ (StatusCode::NOT_FOUND
+                                    | StatusCode::METHOD_NOT_ALLOWED),
+                                ),
+                            quota_exhausted: false,
+                            key_invalid: false,
+                            structural: false,
+                            ..
+                        },
+                    ) if rejected.is_empty() && prepared.endpoint == Endpoint::Responses => {
+                        let Some(chat) = self.recovery_chat_choice(candidate) else {
+                            return Err(failure);
+                        };
+                        // 保留真实首跳，第二个端点仍属于同一目标，不增加目标数。
+                        self.telemetry.upstream_status = Some(status);
+                        self.note_attempt(candidate, hop_started, "missing_endpoint", None, false);
+                        self.telemetry.upstream_status = None;
+                        rejected.push(prepared.endpoint);
+                        last_rejection = Some(failure);
+                        plan = vec![chat];
+                    }
                     Err(AttemptFailure::EndpointRejected { status, body }) => {
                         rejected.push(prepared.endpoint);
                         tracing::info!(
@@ -3426,6 +3470,26 @@ impl Walk<'_> {
         }))
     }
 
+    /// 所有目标均异常时，首选 Responses 的账号也可能只开放了 Chat。
+    /// 仅限允许协议适配且可无损表达的独立请求。保留同一账号、模型与凭据。
+    fn recovery_chat_choice(&self, candidate: &routing::Candidate) -> Option<Choice> {
+        let account = &candidate.target.account;
+        if !candidate.fallback_probe
+            || !account.adaptive_protocol
+            || account.preferred_protocol != Protocol::OpenAiResponses
+            || self.forward.endpoint != Endpoint::Responses
+            || self.forward.raw.is_some()
+            || self.forward.chain.reference.is_some()
+            || self.forward.chain.pinned.is_some()
+            || self.pinned_key_digest.is_some()
+        {
+            return None;
+        }
+        self.endpoint_plan(candidate, &[Endpoint::Responses])?
+            .into_iter()
+            .find(|choice| choice.endpoint == Endpoint::ChatCompletions && choice.is_lossless())
+    }
+
     /// 原生快路径只预排首个端点。按 walk_endpoints 的拒绝规则补齐第二跳，
     /// 让仅限原生的请求与可转换请求分别试探。404 和 405 共用同一转换规则。
     fn fallback_endpoints(
@@ -3435,7 +3499,9 @@ impl Walk<'_> {
         let first = candidate.endpoints.first().map(|choice| choice.endpoint);
         let second = first.and_then(|endpoint| {
             if !endpoints::may_try_other_endpoint(&candidate.target.account, endpoint, 404) {
-                return None;
+                return self
+                    .recovery_chat_choice(candidate)
+                    .map(|choice| choice.endpoint);
             }
             let plan = self.endpoint_plan(candidate, &[endpoint])?;
             plan.first().map(|choice| choice.endpoint)
