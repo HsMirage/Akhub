@@ -1542,6 +1542,7 @@ async fn manual_non_autosync_account_with_models_gets_auto_price_synced() {
         .find(|a| a.id == wired.account_id)
         .unwrap();
     assert!(!account.auto_sync);
+    let before = Arc::clone(&hub.state.config.current());
     let report = akhub::discovery::refresh_call_prices(
         &hub.state,
         &account,
@@ -1550,6 +1551,41 @@ async fn manual_non_autosync_account_with_models_gets_auto_price_synced() {
     .await
     .unwrap();
     assert_eq!(report.priced_models, 1);
+    assert_eq!(report.updated_models, 1);
+    let installed = Arc::clone(&hub.state.config.current());
+    assert!(!Arc::ptr_eq(&before, &installed));
+    assert_eq!(before.version, installed.version);
+
+    // 再拉到同一报价，不能重建快照、解密整池凭据或抹掉刚学到的端点能力。
+    let keys = Arc::clone(&hub.state.runtime.credentials.current());
+    let evidence = &hub.state.runtime.evidence;
+    let endpoint = akhub::upstream::Endpoint::ChatCompletions;
+    evidence.note_supported(&account.id, endpoint, std::time::Instant::now());
+    let unchanged = akhub::discovery::refresh_call_prices(
+        &hub.state,
+        &account,
+        akhub::config::Revision::Background,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.updated_models, 0);
+    assert_eq!(unchanged.priced_models, 1);
+    assert!(Arc::ptr_eq(&installed, &hub.state.config.current()));
+    assert!(Arc::ptr_eq(&keys, &hub.state.runtime.credentials.current()));
+    assert!(evidence.is_supported(&account.id, endpoint, std::time::Instant::now()));
+
+    // 管理员显式同步即使报价不变，也必须校验并推进修订号。
+    let expected = akhub::config::Revision::Expect(installed.version);
+    let manual = akhub::discovery::refresh_call_prices(&hub.state, &account, expected)
+        .await
+        .unwrap();
+    assert_eq!(manual.updated_models, 0);
+    assert_eq!(hub.state.config.version(), installed.version + 1);
+    assert!(
+        akhub::discovery::refresh_call_prices(&hub.state, &account, expected)
+            .await
+            .is_err()
+    );
 
     let rows = hub
         .state

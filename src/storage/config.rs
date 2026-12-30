@@ -918,6 +918,14 @@ impl ConfigTx {
         &mut self.tx
     }
 
+    /// 仅比较同一事务独占连接上两次读数的差值，连接池中之前的写入不参与判定。
+    pub(crate) async fn total_changes(&mut self) -> Result<i64> {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(self.conn())
+            .await
+            .context("读取配置连接累计变更数失败")
+    }
+
     // -------------------------------------------------------------- 修订号
 
     /// 当前配置修订号。每一次管理端写入都会推进它（§7.4）。
@@ -994,6 +1002,27 @@ impl ConfigTx {
 
     pub async fn list_targets(&mut self) -> Result<Vec<DispatchTarget>> {
         read_targets(self.conn()).await
+    }
+
+    /// 补价仅需当前账号尚未建档的启用目标，按创建顺序保留对外名的选择规则。
+    pub(crate) async fn uncatalogued_targets(
+        &mut self,
+        account_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT t.upstream_model, m.name
+             FROM dispatch_targets t JOIN logical_models m ON m.id = t.logical_model_id
+             WHERE t.account_id = ? AND t.enabled = 1
+               AND NOT EXISTS (
+                   SELECT 1 FROM account_models a
+                   WHERE a.account_id = t.account_id AND a.upstream_model = t.upstream_model
+               )
+             ORDER BY t.created_at, t.rowid",
+        )
+        .bind(account_id)
+        .fetch_all(self.conn())
+        .await
+        .context("读取当前账号待补价的调度目标失败")
     }
 
     pub async fn new_api_site(&mut self, base_url: &str) -> Result<Option<(String, Vec<u8>)>> {
