@@ -2266,9 +2266,39 @@ impl Walk<'_> {
         let mut switches = 0usize;
 
         loop {
-            let Some(current_admission) = admission.take() else {
+            let Some(mut current_admission) = admission.take() else {
                 break;
             };
+            // 仅限制重复的无状态推理试探。跳过的目标没有发出请求，不能抹去
+            // 已经收到的真实错误，也不消耗预算或阻止继续尝试其他候选。
+            if candidate.fallback_probe
+                && !self.forward.endpoint.is_native_only()
+                && self.forward.chain.reference.is_none()
+                && self.pinned_key_digest.is_none()
+                && let Err(wait) = current_admission
+                    .check_fallback_route(self.forward.endpoint, &candidate.endpoints)
+            {
+                current_admission.cancel_before_upstream();
+                if self.attempt_log.is_empty() {
+                    if self.last_retry_after.is_none() {
+                        let details = self
+                            .telemetry
+                            .filter_details
+                            .get_or_insert_with(String::new);
+                        if !details.is_empty() {
+                            details.push('；');
+                        }
+                        details.push_str("上游路由反复返回 404/405，暂缓重复试探");
+                    }
+                    self.last_retry_after =
+                        Some(self.last_retry_after.map_or(wait, |prev| prev.min(wait)));
+                    self.last = Some((
+                        ErrorCode::UpstreamExhausted,
+                        "上游路由连续拒绝，等待再次试探".into(),
+                    ));
+                }
+                return Flow::Continue;
+            }
             // 每次实际投递（含同账号换 Key）都复核价格，失败时退回准入预扣。
             let effective = match self.recheck_multiplier(candidate) {
                 Ok(value) => value,
@@ -4301,7 +4331,12 @@ impl Walk<'_> {
         {
             error = error.with_public_message(detail);
         }
-        if code == ErrorCode::RateLimited
+        if code == ErrorCode::UpstreamExhausted
+            && self.attempt_log.is_empty()
+            && let Some(wait) = self.last_retry_after
+        {
+            error = error.with_retry_after(wait.as_secs_f64().ceil() as u64);
+        } else if code == ErrorCode::RateLimited
             && let Some(wait) = self.last_retry_after
         {
             error = error.with_retry_after(wait.as_secs().max(1));

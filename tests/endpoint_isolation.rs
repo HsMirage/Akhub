@@ -97,12 +97,22 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
                 Err(akhub::health::Unavailable::Cooling),
                 "连续 2 次 {status} 后应熔断坏目标"
             );
-            // 再打 4 次 BAD 仍失败，但不会污染账号/Key
-            for _ in 3..=6 {
+            // 先给一次兜底恢复机会。相同路由仍返回 404/405，短时间内不再重复投递。
+            let before_probe = up.requests();
+            for n in 3..=6 {
                 let result = responses(&hub, native_only(BAD, false)).await;
-                assert!(result.status().is_client_error() || result.status().is_server_error());
+                assert_eq!(result.status(), 503);
+                if n > 3 {
+                    let delay: u64 = result.headers()["retry-after"]
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!((1..=20).contains(&delay), "按实际剩余时间提示重试");
+                }
                 result.bytes().await.unwrap();
             }
+            assert_eq!(up.requests(), before_probe + 1, "只发一次实际兜底试探");
             // 在恢复上游之前先直接核验 GOOD 目标、共用账号与共用 Key 均保持健康（未受兜底掩盖）
             assert_eq!(
                 hub.state.runtime.health.check(
@@ -127,6 +137,12 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
             );
             response.bytes().await.unwrap();
             assert_eq!(up.requests(), before_good + 1);
+            hub.state
+                .runtime
+                .health
+                .clear_target_faults(&wired.target_id);
+            let recovered = responses(&hub, native_only(BAD, false)).await;
+            assert_eq!(recovered.status(), 200, "管理员放行后立即重新试探");
         }
     }
 }
