@@ -111,6 +111,9 @@ impl CostSummary {
         else {
             return;
         };
+        if model.is_empty() {
+            return;
+        }
         let per_call = r.effective_call_price.is_some();
         let (price, lowest, highest) = if per_call {
             (

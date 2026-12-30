@@ -837,7 +837,7 @@ impl Store {
     ) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query(
             "SELECT logical_model, COUNT(*) AS calls FROM request_records
-             WHERE account_id = ? AND started_at >= ? AND logical_model IS NOT NULL
+             WHERE account_id = ? AND started_at >= ? AND logical_model <> ''
                AND attempts > 0
              GROUP BY logical_model",
         )
@@ -1040,6 +1040,9 @@ impl Store {
         let mut records: Vec<RequestRecord> =
             rows.iter().map(row_to_record).collect::<Result<_>>()?;
         Self::attach_attempts(&mut tx, &mut records).await?;
+        for record in &mut records {
+            record.normalize_model_fields();
+        }
         // 单页或最后一个非空页已经知道准确总数。越界空页仍要查总数供界面纠正页码。
         let total = if records.len() < limit as usize && (offset == 0 || !records.is_empty()) {
             offset + records.len() as i64
@@ -2601,6 +2604,28 @@ pub struct RequestRecord {
     pub effort_retries: i64,
     /// 每次上游尝试的明细（§6.6）。写入时与主记录同一事务。
     pub attempts_detail: Vec<AttemptRecord>,
+}
+
+impl RequestRecord {
+    /// 文件和素材上传借用某个候选做账号准入。该候选不是用户调用的模型，
+    /// 不能用它的单价归因。读取和保存共用这个口径，保留账号、端点和真实尝试。
+    pub(crate) fn normalize_model_fields(&mut self) {
+        if self.logical_model.as_deref() != Some("") {
+            return;
+        }
+        self.logical_model = None;
+        self.upstream_model = None;
+        self.effective_multiplier = None;
+        self.cheapest_multiplier = None;
+        self.dearest_multiplier = None;
+        self.effective_call_price = None;
+        self.cheapest_call_price = None;
+        self.dearest_call_price = None;
+        self.multiplier_source = None;
+        for attempt in &mut self.attempts_detail {
+            attempt.upstream_model = None;
+        }
+    }
 }
 
 /// 一次上游尝试的明细（§6.6）。

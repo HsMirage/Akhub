@@ -3834,6 +3834,20 @@ async fn model_less_media_upload_and_import_pass_downstream_gate_with_aliased_up
     let imp_json: Value = imp_resp.json().await.unwrap();
     assert_eq!(imp_json["mediaId"], "med_imp_1");
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+    // 报价参与准入，但上传和导入本身没有调用该生成模型。
+    hub.state.recorder.flush().await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_records WHERE endpoint IN ('media_upload','media_import')
+           AND account_id = ? AND attempts = 1 AND logical_model IS NULL
+           AND upstream_model IS NULL AND effective_multiplier IS NULL
+           AND effective_call_price IS NULL AND cheapest_call_price IS NULL
+           AND dearest_call_price IS NULL",
+    )
+    .bind(&wired.account_id)
+    .fetch_one(hub.state.store.reader_pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, 2);
 }
 
 #[tokio::test]

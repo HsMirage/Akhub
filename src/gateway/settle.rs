@@ -1113,25 +1113,27 @@ fn settle_one(
         ) => score::SampleKind::Excluded,
         Ending::Completed | Ending::Failed(_) => score::SampleKind::Rated,
     };
-    settlement.state.runtime.perf.observe(
-        &settlement.target_id,
-        settlement.dimension,
-        &score::Sample {
-            kind,
-            success: kind != score::SampleKind::Rated || ending == Ending::Completed,
-            // 样本用首字节而不是首字：评分要反映用户实际等了多久（§9.3）。
-            // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
-            first_token: observed,
-            // 现在才是真正的"流结束时间"，不是首段提交时间。
-            total: attempt_elapsed,
-            output_tokens: accounting.output_tokens(),
-            // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
-            // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
-            cache_hit: crate::gateway::stream::cache_hit_rate(accounting.usage_breakdown()),
-            sticky_kept: settlement.record.sticky_kept == Some(true),
-        },
-        crate::storage::now_unix(),
-    );
+    if settlement.record.logical_model.is_some() {
+        settlement.state.runtime.perf.observe(
+            &settlement.target_id,
+            settlement.dimension,
+            &score::Sample {
+                kind,
+                success: kind != score::SampleKind::Rated || ending == Ending::Completed,
+                // 样本用首字节而不是首字：评分要反映用户实际等了多久（§9.3）。
+                // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
+                first_token: observed,
+                // 现在才是真正的"流结束时间"，不是首段提交时间。
+                total: attempt_elapsed,
+                output_tokens: accounting.output_tokens(),
+                // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
+                // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
+                cache_hit: crate::gateway::stream::cache_hit_rate(accounting.usage_breakdown()),
+                sticky_kept: settlement.record.sticky_kept == Some(true),
+            },
+            crate::storage::now_unix(),
+        );
+    }
 
     let mut record = settlement.record;
     let total_elapsed = finished.saturating_duration_since(settlement.request_started);

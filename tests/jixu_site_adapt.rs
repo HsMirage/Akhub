@@ -203,7 +203,7 @@ async fn media_upload_and_import_pin_audio_task_to_same_account_and_key() {
         .await;
 
     let hub = spawn_akhub().await;
-    wire_target(
+    let account_a = wire_target(
         &hub,
         TargetSpec::new(
             "audio-acct-a",
@@ -259,6 +259,28 @@ async fn media_upload_and_import_pin_audio_task_to_same_account_and_key() {
     assert_eq!(imp_resp.status(), StatusCode::OK);
     let imp_json: Value = imp_resp.json().await.unwrap();
     assert_eq!(imp_json["mediaId"], "med_imp_a");
+
+    // 上传与导入按账号路由。借用模型进行准入不能生成一次模型费用或测速样本。
+    hub.state.recorder.flush().await;
+    let records = hub.state.store.list_request_records(4, 0).await.unwrap();
+    assert_eq!(records.len(), 2);
+    for r in records {
+        assert_eq!(r.account_id.as_deref(), Some(account_a.account_id.as_str()));
+        assert_eq!(r.attempts, 1);
+        assert_eq!(r.attempts_detail.len(), 1);
+        assert!(r.logical_model.is_none());
+        assert!(r.upstream_model.is_none());
+        assert!(r.attempts_detail[0].upstream_model.is_none());
+        assert!(r.effective_multiplier.is_none());
+        assert!(r.effective_call_price.is_none());
+    }
+    assert!(
+        hub.state
+            .runtime
+            .perf
+            .stats_map(&account_a.target_id)
+            .is_empty()
+    );
 
     // 模拟无模型上传时落到了同账号的另一模型 target_id，验证 audio/tasks 按请求 model 精准解析到 echo-seed-audio-1.5。
     if let Some(mut row) = hub

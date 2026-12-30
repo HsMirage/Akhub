@@ -2652,24 +2652,27 @@ impl Walk<'_> {
                     self.telemetry.upstream_status = Some(success.status);
                     self.note_attempt(candidate, started, "ok", None, false);
                     admission.settle(health::Outcome::Success, success.usage_tokens);
-                    self.forward.state.runtime.perf.observe(
-                        &candidate.target.target.id,
-                        dimension,
-                        &score::Sample {
-                            kind: score::SampleKind::Rated,
-                            success: true,
-                            // 非流式没有真正的首字延迟：拿端到端总耗时冒充首字会与
-                            // 输出速度双重计分，并把长回答错误惩罚成“首字慢”。传 None
-                            // 后评分侧会对全组无首字的维度动态重归一化权重。
-                            first_token: None,
-                            total: started.elapsed(),
-                            output_tokens: success.output_tokens,
-                            // 缓存命中率只有非流式才知道——流式在结算时补。
-                            cache_hit: success.usage_detail.and_then(stream::cache_hit_rate),
-                            sticky_kept: self.telemetry.sticky_kept == Some(true),
-                        },
-                        self.now_unix,
-                    );
+                    // 模型无关入口借用候选做账号准入，素材上传耗时不能计入生成模型评分。
+                    if !self.forward.chain.meta.model_less {
+                        self.forward.state.runtime.perf.observe(
+                            &candidate.target.target.id,
+                            dimension,
+                            &score::Sample {
+                                kind: score::SampleKind::Rated,
+                                success: true,
+                                // 非流式没有真正的首字延迟：拿端到端总耗时冒充首字会与
+                                // 输出速度双重计分，并把长回答错误惩罚成“首字慢”。传 None
+                                // 后评分侧会对全组无首字的维度动态重归一化权重。
+                                first_token: None,
+                                total: started.elapsed(),
+                                output_tokens: success.output_tokens,
+                                // 缓存命中率只有非流式才知道——流式在结算时补。
+                                cache_hit: success.usage_detail.and_then(stream::cache_hit_rate),
+                                sticky_kept: self.telemetry.sticky_kept == Some(true),
+                            },
+                            self.now_unix,
+                        );
+                    }
                     Attempted::Done(Flow::Done(self.finish(
                         Some(candidate),
                         success.status,
@@ -3173,7 +3176,7 @@ impl Walk<'_> {
                 // 慢到超时不熔断，但可靠性得分必须反映它（§12.1）。
                 let counts_for_perf = !matches!(outcome, health::Outcome::Neutral)
                     || code == ErrorCode::UpstreamTimeout;
-                if counts_for_perf {
+                if counts_for_perf && !self.forward.chain.meta.model_less {
                     self.forward.state.runtime.perf.observe(
                         &candidate.target.target.id,
                         dimension,
@@ -4475,7 +4478,7 @@ impl Walk<'_> {
                 .as_ref()
                 .filter(|t| last.and_then(|a| a.target_id.as_deref()) == Some(t.target.id.as_str()))
         });
-        RequestRecord {
+        let mut record = RequestRecord {
             request_id: forward.request_id.to_string(),
             started_at: forward.started_unix,
             duration_ms: forward.started_at.elapsed().as_millis() as i64,
@@ -4543,7 +4546,9 @@ impl Walk<'_> {
             key_id: self.telemetry.key_id.clone(),
             key_label: self.telemetry.key_label.clone(),
             attempts_detail: self.attempt_log.clone(),
-        }
+        };
+        record.normalize_model_fields();
+        record
     }
 
     /// 本次请求涉及的账号/目标在记录时刻的额度状态（§24.1）。

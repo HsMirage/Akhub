@@ -1199,6 +1199,12 @@ async fn cost_window_memory_and_database_use_the_same_successes_and_price_eviden
         poll.attempts = attempts;
         records.push(poll);
     }
+    // 历史上传记录保存过空模型名及候选的参考单价，不能与真实模型调用混算。
+    let mut upload = base_record(&hub, &wired, "", "1", 800, 200);
+    upload.started_at = records[0].started_at;
+    upload.endpoint = Some("media_upload".into());
+    upload.effective_call_price = Some(Multiplier::parse("0.04").unwrap());
+    records.push(upload);
     hub.state
         .store
         .insert_request_records(&records)
@@ -1236,6 +1242,6 @@ async fn cost_window_memory_and_database_use_the_same_successes_and_price_eviden
             .live
             .snapshot(akhub::storage::now_unix())
             .requests,
-        7
+        8
     );
 }

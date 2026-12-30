@@ -571,6 +571,7 @@ impl Handler {
         let items=rows.iter().map(|r|json!({
             "started_at": r.started_at,
             "model": r.logical_model.as_deref().map(label),
+            "endpoint": r.endpoint.as_deref().map(label),
             "account_id": r.account_id,
             "http_status": r.http_status,
             "error_code": r.error_code,
