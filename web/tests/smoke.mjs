@@ -27,6 +27,11 @@ const site = `http://127.0.0.1:${management.address().port}`;
 const upstream = createServer((req, res) => {
   modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
+  if (req.url === "/v1/sub2api/billing") {
+    res.writeHead(403);
+    res.end(JSON.stringify({ error: { code: "GROUP_DELETED", message: "private-provider-diagnostic" } }));
+    return;
+  }
   if (rejectChat && req.url === "/v1/chat/completions") {
     res.writeHead(404);
     res.end(JSON.stringify({ error: { message: "model not found" } }));
@@ -209,6 +214,25 @@ try {
       return !head.querySelector(".card-actions") || text.getBoundingClientRect().width >= head.getBoundingClientRect().width - 64;
     })), `${route} 的说明文字不能被操作按钮挤成窄列`);
   }
+  // 真实模拟一次分组被删除的计费拒绝，从概览直达暂停列表并按账号尾号查找。
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await post(`/accounts/${account.id}`, { multiplier_mode: "sub2api" }, "PATCH");
+  const settings = await context.request.get(`${base}/admin/api/settings`);
+  const probe = await context.request.post(`${base}/admin/api/accounts/${account.id}/refresh-multiplier`, {
+    headers: { "x-akhub-csrf": "1", "x-akhub-config-version": settings.headers()["x-akhub-config-version"] },
+  });
+  assert.equal(probe.status(), 502);
+  assert.doesNotMatch(await probe.text(), /private-provider-diagnostic/);
+  await page.goto(`${base}/admin#/overview`);
+  await page.reload();
+  await page.locator(".callout").filter({ hasText: "倍率未知" }).getByRole("button", { name: "查看" }).click();
+  const filter = page.getByLabel("按状态筛选", { exact: true });
+  await filter.waitFor();
+  assert.equal(await filter.inputValue(), "multiplier_unknown");
+  await page.getByLabel("搜索账号", { exact: true }).fill(account.id.slice(-5));
+  await accountRow.getByText("上游分组已删除", { exact: true }).waitFor();
+  assert.doesNotMatch(await accountRow.innerText(), /private-provider-diagnostic/);
+  await page.screenshot({ path: join(directory, "billing-status.png"), fullPage: true, animations: "disabled" });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
   console.log(`通过首次设置、模拟上游调用、503 诊断、七页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {

@@ -985,7 +985,7 @@ export function ScoreMeter({ score }: { score: Score }) {
   // 顺序与分组页的权重编辑器一致：倍率 → 可靠性 → 缓存命中率 → 输出速度 → 首字。
   const latencyLabel = score.latency_mode === "total" ? "总耗时" : "首字延迟";
   const dimensions: { key: keyof Score["contribution"]; label: string; active: boolean }[] = [
-    { key: "multiplier", label: "倍率", active: true },
+    { key: "multiplier", label: score.pricing_basis === "per_call" ? "按次价格" : "倍率", active: true },
     { key: "reliability", label: "可靠性", active: true },
     { key: "cache_hit", label: "缓存命中率", active: score.active_dimensions?.cache_hit ?? true },
     { key: "throughput", label: "输出速度", active: score.active_dimensions?.throughput ?? true },
@@ -1006,7 +1006,7 @@ export function ScoreMeter({ score }: { score: Score }) {
     notes.push(`倍率过期 ×${stalePen.toFixed(2)}`);
   }
   if (score.degraded) {
-    notes.push("劣质探活档（0.8%）");
+    notes.push("近期失败率高，已减少探索权重");
   }
   const suffixNote = notes.length > 0 ? ` · ${notes.join(" · ")}` : "";
   const totalTone =
@@ -1048,8 +1048,8 @@ export function ScoreMeter({ score }: { score: Score }) {
         })}
       </span>
       {score.degraded ? (
-        <span className="score-tag score-tag-danger" title="持续失败，仅保留探活流量">
-          劣质
+        <span className="score-tag score-tag-danger" title="近期失败率高，已减少探索权重">
+          低可靠
         </span>
       ) : gate < 0.999 ? (
         <span className="score-tag score-tag-warn" title={`可靠度系数 ×${gate.toFixed(2)}`}>

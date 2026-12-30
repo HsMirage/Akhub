@@ -540,13 +540,14 @@ function Alerts({
 }: {
   overview: Data["overview"];
   unhealthy: [TargetStatus, number][];
-  navigate: (route: Route) => void;
+  navigate: (route: Route, params?: Record<string, string>) => void;
 }) {
-  const items: { tone: "warn" | "danger"; text: string; route: Route }[] = [];
+  const items: { tone: "warn" | "danger"; text: string; route: Route; status?: string }[] = [];
   if (overview.probe_systemic_failure) {
     items.push({
       tone: "danger",
-      text: "超半数账号倍率刷新失败，宽限期已延长至 60 分钟，请检查出站网络。",
+      text: "多个账号倍率刷新失败。网络故障的宽限期已延长至 60 分钟，明确被上游拒绝的账号仍暂停。",
+      status: "multiplier",
       route: "accounts",
     });
   }
@@ -554,6 +555,7 @@ function Alerts({
     items.push({
       tone: "danger",
       text: `${overview.multiplier_unknown.length} 个账号倍率未知，已暂停调度。`,
+      status: "multiplier_unknown",
       route: "accounts",
     });
   }
@@ -561,6 +563,7 @@ function Alerts({
     items.push({
       tone: "warn",
       text: `${overview.multiplier_stale.length} 个账号倍率过期（最长 ${formatStaleFor(Math.max(...overview.multiplier_stale.map((a) => a.stale_for ?? 0)))}），已降权。`,
+      status: "multiplier_stale",
       route: "accounts",
     });
   }
@@ -582,7 +585,7 @@ function Alerts({
         <div key={item.text} className={`callout callout-${item.tone}`}>
           <IconAlert size={15} />
           <span style={{ flex: 1 }}>{item.text}</span>
-          <Button size="sm" variant="ghost" onClick={() => navigate(item.route)}>
+          <Button size="sm" variant="ghost" onClick={() => navigate(item.route, item.status ? { status: item.status } : undefined)}>
             查看
           </Button>
         </div>

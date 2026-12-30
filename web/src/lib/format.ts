@@ -1,6 +1,26 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
 import type { AttemptRecord, Limits, RequestRecord } from "./types";
 
+/** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */
+export function multiplierProblem(error: string) {
+  if (error.includes("(GROUP_DELETED)")) {
+    return { label: "上游分组已删除", hint: "在上游重新绑定可用分组并核实价格，再刷新倍率。重复刷新不会恢复已删除的分组。" };
+  }
+  if (error.includes("(GROUP_DISABLED)") || error.includes("(GROUP_NOT_ALLOWED)")) {
+    return { label: error.includes("(GROUP_DISABLED)") ? "上游分组已停用" : "上游分组未授权", hint: "先在上游确认分组是否启用、账号是否有权使用，再刷新倍率。" };
+  }
+  if (/\((INVALID_API_KEY|API_KEY_DISABLED|API_KEY_EXPIRED)\)/.test(error)) {
+    return { label: "上游密钥不可用", hint: "在上游检查密钥状态。更新此账号的密钥后刷新倍率。" };
+  }
+  if (/timed out|timeout|超时/i.test(error)) {
+    return { label: "计费接口超时", hint: "系统会自动重试。若同站多个账号同时超时，先检查上游计费服务和网络。" };
+  }
+  if (/HTTP (401|403)\b/.test(error)) {
+    return { label: "计费接口拒绝访问", hint: "上游未提供明确原因。请核对密钥状态、分组权限和访问限制。" };
+  }
+  return { label: "倍率刷新失败", hint: "检查管理地址与倍率来源，确认上游计费接口可用后重试。" };
+}
+
 /** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
 export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
   attempts_detail: Pick<AttemptRecord, "upstream_status">[];

@@ -414,6 +414,11 @@ const WEIGHT_PRESETS: { label: string; hint: string; weights: SchedulingWeights 
   },
   { label: "均衡", hint: "默认配置", weights: DEFAULT_WEIGHTS },
   {
+    label: "响应优先",
+    hint: "提高首字速度和可靠性的权重，可能增加成本。保存后生效。",
+    weights: { multiplier: 20, reliability: 30, cache_hit: 10, throughput: 10, first_token: 30 },
+  },
+  {
     label: "质量优先",
     hint: "更看重可靠性与速度，适合体验优先的场景",
     weights: { multiplier: 10, reliability: 30, cache_hit: 20, throughput: 20, first_token: 20 },
@@ -694,7 +699,7 @@ function GroupDrawer({
 
         <FormSection
           title="调度权重"
-          description="五项之和须为 100。"
+          description="五项之和须为 100，保存后生效。首字延迟衡量等到回答开始的时间，输出速度衡量之后的生成速度。"
         >
           <Field label="五个维度的相对权重" error={weightsError ?? undefined}>
             {() => (

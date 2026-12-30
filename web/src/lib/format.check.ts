@@ -1,6 +1,7 @@
 import {
   computeEffectiveCallPrice,
   formatTokenPair,
+  multiplierProblem,
   outputUsageNote,
   routingFailure,
   statusTone,
@@ -18,6 +19,11 @@ equal(statusTone(200, "context_length_exceeded"), "warn");
 equal(statusTone(200, "content_filtered"), "warn");
 equal(statusTone(200, "session_unroutable"), "warn");
 equal(statusTone(200, null), "success");
+equal(multiplierProblem("上游分组已删除 (GROUP_DELETED): HTTP 403").label, "上游分组已删除");
+equal(multiplierProblem("上游分组已停用 (GROUP_DISABLED)").label, "上游分组已停用");
+equal(multiplierProblem("HTTP 401 (INVALID_API_KEY)").label, "上游密钥不可用");
+equal(multiplierProblem("HTTP 403").label, "计费接口拒绝访问");
+equal(multiplierProblem("operation timed out").label, "计费接口超时");
 const failed = {
   http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,
   attempts_detail: [{ upstream_status: 404 }, { upstream_status: 503 }],
