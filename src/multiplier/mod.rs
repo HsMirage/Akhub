@@ -305,9 +305,8 @@ impl Registry {
     /// 账号被删除或改回手动来源时，对应条目一并消失——留着一条永远不会再被
     /// 刷新的旧记录只会让后台显示假状态。
     ///
-    /// 内存里已有、且与快照是同一次刷新结果的条目原样保留：快照不含峰值时段
-    /// 与分组，改一次配置就把它们丢掉会让峰值时段按平峰计价。只有内存里没有
-    /// 的（即重启后）才从快照恢复，并按 [`restored`] 的规则判断新鲜度。
+    /// 同一来源优先保留已发布的刷新结果。快照不含峰值时段与分组，
+    /// 恢复时按 [`restored`] 的规则判断新鲜度。
     pub fn seed(&self, accounts: &[Account], snapshots: &[MultiplierSnapshotRow], now: i64) {
         let persisted: HashMap<&str, &MultiplierSnapshotRow> = snapshots
             .iter()
@@ -333,13 +332,15 @@ impl Registry {
                         entry.source == account.multiplier_mode
                             && entry.source_url == account.management_url()
                     });
+                    // 拒绝沿用上次成功时间。时间相同时，旧快照不能解除已发布的
+                    // 拒绝，也不能撤销刚刚成功的探测（两次探测可能在同一秒）。
                     match (row, live) {
                         (Some(row), Some(live))
                             if live.refreshed_at > row.refreshed_at
                                 || (live.refreshed_at == row.refreshed_at
-                                    && (live.stale_since == row.stale_since
-                                        || (live.stale_since.is_none()
-                                            && row.stale_since.is_some()))) =>
+                                    && (live.rejected
+                                        || live.stale_since.is_none()
+                                        || live.stale_since == row.stale_since)) =>
                         {
                             live.clone()
                         }

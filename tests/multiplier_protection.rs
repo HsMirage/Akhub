@@ -60,6 +60,8 @@ async fn explicit_billing_rejection_stops_old_price_until_confirmed_recovery() {
     let account = hub.state.store.list_accounts().await.unwrap().remove(0);
     let registry = &hub.state.runtime.multipliers;
     let now = akhub::storage::now_unix();
+    let mut before_rejection = Vec::new();
+    let mut before_recovery = Vec::new();
     for (i, status) in [
         Status::Known,
         Status::Stale,
@@ -82,6 +84,10 @@ async fn explicit_billing_rejection_stops_old_price_until_confirmed_recovery() {
         let reason = rows[0].last_error.as_deref().unwrap_or("");
         assert!(!reason.contains("hidden-provider-value"));
         assert_eq!(reason.contains("GROUP_DELETED"), i == 2);
+        if i == 0 {
+            before_rejection = rows;
+            continue;
+        }
         if i == 2 {
             assert!(reason.contains("403"));
             let restarted = akhub::multiplier::Registry::new();
@@ -92,6 +98,24 @@ async fn explicit_billing_rejection_stops_old_price_until_confirmed_recovery() {
                     .effective(&account, Multiplier::ONE, now)
                     .status,
                 Status::Unknown
+            );
+            before_recovery = rows;
+        }
+        if i >= 2 {
+            // 配置重载先读库，等探测结果落库并发布后才重建内存表。
+            let snapshot = if i == 4 {
+                &before_recovery
+            } else {
+                &before_rejection
+            };
+            registry.seed(std::slice::from_ref(&account), snapshot, now);
+            assert_eq!(
+                registry
+                    .view()
+                    .effective(&account, Multiplier::ONE, now)
+                    .status,
+                status,
+                "旧快照不能撤销已发布的拒绝或恢复，step {i}"
             );
         }
     }
