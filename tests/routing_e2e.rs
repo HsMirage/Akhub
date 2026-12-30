@@ -315,6 +315,43 @@ async fn a_long_cooldown_fails_fast_instead_of_burning_the_queue() {
 }
 
 #[tokio::test]
+async fn exhausted_service_unavailable_preserves_bounded_retry_after_only_on_failure() {
+    let up = FakeUpstream::spawn().await;
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("primary", &up.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    for (hint, expected) in [
+        (Some(30), "30"),
+        (Some(86400), "300"),
+        (Some(0), "2"),
+        (None, "2"),
+    ] {
+        up.script([Behavior::Status(503, hint)]);
+        let response = chat(&hub, small_body("s", "u")).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], expected);
+        assert_eq!(error_code(response).await, "upstream_exhausted");
+    }
+
+    // 另一候选可用时立即切换，不能将前一跳的等待提示带到成功响应。
+    let next = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("secondary", &next.base_url, CHAT, MODEL, MODEL, 10),
+    )
+    .await;
+    up.script([Behavior::Status(503, Some(30))]);
+    let response = chat(&hub, small_body("s", "u")).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("retry-after"));
+    assert_eq!(up.requests(), 5);
+    assert_eq!(next.requests(), 1);
+}
+
+#[tokio::test]
 async fn queue_timeout_when_the_layer_stays_busy_past_the_deadline() {
     let top = FakeUpstream::spawn().await;
     let settings = Settings {

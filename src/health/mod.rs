@@ -34,7 +34,7 @@ const RATIO_TRIP: f64 = 0.5;
 /// 瞬时故障冷却基础时长，按级别指数增长。
 const COOLDOWN_BASE: Duration = Duration::from_secs(5);
 /// 瞬时故障冷却上限。再长就该由管理员处理，而不是让目标无限期消失。
-const COOLDOWN_CAP: Duration = Duration::from_secs(300);
+pub(crate) const COOLDOWN_CAP: Duration = Duration::from_secs(300);
 /// 全员深度冷却时，单飞紧急探活的最小间隔（避免惊群，同时让上游恢复后 20 秒内自愈）。
 pub const ALL_COOLING_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 /// 只有最早到期冷却仍超过该阈值（无法靠排队短等）时，才启用整池单飞紧急探活。

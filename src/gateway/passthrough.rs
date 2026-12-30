@@ -4350,11 +4350,17 @@ impl Walk<'_> {
         {
             error = error.with_public_message(detail);
         }
+        // 503 用本地路由暂缓的剩余时间，或最后一次真实 503 的上游建议。
+        // 限制不可信等待值，其他失败不能沿用更早候选的提示。
         if code == ErrorCode::UpstreamExhausted
-            && self.attempt_log.is_empty()
+            && self.attempt_log.last().is_none_or(|attempt| {
+                attempt.upstream_status == Some(i64::from(StatusCode::SERVICE_UNAVAILABLE.as_u16()))
+            })
             && let Some(wait) = self.last_retry_after
+            && !wait.is_zero()
         {
-            error = error.with_retry_after(wait.as_secs_f64().ceil() as u64);
+            error =
+                error.with_retry_after(wait.min(health::COOLDOWN_CAP).as_secs_f64().ceil() as u64);
         } else if code == ErrorCode::RateLimited
             && let Some(wait) = self.last_retry_after
         {
