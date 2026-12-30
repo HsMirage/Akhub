@@ -1,5 +1,36 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
-import type { Limits } from "./types";
+import type { AttemptRecord, Limits, RequestRecord } from "./types";
+
+/** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
+export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
+  attempts_detail: Pick<AttemptRecord, "upstream_status">[];
+}): { label: string; detail: string } | null {
+  if (record.http_status !== 503 ||
+      (record.error_code !== "upstream_exhausted" && record.error_code !== "no_eligible_target")) return null;
+  const attempts = record.attempts_detail;
+  if (attempts.length === 0) {
+    if (record.upstream_status !== null) {
+      return { label: `末次上游 ${record.upstream_status}`, detail: "仅记录了最后一次上游状态，缺少逐次明细。" };
+    }
+    if (record.attempts !== 0) return null;
+    return { label: "未尝试上游", detail: "请求在投递前停止。请查看候选过滤原因，核对账号启用状态、冷却和价格限制。" };
+  }
+
+  const counts = new Map<number | null, number>();
+  for (const { upstream_status: status } of attempts) {
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+  const summary = Array.from(counts, ([status, n]) => `${status ?? "无状态码"} × ${n}`).join("、");
+  const [status] = counts.keys();
+  const label = counts.size > 1 ? "多种上游结果" : status == null ? "无上游状态码" : `上游 ${status}`;
+  let hint = "请逐条核对下方尝试明细。";
+  if (Array.from(counts.keys()).every((code) => code === 404 || code === 405)) {
+    hint = "请核对上游模型名、接口路径和请求方式。";
+  } else if (counts.size === 1 && status != null && status >= 500) {
+    hint = "请检查上游服务状态和备用渠道。";
+  }
+  return { label, detail: `已记录的上游状态为 ${summary}。${hint}` };
+}
 
 /** 每项独立保留已知用量；未知不是 0，也不能把已知输入一起隐藏。 */
 export function formatTokenPair(input: number | null, output: number | null): string {

@@ -75,7 +75,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   upstream_exhausted: {
     label: "上游重试耗尽",
-    hint: "同一请求内所有候选目标都尝试失败。到「请求记录」展开本次尝试明细查看每个目标的原因。",
+    hint: "没有渠道完成本次请求。到「请求记录」查看候选过滤原因和每次尝试的上游状态。",
     retryable: true,
   },
   cyber_policy: {

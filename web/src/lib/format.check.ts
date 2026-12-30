@@ -2,6 +2,7 @@ import {
   computeEffectiveCallPrice,
   formatTokenPair,
   outputUsageNote,
+  routingFailure,
   statusTone,
   validateOptionalCallPrice,
 } from "./format.js";
@@ -17,6 +18,23 @@ equal(statusTone(200, "context_length_exceeded"), "warn");
 equal(statusTone(200, "content_filtered"), "warn");
 equal(statusTone(200, "session_unroutable"), "warn");
 equal(statusTone(200, null), "success");
+const failed = {
+  http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,
+  attempts_detail: [{ upstream_status: 404 }, { upstream_status: 503 }],
+};
+equal(routingFailure(failed)?.label, "多种上游结果");
+equal(routingFailure(failed)?.detail.includes("404 × 1、503 × 1"), true);
+equal(routingFailure({ ...failed, http_status: 200 }), null);
+equal(routingFailure({ ...failed, error_code: "unrelated" }), null);
+equal(routingFailure({ ...failed, attempts_detail: [] })?.label, "末次上游 503");
+equal(routingFailure({ ...failed, attempts_detail: [], upstream_status: null }), null);
+equal(routingFailure({ ...failed, attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
+equal(routingFailure({ ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
+equal(routingFailure({ ...failed, attempts: 1, upstream_status: null, attempts_detail: [{ upstream_status: null }] })?.label, "无上游状态码");
+const rejected = routingFailure({ ...failed, upstream_status: 404, attempts_detail: [{ upstream_status: 404 }, { upstream_status: 404 }] });
+equal(rejected?.label, "上游 404");
+equal(rejected?.detail.includes("404 × 2"), true);
+equal(rejected?.detail.includes("接口路径"), true);
 equal(formatTokenPair(123, null), "123 / 未知");
 equal(formatTokenPair(null, 5), "未知 / 5");
 equal(formatTokenPair(null, null), "未知 / 未知");

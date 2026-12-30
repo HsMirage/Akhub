@@ -20,6 +20,7 @@ import {
   formatTime,
   formatTokenPair,
   outputUsageNote,
+  routingFailure,
   statusTone,
 } from "../lib/format";
 import {
@@ -818,6 +819,12 @@ export function Requests({
             <tbody>
               {records.map((record) => {
                 const expanded = expandedRequestIds.has(record.request_id);
+                const failure = routingFailure(record);
+                const info = errorCodeInfo(record.error_code);
+                const errorLabel = failure?.label ?? info?.label ?? record.error_code;
+                const filterLabels = expanded ? record.filter_summary?.split(",") : undefined;
+                const filterDetails = expanded ? record.filter_details?.split("；")
+                  .filter((part) => !filterLabels?.includes(part)).join("；") : null;
                 const cacheTokens = formatCacheTokens(
                   record.cache_read_tokens,
                   record.cache_write_tokens,
@@ -884,14 +891,12 @@ export function Requests({
                             className="text-faint row" title={record.error_code}
                             style={{ fontSize: 12, marginTop: 2, gap: 4 }}
                           >
-                            {errorCodeInfo(record.error_code)?.label ?? record.error_code}
-                            {errorCodeInfo(record.error_code) && (
-                              <InfoTip
-                                label={`错误码说明：${errorCodeInfo(record.error_code)?.label ?? ""}`}
-                              >
-                                <b>{errorCodeInfo(record.error_code)?.label}</b>
+                            {errorLabel}
+                            {info && (
+                              <InfoTip label={`错误码说明：${errorLabel}`}>
+                                <b>{errorLabel}</b>
                                 <br />
-                                {errorCodeInfo(record.error_code)?.hint}
+                                {failure?.detail ?? info.hint}
                               </InfoTip>
                             )}
                           </div>
@@ -1058,11 +1063,16 @@ export function Requests({
                           <div className="request-details">
                             {/* 调度诊断：解释"这次为什么这么选"（§24.1）。 */}
                             <div className="request-diagnostics">
+                              {failure && (
+                                <span className="request-diagnostics-filter">
+                                  <b>排查建议</b>{" "}{failure.detail}
+                                </span>
+                              )}
                               <span>
                                 {record.error_code && <><b>错误码</b> <span className="mono">{record.error_code}</span> · </>}
                                 <b>选中层</b>{" "}
                                 <span className="mono">
-                                  {record.selected_layer ?? "—"}
+                                  {record.attempts > 0 ? record.selected_layer ?? "—" : "—"}
                                 </span>
                               </span>
                               <span>
@@ -1118,10 +1128,10 @@ export function Requests({
                                 <span className="mono">{record.filter_summary ?? "—"}</span>
                                 {/* 摘要只有类别词，定位不到具体账号/能力/端点；
                                     具体说明单独一行显示，事后复盘才有落点（§24.1）。 */}
-                                {record.filter_details && (
-                                  <span className="text-faint" title={record.filter_details}>
+                                {filterDetails && (
+                                  <span className="text-faint" title={filterDetails}>
                                     {" "}
-                                    {record.filter_details}
+                                    {filterDetails}
                                   </span>
                                 )}
                               </span>

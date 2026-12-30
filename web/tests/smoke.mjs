@@ -10,6 +10,7 @@ import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
 const modelPaths = [];
+let rejectChat = false;
 const adminPaths = [];
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
@@ -26,6 +27,11 @@ const site = `http://127.0.0.1:${management.address().port}`;
 const upstream = createServer((req, res) => {
   modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
+  if (rejectChat && req.url === "/v1/chat/completions") {
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: { message: "model not found" } }));
+    return;
+  }
   res.end(JSON.stringify(req.url === "/v1/models"
     ? { data: [{ id: "review-model" }] }
     : { id: "chat-review", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } }));
@@ -115,17 +121,19 @@ try {
   await form.getByLabel("用户 ID", { exact: true }).fill("42");
   await form.getByText(/自动识别所属 New API 分组与倍率/).waitFor();
   assert.equal(await form.getByRole("button", { name: "拉取分组", exact: true }).count(), 0);
+  // 设置独立管理地址之前，价格和余额探测合法地使用 API 站点。只检查分离后的请求。
+  const beforeSplit = modelPaths.length;
   const split = await saveEdit(form);
   assert.equal(split.base_url, account.base_url);
   assert.equal(split.management_url, site);
   const refreshed = await post(`/accounts/${account.id}/refresh-multiplier`);
   assert.equal(refreshed.effective_multiplier, "0.5");
-  await accountRow.getByTitle(`管理地址 · ${site}`).waitFor();
+  await accountRow.getByTitle(`管理 · ${site}`, { exact: true }).waitFor();
   await edit();
   assert.equal(await address.inputValue(), site);
   await form.getByText(/当前自动识别分组：「review」/).waitFor();
   assert(adminPaths.includes("/api/user/self/groups"));
-  assert(!modelPaths.some((path) => path.startsWith("/api/")));
+  assert(!modelPaths.slice(beforeSplit).some((path) => path.startsWith("/api/")));
   assert(!adminPaths.some((path) => path.startsWith("/v1/")));
   await address.fill("");
   await form.getByLabel("倍率来源", { exact: true }).selectOption("manual");
@@ -161,6 +169,33 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "深色主题", exact: true }).click();
   await page.screenshot({ path: join(directory, "dark-accounts.png"), fullPage: true, animations: "disabled" });
+
+  // 两次路由拒绝、一次兜底复查、一次本地暂缓。列表和明细应能区分两类 503。
+  rejectChat = true;
+  const beforeReject = modelPaths.length;
+  for (let i = 0; i < 4; i++) {
+    const response = await context.request.post(`${base}/v1/chat/completions`, {
+      headers: { authorization: `Bearer ${group.key}` },
+      data: { model: "review-model", messages: [{ role: "user", content: "check" }] },
+    });
+    assert.equal(response.status(), 503);
+  }
+  assert.equal(modelPaths.slice(beforeReject).filter(path => path === "/v1/chat/completions").length, 3);
+  // 请求记录异步入库，等本轮记录可读后再打开列表。
+  for (let i = 0; i < 50; i++) {
+    const records = await context.request.get(`${base}/admin/api/requests?http_status=503`);
+    assert(records.ok(), `读取请求记录失败 ${records.status()}`);
+    if ((await records.json()).total === 4) break;
+    await new Promise(done => setTimeout(done, 100));
+  }
+  await page.goto(`${base}/admin#/requests`);
+  const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
+  await blocked.locator(".request-expand-button").click();
+  await page.locator(".request-details").getByText(/暂缓重复试探/).waitFor();
+  const refused = page.locator(".request-row").filter({ hasText: "上游 404" });
+  assert.equal(await refused.count(), 3);
+  await refused.first().locator(".request-expand-button").click();
+  await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
     await page.goto(`${base}/admin#/${route}`);
@@ -173,7 +208,7 @@ try {
     })), `${route} 的说明文字不能被操作按钮挤成窄列`);
   }
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
-  console.log(`通过：首次设置、真实模型调用、七页桌面/手机、深色主题、调度跳转、嵌套弹窗、草稿保护；截图目录 ${directory}`);
+  console.log(`通过首次设置、模拟上游调用、503 诊断、七页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {
   await browser?.close();
   child.kill("SIGTERM");
