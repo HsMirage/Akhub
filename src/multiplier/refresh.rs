@@ -757,7 +757,9 @@ async fn persist(
     let mut tx = context.store.begin_config().await?;
     let current = tx.account(&account.id).await?;
     if !current.as_ref().is_some_and(|current| {
-        current.same_pricing_source(account) && current.enabled == account.enabled
+        current.same_pricing_source(account)
+            && current.enabled == account.enabled
+            && current.group_id == account.group_id
     }) || !tx.enabled_keys_match(&account.id, source_keys).await?
     {
         anyhow::bail!("倍率来源、账号状态或凭据已改变，已丢弃旧探测结果");

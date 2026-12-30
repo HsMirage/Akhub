@@ -25,7 +25,14 @@ pub const PEPPER_KEY: &str = "group_key_pepper";
 /// 下游 Sub2API 管理员令牌（已密封）在 `app_settings` 里的键。
 pub const DOWNSTREAM_TOKEN_KEY: &str = crate::downstream::TOKEN_KEY;
 /// 这些都与本机主密钥绑定，绝不能随备份原样搬到另一台机器。
-pub const MACHINE_BOUND_SETTINGS: [&str; 3] = [VERIFIER_KEY, PEPPER_KEY, DOWNSTREAM_TOKEN_KEY];
+pub const MACHINE_BOUND_SETTINGS: [&str; 4] = [
+    VERIFIER_KEY,
+    PEPPER_KEY,
+    DOWNSTREAM_TOKEN_KEY,
+    MCP_CLIENTS_KEY,
+];
+/// AI 客户端令牌只在签发实例有效，不参与后台配置的导入与导出。
+pub const MCP_CLIENTS_KEY: &str = "mcp_clients";
 
 /// 校验值的明文。内容无所谓，只要固定。
 const VERIFIER_PLAINTEXT: &[u8] = b"akhub:master-key-verifier:v1";

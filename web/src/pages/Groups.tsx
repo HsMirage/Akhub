@@ -1,6 +1,8 @@
 /** 分组：调度硬边界，签发下游 Key。 */
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
+import presets from "../../../assets/scheduling-presets.json";
+import { RoutingPreview } from "../components/RoutingPreview";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
 import { validateMultiplier, validateOptionalCallPrice } from "../lib/format";
 import type { Data, DataPatch } from "../lib/store";
@@ -316,7 +318,7 @@ export function Groups({
       <GroupDrawer
         key={editing === "new" ? "new" : (editing?.id ?? "closed")}
         group={editing === "new" ? null : editing}
-        existingGroups={data.groups}
+        data={data}
         open={editing !== null}
         onClose={() => setEditing(null)}
         onSaved={async (created) => {
@@ -398,47 +400,18 @@ const WEIGHT_FIELDS: { key: keyof SchedulingWeights; label: string }[] = [
   { key: "first_token", label: "首字延迟" },
 ];
 
-const DEFAULT_WEIGHTS: SchedulingWeights = {
-  multiplier: 20,
-  reliability: 20,
-  cache_hit: 20,
-  throughput: 20,
-  first_token: 20,
-};
-
-const WEIGHT_PRESETS: { label: string; hint: string; weights: SchedulingWeights }[] = [
-  {
-    label: "成本优先",
-    hint: "更看重倍率，适合以省钱为目标的场景",
-    weights: { multiplier: 50, reliability: 15, cache_hit: 15, throughput: 10, first_token: 10 },
-  },
-  { label: "均衡", hint: "五个维度各占 20%，新建分组默认使用此配置。", weights: DEFAULT_WEIGHTS },
-  {
-    label: "质量优先",
-    hint: "优先考虑请求可靠性与缓存命中率，两项各占 30%。",
-    weights: { multiplier: 10, reliability: 30, cache_hit: 30, throughput: 15, first_token: 15 },
-  },
-  {
-    label: "缓存优先",
-    hint: "缓存命中率占 40%，适合反复使用相同上下文的请求。",
-    weights: { multiplier: 15, reliability: 15, cache_hit: 40, throughput: 15, first_token: 15 },
-  },
-  {
-    label: "响应优先",
-    hint: "提高首字速度和可靠性的权重，可能增加成本。保存后生效。",
-    weights: { multiplier: 20, reliability: 30, cache_hit: 10, throughput: 10, first_token: 30 },
-  },
-];
+const WEIGHT_PRESETS: { id:string; label: string; hint: string; weights: SchedulingWeights }[] = presets;
+const DEFAULT_WEIGHTS = presets.find((p) => p.id === "balanced")!.weights;
 
 function GroupDrawer({
   group,
-  existingGroups,
+  data,
   open,
   onClose,
   onSaved,
 }: {
   group: Group | null;
-  existingGroups: Group[];
+  data: Data;
   open: boolean;
   onClose: () => void;
   onSaved: (reveal: KeyReveal | null) => void | Promise<void>;
@@ -482,7 +455,7 @@ function GroupDrawer({
   const limitError = validateMultiplier(limit);
   const callPriceLimitError = validateOptionalCallPrice(callPriceLimit);
   // 后端会对重名返回 409；在这里先拦一次，避免用户白填一整屏再看到报错。
-  const duplicateName = existingGroups.some(
+  const duplicateName = data.groups.some(
     (candidate) => candidate.id !== group?.id && candidate.name === name.trim(),
   );
   const parsedWeights = WEIGHT_FIELDS.map(({ key }) => Number(weights[key]));
@@ -490,6 +463,13 @@ function GroupDrawer({
     WEIGHT_FIELDS.every(({ key }) => Number(weights[key]) === preset.weights[key]),
   );
   const weightsValid = parsedWeights.every((w) => Number.isInteger(w) && w >= 0);
+  const numericWeights = useMemo(() => ({
+    multiplier: Number(weights.multiplier),
+    reliability: Number(weights.reliability),
+    first_token: Number(weights.first_token),
+    throughput: Number(weights.throughput),
+    cache_hit: Number(weights.cache_hit),
+  }), [weights]);
   const weightSum = parsedWeights.reduce((sum, w) => sum + (Number.isFinite(w) ? w : 0), 0);
   const weightsError = !weightsValid
     ? "每一项都必须是非负整数"
@@ -574,13 +554,7 @@ function GroupDrawer({
         max_wait_secs: maxWaitValue,
         allow_degrade: allowDegrade,
         enforce_downstream_price: enforceDownstream,
-        weights: {
-          multiplier: Number(weights.multiplier),
-          reliability: Number(weights.reliability),
-          first_token: Number(weights.first_token),
-          throughput: Number(weights.throughput),
-          cache_hit: Number(weights.cache_hit),
-        },
+        weights: numericWeights,
       };
       if (editing) {
         await api.updateGroup(group.id, {
@@ -806,6 +780,9 @@ function GroupDrawer({
               </div>
             )}
           </Field>
+          {group && open && (
+            <RoutingPreview group={group} data={data} weights={weightsError ? null : numericWeights} />
+          )}
         </FormSection>
 
         <FormSection

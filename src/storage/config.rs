@@ -929,6 +929,11 @@ impl ConfigTx {
     // -------------------------------------------------------------- 修订号
 
     /// 当前配置修订号。每一次管理端写入都会推进它（§7.4）。
+    /// 授权和维护操作的审计与配置变更一起提交。
+    pub(crate) async fn audit(&mut self, actor: &str, action: &str, object: &str) -> Result<()> {
+        super::store::insert_audit(self.conn(), actor, action, object, "ok").await
+    }
+
     pub async fn revision(&mut self) -> Result<u64> {
         read_revision(self.conn()).await
     }

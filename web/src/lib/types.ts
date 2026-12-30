@@ -1104,6 +1104,26 @@ export interface CostModel {
   multiplier_saving_vs_cheapest?: number | null;
 }
 
+export interface RoutingProjection {
+  revision: number;
+  priority: number | null;
+  backup: boolean | null;
+  total: number;
+  items: { account_id: string; current: number; proposed: number }[];
+  current_weights: SchedulingWeights;
+  proposed_weights: SchedulingWeights;
+}
+
+export interface McpClient {
+  id: string;
+  name: string;
+  group_id: string | null;
+  access: "read" | "manage";
+  origin: string;
+  created_at: number;
+  expires_at: number;
+}
+
 export interface CostView {
   period: "day" | "month";
   since: number;

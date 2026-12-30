@@ -27,7 +27,9 @@ import {
   useToast,
 } from "../components/ui";
 
-type SettingsTab = "runtime" | "downstream" | "sites" | "storage" | "security";
+import { McpClients } from "../components/McpClients";
+
+type SettingsTab = "runtime" | "downstream" | "sites" | "storage" | "security" | "mcp";
 
 const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
   { value: "runtime", label: "运行参数" },
@@ -35,6 +37,7 @@ const SETTINGS_TABS: { value: SettingsTab; label: string }[] = [
   { value: "sites", label: "站点凭据" },
   { value: "storage", label: "存储与维护" },
   { value: "security", label: "安全与备份" },
+  { value: "mcp", label: "AI 接入" },
 ];
 
 const SETTING_FIELDS: readonly {
@@ -1740,12 +1743,14 @@ export function Settings({
       </section>
       )}
 
+      {tab === "mcp" && <McpClients groups={data.groups} />}
+
       {tab === "security" && (
       <>
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">管理员账号</h2>
-          <span className="section-desc">用户名创建后不可修改</span>
+          <span className="section-desc">修改密码后其他会话和所有 AI 授权将失效</span>
         </header>
         <form className="form-grid" onSubmit={changePassword}>
           <div className="form-row-2">
@@ -1848,7 +1853,7 @@ export function Settings({
       <section className="section">
         <header className="section-head">
           <h2 className="section-title">配置备份</h2>
-          <span className="section-desc">含分组、账号、模型与目标，不含请求记录</span>
+          <span className="section-desc">不含请求明细和 AI 凭据。恢复后原 AI 授权将失效。</span>
         </header>
         <div className="stack" style={{ gap: 16 }}>
           <div className="form-row-2">

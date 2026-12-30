@@ -1,0 +1,62 @@
+[
+  {
+    "id": "cost",
+    "label": "成本优先",
+    "hint": "更看重倍率，适合以省钱为目标的场景。",
+    "weights": {
+      "multiplier": 50,
+      "reliability": 15,
+      "cache_hit": 15,
+      "throughput": 10,
+      "first_token": 10
+    }
+  },
+  {
+    "id": "balanced",
+    "label": "均衡",
+    "hint": "五个维度各占 20%，新建分组默认使用此配置。",
+    "weights": {
+      "multiplier": 20,
+      "reliability": 20,
+      "cache_hit": 20,
+      "throughput": 20,
+      "first_token": 20
+    }
+  },
+  {
+    "id": "quality",
+    "label": "质量优先",
+    "hint": "优先考虑请求可靠性与缓存命中率，两项各占 30%。",
+    "weights": {
+      "multiplier": 10,
+      "reliability": 30,
+      "cache_hit": 30,
+      "throughput": 15,
+      "first_token": 15
+    }
+  },
+  {
+    "id": "cache",
+    "label": "缓存优先",
+    "hint": "缓存命中率占 40%，适合反复使用相同上下文的请求。",
+    "weights": {
+      "multiplier": 15,
+      "reliability": 15,
+      "cache_hit": 40,
+      "throughput": 15,
+      "first_token": 15
+    }
+  },
+  {
+    "id": "response",
+    "label": "响应优先",
+    "hint": "提高首字速度和可靠性的权重，可能增加成本。保存后生效。",
+    "weights": {
+      "multiplier": 20,
+      "reliability": 30,
+      "cache_hit": 10,
+      "throughput": 10,
+      "first_token": 30
+    }
+  }
+]

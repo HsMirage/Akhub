@@ -5296,8 +5296,8 @@ fn model_scores(
     target_stats: &[HashMap<Dimension, Stats>],
     pause_reasons: &[Option<String>],
     now: i64,
+    weights: SchedulingWeights,
 ) -> Vec<ScoreDto> {
-    let weights = group.group.weights;
     let share = |value: f64, weight: u32| {
         round4(value * f64::from(weight) / f64::from(SchedulingWeights::TOTAL))
     };
@@ -5621,6 +5621,8 @@ struct TargetRow<'a> {
     share: f64,
     /// 不含实时并发阻尼的理论基准流量比例（0-1）。
     base_share: f64,
+    /// 同一组样本和并发下更换权重时的层内份额。
+    projected_share: Option<f64>,
     /// 预计算好的暂停原因，避免在 `target_dto` 里重复计算第二遍。
     pause_reason: Option<String>,
 }
@@ -5630,6 +5632,7 @@ fn target_rows<'a>(
     state: &SharedState,
     config: &'a crate::config::RuntimeConfig,
     model_ids: &HashSet<&str>,
+    proposed: Option<SchedulingWeights>,
 ) -> HashMap<&'a str, TargetRow<'a>> {
     let mut rows = HashMap::new();
     let multipliers = state.runtime.multipliers.view();
@@ -5679,17 +5682,22 @@ fn target_rows<'a>(
             };
             let normal_dimension = dimension(false);
             let backup_dimension = dimension(true);
-            let mut scores = model_scores(
-                &multipliers,
-                &downstream,
-                group,
-                model,
-                normal_dimension,
-                backup_dimension,
-                &target_stats,
-                &pause_reasons,
-                now,
-            );
+            let calculate = |weights| {
+                model_scores(
+                    &multipliers,
+                    &downstream,
+                    group,
+                    model,
+                    normal_dimension,
+                    backup_dimension,
+                    &target_stats,
+                    &pause_reasons,
+                    now,
+                    weights,
+                )
+            };
+            let mut scores = calculate(group.group.weights);
+            let mut projected = proposed.map(calculate);
             // 实时在途并发削峰同样计入预计分配，使管理台份额与线上抽签保持完全一致。
             let inflights: Vec<u32> = model
                 .targets
@@ -5753,48 +5761,48 @@ fn target_rows<'a>(
                         .or_insert(inflight);
                 }
             }
-            let mut base_weights = Vec::with_capacity(model.targets.len());
-            let mut weights = Vec::with_capacity(model.targets.len());
-            for ((((target, reason), score), &inflight), &out_ranked_by_price) in model
-                .targets
-                .iter()
-                .zip(&pause_reasons)
-                .zip(scores.iter_mut())
-                .zip(&inflights)
-                .zip(&out_ranked_flags)
-            {
-                let layer_key = (target.account.is_backup, target.priority);
-                if reason.is_none() && !out_ranked_by_price {
-                    let min_inf = layer_min_inflight.get(&layer_key).copied().unwrap_or(0);
-                    let max_conc = target
-                        .target
-                        .limits
-                        .max_concurrency
-                        .or(target.account.limits.max_concurrency);
-                    let damping =
-                        crate::routing::score::inflight_damping(inflight, min_inf, max_conc);
-                    score.inflight_damping = round4(damping);
-                    base_weights.push(score.draw_weight);
-                    weights.push(score.draw_weight * damping);
-                } else {
-                    score.inflight_damping = 1.0;
-                    base_weights.push(0.0);
-                    weights.push(0.0);
+            // 同一快照下再算一次候选权重。HTTP 后台与 MCP 共用这份分层、最低价和负载处理。
+            let distribute = |scores: &mut [ScoreDto]| {
+                let mut totals: HashMap<(bool, i32), (f64, f64)> = HashMap::new();
+                let mut shares = Vec::with_capacity(model.targets.len());
+                for (i, (target, score)) in model.targets.iter().zip(scores.iter_mut()).enumerate()
+                {
+                    let layer = (target.account.is_backup, target.priority);
+                    let (live, base) = if pause_reasons[i].is_none() && !out_ranked_flags[i] {
+                        let min = layer_min_inflight[&layer];
+                        let max = target
+                            .target
+                            .limits
+                            .max_concurrency
+                            .or(target.account.limits.max_concurrency);
+                        let damping =
+                            crate::routing::score::inflight_damping(inflights[i], min, max);
+                        score.inflight_damping = round4(damping);
+                        (score.draw_weight * damping, score.draw_weight)
+                    } else {
+                        score.inflight_damping = 1.0;
+                        (0.0, 0.0)
+                    };
+                    score.draw_weight = round4(score.draw_weight);
+                    let total = totals.entry(layer).or_default();
+                    total.0 += live;
+                    total.1 += base;
+                    shares.push((live, base));
                 }
-                score.draw_weight = round4(score.draw_weight);
-            }
-            let mut layer_totals: HashMap<(bool, i32), f64> = HashMap::new();
-            let mut layer_base_totals: HashMap<(bool, i32), f64> = HashMap::new();
-            for ((target, &weight), &base_w) in
-                model.targets.iter().zip(&weights).zip(&base_weights)
-            {
-                *layer_totals
-                    .entry((target.account.is_backup, target.priority))
-                    .or_default() += weight;
-                *layer_base_totals
-                    .entry((target.account.is_backup, target.priority))
-                    .or_default() += base_w;
-            }
+                for (target, (live, base)) in model.targets.iter().zip(&mut shares) {
+                    let (live_total, base_total) =
+                        totals[&(target.account.is_backup, target.priority)];
+                    if live_total > 0.0 {
+                        *live /= live_total;
+                    }
+                    if base_total > 0.0 {
+                        *base /= base_total;
+                    }
+                }
+                shares
+            };
+            let shares = distribute(&mut scores);
+            let alternate = projected.as_deref_mut().map(distribute);
             for (index, ((target, stats_map), reason)) in model
                 .targets
                 .iter()
@@ -5809,9 +5817,6 @@ fn target_rows<'a>(
                 };
                 let (stats_dimension, stats) =
                     target_display_stats_from_map(stats_map, pool_dimension, now);
-                let layer_key = (target.account.is_backup, target.priority);
-                let live_total = layer_totals[&layer_key];
-                let base_total = layer_base_totals[&layer_key];
                 rows.insert(
                     target.target.id.as_str(),
                     TargetRow {
@@ -5819,16 +5824,9 @@ fn target_rows<'a>(
                         stats,
                         stats_dimension,
                         score: scores.get(index).cloned(),
-                        share: if live_total > 0.0 {
-                            weights[index] / live_total
-                        } else {
-                            0.0
-                        },
-                        base_share: if base_total > 0.0 {
-                            base_weights[index] / base_total
-                        } else {
-                            0.0
-                        },
+                        share: shares[index].0,
+                        base_share: shares[index].1,
+                        projected_share: alternate.as_ref().map(|next| next[index].0),
                         pause_reason: reason,
                     },
                 );
@@ -5836,6 +5834,111 @@ fn target_rows<'a>(
         }
     }
     rows
+}
+
+#[derive(Deserialize)]
+pub struct RoutingPreview {
+    model: String,
+    multiplier: u32,
+    reliability: u32,
+    cache_hit: u32,
+    throughput: u32,
+    first_token: u32,
+}
+
+/// 预览仅更换五项权重。价格、层级、负载和当前健康样本在两次计算中相同。
+pub async fn preview_group_routing(
+    State(state): State<SharedState>,
+    _: Admin,
+    Path(id): Path<String>,
+    Query(q): Query<RoutingPreview>,
+) -> AdminResult<Json<Value>> {
+    let cfg = state.config.current();
+    let group = cfg
+        .group_by_id(&id)
+        .ok_or_else(|| AdminError::not_found("分组不存在"))?;
+    let weights = validate_weights(SchedulingWeights {
+        multiplier: q.multiplier,
+        reliability: q.reliability,
+        cache_hit: q.cache_hit,
+        throughput: q.throughput,
+        first_token: q.first_token,
+    })?;
+    Ok(Json(routing_projection(
+        &state, &cfg, group, &q.model, weights,
+    )?))
+}
+
+pub(super) fn routing_projection(
+    state: &SharedState,
+    cfg: &crate::config::RuntimeConfig,
+    group: &GroupView,
+    model_name: &str,
+    proposed: SchedulingWeights,
+) -> AdminResult<Value> {
+    let model = group
+        .find_model(model_name)
+        .ok_or_else(|| AdminError::not_found("分组内不存在该模型"))?;
+    let rows = target_rows(
+        state,
+        cfg,
+        &HashSet::from([model.model.id.as_str()]),
+        Some(proposed),
+    );
+    // 主力池优先，同池选最大优先级，只报告这一层中可以参加抽签的账号。
+    // 多个目标映射到同一账号时，按账号合并，不向用户重复显示。
+    let rank = |t: &crate::config::TargetView| (!t.account.is_backup, t.priority);
+    let in_pool = |t: &&Arc<crate::config::TargetView>| {
+        model.is_exposed()
+            && rows
+                .get(t.target.id.as_str())
+                .is_some_and(|r| r.share > 0.0 && r.pause_reason.is_none())
+    };
+    let active = model.targets.iter().filter(in_pool).map(|t| rank(t)).max();
+    let mut shares = std::collections::BTreeMap::<&str, (f64, f64)>::new();
+    for t in model
+        .targets
+        .iter()
+        .filter(in_pool)
+        .filter(|t| Some(rank(t)) == active)
+    {
+        let row = &rows[t.target.id.as_str()];
+        let x = shares.entry(&t.account.id).or_default();
+        x.0 += row.share;
+        x.1 += row.projected_share.unwrap_or_default();
+    }
+    let mut entries = shares.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let count = entries.len();
+    let items = entries
+        .into_iter()
+        .take(50)
+        .map(|(id, (current, next))| {
+            json!({
+                "account_id":id,"current":round4(current),"proposed":round4(next)
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "revision":cfg.version,"priority":active.map(|r|r.1),
+        "backup":active.map(|r|!r.0),"total":count,"items":items,
+        "current_weights":group.group.weights,"proposed_weights":proposed
+    }))
+}
+
+/// 供受限接口复用管理页同层评分，不把完整的后台 DTO 直接交给客户端。
+pub(super) fn model_targets(
+    state: &SharedState,
+    config: &crate::config::RuntimeConfig,
+    model: &LogicalModelView,
+) -> Vec<TargetDto> {
+    let ids = HashSet::from([model.model.id.as_str()]);
+    let rows = target_rows(state, config, &ids, None);
+    model
+        .targets
+        .iter()
+        .map(|t| target_dto(state, config, &rows, &t.target))
+        .collect()
 }
 
 pub async fn list_targets(
@@ -5856,7 +5959,7 @@ pub async fn list_targets(
     let total = targets.len();
     let slice = &targets[offset.min(total)..offset.saturating_add(limit).min(total)];
     let model_ids: HashSet<_> = slice.iter().map(|t| t.logical_model_id.as_str()).collect();
-    let rows = target_rows(&state, &config, &model_ids);
+    let rows = target_rows(&state, &config, &model_ids, None);
     let data: Vec<_> = slice
         .iter()
         .map(|target| target_dto(&state, &config, &rows, target))

@@ -1,0 +1,539 @@
+//! 通过真实 HTTP 验证 AI 凭据、工具发现、分组隔离和乐观锁。
+mod common;
+
+use akhub::domain::Protocol;
+use common::{Akhub, FakeUpstream, TargetSpec, spawn_akhub, wire_target};
+use reqwest::{Client, RequestBuilder};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+
+struct Lab {
+    hub: Akhub,
+    http: Client,
+    base: String,
+    cookie: String,
+}
+
+impl Lab {
+    async fn new() -> Self {
+        let hub = spawn_akhub().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = akhub::server::router(hub.state.clone())
+            .into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let cookie = format!(
+            "akhub_session={}",
+            hub.state.sessions.create("operator").unwrap()
+        );
+        Self {
+            hub,
+            http: Client::new(),
+            base,
+            cookie,
+        }
+    }
+
+    fn admin(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}/admin/api/{path}", self.base))
+            .header("cookie", &self.cookie)
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", self.hub.state.config.version())
+    }
+
+    async fn issue(&self, access: &str, group: Option<&str>) -> Value {
+        let resp = self
+            .admin(reqwest::Method::POST, "mcp/clients")
+            .json(&json!({"name":"test","access":access,"group_id":group,"days":7}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        resp.json().await.unwrap()
+    }
+
+    fn rpc(&self, token: &str, method: &str, params: Value) -> RequestBuilder {
+        self.http
+            .post(format!("{}/mcp", self.base))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .json(&json!({"jsonrpc":"2.0","id":11,"method":method,"params":params}))
+    }
+
+    async fn call(&self, token: &str, name: &str, args: Value) -> Value {
+        let r = self
+            .rpc(token, "tools/call", json!({"name":name,"arguments":args}))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = r.text().await.unwrap();
+        assert!(status.is_success(), "{status} / {name} {body}");
+        assert!(!body.contains(token));
+        assert!(!body.contains(&self.hub.key));
+        serde_json::from_str(&body).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn mcp_credentials_require_admin_csrf_and_are_isolated_revocable_and_not_exported() {
+    let lab = Lab::new().await;
+    let url = format!("{}/admin/api/mcp/clients", lab.base);
+    let payload = json!({"name":"test","days":7});
+    let unauth = lab.http.post(&url).json(&payload).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+    let nocheck = lab
+        .http
+        .post(&url)
+        .header("cookie", &lab.cookie)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nocheck.status(), 403);
+    for body in [
+        json!({"name":"test","days":91}),
+        json!({"name":"x","access":"manage","days":5}),
+        json!({"name":"x","days":1,"group_id":"missing"}),
+    ] {
+        let r = lab
+            .admin(reqwest::Method::POST, "mcp/clients")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+    let entry = lab.issue("read", None).await;
+    let token = entry["token"].as_str().unwrap();
+    let id = entry["client"]["id"].as_str().unwrap();
+    assert!(token.starts_with("akhmcp_"));
+    assert_eq!(entry["client"]["origin"], lab.base);
+    let records = lab
+        .admin(reqwest::Method::GET, "mcp/clients")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(records.contains(id));
+    assert!(!records.contains(token) && !records.contains("digest"));
+    let stored = lab
+        .hub
+        .state
+        .store
+        .app_setting(akhub::security::keyring::MCP_CLIENTS_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.contains(token));
+    let backup = lab.hub.state.store.backup_app_settings().await.unwrap();
+    assert!(
+        !backup
+            .iter()
+            .any(|v| v["key"] == akhub::security::keyring::MCP_CLIENTS_KEY)
+    );
+    for key in ["invalid", &lab.hub.key] {
+        assert_eq!(
+            lab.rpc(key, "tools/list", json!({}))
+                .header("cookie", &lab.cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        lab.rpc(token, "tools/list", json!({}))
+            .header("origin", "https://untrusted.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        lab.http
+            .post(format!("{}/mcp?test=unused", lab.base))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert!(
+        !lab.rpc(token, "tools/list", json!({}))
+            .header("host", "unknown.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        lab.rpc(token, "ping", json!({"text":"a".repeat(20000)}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    let init=lab.rpc(token,"initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"console","version":"1"},"capabilities":{}})).send().await.unwrap();
+    assert_eq!(init.status(), 200);
+    let j: Value = init.json().await.unwrap();
+    assert_eq!(j["result"]["serverInfo"]["name"], "akhub");
+    let tools: Value = lab
+        .rpc(token, "tools/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names = tools["result"]["tools"].as_array().expect("tools/list");
+    assert_eq!(names.len(), 8);
+    assert!(
+        names
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
+    );
+    let data = lab.call(token, "akhub_groups", json!({})).await;
+    assert!(
+        data["result"]["structuredContent"]["total"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(!data.to_string().contains("key_"));
+    let denied=lab.call(token,"akhub_apply_preset",json!({"group_id":lab.hub.group_id,"preset":"cache","confirm":true,"expected_revision":lab.hub.state.config.version()})).await;
+    assert!(denied.get("error").is_some());
+    assert_eq!(
+        lab.admin(reqwest::Method::DELETE, &format!("mcp/clients/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        lab.rpc(token, "tools/list", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn mcp_management_has_exact_scope_preview_conflict_protection_and_audit() {
+    let lab = Lab::new().await;
+    let g = &lab.hub.group_id;
+    let up = FakeUpstream::spawn().await;
+    let target = wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "local",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "fixture",
+            "fixture",
+            10,
+        ),
+    )
+    .await;
+    let other = lab
+        .admin(reqwest::Method::POST, "groups")
+        .json(&json!({"name":"another","multiplier_limit":"1"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let other_id = other["group"]["id"].as_str().unwrap();
+    let grant = lab.issue("manage", Some(g)).await;
+    let token = grant["token"].as_str().unwrap();
+    let tools = lab
+        .rpc(token, "tools/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+    let v = lab.hub.state.config.version();
+    for (name, args) in [
+        ("akhub_status", json!({})),
+        ("akhub_groups", json!({})),
+        ("akhub_accounts", json!({})),
+        ("akhub_models", json!({})),
+        ("akhub_routing", json!({"model":"fixture"})),
+        ("akhub_requests", json!({})),
+        ("akhub_cost", json!({})),
+    ] {
+        let r = lab.call(token, name, args).await;
+        let y = &r["result"]["structuredContent"];
+        assert!(
+            y.is_object() && r["result"]["isError"] != true,
+            "{name}: {r}"
+        );
+        assert!(!r.to_string().contains(other_id));
+        assert!(!r.to_string().contains(&up.base_url));
+        if name == "akhub_status" {
+            assert!(y.get("summary").is_none())
+        }
+        if name == "akhub_groups" {
+            assert_eq!(y["total"], 1)
+        }
+        if name == "akhub_routing" {
+            assert_eq!(y["items"][0]["account_id"], target.account_id)
+        }
+    }
+    for name in [
+        "akhub_accounts",
+        "akhub_models",
+        "akhub_cost",
+        "akhub_requests",
+    ] {
+        let r = lab.call(token, name, json!({"group_id":other_id})).await;
+        assert_eq!(r["result"]["structuredContent"]["status"], 403);
+    }
+    let preview = lab
+        .call(token, "akhub_preview_preset", json!({"preset":"cache"}))
+        .await;
+    assert_eq!(
+        preview["result"]["structuredContent"]["proposed"]["cache_hit"],
+        40
+    );
+    assert_eq!(lab.hub.state.config.version(), v);
+    let apply = |group: &str, confirmed: bool| json!({"preset":"cache","group_id":group,"expected_revision":v,"confirm":confirmed});
+    for params in [apply(g, false), apply(other_id, true)] {
+        let r = lab.call(token, "akhub_apply_preset", params).await;
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(lab.hub.state.config.version(), v);
+    }
+    let changed = lab.call(token, "akhub_apply_preset", apply(g, true)).await;
+    assert_eq!(changed["result"]["structuredContent"]["revision"], v + 1);
+    let stale = lab.call(token, "akhub_apply_preset", apply(g, true)).await;
+    assert_eq!(stale["result"]["structuredContent"]["status"], 409);
+    assert_eq!(
+        lab.hub
+            .state
+            .config
+            .current()
+            .group_by_id(g)
+            .unwrap()
+            .group
+            .weights
+            .cache_hit,
+        40
+    );
+    assert_eq!(
+        lab.hub
+            .state
+            .config
+            .current()
+            .group_by_id(other_id)
+            .unwrap()
+            .group
+            .weights
+            .cache_hit,
+        20
+    );
+    let audit = lab.hub.state.store.recent_audit(12).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.actor.starts_with("mcp:") && r.action == "mcp_apply_preset")
+    );
+    let invalid = lab
+        .call(
+            token,
+            "akhub_refresh_multiplier",
+            json!({"account_id":target.account_id}),
+        )
+        .await;
+    assert!(invalid["result"]["isError"] == true);
+}
+
+#[tokio::test]
+async fn mcp_stateless_discovery_and_password_reset_expire_authorizations() {
+    let lab = Lab::new().await;
+    let grant = lab.issue("read", None).await;
+    let token = grant["token"].as_str().unwrap();
+    for (method, arg) in [
+        ("server/discover", json!({})),
+        ("tools/list", json!({})),
+        ("tools/call", json!({"name":"akhub_status","arguments":{}})),
+    ] {
+        let mut params = arg;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"test-client","version":"1.0.0"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        let mut req = lab
+            .http
+            .post(format!("{}/mcp", lab.base))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", method);
+        if method == "tools/call" {
+            req = req.header("Mcp-Name", "akhub_status");
+        }
+        let r = req
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = r.text().await.unwrap();
+        assert_eq!(status, 200, "{method}: {body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert!(value["result"].is_object(), "{method}: {value}");
+        if method == "tools/call" {
+            assert!(value["result"]["structuredContent"]["summary"].is_object())
+        }
+    }
+    let store = &lab.hub.state.store;
+    let key = akhub::security::keyring::MCP_CLIENTS_KEY;
+    let mut rows: Value =
+        serde_json::from_str(&store.app_setting(key).await.unwrap().unwrap()).unwrap();
+    rows[0]["client"]["expires_at"] = json!(akhub::storage::now_unix() - 1);
+    store.set_app_setting(key, &rows.to_string()).await.unwrap();
+    assert_eq!(
+        lab.rpc(token, "ping", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let second = lab.issue("read", None).await;
+    let token = second["token"].as_str().unwrap();
+    store
+        .create_admin("operator", "fixture-only")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_admin_password("operator", "changed-fixture")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        lab.rpc(token, "ping", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
+    use akhub::domain::MultiplierMode;
+    let lab = Lab::new().await;
+    let group = &lab.hub.group_id;
+    let up = FakeUpstream::spawn().await;
+    for (i, p) in [("cheap", "0.1"), ("costly", "0.9")] {
+        wire_target(
+            &lab.hub,
+            TargetSpec::new(i, &up.base_url, Protocol::OpenAiChat, "m", "m", 20)
+                .multiplier(MultiplierMode::Manual, p),
+        )
+        .await;
+    }
+    wire_target(
+        &lab.hub,
+        TargetSpec::new("backup", &up.base_url, Protocol::OpenAiChat, "m", "m", 90)
+            .multiplier(MultiplierMode::Manual, "0.01")
+            .backup(),
+    )
+    .await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new("low", &up.base_url, Protocol::OpenAiChat, "m", "m", 5)
+            .multiplier(MultiplierMode::Manual, "0.02"),
+    )
+    .await;
+    let grant = lab.issue("read", Some(group)).await;
+    let token = grant["token"].as_str().unwrap();
+    let version = lab.hub.state.config.version();
+    let x = lab
+        .call(
+            token,
+            "akhub_preview_preset",
+            json!({"model":"m","preset":"cost"}),
+        )
+        .await;
+    let preview = &x["result"]["structuredContent"]["routing"];
+    assert_eq!(preview["total"], 2, "{x}");
+    assert_eq!(preview["priority"], 20);
+    assert_eq!(preview["backup"], false);
+    let rows = preview["items"].as_array().unwrap();
+    assert!(rows[0]["proposed"].as_f64().unwrap() > rows[0]["current"].as_f64().unwrap());
+    for key in ["proposed", "current"] {
+        let sum: f64 = rows.iter().map(|r| r[key].as_f64().unwrap()).sum();
+        assert!((sum - 1.0).abs() < 0.001);
+    }
+    let path = format!(
+        "groups/{group}/routing-preview?model=m&multiplier=50&reliability=15&cache_hit=15&throughput=10&first_token=10"
+    );
+    let report: Value = lab
+        .admin(reqwest::Method::GET, &path)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(&report, preview);
+    assert_eq!(lab.hub.state.config.version(), version);
+    assert_eq!(up.requests(), 0);
+    let bad = path.replace("multiplier=50", "multiplier=4294967295");
+    assert_eq!(
+        lab.admin(reqwest::Method::GET, &bad)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+}
+
+#[tokio::test]
+async fn mcp_refresh_is_limited_and_never_returns_upstream_secrets() {
+    use akhub::domain::MultiplierMode;
+    let lab = Lab::new().await;
+    let group = &lab.hub.group_id;
+    let up = FakeUpstream::spawn().await;
+    up.set_billing(Some(json!({"object":"billing","version":1,"scope":"key","effective_multiplier":0.4,"observed_at":1700000000})));
+    let target = wire_target(
+        &lab.hub,
+        TargetSpec::new("test", &up.base_url, Protocol::OpenAiChat, "m", "m", 20)
+            .multiplier(MultiplierMode::Sub2Api, "0.2"),
+    )
+    .await;
+    let grant = lab.issue("manage", Some(group)).await;
+    let token = grant["token"].as_str().unwrap();
+    let args = json!({"account_id":target.account_id});
+    let a = lab
+        .call(token, "akhub_refresh_multiplier", args.clone())
+        .await;
+    assert_eq!(a["result"]["structuredContent"]["multiplier"], "0.4", "{a}");
+    let b = lab.call(token, "akhub_refresh_multiplier", args).await;
+    assert_eq!(b["result"]["structuredContent"]["status"], 429);
+    assert!(!a.to_string().contains(&up.base_url));
+}

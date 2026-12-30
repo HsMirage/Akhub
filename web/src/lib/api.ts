@@ -20,6 +20,9 @@ import type {
   Limits,
   LogicalModel,
   MediaCapability,
+  McpClient,
+  RoutingProjection,
+  SchedulingWeights,
   Overview,
   Page,
   ProfitAuditReport,
@@ -313,6 +316,16 @@ export const api = {
 
   overview: () => request<Overview>("/overview"),
   settings: () => request<Settings>("/settings"),
+  routingPreview: (group: string, model: string, weights: SchedulingWeights, signal: AbortSignal) => {
+    const query = new URLSearchParams({ model });
+    for (const [key, value] of Object.entries(weights)) query.set(key, String(value));
+    return request<RoutingProjection>(`/groups/${encodeURIComponent(group)}/routing-preview?${query}`, { signal });
+  },
+  mcpClients: (signal?: AbortSignal) =>
+    request<{ clients: McpClient[]; now: number; limit: number }>("/mcp/clients", { signal }),
+  createMcpClient: (input: Pick<McpClient, "name" | "group_id" | "access"> & { days: number }) =>
+    post<{ client: McpClient; token: string }>("/mcp/clients", input),
+  revokeMcpClient: (id: string) => del(`/mcp/clients/${encodeURIComponent(id)}`),
 
   groups: () => requestAllPages<Group>("/groups"),
   availableGroupModels: (id: string) =>

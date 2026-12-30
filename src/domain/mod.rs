@@ -324,12 +324,21 @@ pub struct SchedulingWeights {
 impl SchedulingWeights {
     pub const TOTAL: u32 = 100;
 
-    pub fn sum(&self) -> u32 {
-        self.multiplier + self.reliability + self.first_token + self.throughput + self.cache_hit
+    pub fn sum(&self) -> u64 {
+        [
+            self.multiplier,
+            self.reliability,
+            self.first_token,
+            self.throughput,
+            self.cache_hit,
+        ]
+        .into_iter()
+        .map(u64::from)
+        .sum()
     }
 
     pub fn is_valid(&self) -> bool {
-        self.sum() == Self::TOTAL
+        self.sum() == u64::from(Self::TOTAL)
     }
 }
 

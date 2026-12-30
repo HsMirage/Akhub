@@ -21,6 +21,7 @@ Akhub 直接依赖的第三方库及其许可证。运行 `cargo generate-lockfi
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hmac | 0.13.0 | MIT OR Apache-2.0 |
 | rand | 0.10.2 | MIT OR Apache-2.0 |
+| rmcp | 3.17.1 | Apache-2.0 |
 | reqwest | 0.13.4 | MIT OR Apache-2.0 |
 | rust-embed | 8.12.0 | MIT |
 | secrecy | 0.10.3 | MIT OR Apache-2.0 |

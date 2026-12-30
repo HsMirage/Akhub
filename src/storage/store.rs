@@ -195,15 +195,23 @@ impl Store {
 
     /// 覆盖管理员的密码哈希。返回是否真的改到了一行。
     pub async fn update_admin_password(&self, username: &str, password_hash: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let affected = sqlx::query(
             "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE username = ?",
         )
         .bind(password_hash)
         .bind(now_unix())
         .bind(username)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        if affected > 0 {
+            sqlx::query("DELETE FROM app_settings WHERE key = ?")
+                .bind(crate::security::keyring::MCP_CLIENTS_KEY)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(affected > 0)
     }
 
@@ -1606,6 +1614,11 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM groups").execute(&mut *tx).await?;
+        // 恢复后同一 ID 可能代表另一批资源，旧的 AI 授权必须同时失效。
+        sqlx::query("DELETE FROM app_settings WHERE key = ?")
+            .bind(crate::security::keyring::MCP_CLIENTS_KEY)
+            .execute(&mut *tx)
+            .await?;
         // 在删除现有 sub2api_sites 之前读取代次水位，确保恢复后的站点代次严格单调递增，
         // 不会让恢复前仍在上游执行的旧刷新通过 CAS 覆盖刚恢复的凭据。
         let prev_gen_seq: i64 = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
@@ -2476,20 +2489,30 @@ impl Store {
         object: &str,
         result: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO admin_audit_log (id, occurred_at, actor, action, object, result)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id("aud"))
-        .bind(now_unix())
-        .bind(actor)
-        .bind(action)
-        .bind(object)
-        .bind(result)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_audit(&self.pool, actor, action, object, result).await
     }
+}
+
+pub(super) async fn insert_audit<'e>(
+    conn: impl sqlx::SqliteExecutor<'e>,
+    actor: &str,
+    action: &str,
+    object: &str,
+    result: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO admin_audit_log (id, occurred_at, actor, action, object, result)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id("aud"))
+    .bind(now_unix())
+    .bind(actor)
+    .bind(action)
+    .bind(object)
+    .bind(result)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// 一条不含正文的请求元数据（§24.1）。

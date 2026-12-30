@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
 import { checkReporting } from "./reporting.mjs";
+import { checkMcp } from "./mcp.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
@@ -92,6 +93,7 @@ try {
     await page.screenshot({ path: join(directory, `${route}.png`), fullPage: true, animations: "disabled" });
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
+  await checkMcp(page, base, directory);
   await page.goto(`${base}/admin#/groups`);
   await page.getByRole("button", { name: "新建分组", exact: true }).first().click();
   const drawer = page.getByRole("dialog", { name: "新建分组", exact: true });
@@ -127,6 +129,10 @@ try {
   await page.getByRole("button", { name: "编辑", exact: true }).first().click();
   const groupEdit = page.getByRole("dialog", { name: "编辑「验收分组」", exact: true });
   await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).click();
+  await groupEdit.getByText("预览账号分流", { exact: true }).click();
+  await groupEdit.locator(".routing-comparison").waitFor();
+  assert((await groupEdit.locator(".routing-comparison").innerText()).includes("100.0%"));
+  await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
     response.url().endsWith(`/groups/${group.group.id}`));
   await groupEdit.getByRole("button", { name: "保存", exact: true }).click();
