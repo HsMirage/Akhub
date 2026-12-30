@@ -20,6 +20,7 @@ import {
   formatLimits,
   formatRelative,
   formatStaleFor,
+  multiplierProblem,
   parseLimit,
   validateMultiplier,
 } from "../lib/format";
@@ -60,7 +61,7 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "issues" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue";
+type AccountStatusFilter = "all" | "issues" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue" | "multiplier" | "multiplier_unknown" | "multiplier_stale";
 
 const REDUNDANT_ISSUE_REASONS = new Set([
   "倍率未知",
@@ -197,7 +198,7 @@ export function Accounts({
     if (calibrating) setCalibrationMounted(true);
   }, [calibrating]);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [refreshingMultiplierId, setRefreshingMultiplierId] = useState<string | null>(null);
+  const [refreshingMultipliers, setRefreshingMultipliers] = useState<Set<string>>(new Set());
   /** 批量刷新倍率进行中（§11.3）。 */
   const [refreshingAll, setRefreshingAll] = useState(false);
   /** 批量同步模型进行中（§16.2）。 */
@@ -205,7 +206,11 @@ export function Accounts({
   const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState("all");
   const [protocolFilter, setProtocolFilter] = useState<"all" | Protocol>("all");
-  const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>(() => {
+    const filter = params.get("status");
+    return filter === "multiplier_unknown" || filter === "multiplier_stale" || filter === "multiplier"
+      ? filter : "all";
+  });
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   /** 批量刷新倍率的结果面板；null 表示未展示。 */
@@ -236,12 +241,15 @@ export function Accounts({
     [data.accounts, overdue],
   );
 
+  const multiplierIssues = useMemo(() =>
+    data.accounts.filter((a) => a.enabled && a.multiplier_status !== "known"), [data.accounts]);
   const filteredAccounts = useMemo(
     () =>
       data.accounts.filter((account) => {
         const needle = deferredSearch.trim().toLowerCase();
         if (needle) {
-          const haystack = `${account.name} ${account.base_url} ${account.management_url ?? ""}`.toLowerCase();
+          const problem = account.multiplier_error ? multiplierProblem(account.multiplier_error).label : "";
+          const haystack = `${account.id} ${account.name} ${account.base_url} ${account.management_url ?? ""} ${problem}`.toLowerCase();
           if (!haystack.includes(needle)) return false;
         }
         if (groupFilter === UNASSIGNED) {
@@ -259,6 +267,9 @@ export function Accounts({
           return false;
         }
         if (statusFilter === "sync_overdue" && !overdue.has(account.id)) return false;
+        if (statusFilter === "multiplier" && (!account.enabled || account.multiplier_status === "known")) return false;
+        if ((statusFilter === "multiplier_unknown" || statusFilter === "multiplier_stale") &&
+            (!account.enabled || account.multiplier_status !== statusFilter)) return false;
         if (statusFilter === "enabled" && !account.enabled) return false;
         if (statusFilter === "disabled" && account.enabled) return false;
         if (statusFilter === "normal" && account.is_backup) return false;
@@ -566,21 +577,26 @@ export function Accounts({
   };
 
   const refreshMultiplier = async (account: Account) => {
-    if (refreshingMultiplierId === account.id) return;
-    setRefreshingMultiplierId(account.id);
+    if (refreshingAll || refreshingMultipliers.has(account.id)) return;
+    setRefreshingMultipliers((ids) => new Set(ids).add(account.id));
     try {
       const result = await api.refreshMultiplier(account.id);
-      refreshSoon();
       toast.success(result.notice);
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "操作失败");
     } finally {
-      setRefreshingMultiplierId(null);
+      // 失败同样会改变账号状态和最近错误。
+      refreshSoon();
+      setRefreshingMultipliers((ids) => {
+        const next = new Set(ids);
+        next.delete(account.id);
+        return next;
+      });
     }
   };
 
   const refreshAllMultipliers = async () => {
-    if (refreshingAll) return;
+    if (refreshingAll || refreshingMultipliers.size > 0) return;
     setRefreshingAll(true);
     try {
       const result = await api.refreshAllMultipliers();
@@ -588,8 +604,7 @@ export function Accounts({
       setRefreshReport(result);
       if (result.failed > 0) {
         // 部分失败要如实说清楚是哪几个，不能只报"完成"（§11.3）。
-        const names = result.errors.map((item) => item.name).join("、");
-        toast.error(`${result.refreshed}/${result.total} 成功；失败：${names}`);
+        toast.error(`成功 ${result.refreshed} 个，失败 ${result.failed} 个。请查看失败原因。`);
       } else {
         toast.success(result.notice);
       }
@@ -724,6 +739,14 @@ export function Accounts({
                 setStatusFilter("sync_overdue");
               }}>{overdue.size} 个未同步</button>
             </>}
+            {multiplierIssues.length > 0 && <>{" · "}
+              <button type="button" className="link-button text-warn" onClick={() => {
+                setSearch("");
+                setGroupFilter("all");
+                setProtocolFilter("all");
+                setStatusFilter("multiplier");
+              }}>倍率异常 {multiplierIssues.length}</button>
+            </>}
           </span>
           <div className="section-actions">
             <Button
@@ -739,7 +762,7 @@ export function Accounts({
               size="sm"
               icon={<IconRefresh size={13} />}
               onClick={() => void refreshAllMultipliers()}
-              disabled={refreshingAll || data.accounts.length === 0}
+              disabled={refreshingAll || refreshingMultipliers.size > 0 || data.accounts.length === 0}
               title="刷新所有自动倍率账号"
             >
               {refreshingAll ? "刷新中…" : "刷新全部倍率"}
@@ -774,7 +797,7 @@ export function Accounts({
                 <input
                   className="input"
                   value={search}
-                  placeholder="按名称、API 或管理地址搜索"
+                  placeholder="名称、账号 ID、地址或异常原因"
                   aria-label="搜索账号"
                   onChange={(event) => setSearch(event.target.value)}
                 />
@@ -827,6 +850,9 @@ export function Accounts({
                 <option value="normal">仅正常账号</option>
                 <option value="backup">仅备用账号</option>
                 <option value="sync_overdue">近 24 小时未同步成功</option>
+                <option value="multiplier">倍率异常 ({multiplierIssues.length})</option>
+                <option value="multiplier_unknown">倍率异常 · 已暂停</option>
+                <option value="multiplier_stale">倍率过期 · 宽限期内</option>
                 <option value="unhealthy">仅异常 / 冷却 / 倍率异常</option>
               </select>
               <span className="toolbar-spacer" />
@@ -1114,7 +1140,7 @@ export function Accounts({
                           <MultiplierCell
                             account={account}
                             onRefresh={refreshMultiplier}
-                            refreshing={refreshingMultiplierId === account.id}
+                            refreshing={refreshingAll || refreshingMultipliers.has(account.id)}
                           />
                         </td>
                         <td className="cell-dim" style={{ fontSize: 12 }}>
@@ -1452,7 +1478,10 @@ export function Accounts({
                   {refreshReport.errors.map((item) => (
                     <tr key={item.account_id}>
                       <td className="cell-strong">{item.name}</td>
-                      <td className="cell-dim">{item.error}</td>
+                      <td className="cell-dim">
+                        <b>{multiplierProblem(item.error).label}</b> · {multiplierProblem(item.error).hint}
+                        <details><summary>诊断详情</summary>{item.error}</details>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1622,10 +1651,13 @@ function MultiplierCell({
   refreshing: boolean;
 }) {
   const automatic = account.multiplier_mode !== "manual";
+  const problem = account.multiplier_error && multiplierProblem(account.multiplier_error);
   return (
     <div className="stack" style={{ gap: 3 }}>
       <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-        <span className="mono cell-strong">{account.effective_multiplier}</span>
+        {account.multiplier_status !== "multiplier_unknown" && (
+          <span className="mono cell-strong">{account.effective_multiplier}</span>
+        )}
         {account.multiplier_status === "multiplier_stale" && (
           <Badge tone="warn" dot>
             过期 {formatStaleFor(account.multiplier_stale_for ?? 0)}
@@ -1633,7 +1665,7 @@ function MultiplierCell({
         )}
         {account.multiplier_status === "multiplier_unknown" && (
           <Badge tone="danger" dot>
-            未知·暂停
+            倍率未知 · 已暂停
           </Badge>
         )}
       </div>
@@ -1682,7 +1714,7 @@ function MultiplierCell({
           </button>
         )}
       </div>
-      {account.multiplier_error && account.multiplier_status !== "known" && (
+      {problem && account.multiplier_status !== "known" && (
         // 探测失败的原因可能很长（开启后带上了实际请求的地址），列表里只放
         // 一行截断文本，完整的原文点旁边的说明看——那里也是唯一能看清
         // "到底打到了哪个地址"的地方。
@@ -1690,14 +1722,17 @@ function MultiplierCell({
           <span
             className="text-faint cell-truncate"
             style={{ fontSize: 12, maxWidth: 145 }}
-            title={account.multiplier_error}
+            title={problem.hint}
           >
-            {account.multiplier_error}
+            {problem.label}
           </span>
           <InfoTip label={`「${account.name}」的倍率探测失败原因`}>
-            <p style={{ margin: "0 0 6px" }}>{account.multiplier_error}</p>
+            <p style={{ margin: "0 0 6px" }}>{problem.hint}</p>
+            {account.multiplier_stale_for != null && (
+              <p style={{ margin: "0 0 6px" }}>倍率已过期 {formatStaleFor(account.multiplier_stale_for)}</p>
+            )}
             <p style={{ margin: 0 }} className="text-faint">
-              先照这里给出的地址确认上游是否真的有这个接口，再决定改上游还是改 Base URL。
+              {account.multiplier_error}
             </p>
           </InfoTip>
         </div>

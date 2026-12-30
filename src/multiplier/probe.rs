@@ -423,6 +423,29 @@ struct RawWindow {
 /// Sub2API 目前唯一被支持的响应版本。
 const SUB2API_VERSION: u32 = 1;
 
+/// 仅信任与 HTTP 状态一致的明确拒绝码。不存储供应商的原始消息或凭据回显。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct BillingRejected(&'static str);
+
+fn billing_rejection(status: u16, body: &[u8]) -> Option<BillingRejected> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = value
+        .get("error")
+        .filter(|e| e.is_object())
+        .unwrap_or(&value);
+    let code = error.get("code").or_else(|| error.get("type"))?.as_str()?;
+    Some(BillingRejected(match (status, code) {
+        (403, "GROUP_DELETED") => "上游分组已删除 (GROUP_DELETED)",
+        (403, "GROUP_DISABLED") => "上游分组已停用 (GROUP_DISABLED)",
+        (403, "GROUP_NOT_ALLOWED") => "上游分组未授权 (GROUP_NOT_ALLOWED)",
+        (401, "INVALID_API_KEY") => "上游密钥无效 (INVALID_API_KEY)",
+        (401, "API_KEY_DISABLED") => "上游密钥已停用 (API_KEY_DISABLED)",
+        (403, "API_KEY_EXPIRED") => "上游密钥已过期 (API_KEY_EXPIRED)",
+        _ => return None,
+    }))
+}
+
 /// 调用 Key 级 `/v1/sub2api/billing`。一把 API Key 即可，不需要额外凭据。
 pub async fn sub2api(
     client: &UpstreamClient,
@@ -442,6 +465,17 @@ pub async fn sub2api(
         .send()
         .await
         .context("Sub2API 计费接口请求失败")?;
+    let status = response.status().as_u16();
+    if matches!(status, 401 | 403) {
+        let failure = anyhow::Error::new(HttpStatus(status))
+            .context(format!("探针返回 HTTP {status}（GET {endpoint}）"));
+        if let Ok(body) = crate::upstream::read_json_payload(response, MAX_BODY).await
+            && let Some(reason) = billing_rejection(status, &body)
+        {
+            return Err(failure.context(reason));
+        }
+        return Err(failure);
+    }
     let body = read_json_body(&endpoint, response).await?;
     let billing: Sub2ApiBilling = serde_json::from_slice(&body).map_err(|error| {
         anyhow::Error::new(error)
@@ -4835,6 +4869,31 @@ pub(crate) async fn read_json_body_capped(
 #[cfg(test)]
 mod detection_tests {
     use super::*;
+
+    #[test]
+    fn billing_rejection_uses_only_recognized_codes_with_matching_status() {
+        for (status, code) in [
+            (403, "GROUP_DELETED"),
+            (403, "GROUP_DISABLED"),
+            (403, "GROUP_NOT_ALLOWED"),
+            (401, "INVALID_API_KEY"),
+            (401, "API_KEY_DISABLED"),
+            (403, "API_KEY_EXPIRED"),
+        ] {
+            for value in [
+                serde_json::json!({"code":code}),
+                serde_json::json!({"error":{"type":code}}),
+            ] {
+                let bytes = value.to_string();
+                let rejection = billing_rejection(status, bytes.as_bytes()).unwrap();
+                assert!(rejection.to_string().contains(code));
+                assert!(billing_rejection(500, bytes.as_bytes()).is_none());
+            }
+        }
+        assert!(billing_rejection(403, br#"{"code":"INVALID_API_KEY"}"#).is_none());
+        assert!(billing_rejection(403, br#"{"message":"GROUP_DELETED"}"#).is_none());
+        assert!(billing_rejection(403, b"<html>Forbidden").is_none());
+    }
 
     fn error_with_status(code: u16) -> anyhow::Error {
         anyhow::Error::new(HttpStatus(code)).context(format!("探针返回 HTTP {code}"))

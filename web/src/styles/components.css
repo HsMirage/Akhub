@@ -4388,6 +4388,23 @@ table.data tbody tr.is-highlighted {
   background: var(--bg-elevated);
 }
 
+.routing-table .routing-score {
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.routing-score .score {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 4px;
+  min-width: 0;
+}
+
+.routing-score .score-bars {
+  grid-area: 2 / 1 / 3 / -1;
+  min-width: 0;
+}
+
 /* ------------------------------------------------------- 共享模型芯片与批量条 */
 
 .model-exposed-chip {

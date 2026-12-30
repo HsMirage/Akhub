@@ -11,6 +11,7 @@ import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
 const modelPaths = [];
+let rejectChat = false;
 const adminPaths = [];
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
@@ -27,6 +28,16 @@ const site = `http://127.0.0.1:${management.address().port}`;
 const upstream = createServer((req, res) => {
   modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
+  if (req.url === "/v1/sub2api/billing") {
+    res.writeHead(403);
+    res.end(JSON.stringify({ error: { code: "GROUP_DELETED", message: "private-provider-diagnostic" } }));
+    return;
+  }
+  if (rejectChat && req.url === "/v1/chat/completions") {
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: { message: "model not found" } }));
+    return;
+  }
   res.end(JSON.stringify(req.url === "/v1/models"
     ? { data: [{ id: "review-model" }] }
     : { id: "chat-review", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } }));
@@ -58,6 +69,9 @@ try {
   await setupAdmin(page, directory);
   const post = adminWriter(context, base);
   const group = await post("/groups", { name: "验收分组", multiplier_limit: "2" });
+  assert.deepEqual(group.group.weights, {
+    multiplier: 20, reliability: 20, cache_hit: 20, throughput: 20, first_token: 20,
+  });
   const account = await post("/accounts", {
     group_id: group.group.id, name: "验收账号", base_url: `http://127.0.0.1:${upstream.address().port}`,
     keys: [{ api_key: "review-fake-key" }], preferred_protocol: "openai_chat", allow_private_network: true,
@@ -81,6 +95,27 @@ try {
   await page.goto(`${base}/admin#/groups`);
   await page.getByRole("button", { name: "新建分组", exact: true }).first().click();
   const drawer = page.getByRole("dialog", { name: "新建分组", exact: true });
+  await drawer.waitFor();
+  const weightInputs = drawer.locator(".weights input");
+  const weights = () => weightInputs.evaluateAll(inputs => inputs.map(input => Number(input.value)));
+  assert.deepEqual(await weights(), [20, 20, 20, 20, 20]);
+  for (const [label, expected] of [
+    ["成本优先", [50, 15, 15, 10, 10]],
+    ["均衡", [20, 20, 20, 20, 20]],
+    ["质量优先", [10, 30, 30, 15, 15]],
+    ["响应优先", [20, 30, 10, 10, 30]],
+    ["缓存优先", [15, 15, 40, 15, 15]],
+  ]) {
+    const preset = drawer.getByRole("button", { name: label, exact: true });
+    await preset.click();
+    assert.deepEqual(await weights(), expected);
+    assert.equal(await preset.getAttribute("aria-pressed"), "true");
+    assert.match(await drawer.locator(".weights-sum").innerText(), /100 \/ 100/);
+  }
+  await weightInputs.first().fill("17");
+  assert.equal(await drawer.locator('.preset-row [aria-pressed="true"]').count(), 0);
+  await drawer.getByRole("button", { name: "恢复默认", exact: true }).click();
+  assert.deepEqual(await weights(), [20, 20, 20, 20, 20]);
   await drawer.getByLabel("名称", { exact: true }).fill("未保存的分组");
   await page.keyboard.press("Escape");
   await page.getByRole("dialog", { name: "放弃未保存的修改？" }).waitFor();
@@ -89,6 +124,20 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "放弃修改", exact: true }).click();
   await drawer.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+  const groupEdit = page.getByRole("dialog", { name: "编辑「验收分组」", exact: true });
+  await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).click();
+  const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
+    response.url().endsWith(`/groups/${group.group.id}`));
+  await groupEdit.getByRole("button", { name: "保存", exact: true }).click();
+  assert((await savedWeights).ok());
+  await groupEdit.waitFor({ state: "hidden" });
+  await page.reload();
+  await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+  assert.equal(await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.screenshot({ path: join(directory, "weights.png"), fullPage: true, animations: "disabled" });
+  await groupEdit.getByRole("button", { name: "取消", exact: true }).click();
+  await groupEdit.waitFor({ state: "hidden" });
   await page.goto(`${base}/admin#/accounts`);
   // 修改管理地址后先预览，再确认保存、重开和清空均没有改变模型调用地址。
   const accountRow = page.locator(`tr[data-account-id="${account.id}"]`);
@@ -165,6 +214,35 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "深色主题", exact: true }).click();
   await page.screenshot({ path: join(directory, "dark-accounts.png"), fullPage: true, animations: "disabled" });
+
+  // 两次路由拒绝、一次兜底复查、一次本地暂缓。列表和明细应能区分两类 503。
+  rejectChat = true;
+  const beforeReject = modelPaths.length;
+  for (let i = 0; i < 4; i++) {
+    const response = await context.request.post(`${base}/v1/chat/completions`, {
+      headers: { authorization: `Bearer ${group.key}` },
+      data: { model: "review-model", messages: [{ role: "user", content: "check" }] },
+    });
+    assert.equal(response.status(), 503);
+  }
+  assert.equal(modelPaths.slice(beforeReject).filter(path => path === "/v1/chat/completions").length, 3);
+  // 请求记录异步入库，等本轮记录可读后再打开列表。
+  for (let i = 0; i < 50; i++) {
+    const records = await context.request.get(`${base}/admin/api/requests?http_status=503`);
+    assert(records.ok(), `读取请求记录失败 ${records.status()}`);
+    if ((await records.json()).total === 4) break;
+    await new Promise(done => setTimeout(done, 100));
+  }
+  await page.goto(`${base}/admin#/requests`);
+  const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
+  await blocked.locator(".request-expand-button").click();
+  assert.match(await blocked.innerText(), /未投递/);
+  assert.doesNotMatch(await blocked.innerText(), /直达|上游未上报/);
+  await page.locator(".request-details").getByText(/暂缓重复试探/).waitFor();
+  const refused = page.locator(".request-row").filter({ hasText: "上游 404" });
+  assert.equal(await refused.count(), 3);
+  await refused.first().locator(".request-expand-button").click();
+  await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
     await page.goto(`${base}/admin#/${route}`);
@@ -176,8 +254,27 @@ try {
       return !head.querySelector(".card-actions") || text.getBoundingClientRect().width >= head.getBoundingClientRect().width - 64;
     })), `${route} 的说明文字不能被操作按钮挤成窄列`);
   }
+  // 真实模拟一次分组被删除的计费拒绝，从概览直达暂停列表并按账号尾号查找。
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await post(`/accounts/${account.id}`, { multiplier_mode: "sub2api" }, "PATCH");
+  const settings = await context.request.get(`${base}/admin/api/settings`);
+  const probe = await context.request.post(`${base}/admin/api/accounts/${account.id}/refresh-multiplier`, {
+    headers: { "x-akhub-csrf": "1", "x-akhub-config-version": settings.headers()["x-akhub-config-version"] },
+  });
+  assert.equal(probe.status(), 502);
+  assert.doesNotMatch(await probe.text(), /private-provider-diagnostic/);
+  await page.goto(`${base}/admin#/overview`);
+  await page.reload();
+  await page.locator(".callout").filter({ hasText: "倍率未知" }).getByRole("button", { name: "查看" }).click();
+  const filter = page.getByLabel("按状态筛选", { exact: true });
+  await filter.waitFor();
+  assert.equal(await filter.inputValue(), "multiplier_unknown");
+  await page.getByLabel("搜索账号", { exact: true }).fill(account.id.slice(-5));
+  await accountRow.getByText("上游分组已删除", { exact: true }).waitFor();
+  assert.doesNotMatch(await accountRow.innerText(), /private-provider-diagnostic/);
+  await page.screenshot({ path: join(directory, "billing-status.png"), fullPage: true, animations: "disabled" });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
-  console.log(`通过：首次设置、真实模型调用、七页桌面/手机、深色主题、调度跳转、嵌套弹窗、草稿保护；截图目录 ${directory}`);
+  console.log(`通过首次设置、模拟上游调用、503 诊断、七页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {
   await browser?.close();
   child.kill("SIGTERM");

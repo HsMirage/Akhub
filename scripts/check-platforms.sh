@@ -33,8 +33,11 @@ PATTERN='-apple-darwin|macos-latest|macos-[0-9]|-macos-|hdiutil|codesign|notaryt
 failed=0
 for f in "${TARGETS[@]}"; do
     [[ -f "$f" ]] || continue
-    if grep -nE "$PATTERN" "$f"; then
+    if grep -nE -- "$PATTERN" "$f"; then
         echo "::error file=$f::检测到 macOS 构建目标；本项目只支持 Linux 与 Windows（见 docs/BUILD.md）" >&2
+        failed=1
+    elif [[ $? -ne 1 ]]; then
+        echo "::error file=$f::无法检查构建目标" >&2
         failed=1
     fi
 done

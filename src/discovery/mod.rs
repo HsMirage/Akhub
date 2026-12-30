@@ -631,12 +631,6 @@ pub async fn refresh_catalog(
         .await
 }
 
-fn catalog_keys(keys: &[AccountKeyRow]) -> impl Iterator<Item = (&str, &[u8])> {
-    keys.iter()
-        .filter(|k| k.enabled)
-        .map(|k| (k.id.as_str(), k.sealed_key.as_slice()))
-}
-
 /// 只比较决定上游目录来源的配置，避免其他账号的编辑中断同步。
 async fn verified_catalog_account(
     tx: &mut ConfigTx,
@@ -652,8 +646,9 @@ async fn verified_catalog_account(
         || account.allow_private_network != current.allow_private_network
         || account.group_id != current.group_id
         || !account.same_pricing_source(&current)
-        || !catalog_keys(&fetched.source_keys)
-            .eq(catalog_keys(&tx.list_account_key_rows(&account.id).await?))
+        || !tx
+            .enabled_keys_match(&account.id, &fetched.source_keys)
+            .await?
     {
         bail!("同步期间账号配置或凭据已改变，已丢弃旧目录");
     }
@@ -940,10 +935,7 @@ async fn apply_call_price_resolution(
             let catalog = tx.list_account_models(&account.id).await?;
             let mut writes: Vec<AccountModelRow> = Vec::new();
             let mut priced_models = 0usize;
-            let mut seen_models: std::collections::HashSet<String> = catalog
-                .iter()
-                .map(|row| row.upstream_model.clone())
-                .collect();
+            let mut total_models = catalog.len();
 
             let resolve_for_model =
                 |upstream_model: &str,
@@ -1069,23 +1061,8 @@ async fn apply_call_price_resolution(
             // 仅对已启用且尚无 `account_models` 目录行的调度目标，使用**权威/分组已确认**的报价补写；
             // 严禁扫描停用目标，严禁把模糊广场回退当成确认成本；若本次至少有一条新目标拿到确认价，
             // 同时为该账号其余尚无目录行的启用目标补建空价目录行，避免后续启动核对将它们误删。
-            let targets = tx.list_targets().await?;
-            let missing_target_models: Vec<(String, String)> = targets
-                .into_iter()
-                .filter(|t| {
-                    t.enabled
-                        && t.account_id == account.id
-                        && !seen_models.contains(&t.upstream_model)
-                })
-                .map(|t| (t.logical_model_id, t.upstream_model))
-                .collect();
+            let missing_target_models = tx.uncatalogued_targets(&account.id).await?;
             if !missing_target_models.is_empty() {
-                let logical_names: HashMap<String, String> = tx
-                    .list_logical_models()
-                    .await?
-                    .into_iter()
-                    .map(|m| (m.id, m.name))
-                    .collect();
                 let empty_quote = crate::multiplier::probe::ModelPriceQuote::default();
                 let discovered_at = now_unix();
                 let resolve_confirmed_for_new = |upstream_model: &str| match &resolution {
@@ -1121,7 +1098,7 @@ async fn apply_call_price_resolution(
                 let mut staged = Vec::with_capacity(missing_target_models.len());
                 let mut any_confirmed_price = false;
                 let mut staged_seen = std::collections::HashSet::new();
-                for (lm_id, upstream_model) in missing_target_models {
+                for (upstream_model, public_name) in missing_target_models {
                     if !staged_seen.insert(upstream_model.clone()) {
                         continue;
                     }
@@ -1133,10 +1110,6 @@ async fn apply_call_price_resolution(
                     if has_price {
                         any_confirmed_price = true;
                     }
-                    let public_name = logical_names
-                        .get(&lm_id)
-                        .cloned()
-                        .unwrap_or_else(|| upstream_model.clone());
                     staged.push((
                         upstream_model,
                         public_name,
@@ -1149,7 +1122,7 @@ async fn apply_call_price_resolution(
                     for (upstream_model, public_name, next_upstream, next_quote, has_price) in
                         staged
                     {
-                        seen_models.insert(upstream_model.clone());
+                        total_models += 1;
                         if has_price
                             && (next_upstream.is_some()
                                 || next_quote.has_any_call_price()
@@ -1177,7 +1150,7 @@ async fn apply_call_price_resolution(
                 tx.upsert_account_models(&account.id, &writes).await?;
             }
             Ok(CallPriceSyncReport {
-                total_models: seen_models.len(),
+                total_models,
                 priced_models,
                 updated_models: writes.len(),
                 source,

@@ -1,5 +1,57 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
-import type { Limits } from "./types";
+import type { AttemptRecord, Limits, RequestRecord } from "./types";
+
+/** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */
+export function multiplierProblem(error: string) {
+  error = error.replace(/https?:\/\/[^\s）]+/gi, "");
+  if (error.includes("(GROUP_DELETED)")) {
+    return { label: "上游分组已删除", hint: "在上游重新绑定可用分组并核实价格，再刷新倍率。重复刷新不会恢复已删除的分组。" };
+  }
+  if (error.includes("(GROUP_DISABLED)") || error.includes("(GROUP_NOT_ALLOWED)")) {
+    return { label: error.includes("(GROUP_DISABLED)") ? "上游分组已停用" : "上游分组未授权", hint: "先在上游确认分组是否启用、账号是否有权使用，再刷新倍率。" };
+  }
+  if (/\((INVALID_API_KEY|API_KEY_DISABLED|API_KEY_EXPIRED)\)/.test(error)) {
+    return { label: "上游密钥不可用", hint: "在上游检查密钥状态。更新此账号的密钥后刷新倍率。" };
+  }
+  if (/HTTP (401|403)\b/.test(error)) {
+    return { label: "计费接口拒绝访问", hint: "上游未提供明确原因。请核对密钥状态、分组权限和访问限制。" };
+  }
+  if (/timed out|timeout|超时/i.test(error)) {
+    return { label: "计费接口超时", hint: "系统会自动重试。若同站多个账号同时超时，先检查上游计费服务和网络。" };
+  }
+  return { label: "倍率刷新失败", hint: "检查管理地址与倍率来源，确认上游计费接口可用后重试。" };
+}
+
+/** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
+export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
+  attempts_detail: Pick<AttemptRecord, "upstream_status">[];
+}): { label: string; detail: string } | null {
+  if (record.http_status !== 503 ||
+      (record.error_code !== "upstream_exhausted" && record.error_code !== "no_eligible_target")) return null;
+  const attempts = record.attempts_detail;
+  if (attempts.length === 0) {
+    if (record.upstream_status !== null) {
+      return { label: `末次上游 ${record.upstream_status}`, detail: "仅记录了最后一次上游状态，缺少逐次明细。" };
+    }
+    if (record.attempts !== 0) return null;
+    return { label: "未尝试上游", detail: "请求在投递前停止。请查看候选过滤原因，核对账号启用状态、冷却和价格限制。" };
+  }
+
+  const counts = new Map<number | null, number>();
+  for (const { upstream_status: status } of attempts) {
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+  const summary = Array.from(counts, ([status, n]) => `${status ?? "无状态码"} × ${n}`).join("、");
+  const [status] = counts.keys();
+  const label = counts.size > 1 ? "多种上游结果" : status == null ? "无上游状态码" : `上游 ${status}`;
+  let hint = "请逐条核对下方尝试明细。";
+  if (Array.from(counts.keys()).every((code) => code === 404 || code === 405)) {
+    hint = "请核对上游模型名、接口路径和请求方式。";
+  } else if (counts.size === 1 && status != null && status >= 500) {
+    hint = "请检查上游服务状态和备用渠道。";
+  }
+  return { label, detail: `已记录的上游状态为 ${summary}。${hint}` };
+}
 
 /** 每项独立保留已知用量；未知不是 0，也不能把已知输入一起隐藏。 */
 export function formatTokenPair(input: number | null, output: number | null): string {

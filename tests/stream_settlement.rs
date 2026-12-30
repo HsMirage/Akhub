@@ -1446,6 +1446,12 @@ async fn responses_stream_failures_are_classified_separately_in_records() {
                 "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_ctx\",\"status\":\"failed\",\"error\":{\"message\":\"Your input exceeds the context window of this model. Please adjust your input and try again.\"}}}\n\n",
             ]
             .concat()
+        } else if body.contains("route_access") {
+            [
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_access\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_access\",\"status\":\"failed\",\"error\":{\"message\":\"Upstream access forbidden, please contact administrator\"}}}\n\n",
+            ].concat()
         } else if body.contains("cyber_msg_only") {
             [
                 "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cyb\",\"status\":\"in_progress\"}}\n\n",
@@ -1570,6 +1576,24 @@ async fn responses_stream_failures_are_classified_separately_in_records() {
         rec_unk.error_code.as_deref(),
         Some("upstream_protocol_error")
     );
+    let denied = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model":"gpt-6.1-terra","stream":true,"input":"route_access"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 200);
+    assert!(
+        denied
+            .text()
+            .await
+            .unwrap()
+            .contains("upstream_access_denied")
+    );
+    let record = wait_for_record(&akhub, 5).await;
+    assert_eq!(record.attempts, 1, "已经输出内容，不重放请求");
+    assert_eq!(record.error_code.as_deref(), Some("upstream_access_denied"));
 }
 
 /// 首字前的业务拒绝（如内容审核）虽以 Neutral 结算，仍必须按目标条件解除粘性绑定，

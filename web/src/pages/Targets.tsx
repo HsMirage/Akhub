@@ -18,6 +18,7 @@ import type {
 } from "../lib/types";
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
 import { formatLimits, validateOptionalCallPrice } from "../lib/format";
+import { errorCodeInfo } from "../lib/error-codes";
 import { formatMediaCapabilitiesTitle } from "../components/MediaCapabilitiesEditor";
 import { TokenPriceLines } from "../components/TokenPriceLines";
 import type { Data } from "../lib/store";
@@ -686,7 +687,21 @@ const ModelBlock = memo(function ModelBlock({
       targets: backupTargets.filter((item) => item.layer === layer),
     }));
   const layers = [...normalLayers, ...backupLayers];
-  const primaryLeader = (backupActive ? backupLayers[0] : normalLayers[0])?.targets[0];
+  // 表头的主力由实际可用层和层内份额决定，不能跟随管理员临时的价格排序。
+  const activeLayer = layers.find((layer) => layer.targets.some(isTargetActive));
+  const primaryLeader = activeLayer?.targets.filter(isTargetActive).reduce<ResolvedTarget | undefined>(
+    (best, item) => !best || item.share > best.share ? item : best, undefined,
+  );
+  // 只比较参与本层分配、有足够成功样本的流式目标，避免把总耗时当作首字延迟。
+  const comparableLatency = ({ target, share }: ResolvedTarget) =>
+    share > 0 && target.score?.perf_warm && target.score.latency_mode === "first_token"
+      ? target.score.effective_first_token_ms : null;
+  const leaderLatency = primaryLeader && comparableLatency(primaryLeader);
+  const fastest = activeLayer?.targets.reduce((best, item) => {
+    const ms = comparableLatency(item);
+    return ms && ms > 0 ? Math.min(ms, best) : best;
+  }, Infinity);
+  const slowLeader = leaderLatency != null && fastest != null && leaderLatency > 4 * fastest;
   const pricePool = (backupActive ? backupTargets : normalTargets).filter(isTargetActive);
   const comparisonPool = pricePool.length > 0 ? pricePool : targets.filter((t) => t.target.enabled);
   const pricedInPool = comparisonPool
@@ -786,6 +801,7 @@ const ModelBlock = memo(function ModelBlock({
             </Badge>
           )}
           {backupTakeover && <Badge tone="warn">备用接管</Badge>}
+          {slowLeader && <Badge tone="warn">主力首字偏慢</Badge>}
           {issueCount > 0 && <Badge tone="warn">{issueCount} 个异常</Badge>}
           {!expanded && primaryLeader?.account && primaryLeader.share > 0 && (
             <span className="text-faint" style={{ fontSize: 12 }}>
@@ -901,9 +917,19 @@ const ModelBlock = memo(function ModelBlock({
             <Badge tone="accent">同层按次最低价严格优先</Badge>
           )}
         </div>
-        {layers.map((layer, index) => {
-          const isPrimaryNormal = !layer.isBackup && index === 0;
-          const isActiveBackup = layer.isBackup && backupActive;
+        {slowLeader && (
+          <div className="callout callout-warn">
+            <span>
+              主力线路的评分首字耗时约 {(leaderLatency / 1000).toFixed(1)} 秒，同层最快约 {(fastest / 1000).toFixed(1)} 秒，均含波动修正。
+              如更看重响应速度，可在分组的调度权重中选择“响应优先”，成本可能上升。
+            </span>
+          </div>
+        )}
+        {layers.map((layer) => {
+          const isActiveLayer = layer === activeLayer;
+          const isPrimaryNormal = !layer.isBackup && isActiveLayer;
+          const isActiveBackup = layer.isBackup && isActiveLayer;
+          const hasActiveTarget = layer.targets.some(isTargetActive);
           const layerLabel = layer.isBackup
             ? backupLayers.length > 1
               ? `备用第 ${layer.layer} 层`
@@ -919,19 +945,14 @@ const ModelBlock = memo(function ModelBlock({
             <div className={headClass}>
               <span className="routing-layer-index">{layerLabel}</span>
               <span className="routing-layer-priority">账号优先级 {layer.priority}</span>
-              {layer.isBackup && backupTakeover && layer.layer === 1 && (
+              {isActiveBackup && backupTakeover && (
                 <Badge tone="warn">备用接管中</Badge>
               )}
               <span className="routing-layer-note">
-                {layer.isBackup
-                  ? backupTakeover
-                    ? "正常账号不可用，备用已接管"
-                    : normalTargets.length === 0
-                      ? "仅备用账号"
-                      : "备用待命"
-                  : isPrimaryNormal
-                    ? "主力层"
-                    : "上一层不可用时启用"}
+                {!hasActiveTarget ? "本层暂无可用目标"
+                  : isPrimaryNormal ? "当前主力层"
+                  : isActiveBackup ? "当前使用备用层"
+                  : "待命，优先层不可用时接管"}
               </span>
             </div>
             <div className="table-wrap">
@@ -954,8 +975,8 @@ const ModelBlock = memo(function ModelBlock({
                     <th>可用性 / 诊断</th>
                     <th>延迟 / 速度 / 缓存</th>
                     <th title="当前并发 / 上限；下行显示 RPM / TPM">并发</th>
-                    <th title="预计流量占比（受实时并发影响）">
-                      预计分配
+                    <th title="同优先级内的预计份额，已计入实时并发。实际调度还会考虑会话绑定和请求能力。">
+                      层内份额
                     </th>
                     <th aria-label="操作" />
                   </tr>
@@ -1203,7 +1224,7 @@ const ModelBlock = memo(function ModelBlock({
                       </td>
                       <td>
                         {score ? (
-                          <span className="row" style={{ gap: 4 }}>
+                          <span className="row routing-score">
                             <ScoreMeter score={score} />
                             <InfoTip label={`评分明细：${account?.name ?? ""}`}>
                               <span className="stack" style={{ gap: 4 }}>
@@ -1273,9 +1294,10 @@ const ModelBlock = memo(function ModelBlock({
                             style={{ fontSize: 12, marginTop: 2 }}
                             title="熔断器记录的最近故障原因"
                           >
-                            {target.last_upstream_status != null
-                              ? `HTTP ${target.last_upstream_status}`
-                              : target.last_error_code}
+                            {target.last_error_code && (errorCodeInfo(target.last_error_code)?.label ?? target.last_error_code)}
+                            {target.last_upstream_status != null && (
+                              <span>{target.last_error_code && " · "}HTTP {target.last_upstream_status}</span>
+                            )}
                             {(target.cooldown_level ?? 0) > 0
                               ? ` · Lv.${target.cooldown_level}`
                               : (target.consecutive_failures ?? 0) > 0
@@ -1354,19 +1376,19 @@ const ModelBlock = memo(function ModelBlock({
                       <td
                         className="tabular"
                         title={
-                          layer.isBackup && !backupActive
+                          !isActiveLayer
                             ? share > 0
-                              ? `正常账号可用时待命不参与分配；接管后层内预计占 ${Math.round(share * 100)}%`
-                              : "正常账号可用时待命；当前目标不可用"
+                              ? `本层待命，接管后层内预计占 ${Math.round(share * 100)}%`
+                              : "当前目标没有预计份额"
                             : hasDampingShift
                               ? `实时分配 ${Math.round(share * 100)}%（阻尼前理论 ${Math.round(baseShare * 100)}%，并发阻尼 ×${damping.toFixed(2)}）`
                               : undefined
                         }
                       >
-                        {layer.isBackup && !backupActive ? (
+                        {!isActiveLayer ? (
                           <div className="stack" style={{ gap: 2 }}>
                             <span className="text-faint" style={{ fontSize: 12 }}>
-                              待命
+                              {share > 0 ? "待命" : "—"}
                             </span>
                             {share > 0 && (
                               <span className="text-faint" style={{ fontSize: 12 }}>
@@ -1463,21 +1485,21 @@ function TargetStatusBadge({
       </Badge>
     );
   }
-  if (
-    target.status === "multiplier_unknown" ||
-    (account && account.multiplier_status === "multiplier_unknown")
-  ) {
+  if (target.status === "multiplier_unknown") {
     return (
       <Badge tone="danger" dot>
         倍率未知
       </Badge>
     );
   }
+  if (target.pause_reason && (target.status === "active" || target.status === "multiplier_stale")) {
+    return <Badge tone="warn" dot>已暂停</Badge>;
+  }
   switch (target.status) {
     case "active":
       return (
-        <Badge tone={account?.multiplier_status === "multiplier_stale" ? "warn" : "success"} dot>
-          {account?.multiplier_status === "multiplier_stale" ? "可用 · 倍率过期" : "可用"}
+        <Badge tone="success" dot>
+          可用
         </Badge>
       );
     case "multiplier_stale":

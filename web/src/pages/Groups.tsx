@@ -399,24 +399,34 @@ const WEIGHT_FIELDS: { key: keyof SchedulingWeights; label: string }[] = [
 ];
 
 const DEFAULT_WEIGHTS: SchedulingWeights = {
-  multiplier: 30,
-  reliability: 30,
-  cache_hit: 15,
-  throughput: 15,
-  first_token: 10,
+  multiplier: 20,
+  reliability: 20,
+  cache_hit: 20,
+  throughput: 20,
+  first_token: 20,
 };
 
 const WEIGHT_PRESETS: { label: string; hint: string; weights: SchedulingWeights }[] = [
   {
     label: "成本优先",
     hint: "更看重倍率，适合以省钱为目标的场景",
-    weights: { multiplier: 55, reliability: 15, cache_hit: 15, throughput: 10, first_token: 5 },
+    weights: { multiplier: 50, reliability: 15, cache_hit: 15, throughput: 10, first_token: 10 },
   },
-  { label: "均衡", hint: "默认配置", weights: DEFAULT_WEIGHTS },
+  { label: "均衡", hint: "五个维度各占 20%，新建分组默认使用此配置。", weights: DEFAULT_WEIGHTS },
   {
     label: "质量优先",
-    hint: "更看重可靠性与速度，适合体验优先的场景",
-    weights: { multiplier: 10, reliability: 30, cache_hit: 20, throughput: 20, first_token: 20 },
+    hint: "优先考虑请求可靠性与缓存命中率，两项各占 30%。",
+    weights: { multiplier: 10, reliability: 30, cache_hit: 30, throughput: 15, first_token: 15 },
+  },
+  {
+    label: "缓存优先",
+    hint: "缓存命中率占 40%，适合反复使用相同上下文的请求。",
+    weights: { multiplier: 15, reliability: 15, cache_hit: 40, throughput: 15, first_token: 15 },
+  },
+  {
+    label: "响应优先",
+    hint: "提高首字速度和可靠性的权重，可能增加成本。保存后生效。",
+    weights: { multiplier: 20, reliability: 30, cache_hit: 10, throughput: 10, first_token: 30 },
   },
 ];
 
@@ -476,6 +486,9 @@ function GroupDrawer({
     (candidate) => candidate.id !== group?.id && candidate.name === name.trim(),
   );
   const parsedWeights = WEIGHT_FIELDS.map(({ key }) => Number(weights[key]));
+  const selectedPreset = WEIGHT_PRESETS.find((preset) =>
+    WEIGHT_FIELDS.every(({ key }) => Number(weights[key]) === preset.weights[key]),
+  );
   const weightsValid = parsedWeights.every((w) => Number.isInteger(w) && w >= 0);
   const weightSum = parsedWeights.reduce((sum, w) => sum + (Number.isFinite(w) ? w : 0), 0);
   const weightsError = !weightsValid
@@ -694,7 +707,7 @@ function GroupDrawer({
 
         <FormSection
           title="调度权重"
-          description="五项之和须为 100。"
+          description="五项之和须为 100，保存后生效。首字延迟衡量等到回答开始的时间，输出速度衡量之后的生成速度。"
         >
           <Field label="五个维度的相对权重" error={weightsError ?? undefined}>
             {() => (
@@ -704,7 +717,8 @@ function GroupDrawer({
                     <Button
                       key={preset.label}
                       size="sm"
-                      variant="secondary"
+                      variant={selectedPreset === preset ? "primary" : "secondary"}
+                      aria-pressed={selectedPreset === preset}
                       title={preset.hint}
                       onClick={() => applyPreset(preset.weights)}
                     >
@@ -745,6 +759,9 @@ function GroupDrawer({
                   <Button size="sm" variant="ghost" onClick={() => applyPreset(DEFAULT_WEIGHTS)}>
                     恢复默认
                   </Button>
+                </div>
+                <div className="text-faint" style={{ fontSize: 12 }} aria-live="polite">
+                  {selectedPreset?.hint ?? "自定义权重。"} 未激活的维度不参与本轮评分。
                 </div>
                 <div className="weights">
                   {WEIGHT_FIELDS.map(({ key, label }) => (

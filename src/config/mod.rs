@@ -496,8 +496,8 @@ impl AppState {
     /// 配置写入的唯一路径（§21）。
     ///
     /// `apply` 在 `BEGIN IMMEDIATE` 事务里运行，只能通过传入的 [`ConfigTx`] 读写
-    /// ——任何网络请求都要放到调用之前。返回 `Err` 时整体回滚。成功后切换快照、
-    /// 重建 Key 池并同步动态状态，全程只切换一次。
+    /// ——任何网络请求都要放到调用之前。返回 `Err` 时整体回滚。后台任务未写行时
+    /// 复用现有快照，其余成功提交切换快照、重建 Key 池并同步动态状态。
     pub async fn write_config<T, E>(
         &self,
         revision: Revision,
@@ -515,7 +515,20 @@ impl AppState {
         {
             return Err(E::from(ConfigWriteError::Conflict { expected, current }));
         }
+        let before = if revision == Revision::Background {
+            Some(tx.total_changes().await.map_err(internal)?)
+        } else {
+            None
+        };
         let value = apply(&mut tx).await?;
+        // 后台补价常得到完全相同的报价。即使最后一条语句没有写行，也不能漏掉
+        // 事务中之前的修改，所以对比累计值。管理端保存始终推进修订号。
+        if let Some(before) = before
+            && tx.total_changes().await.map_err(internal)? == before
+        {
+            tx.commit().await.map_err(internal)?;
+            return Ok(value);
+        }
         let next = match revision {
             Revision::Background => current,
             Revision::Expect(_) | Revision::Any => {
