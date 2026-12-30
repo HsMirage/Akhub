@@ -40,8 +40,8 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   multiplier_unknown: {
     label: "倍率未知",
-    hint: "账号自动倍率刷新失败且已超过宽限期，相关目标被硬停。到「上游账号」页刷新倍率。",
-    retryable: true,
+    hint: "计费接口明确拒绝访问或旧倍率已过宽限期。请在「上游账号」查看具体原因，修复后刷新倍率。",
+    retryable: false,
   },
   multiplier_exceeded: {
     label: "超过分组倍率上限",
@@ -75,7 +75,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   upstream_exhausted: {
     label: "上游重试耗尽",
-    hint: "同一请求内所有候选目标都尝试失败。到「请求记录」展开本次尝试明细查看每个目标的原因。",
+    hint: "没有渠道完成本次请求。到「请求记录」查看候选过滤原因和每次尝试的上游状态。",
     retryable: true,
   },
   cyber_policy: {
@@ -104,6 +104,11 @@ const CODES: Record<string, ErrorCodeInfo> = {
   upstream_protocol_error: {
     label: "上游协议错误",
     hint: "上游返回了无法解析为声明协议的响应。检查账号的首选协议与 Base URL 是否匹配。",
+    retryable: true,
+  },
+  upstream_access_denied: {
+    label: "上游拒绝访问",
+    hint: "上游在响应流中明确拒绝访问。请先核对该渠道的模型权限和分组状态，单凭此消息无法认定密钥无效。",
     retryable: true,
   },
   upstream_connection_aborted: {

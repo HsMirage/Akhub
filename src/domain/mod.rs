@@ -334,19 +334,14 @@ impl SchedulingWeights {
 }
 
 impl Default for SchedulingWeights {
-    /// 默认 30 / 30 / 15 / 15 / 10（§6.3），按「倍率、可靠性、缓存命中率、
-    /// 输出速度、首字延迟」的顺序理解。
-    ///
-    /// 缓存命中率与可靠性并列第二权重：命中率直接决定同样一轮对话要付多少
-    /// 输入 Token，而它此前只体现在成本里、从不参与层内选谁。首字延迟压到
-    /// 最低——它是用户体感最强的一维，但也最容易被单个慢样本带偏。
+    /// 新建分组默认使用「均衡」，五项各占 20%。已保存的分组使用各自的权重。
     fn default() -> Self {
         Self {
-            multiplier: 30,
-            reliability: 30,
-            first_token: 10,
-            throughput: 15,
-            cache_hit: 15,
+            multiplier: 20,
+            reliability: 20,
+            first_token: 20,
+            throughput: 20,
+            cache_hit: 20,
         }
     }
 }
@@ -563,13 +558,12 @@ mod tests {
 
     #[test]
     fn default_weights_sum_to_one_hundred() {
-        // 默认 = 「均衡」预设：倍率·可靠性·命中率·速度·首字 = 30/30/15/15/10。
         let weights = SchedulingWeights::default();
-        assert_eq!(weights.multiplier, 30);
-        assert_eq!(weights.reliability, 30);
-        assert_eq!(weights.cache_hit, 15);
-        assert_eq!(weights.throughput, 15);
-        assert_eq!(weights.first_token, 10);
+        assert_eq!(weights.multiplier, 20);
+        assert_eq!(weights.reliability, 20);
+        assert_eq!(weights.cache_hit, 20);
+        assert_eq!(weights.throughput, 20);
+        assert_eq!(weights.first_token, 20);
         assert!(weights.is_valid());
     }
 

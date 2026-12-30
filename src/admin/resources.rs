@@ -651,7 +651,7 @@ fn group_alerts(
     if !unknown.is_empty() {
         alerts.push(GroupAlertDto {
             level: "danger",
-            text: format!("倍率未知且已超过宽限期，已被硬停：{}", unknown.join("、")),
+            text: format!("倍率不可用，已暂停调度：{}", unknown.join("、")),
         });
     }
     if !stale.is_empty() {
@@ -2738,11 +2738,13 @@ pub async fn refresh_account_multiplier(
             reading
         }
         Err(error) => {
-            state.refresh.record_external(
-                &account.id,
-                false,
-                crate::multiplier::probe::is_permanent_error(&error),
-            );
+            if !error.is::<crate::multiplier::refresh::Superseded>() {
+                state.refresh.record_external(
+                    &account.id,
+                    false,
+                    crate::multiplier::probe::is_permanent_error(&error),
+                );
+            }
             let text = crate::security::redact::text(&error.to_string());
             audit_result(&state, &admin, "refresh_multiplier", &account.id, "failed").await;
             return Err(AdminError::new(
@@ -2973,11 +2975,13 @@ pub async fn refresh_all_multipliers(
                 }));
             }
             Err(error) => {
-                state.refresh.record_external(
-                    &account.id,
-                    false,
-                    crate::multiplier::probe::is_permanent_error(&error),
-                );
+                if !error.is::<crate::multiplier::refresh::Superseded>() {
+                    state.refresh.record_external(
+                        &account.id,
+                        false,
+                        crate::multiplier::probe::is_permanent_error(&error),
+                    );
+                }
                 failed.push(json!({
                     "account_id": account.id,
                     "name": account.name,
@@ -5055,6 +5059,9 @@ fn pause_reason(
     target: &DispatchTarget,
     view: Option<&std::sync::Arc<crate::config::TargetView>>,
 ) -> Option<String> {
+    if logical_model.is_some_and(|model| !model.enabled) {
+        return Some("逻辑模型已停用".to_string());
+    }
     // 账号是否停用看配置（健康注册表只管熔断与额度）。
     if let Some(view) = view
         && !view.account.enabled
@@ -5128,7 +5135,7 @@ fn multiplier_pause_reason(
         .view()
         .effective(&view.account, limit, now);
     if effective.status == crate::multiplier::Status::Unknown {
-        return Some("倍率未知且已超过宽限期".to_string());
+        return Some("倍率不可用，请检查账号的倍率刷新结果".to_string());
     }
     let matched_down_model = match (group_ref, logical_model_name) {
         (Some(group_ref), Some(model_name)) => {
@@ -5237,6 +5244,7 @@ fn model_dimension_from_maps(target_stats: &[&HashMap<Dimension, Stats>], now: i
                 .sum();
             (dimension, sum)
         })
+        .filter(|(_, sum)| *sum > 0.0)
         .max_by(|(_, a), (_, b)| a.total_cmp(b))
         .map(|(dim, _)| dim)
         .unwrap_or(DIMENSION_FALLBACK)
@@ -5364,33 +5372,35 @@ fn model_scores(
         .map(candidate)
         .collect();
     let model_call_limit = model.model.effective_call_price_limit(&group.group);
-    let downstream_call_limit = model.targets.iter().find_map(|target| {
-        downstream.effective_sell_call_price(
-            &group.group,
-            &model.model.name,
-            &target.target.upstream_model,
-            None,
-            now,
-        )
-    });
-    let effective_call_limit = match (model_call_limit, downstream_call_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    let effective_call_limit = |is_backup| {
+        let downstream_limit = model
+            .targets
+            .iter()
+            .zip(&values)
+            .filter(|(_, value)| value.schedulable && value.is_backup == is_backup)
+            .find_map(|(target, _)| {
+                downstream.effective_sell_call_price(
+                    &group.group,
+                    &model.model.name,
+                    &target.target.upstream_model,
+                    None,
+                    now,
+                )
+            });
+        model_call_limit.into_iter().chain(downstream_limit).min()
     };
     let normal_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
-        call_price_limit: effective_call_limit,
+        call_price_limit: effective_call_limit(false),
         streaming: Some(normal_dimension.streaming),
     };
     let backup_options = crate::routing::score::FrameOptions {
         cheapest_in_group: None,
         cheapest_call_in_group: None,
         multiplier_limit: Some(group.group.multiplier_limit),
-        call_price_limit: effective_call_limit,
+        call_price_limit: effective_call_limit(true),
         streaming: Some(backup_dimension.streaming),
     };
     let normal_summary =
@@ -5547,7 +5557,7 @@ fn model_scores(
                 cache_hit: round4(score.cache_hit),
                 exploration: round4(score.exploration),
                 core_weight: round4(score.core_weight),
-                draw_weight: round4(crate::routing::score::base_weight(&score)),
+                draw_weight: crate::routing::score::base_weight(&score),
                 inflight_damping: 1.0,
                 reliability_gate: round4(gate),
                 stale_penalty: round4(stale_pen),
@@ -5638,23 +5648,6 @@ fn target_rows<'a>(
                 .iter()
                 .map(|target| state.runtime.perf.stats_map(&target.target.id))
                 .collect();
-            // 正常池与备用池各自独立选择代表维度，避免备用样本影响正常池的维度与延迟口径。
-            let normal_stats: Vec<_> = model
-                .targets
-                .iter()
-                .zip(target_stats.iter())
-                .filter(|(target, _)| !target.account.is_backup)
-                .map(|(_, stats)| stats)
-                .collect();
-            let backup_stats: Vec<_> = model
-                .targets
-                .iter()
-                .zip(target_stats.iter())
-                .filter(|(target, _)| target.account.is_backup)
-                .map(|(_, stats)| stats)
-                .collect();
-            let normal_dimension = model_dimension_from_maps(&normal_stats, now);
-            let backup_dimension = model_dimension_from_maps(&backup_stats, now);
             // 预计分配：同优先级即同层（§9.2），只有此刻真能被选中的目标才参与参照系与分流量。
             let pause_reasons: Vec<Option<String>> = model
                 .targets
@@ -5670,6 +5663,22 @@ fn target_rows<'a>(
                     )
                 })
                 .collect();
+            // 停用或暂停目标的历史不参与决定在役目标的评分协议和流式维度。
+            let dimension = |is_backup| {
+                let active: Vec<_> = model
+                    .targets
+                    .iter()
+                    .zip(&target_stats)
+                    .zip(&pause_reasons)
+                    .filter(|((target, _), reason)| {
+                        reason.is_none() && target.account.is_backup == is_backup
+                    })
+                    .map(|((_, stats), _)| stats)
+                    .collect();
+                model_dimension_from_maps(&active, now)
+            };
+            let normal_dimension = dimension(false);
+            let backup_dimension = dimension(true);
             let mut scores = model_scores(
                 &multipliers,
                 &downstream,
@@ -5772,6 +5781,7 @@ fn target_rows<'a>(
                     base_weights.push(0.0);
                     weights.push(0.0);
                 }
+                score.draw_weight = round4(score.draw_weight);
             }
             let mut layer_totals: HashMap<(bool, i32), f64> = HashMap::new();
             let mut layer_base_totals: HashMap<(bool, i32), f64> = HashMap::new();

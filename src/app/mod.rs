@@ -595,6 +595,8 @@ impl AppState {
         let config = ConfigService::load(store.clone()).await?;
         let runtime = Runtime::default();
         restore(&store, &runtime, &keys.cipher).await?;
+        // 启动调和没有写入时不会切换快照，恢复的历史状态也要按现存目标裁剪。
+        runtime.retain(&config.current());
 
         // 后台保存过的设置覆盖环境变量/默认值；解析失败只告警，不让进程起不来。
         let settings = match store.app_setting(SETTINGS_KEY).await {

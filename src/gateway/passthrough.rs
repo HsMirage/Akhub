@@ -673,6 +673,8 @@ struct Walk<'a> {
     /// 存原文而不是解析结果：换 Key 重试时要用**同一份**上游恢复时间给额度熔断
     /// 定时，而 `Duration` 在解析失败时与"没有恢复时间"无法区分。
     last_retry_after: Option<Duration>,
+    /// 本次尚未投递时，已跳过的路由中最早恢复试探的时刻。其他候选可能还要排队。
+    local_retry_at: Option<tokio::time::Instant>,
     /// 已经为"不归因的 400"换过几个目标（§13.7）。
     opaque_rejection_retries: u8,
     /// 本次请求已返回"无法归因的 400"的上游站点（`host:port` 归一化键）。
@@ -1155,6 +1157,7 @@ async fn forward_inner(
         last: None,
         last_public: None,
         last_retry_after: None,
+        local_retry_at: None,
         opaque_rejection_retries: 0,
         opaque_rejected_hosts: std::collections::HashSet::new(),
         content_filtered: false,
@@ -1635,7 +1638,9 @@ async fn forward_inner(
             Some((
                 ErrorCode::UpstreamExhausted
                     | ErrorCode::RateLimited
-                    | ErrorCode::UpstreamProtocolError,
+                    | ErrorCode::UpstreamProtocolError
+                    | ErrorCode::UpstreamAccessDenied
+                    | ErrorCode::UpstreamConnectionAborted,
                 _
             ))
         )
@@ -2266,9 +2271,50 @@ impl Walk<'_> {
         let mut switches = 0usize;
 
         loop {
-            let Some(current_admission) = admission.take() else {
+            let Some(mut current_admission) = admission.take() else {
                 break;
             };
+            // 仅限制重复的无状态推理试探。跳过的目标没有发出请求，不能抹去
+            // 已经收到的真实错误，也不消耗预算或阻止继续尝试其他候选。
+            if candidate.fallback_probe
+                && !self.forward.endpoint.is_native_only()
+                && self.forward.chain.reference.is_none()
+                && self.pinned_key_digest.is_none()
+                && let Err((retry_at, reason)) = current_admission
+                    .check_fallback_route(self.forward.endpoint, || {
+                        self.fallback_endpoints(candidate)
+                    })
+            {
+                current_admission.cancel_before_upstream();
+                if self.attempt_log.is_empty() {
+                    if self.local_retry_at.is_none() {
+                        let details = self
+                            .telemetry
+                            .filter_details
+                            .get_or_insert_with(String::new);
+                        if !details.is_empty() {
+                            details.push('；');
+                        }
+                        details.push_str(match reason {
+                            health::ProbeDelay::RejectedRoute => {
+                                "上游路由反复返回 404/405，暂缓重复试探"
+                            }
+                            health::ProbeDelay::ServiceUnavailable => {
+                                "上游 503 已指定重试时间，暂缓重复试探"
+                            }
+                        });
+                    }
+                    self.local_retry_at = Some(
+                        self.local_retry_at
+                            .map_or(retry_at, |prev| prev.min(retry_at)),
+                    );
+                    self.last = Some((
+                        ErrorCode::UpstreamExhausted,
+                        "上游暂不可用，等待再次试探".into(),
+                    ));
+                }
+                return Flow::Continue;
+            }
             // 每次实际投递（含同账号换 Key）都复核价格，失败时退回准入预扣。
             let effective = match self.recheck_multiplier(candidate) {
                 Ok(value) => value,
@@ -3049,6 +3095,16 @@ impl Walk<'_> {
                     outcome = health::Outcome::KeyInvalid;
                 } else if quota_exhausted {
                     outcome = health::Outcome::QuotaExhausted { retry_after: None };
+                } else if !shared_key
+                    && !self.forward.endpoint.is_native_only()
+                    && self.forward.chain.reference.is_none()
+                    && self.pinned_key_digest.is_none()
+                    && matches!(outcome, health::Outcome::Fault)
+                    && code == ErrorCode::UpstreamExhausted
+                    && upstream_status == Some(StatusCode::SERVICE_UNAVAILABLE)
+                    && let Some(wait) = retry_after.filter(|d| !d.is_zero())
+                {
+                    outcome = health::Outcome::ServiceUnavailable { retry_after: wait };
                 } else if !structural
                     && !matches!(outcome, health::Outcome::RateLimited { .. })
                     && let Some(status) = upstream_status
@@ -3309,6 +3365,31 @@ impl Walk<'_> {
                         );
                         continue;
                     }
+                    Err(
+                        failure @ AttemptFailure::Switchable {
+                            code: ErrorCode::UpstreamExhausted,
+                            upstream_status:
+                                Some(
+                                    status @ (StatusCode::NOT_FOUND
+                                    | StatusCode::METHOD_NOT_ALLOWED),
+                                ),
+                            quota_exhausted: false,
+                            key_invalid: false,
+                            structural: false,
+                            ..
+                        },
+                    ) if rejected.is_empty() && prepared.endpoint == Endpoint::Responses => {
+                        let Some(chat) = self.recovery_chat_choice(candidate) else {
+                            return Err(failure);
+                        };
+                        // 保留真实首跳，第二个端点仍属于同一目标，不增加目标数。
+                        self.telemetry.upstream_status = Some(status);
+                        self.note_attempt(candidate, hop_started, "missing_endpoint", None, false);
+                        self.telemetry.upstream_status = None;
+                        rejected.push(prepared.endpoint);
+                        last_rejection = Some(failure);
+                        plan = vec![chat];
+                    }
                     Err(AttemptFailure::EndpointRejected { status, body }) => {
                         rejected.push(prepared.endpoint);
                         tracing::info!(
@@ -3387,6 +3468,45 @@ impl Walk<'_> {
                 ),
             )
         }))
+    }
+
+    /// 所有目标均异常时，首选 Responses 的账号也可能只开放了 Chat。
+    /// 仅限允许协议适配且可无损表达的独立请求。保留同一账号、模型与凭据。
+    fn recovery_chat_choice(&self, candidate: &routing::Candidate) -> Option<Choice> {
+        let account = &candidate.target.account;
+        if !candidate.fallback_probe
+            || !account.adaptive_protocol
+            || account.preferred_protocol != Protocol::OpenAiResponses
+            || self.forward.endpoint != Endpoint::Responses
+            || self.forward.raw.is_some()
+            || self.forward.chain.reference.is_some()
+            || self.forward.chain.pinned.is_some()
+            || self.pinned_key_digest.is_some()
+        {
+            return None;
+        }
+        self.endpoint_plan(candidate, &[Endpoint::Responses])?
+            .into_iter()
+            .find(|choice| choice.endpoint == Endpoint::ChatCompletions && choice.is_lossless())
+    }
+
+    /// 原生快路径只预排首个端点。按 walk_endpoints 的拒绝规则补齐第二跳，
+    /// 让仅限原生的请求与可转换请求分别试探。404 和 405 共用同一转换规则。
+    fn fallback_endpoints(
+        &self,
+        candidate: &routing::Candidate,
+    ) -> [Option<Endpoint>; endpoints::MAX_ENDPOINTS_PER_TARGET] {
+        let first = candidate.endpoints.first().map(|choice| choice.endpoint);
+        let second = first.and_then(|endpoint| {
+            if !endpoints::may_try_other_endpoint(&candidate.target.account, endpoint, 404) {
+                return self
+                    .recovery_chat_choice(candidate)
+                    .map(|choice| choice.endpoint);
+            }
+            let plan = self.endpoint_plan(candidate, &[endpoint])?;
+            plan.first().map(|choice| choice.endpoint)
+        });
+        [first, second]
     }
 
     /// 只排除当前请求已经拒绝过的端点。
@@ -4301,7 +4421,15 @@ impl Walk<'_> {
         {
             error = error.with_public_message(detail);
         }
-        if code == ErrorCode::RateLimited
+        if code == ErrorCode::UpstreamExhausted
+            && let Some(seconds) = service_retry_after(
+                self.local_retry_at,
+                self.attempt_log.last(),
+                self.last_retry_after,
+            )
+        {
+            error = error.with_retry_after(seconds);
+        } else if code == ErrorCode::RateLimited
             && let Some(wait) = self.last_retry_after
         {
             error = error.with_retry_after(wait.as_secs().max(1));
@@ -4632,6 +4760,22 @@ fn classify_outcome(
             _ => health::Outcome::Fault,
         },
     }
+}
+
+/// 本地暂缓按响应发出时的剩余时间计算。实际投递过则只采信最后一次 503 的建议。
+fn service_retry_after(
+    local_retry_at: Option<tokio::time::Instant>,
+    last_attempt: Option<&AttemptRecord>,
+    upstream_wait: Option<Duration>,
+) -> Option<u64> {
+    let wait = match last_attempt {
+        None => local_retry_at?.saturating_duration_since(tokio::time::Instant::now()),
+        Some(attempt) if attempt.upstream_status == Some(503) => {
+            upstream_wait.filter(|d| !d.is_zero())?
+        }
+        Some(_) => return None,
+    };
+    Some(wait.min(health::COOLDOWN_CAP).as_secs_f64().ceil() as u64)
 }
 
 pub(crate) fn unavailable_code(reason: health::Unavailable) -> ErrorCode {
@@ -8076,7 +8220,11 @@ async fn sync_missing_prices_for_call(
             .queues
             .enter(&group.group.id, group.group.queue_capacity)
         else {
-            state.price_sync.trigger_background(state, &pending);
+            // 当前没有可用目标，即使不能排队也保留前台补价频率。
+            state
+                .price_sync
+                .sync_missing(state, &pending, Duration::ZERO)
+                .await;
             return;
         };
 
@@ -9706,6 +9854,21 @@ fn append_capped(buffer: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn local_retry_deadline_discounts_time_spent_waiting_for_other_candidates() {
+        let first = tokio::time::Instant::now() + Duration::from_secs(20);
+        tokio::time::advance(Duration::from_millis(5200)).await;
+        let second = tokio::time::Instant::now() + Duration::from_secs(20);
+        let earliest = Some(first.min(second));
+        assert_eq!(service_retry_after(earliest, None, None), Some(15));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(service_retry_after(earliest, None, None), Some(0));
+        assert_eq!(
+            service_retry_after(None, None, Some(Duration::from_secs(30))),
+            None
+        );
+    }
 
     #[test]
     fn an_unattributable_400_is_worth_retrying_on_another_channel() {

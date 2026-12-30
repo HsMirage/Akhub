@@ -20,6 +20,7 @@ import {
   formatTime,
   formatTokenPair,
   outputUsageNote,
+  routingFailure,
   statusTone,
 } from "../lib/format";
 import {
@@ -818,10 +819,20 @@ export function Requests({
             <tbody>
               {records.map((record) => {
                 const expanded = expandedRequestIds.has(record.request_id);
+                const failure = routingFailure(record);
+                const info = errorCodeInfo(record.error_code);
+                const errorLabel = failure?.label ?? info?.label ?? record.error_code;
+                const filterLabels = expanded ? record.filter_summary?.split(",") : undefined;
+                const filterDetails = expanded ? record.filter_details?.split("；")
+                  .filter((part) => !filterLabels?.includes(part)).join("；") : null;
                 const cacheTokens = formatCacheTokens(
                   record.cache_read_tokens,
                   record.cache_write_tokens,
                 );
+                const notDispatched = record.attempts === 0 && record.attempts_detail.length === 0 &&
+                  record.upstream_status === null;
+                const noUsageExpected = notDispatched && record.input_tokens === null &&
+                  record.output_tokens === null && !cacheTokens;
                 return (
                   <Fragment key={record.request_id}>
                     <tr
@@ -884,14 +895,12 @@ export function Requests({
                             className="text-faint row" title={record.error_code}
                             style={{ fontSize: 12, marginTop: 2, gap: 4 }}
                           >
-                            {errorCodeInfo(record.error_code)?.label ?? record.error_code}
-                            {errorCodeInfo(record.error_code) && (
-                              <InfoTip
-                                label={`错误码说明：${errorCodeInfo(record.error_code)?.label ?? ""}`}
-                              >
-                                <b>{errorCodeInfo(record.error_code)?.label}</b>
+                            {errorLabel}
+                            {info && (
+                              <InfoTip label={`错误码说明：${errorLabel}`}>
+                                <b>{errorLabel}</b>
                                 <br />
-                                {errorCodeInfo(record.error_code)?.hint}
+                                {failure?.detail ?? info.hint}
                               </InfoTip>
                             )}
                           </div>
@@ -953,6 +962,7 @@ export function Requests({
                       <td
                         className="mono cell-dim"
                         title={(() => {
+                          if (noUsageExpected) return "未投递到上游，无用量记录。";
                           // 悬停说明按"实际有什么"拼，而不是按输入/输出是否齐全来
                           // 二选一：上游只报了缓存读写的记录，那两行数字恰恰是唯一
                           // 的用量信号，不能在这一格被藏起来（§6.6、§11.6）。
@@ -964,8 +974,8 @@ export function Requests({
                           return parts.length > 0 ? parts.join(" · ") : USAGE_MISSING_HINT;
                         })()}
                       >
-                        {formatTokenPair(record.input_tokens, record.output_tokens)}
-                        {record.output_tokens === null && (
+                        {noUsageExpected ? "—" : formatTokenPair(record.input_tokens, record.output_tokens)}
+                        {!noUsageExpected && record.output_tokens === null && (
                           <div className="text-faint" style={{ fontSize: 12, fontWeight: 400 }}>
                             {outputUsageNote(record.output_tokens, record.streaming, record.error_code)}
                           </div>
@@ -979,12 +989,13 @@ export function Requests({
                         )}
                       </td>
                       <td className="mono cell-dim">
-                        {formatFirstToken(record.first_token_ms, record.streaming)}
+                        {notDispatched ? "—" : formatFirstToken(record.first_token_ms, record.streaming)}
                       </td>
                       <td className="cell-dim">{formatDuration(record.duration_ms)}</td>
                       <td className="cell-dim" style={{ fontSize: 12 }}>
                         <span className="row" style={{ gap: 6 }}>
-                          {record.sticky_hit &&
+                          {notDispatched && "未投递"}
+                          {!notDispatched && record.sticky_hit &&
                             (record.sticky_kept === false ? (
                               <Badge tone="warn">粘性未保持</Badge>
                             ) : (
@@ -1010,7 +1021,7 @@ export function Requests({
                             </span>
                           )}
                           {!record.sticky_hit &&
-                            record.attempts <= 1 &&
+                            record.attempts === 1 &&
                             record.queued_ms === 0 &&
                             "直达"}
                         </span>
@@ -1036,7 +1047,7 @@ export function Requests({
                         ) : (
                           <>
                             {record.effective_multiplier ?? "—"}
-                            {record.multiplier_source && (
+                            {!notDispatched && record.multiplier_source && (
                               <div className="text-faint" style={{ fontSize: 12 }}>
                                 {record.multiplier_source === "manual" ? "手动" : "自动"}
                               </div>
@@ -1058,11 +1069,16 @@ export function Requests({
                           <div className="request-details">
                             {/* 调度诊断：解释"这次为什么这么选"（§24.1）。 */}
                             <div className="request-diagnostics">
+                              {failure && (
+                                <span className="request-diagnostics-filter">
+                                  <b>排查建议</b>{" "}{failure.detail}
+                                </span>
+                              )}
                               <span>
                                 {record.error_code && <><b>错误码</b> <span className="mono">{record.error_code}</span> · </>}
                                 <b>选中层</b>{" "}
                                 <span className="mono">
-                                  {record.selected_layer ?? "—"}
+                                  {notDispatched ? "—" : record.selected_layer ?? "—"}
                                 </span>
                               </span>
                               <span>
@@ -1118,10 +1134,10 @@ export function Requests({
                                 <span className="mono">{record.filter_summary ?? "—"}</span>
                                 {/* 摘要只有类别词，定位不到具体账号/能力/端点；
                                     具体说明单独一行显示，事后复盘才有落点（§24.1）。 */}
-                                {record.filter_details && (
-                                  <span className="text-faint" title={record.filter_details}>
+                                {filterDetails && (
+                                  <span className="text-faint" title={filterDetails}>
                                     {" "}
-                                    {record.filter_details}
+                                    {filterDetails}
                                   </span>
                                 )}
                               </span>

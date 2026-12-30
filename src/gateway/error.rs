@@ -468,18 +468,17 @@ pub(crate) fn classify_stream_error(
         .and_then(serde_json::Value::as_str);
     // 调用方（如 Sniffer）可能已将展示用的 `message` 截断到 200 字符；
     // 优先合并原始 JSON payload 里的完整消息再做关键词匹配，避免长文案漏判。
+    let raw_messages = ["/error/message", "/response/error/message", "/message"].map(|path| {
+        root.and_then(|r| r.pointer(path))
+            .and_then(serde_json::Value::as_str)
+    });
     let mut full_message = message.to_string();
-    if let Some(r) = root {
-        for ptr in ["/error/message", "/response/error/message", "/message"] {
-            if let Some(text) = r.pointer(ptr).and_then(serde_json::Value::as_str)
-                && !text.is_empty()
-                && !full_message.contains(text)
-            {
-                if !full_message.is_empty() {
-                    full_message.push(' ');
-                }
-                full_message.push_str(text);
+    for text in raw_messages.iter().flatten().copied() {
+        if !text.is_empty() && !full_message.contains(text) {
+            if !full_message.is_empty() {
+                full_message.push(' ');
             }
+            full_message.push_str(text);
         }
     }
     let lower = full_message.to_ascii_lowercase();
@@ -611,6 +610,33 @@ pub(crate) fn classify_stream_error(
         return ErrorCode::UpstreamExhausted;
     }
 
+    // 上游能先回 200 再发送明确的拒绝或断流事件。仅认明确的上游标记，
+    // 不把普通的 permission_error、内容审核或客户端鉴权失败当成上游账号停用。
+    // 逐条匹配原始字段。脱敏可能替换掉消息开头，合并后的文本也不再有可靠的字段边界。
+    let has_reason = |matches: fn(&str) -> bool| {
+        raw_messages
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(message))
+            .any(|reason| matches(&reason.trim().to_ascii_lowercase()))
+    };
+    if codes.iter().any(|c| c == "upstream_access_denied")
+        || has_reason(|reason| {
+            reason == "upstream access forbidden"
+                || reason.starts_with("upstream access forbidden, please contact administrator")
+        })
+    {
+        return ErrorCode::UpstreamAccessDenied;
+    }
+    if codes.iter().any(|c| c == "upstream_connection_aborted")
+        || has_reason(|reason| {
+            reason == "upstream http/2 stream failed"
+                || reason.starts_with("upstream stream interrupted, please resend the request")
+        })
+    {
+        return ErrorCode::UpstreamConnectionAborted;
+    }
+
     // 8. 兜底为协议错误（绝不透传供应商自定义错误码）。
     ErrorCode::UpstreamProtocolError
 }
@@ -679,6 +705,8 @@ pub enum ErrorCode {
     ResponseStateExpired,
     RateLimited,
     UpstreamProtocolError,
+    UpstreamAccessDenied,
+    UpstreamConnectionAborted,
     /// 中转站的内容审核拒绝了这份输入（§13.3）。
     ///
     /// 现场（2026-10-23）：`Request was blocked by upstream content filtering`。
@@ -717,6 +745,8 @@ impl ErrorCode {
             Self::UpstreamTimeout => "请求处理超时，请稍后重试",
             Self::UpstreamExhausted | Self::NoEligibleTarget => "服务暂时不可用，请稍后重试",
             Self::UpstreamProtocolError => "服务响应异常，请稍后重试",
+            Self::UpstreamAccessDenied => "上游暂时拒绝访问，请联系管理员并提供请求编号",
+            Self::UpstreamConnectionAborted => "上游响应中断，请稍后重试",
             Self::InternalError => "服务内部错误，请联系管理员并提供请求编号",
             Self::RateLimited => "请求频率超限，请稍后重试",
             Self::QueueFull => "请求队列已满，请稍后重试",
@@ -758,6 +788,8 @@ impl ErrorCode {
         Self::ResponseStateExpired,
         Self::RateLimited,
         Self::UpstreamProtocolError,
+        Self::UpstreamAccessDenied,
+        Self::UpstreamConnectionAborted,
         Self::CyberPolicy,
         Self::ContextLengthExceeded,
         Self::ContentFiltered,
@@ -802,6 +834,8 @@ impl ErrorCode {
             Self::ResponseStateExpired => "response_state_expired",
             Self::RateLimited => "rate_limited",
             Self::UpstreamProtocolError => "upstream_protocol_error",
+            Self::UpstreamAccessDenied => "upstream_access_denied",
+            Self::UpstreamConnectionAborted => "upstream_connection_aborted",
             Self::CyberPolicy => "cyber_policy",
             Self::ContextLengthExceeded => "context_length_exceeded",
             Self::ContentFiltered => "content_filtered",
@@ -818,7 +852,9 @@ impl ErrorCode {
             }
             Self::NoEligibleTarget | Self::UpstreamExhausted => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::UpstreamProtocolError => StatusCode::BAD_GATEWAY,
+            Self::UpstreamProtocolError
+            | Self::UpstreamAccessDenied
+            | Self::UpstreamConnectionAborted => StatusCode::BAD_GATEWAY,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             Self::MultiplierUnknown | Self::MultiplierExceeded => StatusCode::FORBIDDEN,
             Self::AuthInvalid => StatusCode::UNAUTHORIZED,
@@ -846,6 +882,8 @@ impl ErrorCode {
                 | Self::UpstreamExhausted
                 | Self::UpstreamTimeout
                 | Self::UpstreamProtocolError
+                | Self::UpstreamAccessDenied
+                | Self::UpstreamConnectionAborted
                 | Self::InternalError
         )
     }
@@ -1333,6 +1371,33 @@ mod tests {
     }
 
     #[test]
+    fn stream_classification_survives_redaction_of_the_message_prefix() {
+        let redactor = ErrorRedactor::new("Upstream", "https://test.invalid", "private-token");
+        for (message, expected) in [
+            (
+                "Upstream access forbidden, please contact administrator",
+                "upstream_access_denied",
+            ),
+            (
+                "Upstream HTTP/2 stream failed",
+                "upstream_connection_aborted",
+            ),
+        ] {
+            let data = json!({"type":"response.failed","response":{"status":"failed","error":{"message":message}}});
+            let raw = format!("event: response.failed\ndata: {data}\n\n");
+            let frame = private_error_frame(
+                raw.as_bytes(),
+                Protocol::OpenAiResponses,
+                "req_test",
+                &redactor,
+            );
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("Upstream"), "{text}");
+        }
+    }
+
+    #[test]
     fn asynchronous_and_responses_errors_keep_actionable_reason() {
         let redactor = ErrorRedactor::new("private-channel", "https://private.example", "tiny-key");
         let detail = "private-channel: Unsupported size auto; use 1024x1024. tiny-key";
@@ -1411,6 +1476,8 @@ mod tests {
                 | ErrorCode::ResponseStateExpired
                 | ErrorCode::RateLimited
                 | ErrorCode::UpstreamProtocolError
+                | ErrorCode::UpstreamAccessDenied
+                | ErrorCode::UpstreamConnectionAborted
                 | ErrorCode::CyberPolicy
                 | ErrorCode::ContextLengthExceeded
                 | ErrorCode::ContentFiltered
@@ -1431,6 +1498,35 @@ mod tests {
             "拼错的码必须被拒"
         );
         assert_eq!(ErrorCode::record_codes().len(), ErrorCode::ALL.len() + 1);
+    }
+
+    #[test]
+    fn explicit_upstream_rejections_and_disconnects_have_distinct_safe_codes() {
+        for (message, expected) in [
+            (
+                "Upstream access forbidden, please contact administrator",
+                ErrorCode::UpstreamAccessDenied,
+            ),
+            (
+                "Upstream HTTP/2 stream failed",
+                ErrorCode::UpstreamConnectionAborted,
+            ),
+            (
+                "Upstream stream interrupted, please resend the request. More detail.",
+                ErrorCode::UpstreamConnectionAborted,
+            ),
+            ("Forbidden", ErrorCode::UpstreamProtocolError),
+            (
+                "User asked about upstream access forbidden",
+                ErrorCode::UpstreamProtocolError,
+            ),
+        ] {
+            assert_eq!(classify_stream_error(None, message), expected);
+            assert!(ErrorCode::is_record_code(expected.as_str()));
+            assert_eq!(expected.status(), StatusCode::BAD_GATEWAY);
+            assert!(expected.is_retryable());
+            assert!(!expected.public_message("sensitive").contains("sensitive"));
+        }
     }
 
     #[test]

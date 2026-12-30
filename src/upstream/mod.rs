@@ -1091,13 +1091,21 @@ pub async fn fetch_model_list(
 /// HTML 当 JSON 解析，报出一句看不懂的语法错误。所有"读上游 JSON"的旁路调用
 /// （模型列表、倍率探针等）都应走这里，口径才一致。
 pub async fn read_json_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
         return Err(UpstreamError::BadStatus(status.as_u16()));
     }
+    read_json_payload(response, max_bytes).await
+}
+
+/// 调用方已校验 HTTP 状态。错误对象与成功对象共用类型和大小限制。
+pub(crate) async fn read_json_payload(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, UpstreamError> {
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)

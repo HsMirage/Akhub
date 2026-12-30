@@ -211,7 +211,7 @@ impl Default for Stats {
             samples: 0,
             weight: 0.0,
             perf_weight: 0.0,
-            // 没有任何样本时先假设一切正常，让新目标有机会拿到第一批流量。
+            // 无观测时评分使用中性先验，第一条实际结果覆盖这个占位值。
             success_rate: 1.0,
             first_token_ms: 0.0,
             first_token_dev_ms: 0.0,
@@ -309,7 +309,10 @@ impl Stats {
         self.samples = self.samples.saturating_add(1);
         self.last_sample_at = now;
         if sample.kind == SampleKind::Rated {
-            let alpha_rated = adaptive_reliability_alpha(self.last_rated_at, now, sample.success);
+            // 冷启动按有效观测数递推均值。否则首条失败也会从占位的 100% 得到 90%，
+            // 加上评分时的中性先验，反而优于从未被调用的目标。样本充足后沿用时间平滑。
+            let alpha_rated = adaptive_reliability_alpha(self.last_rated_at, now, sample.success)
+                .max(1.0 / (prev_rated + 1.0));
             self.rated_weight = Some(prev_rated + 1.0);
             self.last_rated_at = now;
             self.success_rate = ewma_with(
@@ -624,15 +627,18 @@ impl Registry {
             } else {
                 row.samples.max(0) as f64
             };
-            // 兼容从 v26 升级上来的旧快照（perf_weight 与 last_success_at 均为 0）：
-            // 对健康且已有性能指标的行按 weight * success_rate 温和兜底；
-            // 对成功率低于 0.5 的历史故障行直接归零，升级后立即清出性能参照系。
+            // 总耗时也是成功记录，非流式请求可能只有这一项。保留成功率和
+            // 允许历史性能进入评分参照系是两件事，后者还需要满足健康门槛。
+            let has_performance = row.total_ms > 0.0
+                || row.first_token_ms > 0.0
+                || row.output_tps > 0.0
+                || row.cache_samples > 0;
             let (perf_weight, last_success_at) = if row.perf_weight > 0.0 || row.last_success_at > 0
             {
                 (row.perf_weight, row.last_success_at)
             } else if row.last_sample_at > 0
                 && row.success_rate >= DEGRADED_SUCCESS_THRESHOLD
-                && (row.first_token_ms > 0.0 || row.output_tps > 0.0)
+                && has_performance
             {
                 (
                     weight * row.success_rate.clamp(0.0, 1.0),
@@ -658,7 +664,16 @@ impl Registry {
                         samples: row.samples.max(0) as u64,
                         weight,
                         perf_weight,
-                        success_rate: row.success_rate,
+                        // 即使历史平均值偏高，从未有过成功且已有可靠性样本时也不能凭空算出成功。
+                        success_rate: if last_success_at == 0
+                            && perf_weight == 0.0
+                            && !has_performance
+                            && row.rated_weight.is_some_and(|weight| weight > 0.0)
+                        {
+                            0.0
+                        } else {
+                            row.success_rate
+                        },
                         first_token_ms,
                         first_token_dev_ms,
                         total_ms: row.total_ms,
@@ -765,6 +780,7 @@ pub fn blend_dimension_stats(
     let rated_p = primary.effective_rated_samples(now);
     let rel_gap = (MIN_SAMPLES as f64 - rated_p).max(0.0);
     if rel_gap > 0.0
+        && !is_degraded(&primary, now)
         && let Some((_, donor, donor_rated)) = map
             .iter()
             .filter(|(dim, _)| **dim != dimension)
@@ -1349,7 +1365,7 @@ pub fn score_all_with_options(
         .map(|candidate| score_one(candidate, &reference, weights, now))
         .collect();
     // 以参照帧（为空时退回 candidates）的最高分为 Softmax 平移基准。
-    let s_max = if frame.is_empty() {
+    let s_max = if frame.is_empty() || std::ptr::eq(frame, candidates) {
         scores.iter().map(|s| s.total).fold(MIN_SCORE, f64::max)
     } else {
         frame
@@ -1643,7 +1659,7 @@ pub fn affinity_boost(weights: &[f64], bound: usize, retention: f64, cap: f64) -
     boost
 }
 
-/// 按 `score^k` 加权随机排出层内的尝试顺序（§9.5）。
+/// 按层内 Softmax 权重和探索权重随机排出尝试顺序（§9.5）。
 ///
 /// `boost` 与 `scores` 等长，是**逐候选的权重倍数**（软粘性用，见 §10.1 修订）。
 /// 它必须作用在**权重**上而不是分数上：分数被 `total.clamp(.., 1.0)` 夹在 1.0，
@@ -1664,8 +1680,7 @@ pub fn weighted_order_with(
     boost: &[f64],
     random: &mut impl FnMut() -> f64,
 ) -> Vec<usize> {
-    // 底权在幂次**之外**相加：它保证的是"每个候选都有一份与分数无关的口粮"，
-    // 而不是把分数拉平。
+    // 探索权重与核心权重相加之后再应用粘性和在途负载修正。
     let mut weights: Vec<f64> = scores
         .iter()
         .enumerate()
@@ -1772,7 +1787,10 @@ mod tests {
             "{:?}",
             scores[2]
         );
-        assert!(scores[2].total > 0.9);
+        // 均衡预设五项等权。缓存命中率为 0.5，其余三个非价格维度均为 1。
+        let expected = (0.50 / 0.51 + 1.0 + 0.5 + 1.0 + 1.0) / 5.0;
+        assert!((scores[2].total - expected).abs() < 1e-9);
+        assert!(scores[0].total - scores[2].total < 0.005);
     }
 
     #[test]
@@ -3135,7 +3153,108 @@ mod tests {
         );
     }
 
-    /// **线上回归**：冷启动下连续失败的账号可靠性必须按贝叶斯收缩下降，不再伪装 0.60。
+    #[test]
+    fn total_time_preserves_success_evidence_across_restarts_and_a_failure() {
+        let dim = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: false,
+        };
+        let mut snapshot = perf_snapshot_row(
+            "target",
+            dim,
+            &Stats {
+                samples: 100,
+                weight: 100.0,
+                total_ms: 400.0,
+                last_sample_at: NOW,
+                ..Stats::default()
+            },
+            NOW,
+        );
+        snapshot.rated_weight = None;
+        let first = Registry::new();
+        first.restore(&[snapshot]);
+        assert!(first.stats("target", dim).is_perf_warm(NOW));
+        first.observe(
+            "target",
+            dim,
+            &Sample {
+                success: false,
+                kind: SampleKind::Rated,
+                first_token: None,
+                total: Duration::from_millis(10),
+                output_tokens: None,
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 1,
+        );
+        let before = first.stats("target", dim);
+        let after = Registry::new();
+        after.restore(&first.export(NOW + 2));
+        let restored = after.stats("target", dim);
+        assert!(before.success_rate > 0.8);
+        assert_eq!(restored.success_rate, before.success_rate);
+        assert!(!is_degraded(&restored, NOW + 2));
+    }
+
+    /// 冷启动下连续失败的账号可靠性必须随失败增加而下降。
+    #[test]
+    fn cold_failures_do_not_earn_a_reliability_bonus_or_borrow_a_healthy_protocol() {
+        let sample = |success| Sample {
+            kind: SampleKind::Rated,
+            success,
+            first_token: None,
+            total: Duration::from_secs(1),
+            output_tokens: None,
+            cache_hit: None,
+            sticky_kept: false,
+        };
+        let mut cold = warm("1", 1.0, 100.0, 100.0);
+        cold.stats = Stats::default();
+        let mut rejected = cold.clone();
+        rejected.stats.observe(&sample(false), NOW);
+        assert_eq!(rejected.stats.success_rate, 0.0);
+        let scores = score_all(
+            &[cold, rejected.clone()],
+            SchedulingWeights::default(),
+            None,
+            NOW,
+        );
+        assert!(scores[1].reliability < scores[0].reliability);
+        assert!(base_weight(&scores[1]) < base_weight(&scores[0]));
+        let mut mixed = rejected.stats;
+        mixed.observe(&sample(true), NOW);
+        assert!((mixed.success_rate - 0.5).abs() < 1e-10);
+        for _ in 0..3 {
+            rejected.stats.observe(&sample(false), NOW);
+        }
+        let dim = Dimension {
+            protocol: Protocol::AnthropicMessages,
+            streaming: true,
+        };
+        let other = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let mut donor = Stats::default();
+        for _ in 0..30 {
+            donor.observe(&sample(true), NOW);
+        }
+        let map = HashMap::from([(dim, rejected.stats), (other, donor)]);
+        let blended = blend_dimension_stats(&map, dim, NOW);
+        assert!(is_degraded(&blended, NOW));
+        assert_eq!(blended.success_rate, 0.0);
+        assert_eq!(blended.effective_rated_samples(NOW), 4.0);
+        let registry = Registry::new();
+        registry.observe("failed", dim, &sample(false), NOW);
+        let mut rows = registry.export(NOW);
+        rows[0].success_rate = 0.9;
+        let restored = Registry::new();
+        restored.restore(&rows);
+        assert_eq!(restored.stats("failed", dim).success_rate, 0.0);
+    }
+
     #[test]
     fn cold_target_reliability_shrinks_with_real_failures() {
         let mut failing_cold = warm("0.02", 0.13, 1000.0, 30.0);

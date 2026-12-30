@@ -84,6 +84,8 @@ pub struct Entry {
     pub refreshed_at: i64,
     /// 进入 `Stale` 的时刻；`None` 表示当前不是 `Stale`。
     pub stale_since: Option<i64>,
+    /// 计费接口已明确拒绝整个账号。只有后续成功读取报价才可解除。
+    rejected: bool,
     /// 最近一次刷新失败的原因，供后台展示。绝不包含凭据。
     pub last_error: Option<String>,
     /// 峰值时段。存在时由本地换算当前倍率（§11.3）。
@@ -106,6 +108,7 @@ impl Entry {
             observed_at: None,
             refreshed_at: now,
             stale_since: None,
+            rejected: false,
             last_error: None,
             peak: None,
             group: None,
@@ -122,6 +125,7 @@ impl Entry {
             observed_at: None,
             refreshed_at: now,
             stale_since: Some(now),
+            rejected: false,
             last_error: Some("尚未完成首次自动刷新".into()),
             peak: None,
             group: None,
@@ -190,7 +194,9 @@ impl View {
             };
         };
 
-        let grace = if now < self.systemic_until {
+        let grace = if entry.rejected {
+            0
+        } else if now < self.systemic_until {
             // 超过半数账号同时失败时，判定为探针侧故障而非上游集体改价：
             // 统一延长宽限期，防止 Akhub 因为自己这边的网络问题把自己打死。
             SYSTEMIC_GRACE
@@ -249,6 +255,8 @@ fn grace_for(effective: Multiplier, limit: Multiplier) -> i64 {
 /// 全进程的倍率状态表。
 pub struct Registry {
     current: ArcSwap<HashMap<String, Entry>>,
+    /// 同一账号的并发刷新共享提交顺序，探测结束后可释放。
+    refresh_orders: Mutex<HashMap<String, std::sync::Weak<refresh::RefreshOrder>>>,
     systemic_until: AtomicI64,
     /// 每个自动来源账号**最近一次**刷新是否成功。
     ///
@@ -271,6 +279,7 @@ impl Registry {
     pub fn new() -> Self {
         Self {
             current: ArcSwap::from_pointee(HashMap::new()),
+            refresh_orders: Mutex::new(HashMap::new()),
             systemic_until: AtomicI64::new(0),
             outcomes: Mutex::new(HashMap::new()),
             refresh_interval: AtomicI64::new(DEFAULT_REFRESH_INTERVAL.as_secs() as i64),
@@ -296,9 +305,8 @@ impl Registry {
     /// 账号被删除或改回手动来源时，对应条目一并消失——留着一条永远不会再被
     /// 刷新的旧记录只会让后台显示假状态。
     ///
-    /// 内存里已有、且与快照是同一次刷新结果的条目原样保留：快照不含峰值时段
-    /// 与分组，改一次配置就把它们丢掉会让峰值时段按平峰计价。只有内存里没有
-    /// 的（即重启后）才从快照恢复，并按 [`restored`] 的规则判断新鲜度。
+    /// 同一来源优先保留已发布的刷新结果。快照不含峰值时段与分组，
+    /// 恢复时按 [`restored`] 的规则判断新鲜度。
     pub fn seed(&self, accounts: &[Account], snapshots: &[MultiplierSnapshotRow], now: i64) {
         let persisted: HashMap<&str, &MultiplierSnapshotRow> = snapshots
             .iter()
@@ -324,13 +332,15 @@ impl Registry {
                         entry.source == account.multiplier_mode
                             && entry.source_url == account.management_url()
                     });
+                    // 拒绝沿用上次成功时间。时间相同时，旧快照不能解除已发布的
+                    // 拒绝，也不能撤销刚刚成功的探测（两次探测可能在同一秒）。
                     match (row, live) {
                         (Some(row), Some(live))
                             if live.refreshed_at > row.refreshed_at
                                 || (live.refreshed_at == row.refreshed_at
-                                    && (live.stale_since == row.stale_since
-                                        || (live.stale_since.is_none()
-                                            && row.stale_since.is_some()))) =>
+                                    && (live.rejected
+                                        || live.stale_since.is_none()
+                                        || live.stale_since == row.stale_since)) =>
                         {
                             live.clone()
                         }
@@ -450,6 +460,7 @@ fn restored(row: &MultiplierSnapshotRow, source_url: &str, interval: i64, now: i
         observed_at: row.observed_at,
         refreshed_at: row.refreshed_at,
         stale_since,
+        rejected: Status::parse(&row.status) == Status::Unknown,
         last_error: reason
             .map(str::to_string)
             .or_else(|| row.last_error.clone()),
@@ -516,6 +527,7 @@ mod tests {
             observed_at: Some(since),
             refreshed_at: since,
             stale_since: Some(since),
+            rejected: false,
             last_error: Some("上游超时".into()),
             peak: None,
             group: None,
@@ -884,6 +896,7 @@ mod tests {
                 observed_at: None,
                 refreshed_at: now,
                 stale_since: None,
+                rejected: false,
                 last_error: None,
                 peak: None,
                 group: Some("auto_group".into()),

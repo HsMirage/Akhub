@@ -306,12 +306,9 @@ async fn the_full_configuration_path_works_end_to_end() {
     let key = created["key"].as_str().unwrap().to_string();
     assert!(key.starts_with("akh-"));
     assert_eq!(
-        created["group"]["weights"]["multiplier"], 30,
-        "默认权重应为 30/30/15/15/10（均衡）"
-    );
-    assert_eq!(
-        created["group"]["weights"]["cache_hit"], 15,
-        "缓存命中率是第五个维度，默认 15"
+        created["group"]["weights"],
+        json!({"multiplier":20,"reliability":20,"cache_hit":20,"throughput":20,"first_token":20}),
+        "创建分组未指定权重时应采用均衡预设"
     );
     // 队列总容量默认不限（v1.1.37 的产品决定，哨兵值 u32::MAX）。
     assert_eq!(created["group"]["queue_capacity"], u64::from(u32::MAX));
@@ -1236,17 +1233,13 @@ async fn the_score_frame_ignores_targets_that_cannot_be_scheduled() {
     // 缓存命中率维没有样本（这里的样本不带 usage），按未上报中性分 0.5 计。
     assert_eq!(live["score"]["cache_hit"], 0.5, "{live}");
     // 贡献值也要下发：界面靠它算「这一维占总分百分之几」，缺了会显示 NaN。
-    // 默认权重里命中率是 15，所以 0.5 × 15 / 100 = 0.075。
-    assert!(
-        live["score"]["contribution"]["cache_hit"]
-            .as_f64()
-            .is_some_and(|value| (value - 0.075).abs() < 1e-6),
-        "缓存维贡献应为 0.5 × 15 / 100 = 0.075：{live}"
+    // 配置权重下缓存贡献为 0.5 × 20%。未激活时只对另外四项等权归一。
+    assert_eq!(live["score"]["contribution"]["cache_hit"], 0.1, "{live}");
+    assert_eq!(
+        live["score"]["effective_contribution"]["cache_hit"], 0.0,
+        "{live}"
     );
-    assert!(
-        live["score"]["total"].as_f64().unwrap() > 0.8,
-        "参照系里速度满分且可靠性满分的目标总分应高于 0.8（倍率触顶 0.5）：{live}"
-    );
+    assert_eq!(live["score"]["total"], 0.875, "{live}");
     // B 的比值必须相对**在用**的那一个算：2000/4000 与 5/10。
     assert_eq!(slower["score"]["first_token"], 0.5, "{slower}");
     assert_eq!(slower["score"]["throughput"], 0.5, "{slower}");
