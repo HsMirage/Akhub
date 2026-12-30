@@ -83,7 +83,29 @@ async fn explicit_billing_rejection_stops_old_price_until_confirmed_recovery() {
         let rows = hub.state.store.list_multiplier_snapshots().await.unwrap();
         let reason = rows[0].last_error.as_deref().unwrap_or("");
         assert!(!reason.contains("hidden-provider-value"));
-        assert_eq!(reason.contains("GROUP_DELETED"), i == 2);
+        // 第一次不带结构化拒绝码的 403 不能猜原因。确认删除后，后续同样的
+        // 403 也不能抹掉仍在生效的原因。只有第 4 步拿到新报价才解除。
+        assert_eq!(reason.contains("GROUP_DELETED"), matches!(i, 2 | 3));
+        if i == 3 {
+            assert!(reason.starts_with("上游分组已删除 (GROUP_DELETED): 后续刷新失败"));
+            assert_eq!(reason.matches("GROUP_DELETED").count(), 1);
+            assert!(reason.contains("HTTP 403"));
+            let restored = akhub::multiplier::Registry::new();
+            restored.seed(std::slice::from_ref(&account), &rows, now);
+            let restored = restored.view();
+            assert_eq!(
+                restored.effective(&account, Multiplier::ONE, now).status,
+                Status::Unknown
+            );
+            assert_eq!(
+                restored.get(&account.id).unwrap().last_error.as_deref(),
+                Some(reason)
+            );
+        }
+        if i == 4 {
+            assert!(rows[0].last_error.is_none());
+            assert!(view.get(&account.id).unwrap().last_error.is_none());
+        }
         if i == 0 {
             before_rejection = rows;
             continue;
