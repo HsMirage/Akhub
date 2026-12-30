@@ -2,7 +2,7 @@
 //! 当天和滚动 24 小时仍实时聚合，整份报表的刷新周期由 CostCache 管理。
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures::TryStreamExt;
@@ -12,7 +12,6 @@ use super::{
     store::{RequestRecord, SUCCESS},
 };
 use crate::cost::{CostBatch, CostSummary};
-use crate::sync::lock;
 
 const DAY: i64 = 86_400;
 // 只保留当前月。若一天内的独立价格档特别多，仍完整统计但不常驻内存。
@@ -22,37 +21,34 @@ fn midnight(t: i64) -> i64 {
     t.div_euclid(DAY) * DAY
 }
 
-#[derive(Clone, Default)]
-pub(super) struct CostDays(Arc<Mutex<History>>);
-
+/// 提交与失效共用同一把短锁。读取只在取得版本、取出或放回缓存时持锁，
+/// 按日做 SQL 聚合期间不会阻塞写入。
 #[derive(Default)]
-struct History {
+pub(super) struct CostDays {
     revision: u64,
     days: BTreeMap<i64, Arc<[CostBatch]>>,
 }
 
 impl CostDays {
-    pub(super) fn written(&self, rows: &[RequestRecord], replaced: bool) {
+    pub(super) fn written(&mut self, rows: &[RequestRecord], replaced: bool) {
         let today = midnight(now_unix());
         if !replaced && rows.iter().all(|r| r.started_at >= today) {
             return;
         }
-        let mut history = lock(&self.0);
-        history.revision = history.revision.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         if replaced {
             // 相同请求 ID 的旧行可能属于另一天。
-            history.days.clear();
+            self.days.clear();
         } else {
             for r in rows {
-                history.days.remove(&midnight(r.started_at));
+                self.days.remove(&midnight(r.started_at));
             }
         }
     }
 
-    pub(super) fn pruned(&self, cutoff: i64) {
-        let mut history = lock(&self.0);
-        history.revision = history.revision.wrapping_add(1);
-        history.days.retain(|day, _| *day >= cutoff);
+    pub(super) fn pruned(&mut self, cutoff: i64) {
+        self.revision = self.revision.wrapping_add(1);
+        self.days.retain(|day, _| *day >= cutoff);
     }
 }
 
@@ -76,7 +72,11 @@ impl Store {
         let mut summary = CostSummary::default();
         let end = midnight(until.min(now_unix()));
         let split = since < end && since.rem_euclid(DAY) == 0 && until - since > DAY;
-        let revision = lock(&self.cost_days.0).revision;
+        let revision = if split {
+            self.cost_days.lock().await.revision
+        } else {
+            0
+        };
         // 先读当日（或整个短窗口），固定本次事务的只读快照。
         let mut rows = sqlx::query_as::<_, CostBatch>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(if split { end } else { since })
@@ -89,7 +89,7 @@ impl Store {
         if split {
             // 若读快照建立期间有历史补写或清理，整次改为从同一快照读取。
             let cached = {
-                let mut history = lock(&self.cost_days.0);
+                let mut history = self.cost_days.lock().await;
                 history.days.retain(|day, _| *day >= since && *day < end);
                 (history.revision == revision).then(|| history.days.clone())
             };
@@ -113,7 +113,7 @@ impl Store {
                 }
                 if bucket.len() <= MAX_DAILY_BATCHES {
                     // 读库期间可能有前一天的流式请求刚刚结算，不能写回旧数据。
-                    let mut history = lock(&self.cost_days.0);
+                    let mut history = self.cost_days.lock().await;
                     if history.revision == revision {
                         history.days.insert(day, bucket.into());
                     }
@@ -144,6 +144,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn monthly_report_never_mixes_wal_commits_with_previous_day_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, reader) = crate::storage::open_pools(dir.path()).await.unwrap();
+        let store = Store::with_pools(writer, reader);
+        let today = midnight(now_unix());
+        let from = today - 2 * DAY;
+        // 预热两个独立连接和历史日缓存。
+        store
+            .insert_request_records(&[
+                request("original", from),
+                request("late", today + 1),
+                request("live", today + 2),
+            ])
+            .await
+            .unwrap();
+        let count = |c: CostSummary| c.models.values().map(|m| m.requests).sum::<i64>();
+        let read = || store.cost_summary(from, today);
+        assert_eq!(count(read().await.unwrap()), 1);
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(store.reader_pool())
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+
+        // 让两条新记录在同次提交中变为可见，分别落在昨天和今天。
+        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE request_records SET started_at = CASE request_id WHEN 'late' THEN ? ELSE ? END WHERE request_id IN ('late','live')")
+            .bind(today-1).bind(today).execute(&mut *tx).await.unwrap();
+        let mut history = store.cost_days.lock().await;
+        tx.commit().await.unwrap();
+        let visible: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM request_records WHERE started_at<=?")
+                .bind(today)
+                .fetch_one(store.reader_pool())
+                .await
+                .unwrap();
+        assert_eq!(visible, 3);
+        // 放大旧故障窗口，刻意延后失效。读者应等锁释放，不能先拼出 2 条的结果。
+        let mut during = std::pin::pin!(read());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut during)
+                .await
+                .is_err()
+        );
+        history.written(&[request("late", today - 1), request("live", today)], false);
+        drop(history);
+        assert_eq!(count(during.await.unwrap()), 3);
+        assert_eq!(count(read().await.unwrap()), 3);
+        assert_eq!(store.prune_request_records(today, 10).await.unwrap(), 2);
+        assert_eq!(count(read().await.unwrap()), 1);
+    }
+
+    #[tokio::test]
     async fn historical_days_reuse_unchanged_prices_and_invalidate_on_late_writes_prune_and_replace()
      {
         let store = Store::new(super::super::open_in_memory().await.unwrap());
@@ -165,7 +218,7 @@ mod tests {
             (model.requests, model.tokens, model.multiplier.requests),
             (4, 12, 4)
         );
-        let cached = lock(&store.cost_days.0).days.clone();
+        let cached = store.cost_days.lock().await.days.clone();
         assert_eq!(cached.len(), 2);
         store
             .clone()
@@ -174,7 +227,7 @@ mod tests {
             .unwrap();
         let second = get().await.unwrap();
         assert_eq!(second.models.values().next().unwrap().requests, 5);
-        let updated = lock(&store.cost_days.0).days.clone();
+        let updated = store.cost_days.lock().await.days.clone();
         assert!(Arc::ptr_eq(&cached[&from], &updated[&from]));
         assert!(!Arc::ptr_eq(
             &cached[&(from + DAY)],

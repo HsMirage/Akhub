@@ -780,6 +780,11 @@ fn record_poll(
     credential: Option<&Arc<crate::credential::Credential>>,
     usage: UsageBreakdown,
 ) {
+    let trace = credential
+        .map(|_| {
+            super::resources::ResourceTrace::poll(Endpoint::ImagesTasks, started, upstream_status)
+        })
+        .unwrap_or_default();
     super::resources::record_resource_call(
         state,
         group_id,
@@ -792,7 +797,7 @@ fn record_poll(
         0,
         started_unix,
         started,
-        upstream_status,
+        &trace,
         http_status,
         error_code,
         usage,

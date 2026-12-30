@@ -119,7 +119,7 @@ pub struct Store {
     pool: SqlitePool,
     /// 专用只读池：隔离大窗口聚合/分页读，避免挤占落盘与配置写连接。
     reader: SqlitePool,
-    pub(super) cost_days: super::cost_days::CostDays,
+    pub(super) cost_days: std::sync::Arc<tokio::sync::Mutex<super::cost_days::CostDays>>,
 }
 
 fn new_id(prefix: &str) -> String {
@@ -890,8 +890,11 @@ impl Store {
                 .await?;
             }
         }
+        // 先使旧缓存失效并持锁到提交完成。失败时最多重算，不会将已生效的
+        // 数据库变更与失效前的日汇总混读。
+        let mut history = self.cost_days.lock().await;
+        history.written(records, replaced);
         tx.commit().await?;
-        self.cost_days.written(records, replaced);
         Ok(())
     }
 
@@ -1243,10 +1246,11 @@ impl Store {
         }
         delete_attempts.execute(&mut *tx).await?;
         let affected = delete_records.execute(&mut *tx).await?.rows_affected();
-        tx.commit().await?;
+        let mut history = self.cost_days.lock().await;
         if affected > 0 {
-            self.cost_days.pruned(older_than);
+            history.pruned(older_than);
         }
+        tx.commit().await?;
         Ok(affected)
     }
 
