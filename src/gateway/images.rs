@@ -24,7 +24,6 @@ use crate::gateway::passthrough::{self, unavailable_code};
 use crate::gateway::resources::rewrite_response_model;
 use crate::gateway::stream::UsageBreakdown;
 use crate::health;
-use crate::storage::store::RequestRecord;
 use crate::upstream::{self, Endpoint, ResourceKind};
 
 /// 轮询上游的等待上限。
@@ -358,7 +357,7 @@ pub async fn task_status(
             &request_id,
             started_unix,
             started,
-            Some(StatusCode::OK.as_u16()),
+            None,
             StatusCode::OK,
             None,
             None,
@@ -781,54 +780,24 @@ fn record_poll(
     credential: Option<&Arc<crate::credential::Credential>>,
     usage: UsageBreakdown,
 ) {
-    state.recorder.record(RequestRecord {
-        request_id: request_id.to_string(),
-        started_at: started_unix,
-        duration_ms: started.elapsed().as_millis() as i64,
-        protocol: Protocol::OpenAiChat,
-        streaming: false,
-        group_id: Some(group_id.to_string()),
-        logical_model: logical_model.map(str::to_string),
-        target_id: target.map(|target| target.target.id.clone()),
-        account_id: target.map(|target| target.account.id.clone()),
-        upstream_model: target.map(|target| target.target.upstream_model.clone()),
-        request_bytes: 0,
-        upstream_status: upstream_status.map(i64::from),
-        http_status: http_status.as_u16() as i64,
-        error_code: error_code.map(|code| code.as_str().to_string()),
-        endpoint: Some(upstream::Endpoint::ImagesTasks.as_str().to_string()),
-        degraded: None,
-        effective_multiplier: None,
-        cheapest_multiplier: None,
-        dearest_multiplier: None,
-        effective_call_price: None,
-        cheapest_call_price: None,
-        dearest_call_price: None,
-        attempts: 1,
-        queued_ms: 0,
-        sticky_hit: false,
-        sticky_kept: None,
-        first_token_ms: None,
-        input_tokens: usage.input.map(|n| n as i64),
-        output_tokens: usage.output.map(|n| n as i64),
-        config_version: Some(state.config.current().version as i64),
-        sticky_wait_ms: None,
-        sticky_freshness: None,
-        sticky_origin: None,
-        output_tps: None,
-        cache_read_tokens: usage.cache_read.map(|n| n as i64),
-        cache_write_tokens: usage.cache_write.map(|n| n as i64),
-        reasoning_tokens: usage.reasoning.map(|n| n as i64),
-        multiplier_source: None,
-        quota_status: None,
-        filter_summary: None,
-        filter_details: None,
-        selected_layer: None,
-        key_id: credential.map(|key| key.id.clone()),
-        key_label: credential.map(|key| key.label.clone()),
-        effort_retries: 0,
-        attempts_detail: Vec::new(),
-    });
+    super::resources::record_resource_call(
+        state,
+        group_id,
+        Endpoint::ImagesTasks,
+        Protocol::OpenAiChat,
+        logical_model,
+        target,
+        credential,
+        request_id,
+        0,
+        started_unix,
+        started,
+        upstream_status,
+        http_status,
+        error_code,
+        usage,
+        false,
+    );
 }
 
 #[cfg(test)]

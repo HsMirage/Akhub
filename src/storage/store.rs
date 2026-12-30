@@ -825,7 +825,9 @@ impl Store {
     ) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query(
             "SELECT logical_model, COUNT(*) AS calls FROM request_records
-             WHERE account_id = ? AND started_at >= ? GROUP BY logical_model",
+             WHERE account_id = ? AND started_at >= ? AND logical_model IS NOT NULL
+               AND attempts > 0 AND selected_layer IS NOT NULL
+             GROUP BY logical_model",
         )
         .bind(account_id)
         .bind(since)
@@ -1255,6 +1257,7 @@ impl Store {
                     MAX(CASE WHEN effective_call_price IS NOT NULL THEN dearest_call_price ELSE dearest_multiplier END) AS highest
              FROM request_records
              WHERE started_at BETWEEN ? AND ? AND {SUCCESS}
+               AND attempts > 0 AND selected_layer IS NOT NULL
                AND group_id IS NOT NULL AND logical_model IS NOT NULL AND account_id IS NOT NULL
              GROUP BY group_id, logical_model, account_id, per_call, price, lowest"
         );
@@ -3512,7 +3515,7 @@ mod tests {
                 quota_status: None,
                 filter_summary: None,
                 filter_details: None,
-                selected_layer: None,
+                selected_layer: Some(50),
                 key_id: None,
                 key_label: None,
                 effort_retries: 0,

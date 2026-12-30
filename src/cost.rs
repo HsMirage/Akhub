@@ -90,6 +90,11 @@ pub(crate) struct CostBatch {
 
 impl CostSummary {
     pub fn record_success(&mut self, r: &RequestRecord) {
+        // 资源查询和合成回放可能同时携带模型、账号和 usage，但没有新的调度。
+        // 与 Store::cost_summary 的过滤条件一致，避免同一笔生成重复入账。
+        if r.attempts <= 0 || r.selected_layer.is_none() {
+            return;
+        }
         let (Some(group_id), Some(model), Some(account_id)) =
             (&r.group_id, &r.logical_model, &r.account_id)
         else {

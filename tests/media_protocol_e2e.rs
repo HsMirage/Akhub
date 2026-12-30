@@ -424,6 +424,20 @@ async fn images_to_chat_adapter_handles_json_sse_multipart_edits_and_async() {
         before_poll,
         "合成异步任务轮询不应再打上游"
     );
+    hub.state.recorder.flush().await;
+    let replay = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("images_tasks"))
+        .unwrap();
+    assert!(replay.account_id.is_some(), "保留原任务归属");
+    assert_eq!(replay.attempts, 0);
+    assert!(replay.attempts_detail.is_empty());
+    assert!(replay.upstream_status.is_none());
 }
 
 /// 3. 对话 → 生图适配（ChatToImages）：仅对显式声明 `chat_to_images` 的模型生效，
@@ -1875,6 +1889,31 @@ async fn openai_videos_adapt_to_minimax_create_poll_content_delete_and_no_504_fa
     );
 
     // 11d. DELETE /v1/videos/{id} 清理本地定位表，后续轮询返回 404。
+    let before_repeat = mm_seen.lock().unwrap().len();
+    let cached = no_redirect_client()
+        .get(format!("{}/v1/videos/mm-adapted-1/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), StatusCode::FOUND);
+    assert_eq!(mm_seen.lock().unwrap().len(), before_repeat);
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(20, 0).await.unwrap();
+    let redirects = rows
+        .iter()
+        .filter(|r| r.endpoint.as_deref() == Some("videos_content"))
+        .collect::<Vec<_>>();
+    assert_eq!(redirects.len(), 2);
+    assert!(redirects.iter().any(|r| r.attempts == 1
+        && r.upstream_status == Some(200)
+        && r.attempts_detail.len() == 1));
+    assert!(
+        redirects.iter().any(|r| r.attempts == 0
+            && r.upstream_status.is_none()
+            && r.attempts_detail.is_empty())
+    );
+
     let deleted = client()
         .delete(format!("{}/v1/videos/mm-adapted-1", hub.base_url))
         .bearer_auth(&hub.key)
@@ -1891,6 +1930,20 @@ async fn openai_videos_adapt_to_minimax_create_poll_content_delete_and_no_504_fa
         .await
         .unwrap();
     assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    hub.state.recorder.flush().await;
+    let deletion = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_delete"))
+        .unwrap();
+    assert_eq!(deletion.attempts, 0);
+    assert!(deletion.attempts_detail.is_empty());
+    assert!(deletion.upstream_status.is_none());
+    assert!(deletion.key_id.is_none());
 
     // 11e. 非幂等创建 504 不得换号重发。
     let (fail_url, _) = MockUpstream::spawn(|_| StatusCode::GATEWAY_TIMEOUT.into_response()).await;
@@ -2040,6 +2093,20 @@ async fn minimax_video_adapts_to_openai_videos_create_query_and_file_retrieve() 
         file.json::<Value>().await.unwrap()["file"]["download_url"],
         "https://1.1.1.1/oai-for-mm.mp4"
     );
+    hub.state.recorder.flush().await;
+    let probe = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("minimax_file_retrieve"))
+        .unwrap();
+    assert_eq!(probe.http_status, 200);
+    assert_eq!(probe.upstream_status, Some(302));
+    assert_eq!(probe.attempts, 1);
+    assert_eq!(probe.attempts_detail[0].upstream_status, Some(302));
 
     let content = no_redirect_client()
         .get(format!("{}/v1/videos/vid_mm_src_1/content", hub.base_url))

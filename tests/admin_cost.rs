@@ -130,7 +130,7 @@ fn base_record(
         quota_status: None,
         filter_summary: None,
         filter_details: None,
-        selected_layer: None,
+        selected_layer: Some(50),
         key_id: None,
         key_label: None,
         effort_retries: 0,
@@ -1188,11 +1188,33 @@ async fn cost_window_memory_and_database_use_the_same_successes_and_price_eviden
     let mut no_baseline = base_record(&hub, &wired, "m", "0.4", 10, 2);
     no_baseline.started_at = records[0].started_at;
     records.push(no_baseline);
+    // 同一笔生成任务会反复轮询，轮询可能带有模型、账号和重复的 usage。
+    // 这些请求保留在概览，不能按新的调度或生成计费。
+    for attempts in [0, 1] {
+        let mut poll = base_record(&hub, &wired, "m", "1", 800, 200);
+        poll.started_at = records[0].started_at;
+        poll.selected_layer = None;
+        poll.effective_multiplier = None;
+        poll.endpoint = Some("images_tasks".into());
+        poll.attempts = attempts;
+        records.push(poll);
+    }
     hub.state
         .store
         .insert_request_records(&records)
         .await
         .unwrap();
+    let calls = hub
+        .state
+        .store
+        .recent_request_counts_by_account(&wired.account_id, records[0].started_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls,
+        vec![("m".to_string(), 5)],
+        "移除模型提示应涵盖失败调度，但排除轮询"
+    );
     let db = cost_view(&hub, &client, "day").await;
     let mut settings = (*hub.state.settings.get()).clone();
     settings.retention_days = 0;
@@ -1214,6 +1236,6 @@ async fn cost_window_memory_and_database_use_the_same_successes_and_price_eviden
             .live
             .snapshot(akhub::storage::now_unix())
             .requests,
-        5
+        7
     );
 }

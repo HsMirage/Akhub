@@ -24,6 +24,26 @@ use common::{TargetSpec, api_key_of, client, spawn_akhub, wire_target};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+#[tokio::test]
+async fn local_resource_list_does_not_count_as_upstream_traffic() {
+    let hub = spawn_akhub().await;
+    let response = client()
+        .get(format!("{}/v1/videos", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    hub.state.recorder.flush().await;
+    let records = hub.state.store.list_request_records(5, 0).await.unwrap();
+    let row = &records[0];
+    assert_eq!(row.endpoint.as_deref(), Some("videos_list"));
+    assert_eq!(row.attempts, 0);
+    assert!(row.attempts_detail.is_empty());
+    assert!(row.upstream_status.is_none());
+    assert!(row.account_id.is_none());
+}
+
 #[derive(Debug, Clone)]
 struct SeenVideoRequest {
     method: String,
@@ -414,6 +434,12 @@ async fn openai_videos_lifecycle_json_multipart_content_range_remix_and_delete()
         .find(|r| r.endpoint.as_deref() == Some("videos_content"))
         .expect("videos_content 请求应落库");
     assert_eq!(content_rec.http_status, 206);
+    assert_eq!(content_rec.attempts, 1);
+    assert_eq!(content_rec.attempts_detail.len(), 1);
+    let download = &content_rec.attempts_detail[0];
+    assert_eq!(download.account_id, content_rec.account_id);
+    assert_eq!(download.upstream_status, Some(206));
+    assert_eq!(download.outcome, "ok");
     assert_eq!(
         content_rec.error_code, None,
         "带 Content-Length 的视频内容流正常读完后不得误记为 client_gone"

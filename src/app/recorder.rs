@@ -356,6 +356,7 @@ pub(crate) mod tests {
         first.group_id = Some("g1".into());
         first.logical_model = Some("glm-4.6".into());
         first.account_id = Some("acc1".into());
+        first.selected_layer = Some(50);
         first.effective_multiplier = Some(crate::domain::Multiplier::parse("0.5").unwrap());
         live.record(&first);
 

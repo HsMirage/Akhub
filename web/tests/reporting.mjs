@@ -2,6 +2,32 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+// 导出器对每个单元都加双引号。逐列验收，允许单元内的逗号、双引号与换行。
+function readExport(text) {
+  const csv = text.replace(/^\uFEFF/, "");
+  const rows = [];
+  let offset = 0;
+  let row = [];
+  for (const m of csv.matchAll(/"((?:[^"]|"")*)"(,|\r\n|$)/g)) {
+    assert.equal(m.index, offset, "不符合预期的 CSV 单元格");
+    offset += m[0].length;
+    row.push(m[1].replaceAll('""', '"'));
+    if (m[2] !== ",") {
+      rows.push(row);
+      row = [];
+    }
+  }
+  assert.equal(offset, csv.length);
+  assert.equal(row.length, 0);
+  const [header, ...records] = rows;
+  assert(header && records.length, "导出应包含表头和数据");
+  assert.equal(new Set(header).size, header.length);
+  return records.map((cells) => {
+    assert.equal(cells.length, header.length, "数据行与表头列数不同");
+    return Object.fromEntries(header.map((key, i) => [key, cells[i]]));
+  });
+}
+
 // 在临时实例上核对实际导出，再对同一份成本数据模拟月报先发后到。
 export async function checkReporting(page, base, directory) {
   let saved = false;
@@ -18,10 +44,15 @@ export async function checkReporting(page, base, directory) {
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "导出当前页" }).click();
   const csv = await readFile(await (await download).path(), "utf8");
-  assert(csv.includes("开始时间 (UTC)") && csv.includes("首次投递账号") && csv.includes("最后尝试结果"));
-  assert(csv.includes('"review-model"') && csv.includes('"ok"'));
-  assert(csv.includes('"目标尝试次数","档位重发次数","上游状态码"'));
-  assert(csv.includes('"1","0","200","ok"'), "正常请求只尝试一个目标且没有档位重发");
+  const row = readExport(csv).find((r) => r["下游模型名"] === "review-model");
+  assert(row, "导出中缺少本次测试请求");
+  assert.match(row["开始时间 (UTC)"], /T\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(row["上游账号"], "验收账号");
+  assert.equal(row["首次投递账号"], "验收账号");
+  assert.equal(row["目标尝试次数"], "1");
+  assert.equal(row["档位重发次数"], "0");
+  assert.equal(row["上游状态码"], "200");
+  assert.equal(row["最后尝试结果"], "ok");
 
   const monthly = /\/admin\/api\/cost\?period=month$/;
   let resume;
@@ -45,9 +76,17 @@ export async function checkReporting(page, base, directory) {
   await page.getByRole("tab", { name: "本月 (UTC)" }).click();
   await opening;
   await name.waitFor({ state: "hidden" });
-  await page.getByRole("tab", { name: "近 24 小时" }).click();
-  await name.waitFor();
-  resume();
+  const updated = page.waitForResponse(/\/admin\/api\/cost\?period=day$/);
+  try {
+    await page.getByRole("tab", { name: "近 24 小时" }).click();
+    const daily = await updated;
+    assert.equal(daily.status(), 200);
+    assert.equal(await daily.finished(), null);
+    await page.locator('button[title="刷新成本数据"]:enabled').waitFor();
+    await name.waitFor();
+  } finally {
+    resume();
+  }
   await finished;
   await page.unroute(monthly);
   await page.screenshot({ path: join(directory, "cost-current.png"), fullPage: true, animations: "disabled" });

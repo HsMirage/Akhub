@@ -201,7 +201,7 @@ export function Cost({
         <EmptyState
           icon={<IconGauge size={19} />}
           title="无成功请求"
-          description="仅统计成功调用。"
+          description="仅统计成功的模型调度。任务轮询和本地查询可在请求记录中查看。"
           action={
             <Button variant="secondary" onClick={() => navigate("requests")}>
               查看请求记录
@@ -321,7 +321,7 @@ function CostOverview({
       <div className="cost-total">
         <div className="cost-total-stats">
           <div className="cost-kpi">
-            <div className="cost-label">成功请求总数</div>
+            <div className="cost-label" title="仅含经过调度且成功的请求，已排除任务轮询和本地查询">成功调度总数</div>
             <div className="cost-total-value mono">{view.total_requests.toLocaleString()}</div>
           </div>
           <div className="cost-kpi">

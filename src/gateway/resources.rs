@@ -45,7 +45,7 @@ use crate::gateway::stream;
 use crate::health;
 use crate::security::redact::ErrorRedactor;
 use crate::security::url_guard::{self, UrlGuardError};
-use crate::storage::store::{RequestRecord, UpstreamResourceRow};
+use crate::storage::store::{AttemptRecord, RequestRecord, UpstreamResourceRow};
 use crate::upstream::{self, Endpoint, ResourceKind};
 
 /// 轻量化 JSON 轮询/查询/删除接口的上游超时。
@@ -361,7 +361,7 @@ impl DirectResourceProxy {
                     resource_id = row.resource_id,
                     "删除本地跨协议视频资源映射失败"
                 );
-                admission.settle(health::Outcome::Fault, None);
+                admission.settle(health::Outcome::Neutral, None);
                 record_resource_call(
                     &state,
                     &group.group.id,
@@ -369,7 +369,7 @@ impl DirectResourceProxy {
                     protocol,
                     logical_model.as_deref(),
                     Some(&target),
-                    Some(&upstream_cred),
+                    None,
                     &request_id,
                     request_bytes,
                     started_unix,
@@ -388,7 +388,7 @@ impl DirectResourceProxy {
                 .with_request_id(request_id)
                 .into_response();
             }
-            admission.settle(health::Outcome::Success, None);
+            admission.settle(health::Outcome::Neutral, None);
             record_resource_call(
                 &state,
                 &group.group.id,
@@ -396,12 +396,12 @@ impl DirectResourceProxy {
                 protocol,
                 logical_model.as_deref(),
                 Some(&target),
-                Some(&upstream_cred),
+                None,
                 &request_id,
                 request_bytes,
                 started_unix,
                 started,
-                Some(StatusCode::OK.as_u16()),
+                None,
                 StatusCode::OK,
                 None,
                 stream::UsageBreakdown::default(),
@@ -425,11 +425,20 @@ impl DirectResourceProxy {
         if req.endpoint == Endpoint::MinimaxFileRetrieve
             && video_adapter == Some(VideoResourceMeta::ADAPTER_MINIMAX_TO_OPENAI)
         {
-            let download_url =
+            let probe =
                 probe_openai_video_download_url(&state, &target, &upstream_cred, &row.resource_id)
-                    .await
-                    .unwrap_or_else(|| format!("/v1/videos/{}/content", row.resource_id));
-            admission.settle(health::Outcome::Success, None);
+                    .await;
+            let download_url = probe
+                .url
+                .unwrap_or_else(|| format!("/v1/videos/{}/content", row.resource_id));
+            admission.settle(
+                if probe.status.is_some_and(|s| s < 400) {
+                    health::Outcome::Success
+                } else {
+                    health::Outcome::Neutral
+                },
+                None,
+            );
             record_resource_call(
                 &state,
                 &group.group.id,
@@ -437,12 +446,12 @@ impl DirectResourceProxy {
                 protocol,
                 logical_model.as_deref(),
                 Some(&target),
-                Some(&upstream_cred),
+                probe.sent.then_some(&upstream_cred),
                 &request_id,
                 request_bytes,
                 started_unix,
                 started,
-                Some(StatusCode::OK.as_u16()),
+                probe.status,
                 StatusCode::OK,
                 None,
                 stream::UsageBreakdown::default(),
@@ -1746,7 +1755,8 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         &ctx.credential,
                         &ctx.row.resource_id,
                     )
-                    .await;
+                    .await
+                    .url;
                 }
                 if let Ok(translated) = media::translate_openai_video_to_ark_task(
                     &value,
@@ -1901,6 +1911,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         upstream_vid,
                     )
                     .await
+                    .url
                     .or_else(|| Some(format!("/v1/videos/{upstream_vid}/content")))
                 } else {
                     None
@@ -2003,7 +2014,7 @@ async fn fetch_adapted_task_json(
     ctx: &AdaptedContentContext<'_>,
     url: &Url,
     auth_endpoint: Endpoint,
-) -> Result<Value, (StatusCode, Value)> {
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
     if let Err(error) =
         url_guard::assert_resolvable(url, ctx.target.account.allow_private_network).await
     {
@@ -2055,7 +2066,7 @@ async fn fetch_adapted_task_json(
     if !status.is_success() {
         return Err((status, parsed));
     }
-    Ok(parsed)
+    Ok((status, parsed))
 }
 
 /// 处理由 `openai_videos_to_{ark,minimax,gemini_veo}` 创建的视频内容下载（`GET /v1/videos/{id}/content`）：
@@ -2145,6 +2156,9 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
         }
     };
 
+    // 缓存中的可下载地址只发生本地跳转。按需查询时应保留查询的真实状态，
+    // 避免把网关自己返回的 302 或 404 当作上游响应。
+    let mut query_status = None;
     if raw_url.is_none() {
         let mut meta_changed = false;
         let query_fail = |ctx: AdaptedContentContext<'_>, status: StatusCode, payload: Value| {
@@ -2171,7 +2185,8 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
         match adapter {
             VideoResourceMeta::ADAPTER_OPENAI_TO_ARK => {
                 match fetch_adapted_task_json(&ctx, &task_url, Endpoint::ArkVideoTasksGet).await {
-                    Ok(ark_json) => {
+                    Ok((status, ark_json)) => {
+                        query_status = Some(status.as_u16());
                         let (v_url, lf_url) = media::extract_ark_media_urls(&ark_json);
                         if v_url.is_some() {
                             meta.video_url = v_url;
@@ -2197,7 +2212,8 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                     match fetch_adapted_task_json(&ctx, &task_url, Endpoint::MinimaxVideoQuery)
                         .await
                     {
-                        Ok(mm_json) => {
+                        Ok((status, mm_json)) => {
+                            query_status = Some(status.as_u16());
                             if let Some(fid) = media::extract_minimax_file_id(&mm_json) {
                                 meta.file_id = Some(fid);
                                 meta_changed = true;
@@ -2222,7 +2238,8 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                             )
                             .await
                             {
-                                Ok(file_json) => {
+                                Ok((status, file_json)) => {
+                                    query_status = Some(status.as_u16());
                                     if let Some(d_url) =
                                         media::extract_minimax_download_url(&file_json)
                                     {
@@ -2259,7 +2276,8 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                     .into_response();
                 }
                 match fetch_adapted_task_json(&ctx, &task_url, Endpoint::GeminiOperations).await {
-                    Ok(op_json) => {
+                    Ok((status, op_json)) => {
+                        query_status = Some(status.as_u16());
                         if let Some(uri) = media::extract_gemini_veo_video_uri(&op_json) {
                             meta.video_url = Some(uri);
                             meta_changed = true;
@@ -2296,12 +2314,12 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
             ctx.protocol,
             logical_model.as_deref(),
             Some(&ctx.target),
-            Some(&ctx.credential),
+            query_status.map(|_| &ctx.credential),
             &ctx.request_id,
             0,
             ctx.started_unix,
             ctx.started,
-            Some(StatusCode::NOT_FOUND.as_u16()),
+            query_status,
             StatusCode::NOT_FOUND,
             Some(ErrorCode::ResourceNotFound),
             stream::UsageBreakdown::default(),
@@ -2422,7 +2440,14 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     match url_guard::assert_resolvable(&media_url, false).await {
         Ok(()) => {
             // 公网视频地址：直接返回 302 + Location 给客户端（零双倍带宽）。
-            ctx.admission.settle(health::Outcome::Success, None);
+            ctx.admission.settle(
+                if query_status.is_some() {
+                    health::Outcome::Success
+                } else {
+                    health::Outcome::Neutral
+                },
+                None,
+            );
             record_resource_call(
                 &ctx.state,
                 &ctx.group_id,
@@ -2430,12 +2455,12 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                 ctx.protocol,
                 logical_model.as_deref(),
                 Some(&ctx.target),
-                Some(&ctx.credential),
+                query_status.map(|_| &ctx.credential),
                 &ctx.request_id,
                 0,
                 ctx.started_unix,
                 ctx.started,
-                Some(StatusCode::FOUND.as_u16()),
+                query_status,
                 StatusCode::FOUND,
                 None,
                 stream::UsageBreakdown::default(),
@@ -2518,6 +2543,13 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     }
 }
 
+#[derive(Default)]
+struct VideoDownloadProbe {
+    url: Option<String>,
+    sent: bool,
+    status: Option<u16>,
+}
+
 /// 探测 OpenAI 视频完成后的下载链接（用于 `ark_videos_to_openai` 轮询回填 `content.video_url`）：
 /// 若上游 `/v1/videos/{id}/content` 返回合法公网 3xx `Location`，直接返回该公网地址；
 /// 否则返回网关自身内容下载路径 `/v1/videos/{id}/content` 供客户端回落流式下载。
@@ -2526,30 +2558,34 @@ async fn probe_openai_video_download_url(
     target: &TargetView,
     credential: &Arc<crate::credential::Credential>,
     video_id: &str,
-) -> Option<String> {
+) -> VideoDownloadProbe {
+    let mut probe = VideoDownloadProbe::default();
     let fallback = format!("/v1/videos/{video_id}/content");
-    let url = upstream::build_dynamic_url(
+    let Ok(url) = upstream::build_dynamic_url(
         &target.account.base_url,
         "v1/videos",
         [video_id, "content"],
         None,
-    )
-    .ok()?;
+    ) else {
+        return probe;
+    };
+    probe.url = Some(fallback);
     if url_guard::assert_resolvable(&url, target.account.allow_private_network)
         .await
         .is_err()
     {
-        return Some(fallback);
+        return probe;
     }
     let Ok(mut headers) = upstream::build_headers(
         Endpoint::VideosContent,
         credential.secret.as_ref(),
         &HeaderMap::new(),
     ) else {
-        return Some(fallback);
+        return probe;
     };
     headers.remove(header::CONTENT_TYPE);
-    let resp = state
+    probe.sent = true;
+    let Ok(resp) = state
         .upstream
         .http_for(target.account.allow_private_network)
         .get(url.clone())
@@ -2557,7 +2593,11 @@ async fn probe_openai_video_download_url(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
+    else {
+        probe.url = None;
+        return probe;
+    };
+    probe.status = Some(resp.status().as_u16());
     if is_redirect_status(resp.status())
         && let Some(raw_loc) = resp
             .headers()
@@ -2568,9 +2608,9 @@ async fn probe_openai_video_download_url(
         && let Ok(resolved) = resolve_redirect_url(&url, raw_loc)
         && url_guard::assert_resolvable(&resolved, false).await.is_ok()
     {
-        return Some(resolved.to_string());
+        probe.url = Some(resolved.to_string());
     }
-    Some(fallback)
+    probe
 }
 
 /// 将上游响应中的顶层 `model` 字段改写回调用方使用的逻辑模型名。
@@ -3323,7 +3363,7 @@ fn missing_resource(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_resource_call(
+pub(super) fn record_resource_call(
     state: &SharedState,
     group_id: &str,
     endpoint: Endpoint,
@@ -3380,7 +3420,9 @@ fn record_resource_call_raw_code(
     usage: stream::UsageBreakdown,
     streaming: bool,
 ) {
-    state.recorder.record(RequestRecord {
+    // 资源归属不等于实际投递。本地查表、合成结果和缓存跳转保留原任务归属，
+    // 只有实际使用上游凭据的直连请求才有投递明细（连接失败也算一次）。
+    let mut record = RequestRecord {
         request_id: request_id.to_string(),
         started_at: started_unix,
         duration_ms: started.elapsed().as_millis() as i64,
@@ -3403,7 +3445,7 @@ fn record_resource_call_raw_code(
         effective_call_price: None,
         cheapest_call_price: None,
         dearest_call_price: None,
-        attempts: 1,
+        attempts: i64::from(credential.is_some()),
         queued_ms: 0,
         sticky_hit: false,
         sticky_kept: None,
@@ -3427,7 +3469,37 @@ fn record_resource_call_raw_code(
         key_label: credential.map(|k| k.label.clone()),
         effort_retries: 0,
         attempts_detail: Vec::new(),
-    });
+    };
+    if credential.is_some() {
+        let outcome = match error_code {
+            Some(CLIENT_GONE) => CLIENT_GONE,
+            Some(_) => "failed",
+            None if upstream_status.is_some_and(|s| (200..400).contains(&s))
+                && (http_status.is_success() || http_status.is_redirection()) =>
+            {
+                "ok"
+            }
+            None => "failed",
+        };
+        record.attempts_detail.push(AttemptRecord {
+            seq: 1,
+            target_id: record.target_id.clone(),
+            account_id: record.account_id.clone(),
+            upstream_model: record.upstream_model.clone(),
+            endpoint: record.endpoint.clone(),
+            started_at: record.started_at,
+            duration_ms: record.duration_ms,
+            outcome: outcome.into(),
+            error_code: record.error_code.clone(),
+            upstream_status: record.upstream_status,
+            effort: None,
+            // 固定资源只允许回到原账号，不参与调度的重试预算。
+            counts_against_budget: false,
+            key_id: record.key_id.clone(),
+            key_label: record.key_label.clone(),
+        });
+    }
+    state.recorder.record(record);
 }
 
 // =============================================================================

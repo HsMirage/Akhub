@@ -1232,6 +1232,17 @@ async fn async_image_tasks_are_polled_back_to_the_accepting_account() {
         Some(wired.account_id.as_str())
     );
     assert_eq!(record.error_code, None);
+    assert_eq!(record.attempts, 1);
+    assert_eq!(record.attempts_detail.len(), 1);
+    let attempt = &record.attempts_detail[0];
+    assert_eq!(attempt.seq, 1);
+    assert_eq!(attempt.account_id, record.account_id);
+    assert_eq!(attempt.target_id, record.target_id);
+    assert_eq!(attempt.key_id, record.key_id);
+    assert_eq!(attempt.upstream_status, Some(200));
+    assert_eq!(attempt.outcome, "ok");
+    assert_eq!(attempt.endpoint.as_deref(), Some("images_tasks"));
+    assert!(attempt.duration_ms <= record.duration_ms);
 
     let seen = upstream.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
@@ -1355,6 +1366,8 @@ async fn unknown_image_task_is_404_without_touching_upstream() {
     let record = wait_for_task_record(&akhub).await;
     assert_eq!(record.http_status, 404);
     assert_eq!(record.error_code.as_deref(), Some("image_task_not_found"));
+    assert_eq!(record.attempts, 0);
+    assert!(record.attempts_detail.is_empty());
     assert!(record.account_id.is_none());
     assert!(record.target_id.is_none());
 }
