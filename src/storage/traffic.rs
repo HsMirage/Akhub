@@ -57,7 +57,7 @@ impl Store {
         until: i64,
     ) -> Result<Traffic> {
         let mut stream = sqlx::query(
-            "SELECT r.attempts, r.sticky_hit, r.sticky_kept, r.sticky_freshness, r.account_id,
+            "SELECT r.attempts, r.selected_layer, r.sticky_hit, r.sticky_kept, r.sticky_freshness, r.account_id,
                     a.account_id AS first_id, r.http_status, r.error_code, r.first_token_ms,
                     r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens
              FROM request_records r
@@ -91,7 +91,9 @@ impl Store {
             }
             report.requests += 1;
             let attempts: i64 = row.try_get("attempts")?;
-            if attempts == 0 {
+            // 直连的资源轮询可能有模型、账号和尝试明细，却没有参加本次调度。
+            // 保留在原始请求量中，不计入分流、缓存或速度。
+            if attempts <= 0 || row.try_get::<Option<i64>, _>("selected_layer")?.is_none() {
                 continue;
             }
             report.dispatched += 1;
@@ -198,6 +200,7 @@ mod tests {
             r.group_id = Some("g".into());
             r.account_id = Some("final".into());
             r.attempts = 1;
+            r.selected_layer = Some(0);
             r.streaming = true;
             r.first_token_ms = Some(10);
             r.output_tps = Some(20.0);
@@ -221,6 +224,10 @@ mod tests {
         let mut local = make("local");
         local.attempts = 0;
         local.http_status = 403;
+        let mut poll = make("poll");
+        poll.selected_layer = None;
+        poll.endpoint = Some("videos_retrieve".into());
+        poll.attempts_detail = vec![attempt(1, "bound-video")];
         let mut other = make("other");
         other.group_id = Some("elsewhere".into());
         let mut past = make("old");
@@ -228,7 +235,7 @@ mod tests {
         let mut future = make("future");
         future.started_at = 2000;
         store
-            .insert_request_records(&[retried, kept, failed, local, other, past, future])
+            .insert_request_records(&[retried, kept, failed, local, poll, other, past, future])
             .await
             .unwrap();
         let result = store.model_traffic("g", model, 998, 1005).await.unwrap();
@@ -239,7 +246,7 @@ mod tests {
                 result.reused,
                 result.unbound_first
             ),
-            (4, 3, 1, 2)
+            (5, 3, 1, 2)
         );
         assert!(!result.capped);
         assert_eq!(result.reselected, 1);

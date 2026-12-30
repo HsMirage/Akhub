@@ -491,7 +491,7 @@ export function Requests({
       record.attempts_detail.at(-1)?.outcome ?? "",
       record.sticky_hit ? "是" : "否",
       record.sticky_kept == null ? "" : record.sticky_kept ? "是" : "否",
-      record.attempts === 0 ? "" : !record.sticky_hit && record.sticky_freshness != null ? "是" : "否",
+      record.attempts === 0 || record.selected_layer == null ? "" : !record.sticky_hit && record.sticky_freshness != null ? "是" : "否",
     ]);
     const csv = [header, ...rows]
       .map((row) => row.map(csvCell).join(","))
@@ -1008,7 +1008,7 @@ export function Requests({
                       <td className="cell-dim">{formatDuration(record.duration_ms)}</td>
                       <td className="cell-dim" style={{ fontSize: 12 }}>
                         <span className="row" style={{ gap: 6 }}>
-                          {notDispatched && "未投递"}
+                          {notDispatched && (record.http_status >= 200 && record.http_status < 400 && !record.error_code ? "本地完成" : "未投递")}
                           {!notDispatched && record.sticky_hit &&
                             (record.sticky_kept === false ? (
                               <Badge tone="warn">粘性未保持</Badge>
@@ -1043,7 +1043,8 @@ export function Requests({
                             record.sticky_freshness == null &&
                             record.attempts === 1 &&
                             record.queued_ms === 0 &&
-                            "直达"}
+                            (record.selected_layer != null ? "直达" :
+                              record.attempts_detail.length ? "原资源直连" : "缺投递明细")}
                         </span>
                       </td>
                       <td className="mono cell-dim" style={{ fontSize: 12 }}>

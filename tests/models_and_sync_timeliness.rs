@@ -145,6 +145,71 @@ async fn list_gemini_models(akhub: &Akhub) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn model_list_never_transfers_an_alias_when_its_owner_loses_access() {
+    let (hub, client) = spawn_admin().await;
+    let up = FakeUpstream::spawn().await;
+    for (name, model) in [("a", "z-name"), ("b", "a-name")] {
+        common::wire_target(
+            &hub,
+            common::TargetSpec::new(
+                name,
+                &up.base_url,
+                Protocol::OpenAiChat,
+                model,
+                "shared-raw",
+                50,
+            ),
+        )
+        .await;
+    }
+    let cfg = hub.state.config.current();
+    let group = cfg.group_by_id(&hub.group_id).unwrap();
+    let owner = group.find_model("shared-raw").unwrap();
+    let listing = akhub::gateway::models::listable_model_names_by_model(&hub.state, group);
+    assert!(listing[&owner.model.name].contains(&"shared-raw".to_string()));
+    let target = &owner.targets[0];
+    let keys = hub.state.runtime.credentials.current();
+    let key = &keys.keys_of(&target.account.id)[0];
+    for _ in 0..2 {
+        hub.state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &target.account.id,
+                    key_id: Some(&key.credential_digest),
+                    target_id: &target.target.id,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::KeyInvalid, None);
+    }
+    let names = list_openai_models(&hub).await;
+    assert_eq!(names.len(), 1);
+    assert!(!names.iter().any(|s| s == "shared-raw"));
+    assert_eq!(names, list_gemini_models(&hub).await);
+    let actual = client
+        .get(format!("{}/admin/api/logical-models", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let models = actual["data"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for model in models {
+        assert_eq!(model["aliases"], json!([]));
+        assert_eq!(model["listed"], model["name"] == names[0]);
+    }
+    assert_eq!(up.requests(), 0);
+}
+
+#[tokio::test]
 async fn stopped_accounts_hide_models_and_aliases_from_downstream_lists() {
     let (akhub, client) = spawn_admin().await;
     let upstream_a = FakeUpstream::spawn().await;

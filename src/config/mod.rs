@@ -699,10 +699,14 @@ fn build_with_account_models(
             }));
     }
 
-    // 同名冲突时主名优先，其次先创建的逻辑模型优先；避免一个别名覆盖掉
-    // 另一个真正的逻辑模型。
-    let mut claimed: std::collections::HashSet<String> =
-        models.iter().map(|model| model.name.clone()).collect();
+    // 每个分组独立分配名称。同组内主名优先，其次是先创建的逻辑模型。
+    let mut claimed = HashMap::<String, std::collections::HashSet<String>>::new();
+    for model in &models {
+        claimed
+            .entry(model.group_id.clone())
+            .or_default()
+            .insert(model.name.clone());
+    }
     let mut models_by_group: HashMap<String, HashMap<String, Arc<LogicalModelView>>> =
         HashMap::new();
     for model in models {
@@ -718,7 +722,8 @@ fn build_with_account_models(
         let mut aliases = aliases_by_model.remove(&model.id).unwrap_or_default();
         aliases.sort();
         aliases.dedup();
-        aliases.retain(|alias| claimed.insert(alias.clone()));
+        let names = claimed.get_mut(&model.group_id).expect("已收集本组主名");
+        aliases.retain(|alias| names.insert(alias.clone()));
         let exposed = exposed_by_model.remove(&model.id).unwrap_or(false);
         models_by_group
             .entry(model.group_id.clone())
@@ -872,6 +877,46 @@ mod tests {
         );
         assert!(group.find_model("gpt-5.6-sol-openai").is_some());
         assert!(group.find_model("gpt-5.6-sol-azure").is_none());
+    }
+
+    #[test]
+    fn upstream_aliases_are_unique_within_their_own_group_only() {
+        let config = build(
+            1,
+            vec![group("g1", "d1"), group("g2", "d2"), group("g3", "d3")],
+            vec![
+                account("a1", "g1", 0),
+                account("a2", "g2", 0),
+                account("a3", "g3", 0),
+            ],
+            vec![
+                model("m1", "g1", "local-a"),
+                model("m2", "g2", "local-b"),
+                model("m3", "g3", "glm-4.6"),
+                model("m4", "g1", "other-a"),
+                model("m5", "g3", "other-c"),
+            ],
+            vec![
+                target("t1", "m1", "a1"),
+                target("t2", "m2", "a2"),
+                target("t3", "m3", "a3"),
+                target("t4", "m4", "a1"),
+                target("t5", "m5", "a3"),
+            ],
+        );
+        for (id, expected) in [("g1", "m1"), ("g2", "m2"), ("g3", "m3")] {
+            let g = config.group_by_id(id).unwrap();
+            let winner = g.find_model("glm-4.6").expect("本组的主名或别名必须可用");
+            assert_eq!(winner.model.id, expected);
+            assert_eq!(winner.model.group_id, id);
+            assert_eq!(
+                g.models
+                    .values()
+                    .filter(|m| m.exposed_names().iter().any(|n| n == "glm-4.6"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ import {
   IconSun,
 } from "./components/Icons";
 import type { Overview as OverviewData, UpdateStatus } from "./lib/types";
-import { formatUpdatedAgo } from "./lib/format";
+import { accountNeedsAttention, formatUpdatedAgo } from "./lib/format";
 import { Gate } from "./pages/Gate";
 import { Overview } from "./pages/Overview";
 
@@ -337,13 +337,7 @@ function Console({
   // 实时异常徽标：在侧边栏直接提示冷却/失效/倍率异常的账号与目标数量。
   const issues: Partial<Record<Route, number>> = data
     ? {
-        accounts: data.accounts.filter(
-          (a) =>
-            a.enabled &&
-            (a.health.status !== "active" ||
-              a.multiplier_status === "multiplier_unknown" ||
-              a.multiplier_status === "multiplier_stale"),
-        ).length,
+        accounts: data.accounts.filter(accountNeedsAttention).length,
         targets: Object.entries(data.overview.target_status).reduce(
           (sum, [status, count]) => ["active", "disabled", "missing_model"].includes(status)
             ? sum : sum + count,

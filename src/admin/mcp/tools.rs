@@ -208,7 +208,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<GroupPage>(
             "akhub_models",
-            "查看指定分组的模型、启用状态和候选数。",
+            "查看指定分组的模型、可用主备账号数与 API 站点数。同一站点的多个账号可能同时受故障影响。",
             true,
             false,
         ),
@@ -220,7 +220,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<TrafficQuery>(
             "akhub_traffic",
-            "按模型对照近期真实首选、无绑定首选、复用、最终成功、读缓存比例、首字延迟及输出速度。capped 表示仅取最近两万条。",
+            "按模型对照首选、无绑定首选、复用、成功、读缓存比例、首字延迟及输出速度。requests 包含所有原始记录，dispatched 和分流指标排除本地查询、资源直连和任务轮询。capped 表示仅取最近两万条。",
             true,
             false,
         ),
@@ -232,7 +232,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<GroupPage>(
             "akhub_cost",
-            "查看分组近 24 小时成功用量和历史可比报价。关闭明细时只统计 UTC 当天。",
+            "查看分组近 24 小时成功调度的用量和可比报价，排除任务轮询和本地查询。关闭明细时只统计 UTC 当天。",
             true,
             false,
         ),
@@ -459,7 +459,7 @@ impl Handler {
                 limit: args.limit,
             },
             |m| {
-                let (primary, backup) = resources::available_accounts(&self.state, g, m);
+                let (primary, backup, origins) = resources::available_accounts(&self.state, g, m);
                 json!({
                     "id": m.model.id,
                     "model": label(&m.model.name),
@@ -468,6 +468,7 @@ impl Handler {
                     "targets": m.targets.len(),
                     "available_primary_accounts": primary,
                     "available_backup_accounts": backup,
+                    "available_api_origins": origins,
                 })
             },
         )
@@ -564,6 +565,10 @@ impl Handler {
             "first_token_ms": r.first_token_ms,
             "duration_ms": r.duration_ms,
             "attempts": r.attempts,
+            "scheduled": r.attempts > 0 && r.selected_layer.is_some(),
+            "all_candidates_disabled": r.attempts == 0 && r.error_code.as_deref() == Some("no_eligible_target")
+              && r.filter_summary.as_deref().and_then(|s|s.strip_prefix("已停用×"))
+                .and_then(|n|n.parse::<usize>().ok()).is_some_and(|count|count>0),
             "effort_retries": r.effort_retries,
             "upstream_status": r.upstream_status,
             "sticky_kept": r.sticky_kept,

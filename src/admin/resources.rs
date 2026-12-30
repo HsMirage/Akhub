@@ -504,6 +504,8 @@ fn group_alerts(
             text: "显式绑定的下游 Sub2API 分组未命中，本组已停调".to_string(),
         });
     }
+    let mut price_eligible = HashSet::new();
+    let mut account_limits: HashMap<&str, Multiplier> = HashMap::new();
     let mut call_blocked = std::collections::BTreeSet::new();
     let mut down_blocked = std::collections::BTreeSet::new();
     for (model_name, model) in &view.models {
@@ -513,6 +515,11 @@ fn group_alerts(
             }
             let eff_limit =
                 down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
+            // 账号的宽限期按各模型实际使用的最高上限判断。价格过滤结果也用于下方的可用性统计。
+            account_limits
+                .entry(&target.account.id)
+                .and_modify(|cur| *cur = (*cur).max(eff_limit))
+                .or_insert(eff_limit);
             let effective = multipliers.effective(&target.account, eff_limit, now);
             if effective.status.is_usable() && effective.value <= eff_limit {
                 if crate::routing::check_call_price_limit(
@@ -530,6 +537,8 @@ fn group_alerts(
                     .is_some()
                 {
                     down_blocked.insert(format!("{} / {model_name}", target.account.name));
+                } else if model.is_exposed() {
+                    price_eligible.insert(target.target.id.as_str());
                 }
             }
         }
@@ -562,26 +571,9 @@ fn group_alerts(
         });
     }
 
-    // 账号维度：硬停与倍率问题都会让整个分组掉能力，所以按账号去重后再报。
-    // 计算每个账号在本组各模型下的最大适用上限（考虑独立图片/视频倍率），避免宽限期误判。
-    let mut account_limits: HashMap<&str, Multiplier> = HashMap::new();
-    for (model_name, model) in &view.models {
-        for target in &model.targets {
-            if !target.account.enabled {
-                continue;
-            }
-            let eff_limit =
-                down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
-            account_limits
-                .entry(target.account.id.as_str())
-                .and_modify(|cur| {
-                    if eff_limit > *cur {
-                        *cur = eff_limit;
-                    }
-                })
-                .or_insert(eff_limit);
-        }
-    }
+    // 同一账号的密钥和倍率状态只汇总一次。
+    let pool = state.runtime.credentials.current();
+    let mut partial_keys = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let (mut hard_stopped, mut stale, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     for target in view.models.values().flat_map(|m| m.targets.iter()) {
@@ -599,48 +591,52 @@ fn group_alerts(
             crate::multiplier::Status::Known => {}
         }
         let account = state.runtime.health.account(&target.account.id);
-        // 多 Key 之后"账号被硬停"要看最严重的那把 Key：一把 Key 失效不再等于
-        // 整个账号不可用（§4.2.1）。
-        let pool = state.runtime.credentials.current();
-        let keys = pool.keys_of(&target.account.id);
-        if keys.is_empty() {
-            hard_stopped.push(format!("{}（没有可用的 API Key）", target.account.name));
-            continue;
-        }
+        let mut enabled = 0usize;
         let mut invalid = 0usize;
         let mut quota = 0usize;
-        for key in keys.iter().filter(|key| key.enabled) {
+        for key in pool
+            .keys_of(&target.account.id)
+            .iter()
+            .filter(|key| key.enabled)
+        {
+            enabled += 1;
             let key_state = state.runtime.health.key(&crate::credential::credential_id(
                 &key.account_id,
                 &key.credential_digest,
             ));
-            if key_state.key_invalid() {
-                invalid += 1;
-            } else if key_state.quota_exhausted() {
-                quota += 1;
+            match key_state.status() {
+                crate::health::TargetStatus::KeyInvalid => invalid += 1,
+                crate::health::TargetStatus::QuotaExhausted => quota += 1,
+                _ => {}
             }
         }
-        let enabled = keys.iter().filter(|key| key.enabled).count();
-        if invalid == enabled {
-            hard_stopped.push(format!(
-                "{}（全部 {} 把 Key 失效）",
-                target.account.name, enabled
-            ));
-        } else if invalid > 0 {
-            hard_stopped.push(format!(
-                "{}（{} 把 Key 失效）",
-                target.account.name, invalid
-            ));
-        } else if quota == enabled {
-            hard_stopped.push(format!("{}（全部 Key 额度耗尽）", target.account.name));
-        } else if quota > 0 {
-            hard_stopped.push(format!(
-                "{}（{} 把 Key 额度耗尽）",
-                target.account.name, quota
-            ));
+        let name = &target.account.name;
+        if enabled == 0 {
+            hard_stopped.push(format!("{name}（没有启用的 API Key）"));
         } else if account.quota_exhausted() {
-            hard_stopped.push(format!("{}（账号总额度耗尽）", target.account.name));
+            hard_stopped.push(format!("{name}（账号总额度耗尽）"));
+        } else if invalid + quota > 0 {
+            let detail = match (invalid, quota) {
+                (n, 0) => format!("{n} 把 Key 失效"),
+                (0, n) => format!("{n} 把 Key 额度耗尽"),
+                (i, q) => format!("{i} 把 Key 失效、{q} 把额度耗尽"),
+            };
+            let alert = format!("{name}（{detail}）");
+            if invalid + quota == enabled {
+                hard_stopped.push(alert);
+            } else {
+                partial_keys.push(alert);
+            }
         }
+    }
+    if !partial_keys.is_empty() {
+        alerts.push(GroupAlertDto {
+            level: "warn",
+            text: format!(
+                "部分 Key 暂不可用，仍有其他 Key 可选：{}",
+                partial_keys.join("、")
+            ),
+        });
     }
     if !hard_stopped.is_empty() {
         alerts.push(GroupAlertDto {
@@ -675,7 +671,6 @@ fn group_alerts(
     let mut normal_total = 0usize;
     let mut normal_usable = 0usize;
     let mut backup_takeover_models: Vec<String> = Vec::new();
-    let pool = state.runtime.credentials.current();
     for (model_name, model) in &view.models {
         let mut model_normal_total = 0usize;
         let mut model_normal_usable = 0usize;
@@ -683,29 +678,26 @@ fn group_alerts(
         for target in &model.targets {
             total += 1;
             let enabled = target.account.enabled && target.target.enabled;
-            let eff_limit =
-                down_view.effective_multiplier_limit_for_target(group, target, model_name, now);
-            let effective = multipliers.effective(&target.account, eff_limit, now);
-            let multiplier_ok = effective.status.is_usable() && effective.value <= eff_limit;
             let account = state.runtime.health.account(&target.account.id);
             let target_state = state.runtime.health.target(&target.target.id);
             // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
             // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
-            let health_active = pool
-                .keys_of(&target.account.id)
-                .iter()
-                .filter(|key| key.enabled)
-                .any(|key| {
-                    let key_state = state.runtime.health.key(&crate::credential::credential_id(
-                        &key.account_id,
-                        &key.credential_digest,
-                    ));
-                    matches!(
-                        target_state.status(&account, Some(&key_state)),
-                        crate::health::TargetStatus::Active
-                    )
-                });
-            let usable = enabled && multiplier_ok && health_active;
+            let usable = price_eligible.contains(target.target.id.as_str())
+                && pool
+                    .keys_of(&target.account.id)
+                    .iter()
+                    .filter(|key| key.enabled)
+                    .any(|key| {
+                        let key_state =
+                            state.runtime.health.key(&crate::credential::credential_id(
+                                &key.account_id,
+                                &key.credential_digest,
+                            ));
+                        matches!(
+                            target_state.status(&account, Some(&key_state)),
+                            crate::health::TargetStatus::Active
+                        )
+                    });
             if usable {
                 total_usable += 1;
             }
@@ -1635,15 +1627,11 @@ fn account_health_from_parts(
 
     let key_enabled = keys.iter().filter(|key| key.enabled).count();
     let key_total = keys.len();
-    let worst_key = keys
-        .iter()
-        .filter(|key| key.enabled)
-        .max_by_key(|key| rank(key.status))
-        .map(|key| key.status);
+    let key_status = best_key.as_ref().map(|key| key.status());
 
     for (model_name, target) in account_targets {
         let target_state = state.runtime.health.target(&target.target.id);
-        let status = target_state.status(&health, best_key.as_deref()).as_str();
+        let status = target_health(&target_state, &health, best_key.as_deref()).as_str();
         *targets.entry(status).or_insert(0usize) += 1;
         // 只记第一个最严重的原因，避免列出十几条同样的话。
         if rank(status) > worst.map(rank).unwrap_or(0) {
@@ -1656,9 +1644,11 @@ fn account_health_from_parts(
         "disabled"
     } else if key_enabled == 0 {
         "no_key"
-    } else if worst_key == Some("key_invalid") {
+    } else if key_status == Some(crate::health::TargetStatus::KeyInvalid) {
         "key_invalid"
-    } else if worst_key == Some("quota_exhausted") {
+    } else if health.quota_exhausted()
+        || key_status == Some(crate::health::TargetStatus::QuotaExhausted)
+    {
         "quota_exhausted"
     } else {
         worst.unwrap_or("active")
@@ -1672,6 +1662,9 @@ fn account_health_from_parts(
                 .filter(|key| key.enabled && key.status == "key_invalid")
                 .count()
         )),
+        "quota_exhausted" if health.quota_exhausted() => {
+            Some("账号总额度耗尽，等待上游恢复".to_string())
+        }
         "quota_exhausted" => Some(format!(
             "有 {} 把 Key 额度耗尽，等待上游恢复时间",
             keys.iter()
@@ -1812,7 +1805,7 @@ pub fn effective_target_status_for_model(
     // 取账号内状态最好的那把 Key：只要还有一把能把请求送出去，这个目标就算
     // 可用，不能被某一把坏 Key 拖成不可用（§4.2.1）。
     let key = best_key_state(state, &target.account.id);
-    match health.status(&account, key.as_deref()) {
+    match target_health(&health, &account, key.as_deref()) {
         crate::health::TargetStatus::KeyInvalid => "key_invalid",
         crate::health::TargetStatus::NoKey => "no_key",
         crate::health::TargetStatus::QuotaExhausted => "quota_exhausted",
@@ -1825,6 +1818,18 @@ pub fn effective_target_status_for_model(
             "multiplier_stale"
         }
         crate::health::TargetStatus::Active => "active",
+    }
+}
+
+/// 后台展示要求至少有一把启用的凭据。健康注册表自身允许跳过凭据检查。
+fn target_health(
+    target: &crate::health::TargetState,
+    account: &crate::health::AccountState,
+    best_key: Option<&crate::health::KeyState>,
+) -> crate::health::TargetStatus {
+    match best_key {
+        Some(key) => target.status(account, Some(key)),
+        None => crate::health::TargetStatus::NoKey,
     }
 }
 
@@ -4291,6 +4296,8 @@ pub struct LogicalModelDto {
     pub dispatch_targets: usize,
     /// 搜索、筛选和模型管理只需要映射关系，不必加载评分和全部动态状态。
     pub targets: Vec<TargetRef>,
+    /// 与下游模型列表一致，排除被同名主模型占用或当前不可用的别名。
+    pub aliases: Vec<String>,
     /// 是否会出现在 `/v1/models` 中。
     pub listed: bool,
 }
@@ -4348,7 +4355,7 @@ pub async fn update_logical_model(
         .ok_or_else(|| AdminError::not_found("逻辑模型不存在"))?;
     let model = &view.model;
     let listed = crate::gateway::models::listable_model_names_by_model(&state, group_view)
-        .contains_key(&model.name);
+        .remove(&model.name);
     Ok(Json(LogicalModelDto {
         id: model.id.clone(),
         group_id: model.group_id.clone(),
@@ -4357,7 +4364,8 @@ pub async fn update_logical_model(
         call_price_limit: model.call_price_limit,
         effective_call_price_limit: model.effective_call_price_limit(&group_view.group),
         dispatch_targets: view.targets.len(),
-        listed,
+        listed: listed.is_some(),
+        aliases: listed.into_iter().flatten().skip(1).collect(),
         targets: view
             .targets
             .iter()
@@ -4434,7 +4442,7 @@ pub async fn list_logical_models(
                         .map(|g| crate::gateway::models::listable_model_names_by_model(&state, g))
                         .unwrap_or_default()
                 })
-                .contains_key(&model.name);
+                .remove(&model.name);
             LogicalModelDto {
                 id: model.id.clone(),
                 group_id: model.group_id.clone(),
@@ -4445,7 +4453,8 @@ pub async fn list_logical_models(
                     .group_by_id(&model.group_id)
                     .and_then(|g| model.effective_call_price_limit(&g.group)),
                 dispatch_targets: view.targets.len(),
-                listed,
+                listed: listed.is_some(),
+                aliases: listed.into_iter().flatten().skip(1).collect(),
                 targets: view
                     .targets
                     .iter()
@@ -5074,7 +5083,7 @@ fn pause_reason(
     let account = state.runtime.health.account(&target.account_id);
     let health = state.runtime.health.target(&target.id);
     let key = best_key_state(state, &target.account_id);
-    match health.status(&account, key.as_deref()) {
+    match target_health(&health, &account, key.as_deref()) {
         crate::health::TargetStatus::Active => {
             // 参与调度也可能因为倍率、按次上限或下游售价门控被拦，这里把原因补上。
             multiplier_pause_reason(state, group, logical_model, logical_model_name, view)
@@ -5937,6 +5946,7 @@ pub(super) fn routing_projection(
                 .is_some_and(|r| r.share > 0.0 && r.pause_reason.is_none())
     };
     let active = model.targets.iter().filter(in_pool).map(|t| rank(t)).max();
+    let mut origins = HashSet::new();
     let mut shares = std::collections::BTreeMap::<&str, (f64, f64)>::new();
     for t in model
         .targets
@@ -5945,6 +5955,7 @@ pub(super) fn routing_projection(
         .filter(|t| Some(rank(t)) == active)
     {
         let row = &rows[t.target.id.as_str()];
+        origins.insert(crate::multiplier::refresh::site_key(&t.account.base_url));
         let x = shares.entry(&t.account.id).or_default();
         x.0 += row.share;
         x.1 += row.projected_share.unwrap_or_default();
@@ -5963,19 +5974,22 @@ pub(super) fn routing_projection(
         .collect::<Vec<_>>();
     Ok(json!({
         "revision":cfg.version,"priority":active.map(|r|r.1),
-        "backup":active.map(|r|!r.0),"total":count,"items":items,
+        "backup":active.map(|r|!r.0),"total":count,"api_origins":origins.len(),"items":items,
         "current_weights":group.group.weights,"proposed_weights":proposed
     }))
 }
 
-/// 对模型的当前可选账号去重，按主用和备用分别返回。复用调度页的暂停判定，
+/// 按主用、备用账号和 API 站点去重，只返回数量。复用调度页的暂停判定，
 /// 具体请求的能力、配额和临时负载仍由实际调度处理。
 pub(super) fn available_accounts(
     state: &SharedState,
     group: &GroupView,
     model: &LogicalModelView,
-) -> (usize, usize) {
-    let (mut normal, mut backup) = (HashSet::new(), HashSet::new());
+) -> (usize, usize, usize) {
+    if !model.is_exposed() {
+        return (0, 0, 0);
+    }
+    let (mut normal, mut backup, mut origins) = (HashSet::new(), HashSet::new(), HashSet::new());
     for t in &model.targets {
         if pause_reason(
             state,
@@ -5987,6 +6001,7 @@ pub(super) fn available_accounts(
         )
         .is_none()
         {
+            origins.insert(crate::multiplier::refresh::site_key(&t.account.base_url));
             if t.account.is_backup {
                 backup.insert(&t.account.id);
             } else {
@@ -5994,7 +6009,7 @@ pub(super) fn available_accounts(
             }
         }
     }
-    (normal.len(), backup.len())
+    (normal.len(), backup.len(), origins.len())
 }
 
 /// 供受限接口复用管理页同层评分，不把完整的后台 DTO 直接交给客户端。

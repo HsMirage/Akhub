@@ -1,4 +1,5 @@
 import {
+  accountNeedsAttention,
   computeEffectiveCallPrice,
   csvCell,
   formatAttemptOutcome,
@@ -13,6 +14,17 @@ import {
 function equal(actual: unknown, expected: unknown) {
   if (actual !== expected) throw new Error(`expected ${expected}, got ${actual}`);
 }
+
+const badKey = {enabled: true, status: "key_invalid"};
+const available = {
+  enabled: true, multiplier_status: "known" as const,
+  health: { status: "active", keys: [{enabled: true, status: "active"}, badKey] },
+};
+equal(accountNeedsAttention(available), true);
+equal(accountNeedsAttention({ ...available, enabled: false }), false);
+badKey.enabled = false;
+equal(accountNeedsAttention(available), false);
+equal(accountNeedsAttention({ ...available, multiplier_status: "multiplier_stale" }), true);
 
 equal(statusTone(200, "upstream_protocol_error"), "danger");
 equal(statusTone(200, "client_gone"), "warn");
@@ -43,6 +55,9 @@ equal(routingFailure({ ...failed, attempts_detail: [], upstream_status: null }),
 equal(routingFailure({ ...failed, attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
 equal(routingFailure({ ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
 equal(routingFailure({ ...failed, attempts: 1, upstream_status: null, attempts_detail: [{ upstream_status: null }] })?.label, "无上游状态码");
+const stopped = { ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null };
+equal(routingFailure({ ...stopped, filter_summary: "已停用×2" })?.label, "候选均已停用");
+equal(routingFailure({ ...stopped, filter_summary: "已停用×2,冷却中×1" })?.label, "未尝试上游");
 const rejected = routingFailure({ ...failed, upstream_status: 404, attempts_detail: [{ upstream_status: 404 }, { upstream_status: 404 }] });
 equal(rejected?.label, "上游 404");
 equal(rejected?.detail.includes("404 × 2"), true);

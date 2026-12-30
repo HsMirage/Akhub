@@ -114,7 +114,7 @@ function TargetList({
   const [intraSort, setIntraSort] = useState<"default" | "call_price_asc" | "call_price_desc">(
     "default",
   );
-  const [onlyIssues, setOnlyIssues] = useState(false);
+  const [availability, setAvailability] = useState<"all" | "issues" | "unlisted">("all");
   /**
    * 已展开的模型卡片。
    *
@@ -140,11 +140,19 @@ function TargetList({
   const highlightId = params.get("target");
   const [highlight, setHighlight] = useState<string | null>(highlightId);
   const focusedModel = data.models.find((m) => m.id === params.get("model"));
+  const unlistedGroup = params.get("unlisted");
+  useEffect(() => {
+    if (!unlistedGroup || focusedModel || highlightId) return;
+    setQuery("");
+    setGroupFilter(unlistedGroup);
+    setBillingFilter("all");
+    setAvailability("unlisted");
+  }, [unlistedGroup, focusedModel?.id, highlightId]);
   useEffect(() => {
     if (!focusedModel || highlightId) return;
     setGroupFilter(focusedModel.group_id);
     setBillingFilter("all");
-    setOnlyIssues(false);
+    setAvailability("all");
     setQuery(focusedModel.name);
   }, [focusedModel?.id, focusedModel?.name, focusedModel?.group_id, highlightId]);
 
@@ -176,7 +184,7 @@ function TargetList({
     setQuery("");
     setGroupFilter("all");
     setBillingFilter("all");
-    setOnlyIssues(false);
+    setAvailability("all");
     // 筛选复位与展开都要先渲染一帧，行才会真的在 DOM 里。
     const scrollTimer = window.setTimeout(() => {
       document
@@ -258,20 +266,7 @@ function TargetList({
             ) + 1,
           share: item.target.share,
         }));
-        const aliases = [
-          ...new Set(
-            resolved
-              .filter(
-                ({ target, account }) =>
-                  target.enabled &&
-                  account?.enabled !== false &&
-                  account?.hide_original !== true &&
-                  target.upstream_model !== model.name,
-              )
-              .map(({ target }) => target.upstream_model),
-          ),
-        ].sort((a, b) => a.localeCompare(b, "zh-CN"));
-
+        const aliases = model.aliases;
         return {
           model,
           groupName: group?.name ?? model.group_id,
@@ -363,10 +358,11 @@ function TargetList({
       ) {
         return false;
       }
-      if (!onlyIssues) return true;
+      if (availability === "unlisted") return !entry.model.listed;
+      if (availability !== "issues") return true;
       return entry.targets.some(({ target, account }) => targetHasIssue(target, account));
     });
-  }, [entries, groupFilter, billingFilter, onlyIssues, deferredQuery]);
+  }, [entries, groupFilter, billingFilter, availability, deferredQuery]);
 
   const targetTotal = useMemo(
     () => entries.reduce((sum, entry) => sum + entry.targets.length, 0),
@@ -497,14 +493,16 @@ function TargetList({
                 <option value="call_price_asc">按单次价从低到高</option>
                 <option value="call_price_desc">按单次价从高到低</option>
               </select>
-              <label className="filter-toggle">
-                <input
-                  type="checkbox"
-                  checked={onlyIssues}
-                  onChange={(event) => setOnlyIssues(event.target.checked)}
-                />
-                只看异常
-              </label>
+              <select
+                className="select toolbar-select"
+                value={availability}
+                aria-label="按模型状态筛选"
+                onChange={(event) => setAvailability(event.target.value as typeof availability)}
+              >
+                <option value="all">全部状态</option>
+                <option value="issues">只看异常</option>
+                <option value="unlisted">只看未上架</option>
+              </select>
               <span className="toolbar-spacer" />
               {visible.length > 0 && (
                 <Button

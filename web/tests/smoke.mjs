@@ -94,7 +94,17 @@ try {
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
   await checkMcp(page, base, directory);
+  await post(`/accounts/${account.id}`, { enabled: false }, "PATCH");
   await page.goto(`${base}/admin#/groups`);
+  await page.reload();
+  await page.getByRole("link", { name: "1 个未上架" }).click();
+  await page.waitForURL(/targets\?unlisted=/);
+  await page.locator(".routing-model-block").first().waitFor();
+  assert.equal(await page.getByLabel("按分组筛选").inputValue(), group.group.id);
+  assert.equal(await page.getByLabel("按模型状态筛选").inputValue(), "unlisted");
+  await post(`/accounts/${account.id}`, { enabled: true }, "PATCH");
+  await page.goto(`${base}/admin#/groups`);
+  await page.reload();
   await page.getByRole("button", { name: "新建分组", exact: true }).first().click();
   const drawer = page.getByRole("dialog", { name: "新建分组", exact: true });
   await drawer.waitFor();
@@ -132,7 +142,7 @@ try {
   await groupEdit.getByText("预览账号分流", { exact: true }).click();
   await groupEdit.locator(".routing-comparison").waitFor();
   assert((await groupEdit.locator(".routing-comparison").innerText()).includes("100.0%"));
-  await groupEdit.getByText(/近 1 小时实际投递/).waitFor();
+  await groupEdit.getByText(/近 1 小时实际调度/).waitFor();
   await groupEdit.locator(".routing-comparison").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&

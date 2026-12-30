@@ -521,6 +521,7 @@ export interface LogicalModel {
   effective_call_price_limit?: string | null;
   dispatch_targets: number;
   targets: TargetRef[];
+  aliases: string[];
   /** 是否会出现在 /v1/models 中。 */
   listed: boolean;
 }
@@ -1128,6 +1129,7 @@ export interface RoutingProjection {
   revision: number;
   priority: number | null;
   backup: boolean | null;
+  api_origins: number;
   total: number;
   items: { account_id: string; current: number; proposed: number }[];
   current_weights: SchedulingWeights;

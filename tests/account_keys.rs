@@ -1904,3 +1904,123 @@ async fn resource_pinned_multi_key_429_never_switches_to_another_key() {
         "应在原凭据冷却结束后使用原 Key 重试：{histogram:?}"
     );
 }
+
+async fn admin_read(hub: &Akhub, path: &str) -> Value {
+    let cookie = format!(
+        "akhub_session={}",
+        hub.state.sessions.create("test").unwrap()
+    );
+    reqwest::Client::new()
+        .get(format!("{}/admin/api/{path}", hub.base_url))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn partial_key_failures_warn_without_claiming_the_account_is_stopped() {
+    use akhub::health::{Caller, Outcome};
+    let hub = spawn_akhub().await;
+    let upstream = FakeUpstream::spawn().await;
+    let id = wire_account_with_keys(
+        &hub,
+        "双凭据",
+        &upstream.base_url,
+        &[KeySpec::new("k1", "sk-bad"), KeySpec::new("k2", "sk-ok")],
+        50,
+    )
+    .await;
+    let digest = key_digest(&hub, &id, "sk-bad");
+    let cfg = hub.state.config.current();
+    let group = cfg.group_by_id(&hub.group_id).unwrap();
+    let target = &group.models[MODEL].targets[0].target.id;
+    for _ in 0..2 {
+        hub.state
+            .runtime
+            .health
+            .try_admit(
+                Caller {
+                    account_id: &id,
+                    key_id: Some(&digest),
+                    target_id: target,
+                },
+                Limits::default(),
+                0,
+            )
+            .unwrap()
+            .settle(Outcome::KeyInvalid, None);
+    }
+    let group_path = format!("groups/{}", hub.group_id);
+    let response = admin_read(&hub, &group_path).await;
+    let alerts = response["alerts"].as_array().unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a["level"] == "warn" && a["text"].as_str().unwrap().contains("失效")),
+        "{alerts:?}"
+    );
+    assert!(
+        alerts
+            .iter()
+            .all(|a| !a["text"].as_str().unwrap().contains("硬停"))
+    );
+    let account = admin_read(&hub, &format!("accounts/{id}")).await;
+    assert_eq!(account["health"]["status"], "active");
+    assert_eq!(account["health"]["targets"]["active"], 1);
+    assert_eq!(chat(&hub, plain_body("still usable")).await.status(), 200);
+    assert_eq!(upstream.requests_with_key("sk-bad"), 0);
+
+    // 最后一把凭据额度耗尽后，混合故障确实会停调。
+    let good_digest = key_digest(&hub, &id, "sk-ok");
+    hub.state
+        .runtime
+        .health
+        .try_admit(
+            Caller {
+                account_id: &id,
+                key_id: Some(&good_digest),
+                target_id: target,
+            },
+            Limits::default(),
+            0,
+        )
+        .unwrap()
+        .settle(Outcome::QuotaExhausted { retry_after: None }, None);
+    let stopped = admin_read(&hub, &group_path).await;
+    assert!(stopped["alerts"].as_array().unwrap().iter().any(|a| {
+        let s = a["text"].as_str().unwrap();
+        a["level"] == "danger" && s.contains("硬停") && s.contains("失效") && s.contains("额度耗尽")
+    }));
+}
+
+#[tokio::test]
+async fn all_disabled_keys_are_excluded_from_the_admin_share_and_preview() {
+    let hub = spawn_akhub().await;
+    let upstream = FakeUpstream::spawn().await;
+    let account = wire_account_with_keys(
+        &hub,
+        "停用凭据",
+        &upstream.base_url,
+        &[KeySpec::new("k", "sk-disabled")],
+        50,
+    )
+    .await;
+    set_key_enabled(&hub, &account, 0, false).await;
+    let targets = admin_read(&hub, "targets").await;
+    let row = &targets["data"][0];
+    assert_eq!(row["status"], "no_key");
+    assert_eq!(row["share"], 0.0);
+    let path = format!(
+        "groups/{}/routing-preview?model={MODEL}&multiplier=20&reliability=20&cache_hit=20&throughput=20&first_token=20",
+        hub.group_id
+    );
+    let projection = admin_read(&hub, &path).await;
+    assert_eq!(projection["total"], 0);
+    assert_eq!(upstream.requests(), 0);
+}

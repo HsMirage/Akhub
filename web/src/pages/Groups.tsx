@@ -107,6 +107,14 @@ export function Groups({
     return map;
   }, [data.accounts]);
 
+  const unlisted = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of data.models) {
+      if (!m.listed && m.dispatch_targets > 0) counts.set(m.group_id, (counts.get(m.group_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [data.models]);
+
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return data.groups.filter((group) => {
@@ -285,6 +293,12 @@ export function Groups({
                           <Badge tone={group.dispatch_targets > 0 ? "success" : "neutral"}>
                             {group.logical_models} / {group.dispatch_targets}
                           </Badge>
+                          {unlisted.has(group.id) && (
+                            <div><a className="link-button" href={`#/targets?unlisted=${encodeURIComponent(group.id)}`}
+                              title="查看有调度目标、但下游模型列表中不可见的型号">
+                              {unlisted.get(group.id)} 个未上架
+                            </a></div>
+                          )}
                         </td>
                         <td>
                           <GroupAlerts alerts={group.alerts} />

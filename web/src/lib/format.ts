@@ -1,5 +1,13 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
-import type { AttemptRecord, Limits, RequestRecord } from "./types";
+import type { Account, AccountKeyHealth, AttemptRecord, Limits, RequestRecord } from "./types";
+
+/** 可用的账号也可能有个别密钥需要处理。侧栏和列表共用同一筛选条件。 */
+export function accountNeedsAttention(a: Pick<Account, "enabled" | "multiplier_status"> & {
+  health: { status: string; keys: Pick<AccountKeyHealth, "enabled" | "status">[] };
+}) {
+  return a.enabled && (a.health.status !== "active" || a.multiplier_status !== "known" ||
+    a.health.keys.some((k) => k.enabled && k.status !== "active"));
+}
 
 /** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */
 export function multiplierProblem(error: string) {
@@ -25,6 +33,7 @@ export function multiplierProblem(error: string) {
 /** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
 export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
   attempts_detail: Pick<AttemptRecord, "upstream_status">[];
+  filter_summary?: string | null;
 }): { label: string; detail: string } | null {
   if (record.http_status !== 503 ||
       (record.error_code !== "upstream_exhausted" && record.error_code !== "no_eligible_target")) return null;
@@ -34,6 +43,10 @@ export function routingFailure(record: Pick<RequestRecord, "http_status" | "erro
       return { label: `末次上游 ${record.upstream_status}`, detail: "仅记录了最后一次上游状态，缺少逐次明细。" };
     }
     if (record.attempts !== 0) return null;
+    const allDisabled = /^已停用×([1-9]\d*)$/.exec(record.filter_summary ?? "");
+    if (record.error_code === "no_eligible_target" && allDisabled) {
+      return { label: "候选均已停用", detail: `该型号的 ${allDisabled[1]} 条候选都已停用，请核对分组和型号，或联系管理员确认账号状态。` };
+    }
     return { label: "未尝试上游", detail: "请求在投递前停止。请查看候选过滤原因，核对账号启用状态、冷却和价格限制。" };
   }
 

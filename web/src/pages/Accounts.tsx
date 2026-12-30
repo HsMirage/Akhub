@@ -17,6 +17,7 @@ import {
   PROTOCOL_LABELS,
 } from "../lib/types";
 import {
+  accountNeedsAttention,
   formatLimits,
   formatRelative,
   formatStaleFor,
@@ -274,17 +275,7 @@ export function Accounts({
         if (statusFilter === "disabled" && account.enabled) return false;
         if (statusFilter === "normal" && account.is_backup) return false;
         if (statusFilter === "backup" && !account.is_backup) return false;
-        if (
-          statusFilter === "unhealthy" &&
-          !(
-            account.enabled &&
-            (account.health.status !== "active" ||
-              account.multiplier_status === "multiplier_unknown" ||
-              account.multiplier_status === "multiplier_stale")
-          )
-        ) {
-          return false;
-        }
+        if (statusFilter === "unhealthy" && !accountNeedsAttention(account)) return false;
         return true;
       }),
     [data.accounts, groupFilter, protocolFilter, statusFilter, deferredSearch, overdue],
@@ -1609,8 +1600,9 @@ function AccountHealthBadge({
   // 未分配账号的"正常"是预期状态，但它是**不干活**的账号：绿色圆点会让人以为
   // 它正在服务流量。这里降成中性，并让徽标本身说清"还没分配"（§4.2.3）。
   const inactive = unassigned && health.status === "active";
-  const tone = inactive ? "neutral" : (tones[health.status] ?? "neutral");
-  const label = inactive ? "未分配" : (labels[health.status] ?? health.status);
+  const partial = health.status === "active" && health.keys.some((k) => k.enabled && k.status !== "active");
+  const tone = inactive ? "neutral" : partial ? "warn" : (tones[health.status] ?? "neutral");
+  const label = inactive ? "未分配" : partial ? "部分 Key 异常" : (labels[health.status] ?? health.status);
   // 不可用目标的计数只在有问题的显示，正常时不占版面。
   const unhealthy = Object.entries(health.targets)
     .filter(([status]) => status !== "active")

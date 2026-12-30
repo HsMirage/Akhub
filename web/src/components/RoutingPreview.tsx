@@ -20,7 +20,7 @@ export function RoutingPreview({ group, data, weights }: {
   const [error, setError] = useState("");
   const models = useMemo(() => data.models
     .filter((m) => m.group_id === group.id && m.enabled)
-    .sort((a, b) => b.dispatch_targets - a.dispatch_targets || a.name.localeCompare(b.name)),
+    .sort((a, b) => Number(b.listed) - Number(a.listed) || b.dispatch_targets - a.dispatch_targets || a.name.localeCompare(b.name)),
     [data.models, group.id]);
   const accounts = useMemo(() => new Map(data.accounts.map((a) => [a.id, a.name])), [data.accounts]);
   const model = (models.find((m) => m.name === choice) ?? models[0])?.name;
@@ -68,7 +68,7 @@ export function RoutingPreview({ group, data, weights }: {
         <>
           <Field label="预览模型">{(id) => (
             <select className="select" id={id} value={model} onChange={(e) => setChoice(e.target.value)}>
-              {models.map((m) => <option key={m.id} value={m.name}>{m.name}</option>)}
+              {models.map((m) => <option key={m.id} value={m.name}>{m.name}{m.listed ? "" : " · 未上架"}</option>)}
             </select>
           )}</Field>
           <div aria-live="polite">
@@ -77,13 +77,21 @@ export function RoutingPreview({ group, data, weights }: {
                 <span role="alert">{error}</span>
                 <Button size="sm" onClick={() => setRefresh((v) => v + 1)}>重试</Button>
               </div>
-            ) : !result ? "正在计算…" : result.total === 0 ? "暂无可选线路，请检查账号状态和价格门控。" : (
+            ) : !result ? "正在计算…" : result.total === 0 ? (
+              <div className="row">
+                <span>暂无可选线路，请检查账号、密钥和价格限制。</span>
+                <Button size="sm" variant="ghost" onClick={() => setRefresh((v) => v + 1)}>重新计算</Button>
+              </div>
+            ) : (
               <>
                 <div className="routing-preview-meta">
                   <Badge tone={result.backup ? "warn" : "neutral"}>{result.backup ? "备用接管" : "主用"} · 优先级 {result.priority}</Badge>
-                  <span>{result.total} 个账号</span>
+                  <span>{result.total} 个账号 · {result.api_origins} 个上游站点</span>
                   <Button size="sm" variant="ghost" onClick={() => setRefresh((v) => v + 1)}>重新计算</Button>
                 </div>
+                {result.total > 1 && result.api_origins === 1 && (
+                  <p className="settings-note"><Badge tone="warn">共用上游</Badge> 这些账号使用同一站点。如果站点故障，切换账号也可能失败。</p>
+                )}
                 <table className="routing-comparison">
                   <thead><tr><th>账号</th><th>近 1h</th><th>当前预计</th><th>调整后</th><th>变化</th></tr></thead>
                   <tbody>
@@ -101,7 +109,7 @@ export function RoutingPreview({ group, data, weights }: {
                   </tbody>
                 </table>
                 <p className="settings-note">
-                  {traffic ? `近 1 小时实际投递 ${traffic.dispatched} 次，沿用绑定 ${traffic.reused} 次。首选占比只算 ${traffic.unbound_first} 次未命中绑定的首次投递，其中 ${traffic.reselected} 次为重新选路。历史值含当时可用的其他层。${traffic.capped ? "仅统计最近两万条。" : ""}`
+                  {traffic ? `近 1 小时实际调度 ${traffic.dispatched} 次，沿用绑定 ${traffic.reused} 次。首选占比只算 ${traffic.unbound_first} 次未命中绑定的首次投递，其中 ${traffic.reselected} 次为重新选路。历史值含当时可用的其他层。${traffic.capped ? "仅统计最近两万条。" : ""}`
                     : !enabled ? "未保存请求记录，无法比较历史首选。" : trafficError || "正在读取首选记录…"}
                 </p>
                 <p className="settings-note">{result.total === 1 ? "只有一个可选账号，单独调整权重不会改变分配。" : "变化单位为百分点。仅显示当前首选层，其他优先级和备用账号按需接管。"}{result.total > result.items.length && " 列出调整后占比最高的 50 个账号。"}</p>

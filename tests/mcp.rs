@@ -476,6 +476,7 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
     let model = &coverage["result"]["structuredContent"]["items"][0];
     assert_eq!(model["available_primary_accounts"], 3);
     assert_eq!(model["available_backup_accounts"], 1);
+    assert_eq!(model["available_api_origins"], 1);
     let x = lab
         .call(
             token,
@@ -487,6 +488,8 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
     assert_eq!(preview["total"], 2, "{x}");
     assert_eq!(preview["priority"], 20);
     assert_eq!(preview["backup"], false);
+    assert_eq!(preview["api_origins"], 1);
+    assert!(!x.to_string().contains(&up.base_url));
     let rows = preview["items"].as_array().unwrap();
     assert!(rows[0]["proposed"].as_f64().unwrap() > rows[0]["current"].as_f64().unwrap());
     for key in ["proposed", "current"] {
@@ -516,6 +519,57 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
             .status(),
         400
     );
+}
+
+#[tokio::test]
+async fn mcp_distinguishes_disabled_routes_from_failed_upstream_calls() {
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    let target = wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "disabled",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "demo",
+            10,
+        ),
+    )
+    .await;
+    lab.admin(
+        reqwest::Method::PATCH,
+        &format!("accounts/{}", target.account_id),
+    )
+    .json(&json!({"enabled":false}))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let response = lab
+        .http
+        .post(format!("{}/v1/chat/completions", lab.base))
+        .bearer_auth(&lab.hub.key)
+        .json(&json!({"model":"demo","messages":[{"role":"user","content":"local-only"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    lab.hub.state.recorder.flush().await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let report = lab
+        .call(token, "akhub_requests", json!({"model":"demo"}))
+        .await;
+    let row = &report["result"]["structuredContent"]["items"][0];
+    assert_eq!(row["error_code"], "no_eligible_target");
+    assert_eq!(row["all_candidates_disabled"], true);
+    assert_eq!(row["scheduled"], false);
+    assert_eq!(row["attempts"], 0);
+    assert!(row["first_account_id"].is_null());
+    assert!(!report.to_string().contains("local-only"));
+    assert_eq!(up.requests(), 0);
 }
 
 #[tokio::test]
