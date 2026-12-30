@@ -631,12 +631,6 @@ pub async fn refresh_catalog(
         .await
 }
 
-fn catalog_keys(keys: &[AccountKeyRow]) -> impl Iterator<Item = (&str, &[u8])> {
-    keys.iter()
-        .filter(|k| k.enabled)
-        .map(|k| (k.id.as_str(), k.sealed_key.as_slice()))
-}
-
 /// 只比较决定上游目录来源的配置，避免其他账号的编辑中断同步。
 async fn verified_catalog_account(
     tx: &mut ConfigTx,
@@ -652,8 +646,9 @@ async fn verified_catalog_account(
         || account.allow_private_network != current.allow_private_network
         || account.group_id != current.group_id
         || !account.same_pricing_source(&current)
-        || !catalog_keys(&fetched.source_keys)
-            .eq(catalog_keys(&tx.list_account_key_rows(&account.id).await?))
+        || !tx
+            .enabled_keys_match(&account.id, &fetched.source_keys)
+            .await?
     {
         bail!("同步期间账号配置或凭据已改变，已丢弃旧目录");
     }

@@ -978,6 +978,21 @@ impl ConfigTx {
         read_account_keys(self.conn(), account_id).await
     }
 
+    /// 上游查询结束后在写事务内确认启用凭据和顺序没有改变。
+    pub(crate) async fn enabled_keys_match(
+        &mut self,
+        account_id: &str,
+        original: &[AccountKeyRow],
+    ) -> Result<bool> {
+        fn enabled(rows: &[AccountKeyRow]) -> impl Iterator<Item = (&str, &[u8])> {
+            rows.iter()
+                .filter(|row| row.enabled)
+                .map(|row| (row.id.as_str(), row.sealed_key.as_slice()))
+        }
+        let current = self.list_account_key_rows(account_id).await?;
+        Ok(enabled(original).eq(enabled(&current)))
+    }
+
     /// 记录账号上次完成模型同步的时间。与目录更新一起提交。
     pub(crate) async fn touch_model_sync(&mut self, account_id: &str, at: i64) -> Result<()> {
         sqlx::query("UPDATE upstream_accounts SET model_synced_at = ? WHERE id = ?")

@@ -15,7 +15,7 @@ use super::{Entry, Registry, Status, probe};
 use crate::domain::{Account, MultiplierMode};
 use crate::security::Cipher;
 use crate::storage::Store;
-use crate::storage::store::MultiplierSnapshotRow;
+use crate::storage::store::{AccountKeyRow, MultiplierSnapshotRow};
 use crate::upstream::UpstreamClient;
 
 /// 刷新失败后的退避阶梯（§11.3）。
@@ -125,7 +125,12 @@ impl Scheduler {
             }
             let step = BACKOFF[(*level as usize).min(BACKOFF.len() - 1)];
             *level = level.saturating_add(1);
-            step
+            // 网络超时后按正常刷新周期封顶，避免站点恢复仍要等半个小时。
+            if permanent {
+                step
+            } else {
+                step.min(self.interval.max(BACKOFF[0]))
+            }
         };
         self.due
             .insert(account_id.to_string(), now + jitter(account_id, wait));
@@ -437,7 +442,7 @@ pub(crate) async fn run_round_with_gate<'a>(
                 tracing::warn!(
                     account = account.name,
                     error = %sanitized,
-                    "倍率刷新失败，保留最后已知值并进入宽限期"
+                    "倍率刷新失败，已按上游拒绝原因和风险余量更新可用状态"
                 );
             }
         }
@@ -456,7 +461,8 @@ async fn refresh_one(
     base_unix: i64,
     round_started: Instant,
 ) -> Result<probe::Reading> {
-    let probed = probe_account(context, account).await;
+    let source_keys = context.store.list_account_key_rows(&account.id).await?;
+    let probed = probe_account(context, account, &source_keys).await;
     let finished_unix = base_unix.saturating_add(round_started.elapsed().as_secs() as i64);
     match probed {
         Ok(reading) => {
@@ -467,12 +473,13 @@ async fn refresh_one(
                 observed_at: reading.observed_at,
                 refreshed_at: finished_unix,
                 stale_since: None,
+                rejected: false,
                 last_error: None,
                 peak: reading.peak.clone(),
                 group: reading.group.clone(),
                 group_source: reading.group_source,
             };
-            persist(context, account, &entry, Status::Known).await?;
+            persist(context, account, &source_keys, &entry, Status::Known).await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -500,6 +507,8 @@ async fn refresh_one(
                     .as_ref()
                     .and_then(|entry| entry.stale_since)
                     .or(Some(finished_unix)),
+                rejected: error.is::<probe::BillingRejected>()
+                    || previous.as_ref().is_some_and(|entry| entry.rejected),
                 last_error: Some(sanitize(&error)),
                 peak: previous.as_ref().and_then(|entry| entry.peak.clone()),
                 // 失败时保留上一次判定出的分组：它是"这个旧倍率取自哪一档"的
@@ -507,7 +516,12 @@ async fn refresh_one(
                 group: previous.as_ref().and_then(|entry| entry.group.clone()),
                 group_source: previous.as_ref().and_then(|entry| entry.group_source),
             };
-            persist(context, account, &entry, Status::Stale).await?;
+            let status = if entry.rejected {
+                Status::Unknown
+            } else {
+                Status::Stale
+            };
+            persist(context, account, &source_keys, &entry, status).await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -545,8 +559,12 @@ pub async fn refresh_account_now(
 /// 对瞬态网络/超时/5xx 错误做一次 1.5 秒同轮重试，避免偶发抖动直接把高水位账号打进
 /// `multiplier_unknown`；对多 Key Sub2API 账号，若首把 Key 返回 401/403 则自动回退尝试
 /// 池内其余启用 Key，避免一把失效 Key 拖死整号倍率探测。
-async fn probe_account(context: &Context, account: &Account) -> Result<probe::Reading> {
-    let keys = account_api_keys(context, account).await?;
+async fn probe_account(
+    context: &Context,
+    account: &Account,
+    source_keys: &[AccountKeyRow],
+) -> Result<probe::Reading> {
+    let keys = account_api_keys(context, source_keys)?;
     let first_key = keys
         .first()
         .ok_or_else(|| anyhow::anyhow!("账号缺少 API Key，无法探测倍率"))?;
@@ -554,6 +572,7 @@ async fn probe_account(context: &Context, account: &Account) -> Result<probe::Re
         MultiplierMode::Manual => anyhow::bail!("手动倍率不需要探测"),
         MultiplierMode::Sub2Api => {
             let mut last_err = None;
+            let mut unconfirmed = None;
             for (index, api_key) in keys.iter().enumerate() {
                 match probe_with_transient_retry(|| {
                     probe::sub2api(
@@ -568,14 +587,21 @@ async fn probe_account(context: &Context, account: &Account) -> Result<probe::Re
                     Ok(reading) => return Ok(reading),
                     Err(err) => {
                         let auth_rejected = probe::is_permanent_error(&err);
-                        last_err = Some(err);
+                        // 只有所有启用凭据都明确受到拒绝才跳过宽限期。
+                        if err.is::<probe::BillingRejected>() {
+                            last_err = Some(err);
+                        } else {
+                            unconfirmed = Some(err);
+                        }
                         if !auth_rejected || index + 1 >= keys.len() {
                             break;
                         }
                     }
                 }
             }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Sub2API 倍率探测失败")))
+            Err(unconfirmed
+                .or(last_err)
+                .unwrap_or_else(|| anyhow::anyhow!("Sub2API 倍率探测失败")))
         }
         MultiplierMode::NewApi => {
             let Some((token, user_id)) = new_api_credentials(context, account).await? else {
@@ -607,15 +633,15 @@ where
         Ok(reading) => Ok(reading),
         Err(first_err) if !probe::is_permanent_error(&first_err) => {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            run().await.map_err(|_| first_err)
+            // 第二次可能已拿到明确的业务拒绝，不能用之前的超时覆盖。
+            run().await
         }
         Err(err) => Err(err),
     }
 }
 
 /// 读取账号全部启用中的非空 Key，按池顺序返回。
-async fn account_api_keys(context: &Context, account: &Account) -> Result<Vec<String>> {
-    let pool = context.store.list_account_key_rows(&account.id).await?;
+fn account_api_keys(context: &Context, pool: &[AccountKeyRow]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for row in pool.iter().filter(|row| row.enabled) {
         let plaintext = context.cipher.open(&row.sealed_key)?;
@@ -632,7 +658,8 @@ pub(crate) async fn account_api_key(
     context: &Context,
     account: &Account,
 ) -> Result<Option<String>> {
-    Ok(account_api_keys(context, account).await?.into_iter().next())
+    let rows = context.store.list_account_key_rows(&account.id).await?;
+    Ok(account_api_keys(context, &rows)?.into_iter().next())
 }
 
 /// 解析 New API 的（访问令牌, 用户 ID）：账号凭据优先，其次站点级凭据。
@@ -687,16 +714,17 @@ fn sanitize(error: &anyhow::Error) -> String {
 async fn persist(
     context: &Context,
     account: &Account,
+    source_keys: &[AccountKeyRow],
     entry: &Entry,
     status: Status,
 ) -> Result<()> {
     let mut tx = context.store.begin_config().await?;
     let current = tx.account(&account.id).await?;
-    if !current
-        .as_ref()
-        .is_some_and(|current| current.same_pricing_source(account))
+    if !current.as_ref().is_some_and(|current| {
+        current.same_pricing_source(account) && current.enabled == account.enabled
+    }) || !tx.enabled_keys_match(&account.id, source_keys).await?
     {
-        anyhow::bail!("倍率来源已改变，已丢弃旧探测结果");
+        anyhow::bail!("倍率来源、账号状态或凭据已改变，已丢弃旧探测结果");
     }
     let row = MultiplierSnapshotRow {
         account_id: account.id.clone(),
@@ -804,11 +832,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn temporary_outages_never_wait_longer_than_a_normal_cycle() {
+        let mut scheduler = Scheduler::new(Duration::from_secs(300));
+        let now = Instant::now();
+        for _ in 0..8 {
+            scheduler.record_with_kind("network", false, false, now);
+            scheduler.record_with_kind("denied", false, true, now);
+        }
+        assert!(scheduler.due["network"] <= now + Duration::from_secs(375));
+        assert!(scheduler.due["denied"] >= now + Duration::from_secs(1800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_reports_the_latest_error() {
+        let mut messages = ["timeout", "final refusal"].into_iter();
+        let err = probe_with_transient_retry(|| {
+            let msg = messages.next().unwrap();
+            async move { anyhow::bail!(msg) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "final refusal");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn failures_back_off_along_the_ladder_and_success_resets_it() {
         let mut scheduler = Scheduler::new(Duration::from_secs(300));
         let accounts = vec![account("auto", MultiplierMode::Sub2Api)];
 
-        for expected in BACKOFF {
+        for expected in BACKOFF.map(|d| d.min(Duration::from_secs(300))) {
             let now = Instant::now();
             scheduler.record("auto", false, now);
             // 退避时长内不该再探；过了就该探。
@@ -867,6 +919,7 @@ mod tests {
             observed_at: None,
             refreshed_at: 100,
             stale_since: Some(100),
+            rejected: false,
             last_error: Some("超时".into()),
             peak: None,
             group: None,
