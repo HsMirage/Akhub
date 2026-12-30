@@ -1,6 +1,6 @@
 /** 分组：调度硬边界，签发下游 Key。 */
 import { useEffect, useMemo, useState } from "react";
-import { api } from "../lib/api";
+import { api, type GroupInput } from "../lib/api";
 import presets from "../../../assets/scheduling-presets.json";
 import { RoutingPreview } from "../components/RoutingPreview";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
@@ -579,11 +579,19 @@ function GroupDrawer({
         weights: numericWeights,
       };
       if (editing) {
-        await api.updateGroup(group.id, {
-          ...basePayload,
-          downstream_group_id: downIdNum ?? 0,
-          downstream_group_name: downstreamGroupName.trim(),
-        });
+        // 以打开抽屉时的值判断用户编辑了哪些字段。刷新冲突后也不能把
+        // 旧的价格上限或调度预设当作本次改名的一部分写回。
+        const { weights: proposed, ...scalars } = basePayload;
+        const changes: Partial<GroupInput> = { ...scalars };
+        for (const field of Object.keys(scalars) as (keyof typeof scalars)[]) {
+          if (scalars[field] === group[field]) delete changes[field];
+        }
+        if (WEIGHT_FIELDS.some(({key}) => proposed[key] !== group.weights[key])) changes.weights = proposed;
+        if (downIdNum !== group.downstream_group_id) changes.downstream_group_id = downIdNum ?? 0;
+        if (downstreamGroupName.trim() !== (group.downstream_group_name ?? "")) {
+          changes.downstream_group_name = downstreamGroupName.trim();
+        }
+        if (Object.keys(changes).length) await api.updateGroup(group.id, changes);
         toast.success("分组已更新");
         await onSaved(null);
       } else {

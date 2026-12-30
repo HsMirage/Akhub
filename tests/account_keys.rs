@@ -1924,6 +1924,52 @@ async fn admin_read(hub: &Akhub, path: &str) -> Value {
 }
 
 #[tokio::test]
+async fn stale_account_edit_reports_a_conflict_before_validating_replaced_keys() {
+    let hub = spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    let id = wire_account_with_keys(
+        &hub,
+        "edited",
+        &up.base_url,
+        &[KeySpec::new("k", "old-test-key")],
+        50,
+    )
+    .await;
+    let path = format!("accounts/{id}");
+    let old = admin_read(&hub, &path).await;
+    let revision = hub.state.config.version();
+    let cookie = format!(
+        "akhub_session={}",
+        hub.state.sessions.create("test").unwrap()
+    );
+    let client = reqwest::Client::new();
+    let edit = || {
+        client
+            .patch(format!("{}/admin/api/{path}", hub.base_url))
+            .header("cookie", &cookie)
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", revision)
+    };
+    edit()
+        .json(&json!({"keys":[{"api_key":"new-test-key"}]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stale = edit()
+        .json(&json!({"name":"stale","keys":[{"id":old["keys"][0]["id"]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    assert!(stale.text().await.unwrap().contains("config_conflict"));
+    let current = admin_read(&hub, &path).await;
+    assert_ne!(current["keys"][0]["id"], old["keys"][0]["id"]);
+    assert_eq!(current["name"], "edited");
+}
+
+#[tokio::test]
 async fn partial_key_failures_warn_without_claiming_the_account_is_stopped() {
     use akhub::health::{Caller, Outcome};
     let hub = spawn_akhub().await;

@@ -2418,6 +2418,9 @@ pub async fn update_account(
     Path(id): Path<String>,
     Json(patch): Json<AccountPatch>,
 ) -> AdminResult<Json<AccountDto>> {
+    // 旧表单可能包含已换掉的凭据 ID。先明确提示刷新，避免把版本冲突误报为
+    // 密钥格式错误。实际提交仍在写事务内复核，防止校验期间发生并发修改。
+    admin.revision.check(state.config.version())?;
     let mut account = find_account(&state, &id).await?;
     let original_name = account.name.clone();
     let original_group_id = account.group_id.clone();

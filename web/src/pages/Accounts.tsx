@@ -2013,7 +2013,39 @@ function AccountDrawer({
     setScopeChangedNotice(null);
     try {
       if (editing) {
-        const updated = await api.updateAccount(account.id, payload);
+        // 从打开抽屉时的值生成差量。刷新配置后重试改名，不得回写其他人
+        // 已经改变的优先级、管理地址或整组凭据。
+        const changes: Partial<AccountInput> = { ...payload };
+        for (const field of [
+          "name", "group_id", "base_url", "management_url", "preferred_protocol",
+          "adaptive_protocol", "default_priority", "calibration", "multiplier_mode",
+          "manual_multiplier", "allow_private_network", "auto_sync", "hide_original",
+        ] as const) {
+          if (changes[field] === account[field]) delete changes[field];
+        }
+        if (changes.new_api_user_id === (account.new_api_user_id ?? "")) delete changes.new_api_user_id;
+        if (changes.limits) {
+          const merged = { ...changes.limits };
+          let touched = false;
+          for (const key of ["rpm", "tpm", "max_concurrency"] as const) {
+            if (merged[key] !== account.limits[key]) touched = true;
+            else if (liveAccount) merged[key] = liveAccount.limits[key];
+          }
+          if (touched) changes.limits = merged;
+          else delete changes.limits;
+        }
+        const originalPool = draftsToInputs(draftsFromKeys(account.keys));
+        if (JSON.stringify(changes.keys) === JSON.stringify(originalPool)) {
+          delete changes.keys;
+        } else if (liveAccount) {
+          const livePool = draftsToInputs(draftsFromKeys(liveAccount.keys));
+          if (JSON.stringify(livePool) !== JSON.stringify(originalPool) ||
+            liveAccount.keys.some((key, i) => key.digest_prefix !== account.keys[i]?.digest_prefix)) {
+            toast.error("其他会话也修改了密钥。请先保留草稿，再重新打开此账号核对密钥。");
+            return;
+          }
+        }
+        const updated = await api.updateAccount(account.id, changes);
         const syncedGroups = updated.synced_accounts
           ?.map((item) => item.group_name)
           .join("、");
@@ -2194,7 +2226,7 @@ function AccountDrawer({
               }
               hint={
                 syncSameName
-                  ? `同步至：${peerGroupNames}（启停、备用与优先级保持独立）。`
+                  ? `仅同步本次改动到${peerGroupNames}，启停、备用与优先级保持独立。`
                   : "仅修改当前账号。"
               }
             />

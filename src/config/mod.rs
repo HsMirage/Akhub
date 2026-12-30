@@ -351,6 +351,17 @@ pub enum Revision {
     Background,
 }
 
+impl Revision {
+    pub(crate) fn check(self, current: u64) -> Result<(), ConfigWriteError> {
+        if let Self::Expect(expected) = self
+            && expected != current
+        {
+            return Err(ConfigWriteError::Conflict { expected, current });
+        }
+        Ok(())
+    }
+}
+
 /// 配置写入的失败。
 #[derive(Debug)]
 pub enum ConfigWriteError {
@@ -510,11 +521,7 @@ impl AppState {
         let _switch = self.config.switch.lock().await;
         let mut tx = self.store.begin_config().await.map_err(internal)?;
         let current = tx.revision().await.map_err(internal)?;
-        if let Revision::Expect(expected) = revision
-            && expected != current
-        {
-            return Err(E::from(ConfigWriteError::Conflict { expected, current }));
-        }
+        revision.check(current)?;
         let before = if revision == Revision::Background {
             Some(tx.total_changes().await.map_err(internal)?)
         } else {
