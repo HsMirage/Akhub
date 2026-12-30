@@ -8076,7 +8076,11 @@ async fn sync_missing_prices_for_call(
             .queues
             .enter(&group.group.id, group.group.queue_capacity)
         else {
-            state.price_sync.trigger_background(state, &pending);
+            // 当前没有可用目标，即使不能排队也保留前台补价频率。
+            state
+                .price_sync
+                .sync_missing(state, &pending, Duration::ZERO)
+                .await;
             return;
         };
 

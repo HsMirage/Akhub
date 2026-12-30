@@ -9,9 +9,10 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::app::SharedState;
 use crate::config::Revision;
@@ -21,6 +22,8 @@ use crate::routing::MissingPriceSyncNeeds;
 pub const DEFAULT_DOWNSTREAM_COOLDOWN: Duration = Duration::from_secs(15);
 /// 上游单个账号按需价格同步默认冷却时间（单次拉取覆盖该账号全部模型报价）。
 pub const DEFAULT_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(30);
+/// 其他目标已能接单时，连续补价无变化的账号最多每 5 分钟探测一次。
+const BACKGROUND_COOLDOWN_CAP: Duration = Duration::from_secs(300);
 /// 单次推理请求在热路径上同步等待按需补价的上限时长。
 pub const DEFAULT_WAIT_CAP: Duration = Duration::from_secs(10);
 /// 单次请求最多并发触发按需补价的上游候选账号数量（已按正常号优先 + 优先级升序排列）。
@@ -39,6 +42,21 @@ struct SyncSlot {
     in_flight: Option<watch::Receiver<bool>>,
     last_finished: Option<Instant>,
     clear_gen: u64,
+    unchanged_streak: u32,
+}
+
+impl SyncSlot {
+    fn background_cooldown(&self, base: Duration) -> Duration {
+        // 第一次仍用短冷却。后续按 30、60、120、240、300 秒退避。
+        let exponent = self.unchanged_streak.saturating_sub(1).min(31);
+        base.saturating_mul(1 << exponent)
+            .min(BACKGROUND_COOLDOWN_CAP.max(base))
+    }
+
+    fn clear_cooldown(&mut self) {
+        self.last_finished = None;
+        self.unchanged_streak = 0;
+    }
 }
 
 #[derive(Default)]
@@ -115,7 +133,7 @@ impl Coordinator {
     pub fn clear_downstream_cooldown(&self) {
         let mut slot = crate::sync::lock(&self.downstream);
         slot.clear_gen = slot.clear_gen.wrapping_add(1);
-        slot.last_finished = None;
+        slot.clear_cooldown();
     }
 
     /// 清空指定账号的上游冷却（管理台手动同步/编辑账号后调用；保留在途槽位并推进代次）。
@@ -123,7 +141,7 @@ impl Coordinator {
         let mut state = crate::sync::lock(&self.upstream);
         if let Some(slot) = state.slots.get_mut(account_id) {
             slot.clear_gen = slot.clear_gen.wrapping_add(1);
-            slot.last_finished = None;
+            slot.clear_cooldown();
         }
     }
 
@@ -132,7 +150,7 @@ impl Coordinator {
         let mut state = crate::sync::lock(&self.upstream);
         state.global_clear_gen = state.global_clear_gen.wrapping_add(1);
         for slot in state.slots.values_mut() {
-            slot.last_finished = None;
+            slot.clear_cooldown();
         }
     }
 
@@ -155,7 +173,7 @@ impl Coordinator {
             .upstream_account_ids
             .iter()
             .filter_map(|account_id| {
-                self.ensure_upstream(state, account_id)
+                self.ensure_upstream(state, account_id, false)
                     .map(|rx| (account_id.clone(), rx))
             })
             .take(MAX_UPSTREAM_ACCOUNTS_PER_CALL)
@@ -201,7 +219,7 @@ impl Coordinator {
         }
     }
 
-    /// 非阻塞触发后台按需补价（例如备用目标已接管本次请求或队列已满，顺手补齐缺价目标）。
+    /// 已有可用目标，非阻塞地为其他目标补价。
     pub fn trigger_background(&self, state: &SharedState, needs: &MissingPriceSyncNeeds) {
         if state.runtime.is_shutting_down() {
             return;
@@ -212,7 +230,7 @@ impl Coordinator {
         let _started = needs
             .upstream_account_ids
             .iter()
-            .filter_map(|account_id| self.ensure_upstream(state, account_id))
+            .filter_map(|account_id| self.ensure_upstream(state, account_id, true))
             .take(MAX_UPSTREAM_ACCOUNTS_PER_CALL)
             .count();
     }
@@ -280,6 +298,7 @@ impl Coordinator {
         &self,
         state: &SharedState,
         account_id: &str,
+        background: bool,
     ) -> Option<watch::Receiver<bool>> {
         let cooldown = *crate::sync::lock(&self.upstream_cooldown);
         let (done_tx, rx, started_gen, started_global_gen) = {
@@ -287,17 +306,22 @@ impl Coordinator {
             if up.slots.len() > MAX_UPSTREAM_SLOTS {
                 up.slots.retain(|_, slot| {
                     slot.in_flight.is_some()
-                        || slot.last_finished.is_some_and(|at| at.elapsed() < cooldown)
+                        || slot
+                            .last_finished
+                            .is_some_and(|at| at.elapsed() < slot.background_cooldown(cooldown))
                 });
             }
             if let Some(existing) = up.slots.get(account_id) {
                 if let Some(rx) = &existing.in_flight {
                     return Some(rx.clone());
                 }
-                if existing
-                    .last_finished
-                    .is_some_and(|at| at.elapsed() < cooldown)
-                {
+                // 只剩缺价目标时仍按原来的短冷却尝试，不能被后台退避挡住。
+                let wait = if background {
+                    existing.background_cooldown(cooldown)
+                } else {
+                    cooldown
+                };
+                if existing.last_finished.is_some_and(|at| at.elapsed() < wait) {
                     return None;
                 }
             }
@@ -317,12 +341,13 @@ impl Coordinator {
         let account_id = account_id.to_string();
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            let _guard = UpstreamSlotGuard {
+            let mut guard = UpstreamSlotGuard {
                 upstream,
                 account_id: account_id.clone(),
                 done_tx,
                 started_gen,
                 started_global_gen,
+                updated: false,
             };
             let account = match state.store.account(&account_id).await {
                 Ok(Some(account)) if account.enabled => account,
@@ -368,12 +393,14 @@ impl Coordinator {
             .await
             {
                 Ok(report) => {
+                    // priced_models 不含按 Token 计价的模型，必须用实际写入数判断进展。
+                    guard.updated = report.updated_models > 0;
                     tracing::info!(
                         account = %account.name,
                         account_id = %account.id,
                         source = report.source,
                         updated = report.updated_models,
-                        priced = report.priced_models,
+                        priced_call_or_video = report.priced_models,
                         "真实调用触发按需同步上游账号价格完成"
                     );
                 }
@@ -416,6 +443,7 @@ struct UpstreamSlotGuard {
     done_tx: watch::Sender<bool>,
     started_gen: u64,
     started_global_gen: u64,
+    updated: bool,
 }
 
 impl Drop for UpstreamSlotGuard {
@@ -427,6 +455,11 @@ impl Drop for UpstreamSlotGuard {
             slot.in_flight = None;
             if global_match && slot.clear_gen == self.started_gen {
                 slot.last_finished = Some(Instant::now());
+                slot.unchanged_streak = if self.updated {
+                    0
+                } else {
+                    slot.unchanged_streak.saturating_add(1)
+                };
             }
         }
         let _ = self.done_tx.send(true);
@@ -484,6 +517,7 @@ mod tests {
                 done_tx: tx,
                 started_gen,
                 started_global_gen,
+                updated: false,
             };
             if clear_all {
                 coord.clear_all_upstream_cooldowns();
@@ -501,11 +535,58 @@ mod tests {
             let up = crate::sync::lock(&coord.upstream);
             let slot = up.slots.get(acc).expect("槽位应存在");
             assert!(slot.in_flight.is_none());
+            assert_eq!(slot.unchanged_streak, 0);
             assert!(
                 slot.last_finished.is_none(),
                 "旧任务退出不得重新挂回已被清除的上游冷却: {acc}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_prices_back_off_only_optional_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let coord = &state.price_sync;
+        let id = "unchanged";
+        let finish = |updated| {
+            let (done_tx, _) = watch::channel(false);
+            drop(UpstreamSlotGuard {
+                upstream: Arc::clone(&coord.upstream),
+                account_id: id.into(),
+                done_tx,
+                started_gen: 0,
+                started_global_gen: 0,
+                updated,
+            });
+        };
+        let background_secs = || {
+            crate::sync::lock(&coord.upstream).slots[id]
+                .background_cooldown(DEFAULT_UPSTREAM_COOLDOWN)
+                .as_secs()
+        };
+        for expected in [30, 60, 120, 240, 300, 300] {
+            finish(false);
+            assert_eq!(background_secs(), expected);
+        }
+        finish(true);
+        assert_eq!(background_secs(), 30);
+        finish(false);
+        finish(false);
+        assert_eq!(background_secs(), 60);
+
+        tokio::time::pause();
+        assert!(coord.ensure_upstream(&state, id, false).is_none());
+        tokio::time::advance(DEFAULT_UPSTREAM_COOLDOWN).await;
+        assert!(coord.ensure_upstream(&state, id, true).is_none());
+        // 需要立刻补价的请求可在 30 秒后发起。此时后台也能加入同一在途任务。
+        let rx = coord.ensure_upstream(&state, id, false).unwrap();
+        let joined = coord.ensure_upstream(&state, id, true).unwrap();
+        assert!(rx.same_channel(&joined));
+        coord.clear_upstream_cooldown(id);
+        assert_eq!(background_secs(), 30);
     }
 
     #[tokio::test]
@@ -525,9 +606,8 @@ mod tests {
                 up.slots.insert(
                     format!("acc-{i}"),
                     SyncSlot {
-                        in_flight: None,
                         last_finished: Some(Instant::now()),
-                        clear_gen: 0,
+                        ..Default::default()
                     },
                 );
             }
