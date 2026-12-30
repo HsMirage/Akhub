@@ -23,6 +23,10 @@ equal(multiplierProblem("上游分组已删除 (GROUP_DELETED): HTTP 403").label
 equal(multiplierProblem("上游分组已停用 (GROUP_DISABLED)").label, "上游分组已停用");
 equal(multiplierProblem("HTTP 401 (INVALID_API_KEY)").label, "上游密钥不可用");
 equal(multiplierProblem("HTTP 403").label, "计费接口拒绝访问");
+for (const path of ["billing", "timeout"]) {
+  equal(multiplierProblem(`探针返回 HTTP 403（GET https://test.invalid/${path}/v1/sub2api/billing）`).label, "计费接口拒绝访问");
+}
+equal(multiplierProblem("GET https://test.invalid/timeout/").label, "倍率刷新失败");
 equal(multiplierProblem("operation timed out").label, "计费接口超时");
 const failed = {
   http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,

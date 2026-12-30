@@ -209,6 +209,93 @@ async fn key_specific_rejection_does_not_block_a_healthy_key_or_overwrite_a_rota
 }
 
 #[tokio::test]
+async fn slow_billing_rejection_cannot_overwrite_a_newer_success_on_the_same_key() {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let route = Router::new().route(
+        "/v1/sub2api/billing",
+        get({
+            let calls = Arc::new(AtomicUsize::new(0));
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let seq = calls.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    if seq == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                        return (StatusCode::FORBIDDEN, Json(json!({"code":"GROUP_DELETED"})));
+                    }
+                    (StatusCode::OK, Json(billing(0.4)))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, route).await.unwrap();
+    });
+    let hub = spawn_akhub().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new("order", &url, CHAT, MODEL, MODEL, 50)
+            .multiplier(MultiplierMode::Sub2Api, "1"),
+    )
+    .await;
+    let account = hub
+        .state
+        .store
+        .account(&wired.account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let slow = tokio::spawn({
+        let state = hub.state.clone();
+        let account = account.clone();
+        async move { refresh::refresh_account_now(&state, &account).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    refresh::refresh_account_now(&hub.state, &account)
+        .await
+        .unwrap();
+    release.notify_one();
+    assert!(
+        slow.await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("已丢弃")
+    );
+    let saved = hub
+        .state
+        .store
+        .list_multiplier_snapshots()
+        .await
+        .unwrap()
+        .remove(0);
+    let current = hub.state.runtime.multipliers.view().effective(
+        &account,
+        Multiplier::ONE,
+        akhub::storage::now_unix(),
+    );
+    assert_eq!(saved.status, "known");
+    assert!(saved.last_error.is_none());
+    assert_eq!(current.status, Status::Known);
+    assert_eq!(current.value, Multiplier::parse("0.4").unwrap());
+    assert_eq!(saved.multiplier, current.value);
+}
+
+#[tokio::test]
 async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
     let broken = FakeUpstream::spawn().await;
     let healthy = FakeUpstream::spawn().await;

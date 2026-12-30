@@ -3,6 +3,7 @@ import type { AttemptRecord, Limits, RequestRecord } from "./types";
 
 /** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */
 export function multiplierProblem(error: string) {
+  error = error.replace(/https?:\/\/[^\s）]+/gi, "");
   if (error.includes("(GROUP_DELETED)")) {
     return { label: "上游分组已删除", hint: "在上游重新绑定可用分组并核实价格，再刷新倍率。重复刷新不会恢复已删除的分组。" };
   }
@@ -12,11 +13,11 @@ export function multiplierProblem(error: string) {
   if (/\((INVALID_API_KEY|API_KEY_DISABLED|API_KEY_EXPIRED)\)/.test(error)) {
     return { label: "上游密钥不可用", hint: "在上游检查密钥状态。更新此账号的密钥后刷新倍率。" };
   }
-  if (/timed out|timeout|超时/i.test(error)) {
-    return { label: "计费接口超时", hint: "系统会自动重试。若同站多个账号同时超时，先检查上游计费服务和网络。" };
-  }
   if (/HTTP (401|403)\b/.test(error)) {
     return { label: "计费接口拒绝访问", hint: "上游未提供明确原因。请核对密钥状态、分组权限和访问限制。" };
+  }
+  if (/timed out|timeout|超时/i.test(error)) {
+    return { label: "计费接口超时", hint: "系统会自动重试。若同站多个账号同时超时，先检查上游计费服务和网络。" };
   }
   return { label: "倍率刷新失败", hint: "检查管理地址与倍率来源，确认上游计费接口可用后重试。" };
 }

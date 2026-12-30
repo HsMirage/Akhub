@@ -2738,11 +2738,13 @@ pub async fn refresh_account_multiplier(
             reading
         }
         Err(error) => {
-            state.refresh.record_external(
-                &account.id,
-                false,
-                crate::multiplier::probe::is_permanent_error(&error),
-            );
+            if !error.is::<crate::multiplier::refresh::Superseded>() {
+                state.refresh.record_external(
+                    &account.id,
+                    false,
+                    crate::multiplier::probe::is_permanent_error(&error),
+                );
+            }
             let text = crate::security::redact::text(&error.to_string());
             audit_result(&state, &admin, "refresh_multiplier", &account.id, "failed").await;
             return Err(AdminError::new(
@@ -2973,11 +2975,13 @@ pub async fn refresh_all_multipliers(
                 }));
             }
             Err(error) => {
-                state.refresh.record_external(
-                    &account.id,
-                    false,
-                    crate::multiplier::probe::is_permanent_error(&error),
-                );
+                if !error.is::<crate::multiplier::refresh::Superseded>() {
+                    state.refresh.record_external(
+                        &account.id,
+                        false,
+                        crate::multiplier::probe::is_permanent_error(&error),
+                    );
+                }
                 failed.push(json!({
                     "account_id": account.id,
                     "name": account.name,

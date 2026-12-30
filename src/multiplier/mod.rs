@@ -255,6 +255,8 @@ fn grace_for(effective: Multiplier, limit: Multiplier) -> i64 {
 /// 全进程的倍率状态表。
 pub struct Registry {
     current: ArcSwap<HashMap<String, Entry>>,
+    /// 同一账号的并发刷新共享提交顺序，探测结束后可释放。
+    refresh_orders: Mutex<HashMap<String, std::sync::Weak<refresh::RefreshOrder>>>,
     systemic_until: AtomicI64,
     /// 每个自动来源账号**最近一次**刷新是否成功。
     ///
@@ -277,6 +279,7 @@ impl Registry {
     pub fn new() -> Self {
         Self {
             current: ArcSwap::from_pointee(HashMap::new()),
+            refresh_orders: Mutex::new(HashMap::new()),
             systemic_until: AtomicI64::new(0),
             outcomes: Mutex::new(HashMap::new()),
             refresh_interval: AtomicI64::new(DEFAULT_REFRESH_INTERVAL.as_secs() as i64),

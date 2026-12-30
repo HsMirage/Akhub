@@ -468,18 +468,17 @@ pub(crate) fn classify_stream_error(
         .and_then(serde_json::Value::as_str);
     // 调用方（如 Sniffer）可能已将展示用的 `message` 截断到 200 字符；
     // 优先合并原始 JSON payload 里的完整消息再做关键词匹配，避免长文案漏判。
+    let raw_messages = ["/error/message", "/response/error/message", "/message"].map(|path| {
+        root.and_then(|r| r.pointer(path))
+            .and_then(serde_json::Value::as_str)
+    });
     let mut full_message = message.to_string();
-    if let Some(r) = root {
-        for ptr in ["/error/message", "/response/error/message", "/message"] {
-            if let Some(text) = r.pointer(ptr).and_then(serde_json::Value::as_str)
-                && !text.is_empty()
-                && !full_message.contains(text)
-            {
-                if !full_message.is_empty() {
-                    full_message.push(' ');
-                }
-                full_message.push_str(text);
+    for text in raw_messages.iter().flatten().copied() {
+        if !text.is_empty() && !full_message.contains(text) {
+            if !full_message.is_empty() {
+                full_message.push(' ');
             }
+            full_message.push_str(text);
         }
     }
     let lower = full_message.to_ascii_lowercase();
@@ -613,16 +612,27 @@ pub(crate) fn classify_stream_error(
 
     // 上游能先回 200 再发送明确的拒绝或断流事件。仅认明确的上游标记，
     // 不把普通的 permission_error、内容审核或客户端鉴权失败当成上游账号停用。
-    let reason = lower.trim();
+    // 逐条匹配原始字段。脱敏可能替换掉消息开头，合并后的文本也不再有可靠的字段边界。
+    let has_reason = |matches: fn(&str) -> bool| {
+        raw_messages
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(message))
+            .any(|reason| matches(&reason.trim().to_ascii_lowercase()))
+    };
     if codes.iter().any(|c| c == "upstream_access_denied")
-        || reason == "upstream access forbidden"
-        || reason.starts_with("upstream access forbidden, please contact administrator")
+        || has_reason(|reason| {
+            reason == "upstream access forbidden"
+                || reason.starts_with("upstream access forbidden, please contact administrator")
+        })
     {
         return ErrorCode::UpstreamAccessDenied;
     }
     if codes.iter().any(|c| c == "upstream_connection_aborted")
-        || reason == "upstream http/2 stream failed"
-        || reason.starts_with("upstream stream interrupted, please resend the request")
+        || has_reason(|reason| {
+            reason == "upstream http/2 stream failed"
+                || reason.starts_with("upstream stream interrupted, please resend the request")
+        })
     {
         return ErrorCode::UpstreamConnectionAborted;
     }
@@ -1358,6 +1368,33 @@ mod tests {
         assert_eq!(value["id"], "task_1");
         assert!(!value.to_string().contains("private-channel"));
         assert!(!value.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn stream_classification_survives_redaction_of_the_message_prefix() {
+        let redactor = ErrorRedactor::new("Upstream", "https://test.invalid", "private-token");
+        for (message, expected) in [
+            (
+                "Upstream access forbidden, please contact administrator",
+                "upstream_access_denied",
+            ),
+            (
+                "Upstream HTTP/2 stream failed",
+                "upstream_connection_aborted",
+            ),
+        ] {
+            let data = json!({"type":"response.failed","response":{"status":"failed","error":{"message":message}}});
+            let raw = format!("event: response.failed\ndata: {data}\n\n");
+            let frame = private_error_frame(
+                raw.as_bytes(),
+                Protocol::OpenAiResponses,
+                "req_test",
+                &redactor,
+            );
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("Upstream"), "{text}");
+        }
     }
 
     #[test]

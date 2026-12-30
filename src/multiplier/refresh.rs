@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -208,6 +209,29 @@ pub struct Context {
     pub cipher: Cipher,
     pub upstream: UpstreamClient,
     pub registry: Arc<Registry>,
+}
+
+#[derive(Default)]
+pub(super) struct RefreshOrder {
+    started: AtomicU64,
+    published: tokio::sync::Mutex<u64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("已有更新的倍率刷新结果，已丢弃本次旧结果")]
+pub(crate) struct Superseded;
+
+impl Registry {
+    fn refresh_order(&self, account_id: &str) -> Arc<RefreshOrder> {
+        let mut orders = crate::sync::lock(&self.refresh_orders);
+        if let Some(order) = orders.get(account_id).and_then(std::sync::Weak::upgrade) {
+            return order;
+        }
+        orders.retain(|_, slot| slot.strong_count() > 0);
+        let order = Arc::new(RefreshOrder::default());
+        orders.insert(account_id.to_owned(), Arc::downgrade(&order));
+        order
+    }
 }
 
 /// 规范化上游站点标识（`scheme://host:port`），用于后台探测按站点限流与错峰。
@@ -425,6 +449,9 @@ pub(crate) async fn run_round_with_gate<'a>(
             in_flight.push(enqueue(next_account));
         }
         stats.attempted += 1;
+        if result.as_ref().is_err_and(|error| error.is::<Superseded>()) {
+            continue;
+        }
         stats.outcomes.push((account.id.clone(), result.is_ok()));
         if let Err(error) = result {
             stats.failed += 1;
@@ -461,10 +488,17 @@ async fn refresh_one(
     base_unix: i64,
     round_started: Instant,
 ) -> Result<probe::Reading> {
+    let order = context.registry.refresh_order(&account.id);
+    let sequence = order.started.fetch_add(1, Ordering::Relaxed) + 1;
     let source_keys = context.store.list_account_key_rows(&account.id).await?;
     let probed = probe_account(context, account, &source_keys).await;
     let finished_unix = base_unix.saturating_add(round_started.elapsed().as_secs() as i64);
-    match probed {
+    // 网络等待不占锁，换密后的新请求可以先完成。从读取旧状态直到落库和发布必须串行。
+    let mut published = order.published.lock().await;
+    if sequence <= *published {
+        return Err(Superseded.into());
+    }
+    let result = match probed {
         Ok(reading) => {
             let entry = Entry {
                 source_url: account.management_url().into(),
@@ -528,7 +562,9 @@ async fn refresh_one(
                 .record_outcome(&account.id, false, finished_unix);
             Err(error)
         }
-    }
+    };
+    *published = sequence;
+    result
 }
 
 /// 立即刷新一个账号并把结果写回（后台"刷新"按钮的同步路径）。

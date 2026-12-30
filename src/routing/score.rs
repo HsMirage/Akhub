@@ -627,15 +627,18 @@ impl Registry {
             } else {
                 row.samples.max(0) as f64
             };
-            // 兼容从 v26 升级上来的旧快照（perf_weight 与 last_success_at 均为 0）：
-            // 对健康且已有性能指标的行按 weight * success_rate 温和兜底；
-            // 对成功率低于 0.5 的历史故障行直接归零，升级后立即清出性能参照系。
+            // 总耗时也是成功记录，非流式请求可能只有这一项。保留成功率和
+            // 允许历史性能进入评分参照系是两件事，后者还需要满足健康门槛。
+            let has_performance = row.total_ms > 0.0
+                || row.first_token_ms > 0.0
+                || row.output_tps > 0.0
+                || row.cache_samples > 0;
             let (perf_weight, last_success_at) = if row.perf_weight > 0.0 || row.last_success_at > 0
             {
                 (row.perf_weight, row.last_success_at)
             } else if row.last_sample_at > 0
                 && row.success_rate >= DEGRADED_SUCCESS_THRESHOLD
-                && (row.first_token_ms > 0.0 || row.output_tps > 0.0)
+                && has_performance
             {
                 (
                     weight * row.success_rate.clamp(0.0, 1.0),
@@ -664,6 +667,7 @@ impl Registry {
                         // 即使历史平均值偏高，从未有过成功且已有可靠性样本时也不能凭空算出成功。
                         success_rate: if last_success_at == 0
                             && perf_weight == 0.0
+                            && !has_performance
                             && row.rated_weight.is_some_and(|weight| weight > 0.0)
                         {
                             0.0
@@ -3149,7 +3153,52 @@ mod tests {
         );
     }
 
-    /// **线上回归**：冷启动下连续失败的账号可靠性必须按贝叶斯收缩下降，不再伪装 0.60。
+    #[test]
+    fn total_time_preserves_success_evidence_across_restarts_and_a_failure() {
+        let dim = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: false,
+        };
+        let mut snapshot = perf_snapshot_row(
+            "target",
+            dim,
+            &Stats {
+                samples: 100,
+                weight: 100.0,
+                total_ms: 400.0,
+                last_sample_at: NOW,
+                ..Stats::default()
+            },
+            NOW,
+        );
+        snapshot.rated_weight = None;
+        let first = Registry::new();
+        first.restore(&[snapshot]);
+        assert!(first.stats("target", dim).is_perf_warm(NOW));
+        first.observe(
+            "target",
+            dim,
+            &Sample {
+                success: false,
+                kind: SampleKind::Rated,
+                first_token: None,
+                total: Duration::from_millis(10),
+                output_tokens: None,
+                cache_hit: None,
+                sticky_kept: false,
+            },
+            NOW + 1,
+        );
+        let before = first.stats("target", dim);
+        let after = Registry::new();
+        after.restore(&first.export(NOW + 2));
+        let restored = after.stats("target", dim);
+        assert!(before.success_rate > 0.8);
+        assert_eq!(restored.success_rate, before.success_rate);
+        assert!(!is_degraded(&restored, NOW + 2));
+    }
+
+    /// 冷启动下连续失败的账号可靠性必须随失败增加而下降。
     #[test]
     fn cold_failures_do_not_earn_a_reliability_bonus_or_borrow_a_healthy_protocol() {
         let sample = |success| Sample {
