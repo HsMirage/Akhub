@@ -167,7 +167,10 @@ pub struct ProfitAuditCounts {
     pub low_balance_count: usize,
     pub groups_checked: usize,
     pub accounts_checked: usize,
+    /// 同一分组的同一模型只计一次。
     pub active_models_checked: usize,
+    /// 分别检查价格和风险的已启用调度目标数。
+    pub active_targets_checked: usize,
 }
 
 /// 单条盈利或风控体检结果。
@@ -290,9 +293,14 @@ pub fn evaluate_with_balances(
     let balance_threshold = balance::normalize_threshold(balance_threshold_usd);
     let downstream_configured = !downstream_cfg.base_url.trim().is_empty();
     let downstream_enabled = downstream_cfg.enabled;
-    let downstream_stale = downstream_enabled
-        && (downstream_snap.groups.is_empty() || downstream_snap.is_stale(now_unix));
-    let cny_per_usd = if downstream_snap.groups.is_empty() {
+    // 停用定价校验后，内存里可能暂时还有上一份报价。
+    let has_downstream_groups = downstream_configured
+        && downstream_enabled
+        && downstream_snap.enabled
+        && !downstream_snap.groups.is_empty();
+    let downstream_stale =
+        downstream_enabled && (!has_downstream_groups || downstream_snap.is_stale(now_unix));
+    let cny_per_usd = if !has_downstream_groups {
         downstream_cfg.cny_per_usd
     } else {
         downstream_snap.cny_per_usd
@@ -330,6 +338,7 @@ pub fn evaluate_with_balances(
         groups_checked: 0,
         accounts_checked: 0,
         active_models_checked: 0,
+        active_targets_checked: 0,
     };
     let mut account_balances: Vec<AccountBalanceSnapshot> = Vec::new();
 
@@ -368,7 +377,6 @@ pub fn evaluate_with_balances(
     }
 
     let down_view = downstream::View::from_snapshot(downstream_snap.clone());
-    let has_downstream_groups = !downstream_snap.groups.is_empty();
 
     // 3. 逐分组体检（仅纳入至少含 1 个已启用账号的分组）。
     for group_view in &config.groups {
@@ -389,10 +397,16 @@ pub fn evaluate_with_balances(
             if !model_view.model.enabled {
                 continue;
             }
+            let mut counted = false;
             for target in &model_view.targets {
                 if !target.account.enabled || !target.target.enabled {
                     continue;
                 }
+                if !counted {
+                    counts.active_models_checked += 1;
+                    counted = true;
+                }
+                counts.active_targets_checked += 1;
                 targets_by_account
                     .entry(target.account.id.as_str())
                     .or_default()
@@ -545,7 +559,6 @@ pub fn evaluate_with_balances(
 
             let mut has_base_rate_unpriced_target = false;
             for (logical_name, target) in acc_targets {
-                counts.active_models_checked += 1;
                 let Some(dg) = dg else {
                     continue;
                 };
@@ -754,6 +767,10 @@ pub fn evaluate_with_balances(
             || counts.thin_margin_count > 0
             || counts.blind_spot_count > 0
             || counts.low_balance_count > 0
+            || !has_downstream_groups
+            || downstream_stale
+            || downstream_snap.last_error.is_some()
+            || counts.active_models_checked == 0
         {
             "warning"
         } else {
@@ -2238,6 +2255,8 @@ mod tests {
         );
 
         assert_eq!(report.health_status, "critical");
+        assert_eq!(report.counts.active_models_checked, 3);
+        assert_eq!(report.counts.active_targets_checked, 4);
         assert_eq!(report.counts.loss_count, 2);
         assert_eq!(report.counts.thin_margin_count, 1);
         assert_eq!(report.counts.cache_loss_count, 1);
@@ -3031,6 +3050,46 @@ mod tests {
     }
 
     #[test]
+    fn profit_health_requires_current_prices_and_enabled_models() {
+        let now = 1_700_000_000;
+        let a = make_account("a", Some("g"), "only", true, "0.5", false);
+        let group = make_group("g", "example", "1.0", true);
+        let config = RuntimeConfig {
+            version: 1,
+            groups: vec![Arc::new(GroupView {
+                group,
+                models: HashMap::new(),
+            })],
+        };
+        let mult_reg = multiplier::Registry::new();
+        let cfg = down_cfg(true);
+        let snap = downstream::Snapshot::from_groups_for_test(
+            &cfg,
+            vec![down_group(
+                1,
+                "example",
+                "1.0",
+                vec![("m", token_quote("2", "8", None, None))],
+            )],
+            now,
+        );
+        for settings in [cfg, down_cfg(false), downstream::Config::default()] {
+            let report = evaluate(
+                &config,
+                std::slice::from_ref(&a),
+                &mult_reg.view(),
+                &settings,
+                &snap,
+                10.0,
+                now,
+            );
+            assert_eq!(report.counts.active_models_checked, 0);
+            assert_eq!(report.health_status, "warning");
+            assert_eq!(report.counts.loss_count, 0);
+        }
+    }
+
+    #[test]
     fn checks_group_limit_when_downstream_disabled() {
         let now = 1_700_000_000;
         let g = make_group("g1", "Main", "0.8", true);
@@ -3059,6 +3118,10 @@ mod tests {
         assert!(!report.downstream_configured);
         assert!(!report.downstream_enabled);
         assert_eq!(report.counts.loss_count, 1);
+        assert_eq!(
+            report.health_status, "critical",
+            "缺少下游价格不掩盖本地倍率超限"
+        );
         let item = &report.items[0];
         assert_eq!(item.account_id, "a1");
         assert_eq!(item.badge, "超倍率上限");

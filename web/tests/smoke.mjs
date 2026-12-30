@@ -100,6 +100,11 @@ try {
   async function openRoute(route) {
     await page.goto(`${base}/admin#/${route}`);
     await page.locator(ready[route]).first().waitFor();
+    if (route === "profit") {
+      const status = page.locator(".profit-head-status");
+      assert.match(await status.innerText(), /未核对下游价格/);
+      assert.equal(await status.locator(".profit-status-dot.is-warning").count(), 1);
+    }
     assert((await page.locator(".content-inner").innerText()).trim().length > 15, `${route} 缺少主要内容`);
   }
   for (const route of Object.keys(ready)) {

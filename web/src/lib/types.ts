@@ -1567,6 +1567,7 @@ export interface ProfitAuditCounts {
   groups_checked: number;
   accounts_checked: number;
   active_models_checked: number;
+  active_targets_checked: number;
 }
 
 export interface ProfitAuditFinding {

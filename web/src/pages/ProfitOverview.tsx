@@ -1144,21 +1144,32 @@ export function ProfitOverview({
     [siteBalances],
   );
 
+  const pricingNotice = !report || loadError
+    ? "尚未取得最新结果"
+    : !report.downstream_configured || !report.downstream_enabled
+      ? "未核对下游价格"
+      : report.downstream_stale || report.downstream_last_error
+        ? "下游报价待更新"
+        : report.counts.active_models_checked === 0
+          ? "没有可核对的模型"
+          : "";
+
   const summaryText = useMemo(() => {
     if (!report) return "检查中…";
     const parts: string[] = [];
     if (tabCounts.lossGroup > 0) parts.push(`${tabCounts.lossGroup} 项倒挂`);
     if (tabCounts.unpriced > 0) parts.push(`${tabCounts.unpriced} 项漏定价`);
     if (lowBalanceCount > 0) parts.push(`${lowBalanceCount} 个低余额`);
-    if (parts.length > 0) return `需处理：${parts.join(" · ")}`;
+    if (parts.length > 0) return `需处理 ${parts.join(" · ")}`;
+    if (pricingNotice) return pricingNotice;
     if (tabCounts.thinMargin > 0 || tabCounts.riskBlind > 0) {
       return `0 项倒挂 · 薄利 ${tabCounts.thinMargin} · 风控与盲区 ${tabCounts.riskBlind}`;
     }
-    return "全部正常，0 项倒挂";
-  }, [report, tabCounts, lowBalanceCount]);
+    return "已核对的报价未发现倒挂";
+  }, [report, tabCounts, lowBalanceCount, pricingNotice]);
 
   const derivedHealthStatus = useMemo<"critical" | "warning" | "healthy">(() => {
-    if (!report) return "healthy";
+    if (!report) return "warning";
     const c = report.counts;
     if (
       tabCounts.lossGroup > 0 ||
@@ -1175,12 +1186,13 @@ export function ProfitOverview({
       tabCounts.riskBlind > 0 ||
       c.guardrail_count > 0 ||
       c.blind_spot_count > 0 ||
+      Boolean(pricingNotice) ||
       lowBalanceCount > 0
     ) {
       return "warning";
     }
     return "healthy";
-  }, [report, tabCounts, lowBalanceCount]);
+  }, [report, tabCounts, lowBalanceCount, pricingNotice]);
 
   const statusTone = `is-${derivedHealthStatus}`;
 
@@ -1433,7 +1445,7 @@ export function ProfitOverview({
               <span>
                 {report.counts.groups_checked} 组 ·{" "}
                 {report.counts.accounts_checked} 账号 ·{" "}
-                {report.counts.active_models_checked} 模型 · 汇率{" "}
+                {report.counts.active_models_checked} 模型 · {report.counts.active_targets_checked} 线路 · 汇率{" "}
                 {report.cny_per_usd}
               </span>
               {report.downstream_refreshed_at && (
@@ -1759,13 +1771,15 @@ export function ProfitOverview({
             <div className="profit-empty">
               <EmptyState
                 icon={<IconShield size={19} />}
-                title={hasSecondaryFilter ? "无匹配结果" : "暂无异常"}
+                title={hasSecondaryFilter ? "无匹配结果" : pricingNotice || "暂无异常"}
                 description={
                   report.counts.accounts_checked === 0
                     ? "没有已启用的分组账号。"
                     : hasSecondaryFilter
                       ? "调整筛选条件或重置。"
-                      : "当前分类下没有需要处理的项。"
+                      : pricingNotice
+                        ? "当前数据不足以确认盈亏，请核对定价设置和模型状态。"
+                        : "当前分类下没有需要处理的项。"
                 }
                 action={
                   hasSecondaryFilter ? (
