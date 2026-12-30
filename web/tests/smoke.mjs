@@ -86,10 +86,24 @@ try {
   assert.equal(inference.status(), 200, "测试模型必须能通过真实网关调用");
   await page.reload();
   await checkReporting(page, base, directory);
-  for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
+  // 不以骨架屏消失代替加载完成。等待实际内容，覆盖分块加载和二次请求。
+  const ready = {
+    overview: ".overview-list-grid",
+    profit: ".profit-head",
+    groups: 'input[aria-label="搜索分组"]',
+    accounts: "tr[data-account-id]",
+    targets: ".routing-model-block",
+    requests: ".request-row",
+    cost: ".cost-model-name",
+    settings: ".settings-tab-bar",
+  };
+  async function openRoute(route) {
     await page.goto(`${base}/admin#/${route}`);
-    await page.locator(".nav-item").first().waitFor();
-    await page.locator(".skeleton").first().waitFor({ state: "hidden" });
+    await page.locator(ready[route]).first().waitFor();
+    assert((await page.locator(".content-inner").innerText()).trim().length > 15, `${route} 缺少主要内容`);
+  }
+  for (const route of Object.keys(ready)) {
+    await openRoute(route);
     await page.screenshot({ path: join(directory, `${route}.png`), fullPage: true, animations: "disabled" });
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
@@ -262,9 +276,8 @@ try {
   await refused.first().locator(".request-expand-button").click();
   await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
-    await page.goto(`${base}/admin#/${route}`);
-    await page.locator(".skeleton").first().waitFor({ state: "hidden" });
+  for (const route of Object.keys(ready)) {
+    await openRoute(route);
     await page.screenshot({ path: join(directory, `mobile-${route}.png`), fullPage: true, animations: "disabled" });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${route} 不应撑宽手机页面`);
     assert(await page.locator(".card-head").evaluateAll(heads => heads.every(head => {
@@ -292,7 +305,7 @@ try {
   assert.doesNotMatch(await accountRow.innerText(), /private-provider-diagnostic/);
   await page.screenshot({ path: join(directory, "billing-status.png"), fullPage: true, animations: "disabled" });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
-  console.log(`通过首次设置、模拟上游调用、503 诊断、七页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
+  console.log(`通过首次设置、模拟上游调用、503 诊断、八页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {
   await browser?.close();
   child.kill("SIGTERM");
