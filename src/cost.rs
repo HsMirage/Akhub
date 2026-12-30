@@ -30,6 +30,17 @@ pub(crate) struct AccountUsage {
     pub call_cost_raw: i128,
 }
 
+impl ModelUsage {
+    pub fn billing_mode(&self) -> &'static str {
+        match (self.call.requests > 0, self.multiplier.requests > 0) {
+            (true, true) => "mixed",
+            (true, false) => "per_call",
+            (false, true) => "multiplier",
+            (false, false) => "unpriced",
+        }
+    }
+}
+
 /// 金额与倍率均按 10^6 定点数累积，计算差额时不使用已舍入的均价。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Prices {

@@ -5391,7 +5391,7 @@ table.data tbody tr:focus-within {
 .routing-comparison td:first-child {
   text-align: left;
   overflow-wrap: anywhere;
-  width: 40%;
+  width: 30%;
 }
 .routing-comparison th {
   color: var(--text-muted);

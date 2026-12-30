@@ -132,6 +132,8 @@ try {
   await groupEdit.getByText("预览账号分流", { exact: true }).click();
   await groupEdit.locator(".routing-comparison").waitFor();
   assert((await groupEdit.locator(".routing-comparison").innerText()).includes("100.0%"));
+  await groupEdit.getByText(/近 1 小时实际投递/).waitFor();
+  await groupEdit.locator(".routing-comparison").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
     response.url().endsWith(`/groups/${group.group.id}`));

@@ -290,6 +290,7 @@ pub fn router() -> Router<SharedState> {
             "/admin/api/groups/{id}/regenerate-key",
             post(r::regenerate_key),
         )
+        .route("/admin/api/groups/{id}/traffic", get(r::group_traffic))
         .route(
             "/admin/api/groups/{id}/routing-preview",
             get(r::preview_group_routing),

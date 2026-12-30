@@ -22,6 +22,7 @@ import type {
   MediaCapability,
   McpClient,
   RoutingProjection,
+  ModelTraffic,
   SchedulingWeights,
   Overview,
   Page,
@@ -316,6 +317,8 @@ export const api = {
 
   overview: () => request<Overview>("/overview"),
   settings: () => request<Settings>("/settings"),
+  modelTraffic: (group: string, model: string, signal: AbortSignal) =>
+    request<ModelTraffic>(`/groups/${encodeURIComponent(group)}/traffic?${new URLSearchParams({ model })}`, { signal }),
   routingPreview: (group: string, model: string, weights: SchedulingWeights, signal: AbortSignal) => {
     const query = new URLSearchParams({ model });
     for (const [key, value] of Object.entries(weights)) query.set(key, String(value));

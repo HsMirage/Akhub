@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import type { Data } from "../lib/store";
-import type { Group, RoutingProjection, SchedulingWeights } from "../lib/types";
+import type { Group, ModelTraffic, RoutingProjection, SchedulingWeights } from "../lib/types";
 import { Badge, Button, Field } from "./ui";
 
 const percent = (share: number) => (share * 100).toFixed(1) + "%";
@@ -14,6 +14,8 @@ export function RoutingPreview({ group, data, weights }: {
   const [expanded, setExpanded] = useState(false);
   const [choice, setChoice] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [traffic, setTraffic] = useState<ModelTraffic | null>(null);
+  const [trafficError, setTrafficError] = useState("");
   const [result, setResult] = useState<RoutingProjection | null>(null);
   const [error, setError] = useState("");
   const models = useMemo(() => data.models
@@ -22,6 +24,22 @@ export function RoutingPreview({ group, data, weights }: {
     [data.models, group.id]);
   const accounts = useMemo(() => new Map(data.accounts.map((a) => [a.id, a.name])), [data.accounts]);
   const model = (models.find((m) => m.name === choice) ?? models[0])?.name;
+
+  // 调整权重时只重算分配，历史流量不必随每次按键重新读库。
+  const enabled = data.settings.retention_days !== 0;
+  useEffect(() => {
+    setTraffic(null);
+    setTrafficError("");
+    if (!expanded || !model || !enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.modelTraffic(group.id, model, signal).then((x) => {
+      if (!signal.aborted) setTraffic(x);
+    }).catch(() => {
+      if (!signal.aborted) setTrafficError("暂时读不到历史流量，可重新计算。");
+    });
+    return () => controller.abort();
+  }, [group.id, model, expanded, enabled, refresh]);
 
   useEffect(() => {
     setResult(null);
@@ -40,7 +58,10 @@ export function RoutingPreview({ group, data, weights }: {
   }, [group.id, expanded, model, weights, refresh]);
 
   return (
-    <details className="routing-preview" onToggle={(e) => setExpanded(e.currentTarget.open)}>
+    <details className="routing-preview" onToggle={(e) => {
+      setExpanded(e.currentTarget.open);
+      if (e.currentTarget.open) e.currentTarget.closest(".form-section")?.scrollIntoView({ block: "start" });
+    }}>
       <summary>预览账号分流</summary>
       <p className="settings-note">只比较权重变化。使用当前价格、优先级和健康数据，估计不复用会话时的首选比例。不会发送推理请求或保存设置。</p>
       {!model ? <p>该分组暂无已启用模型。</p> : (
@@ -64,12 +85,14 @@ export function RoutingPreview({ group, data, weights }: {
                   <Button size="sm" variant="ghost" onClick={() => setRefresh((v) => v + 1)}>重新计算</Button>
                 </div>
                 <table className="routing-comparison">
-                  <thead><tr><th>账号</th><th>当前</th><th>调整后</th><th>变化</th></tr></thead>
+                  <thead><tr><th>账号</th><th>近 1h</th><th>当前预计</th><th>调整后</th><th>变化</th></tr></thead>
                   <tbody>
                     {result.items.map((item) => {
                       const diff = (item.proposed - item.current) * 100;
+                      const first = traffic?.accounts.find((a) => a.account_id === item.account_id)?.unbound_first ?? 0;
                       return <tr key={item.account_id}>
                         <td>{accounts.get(item.account_id) ?? item.account_id}</td>
+                        <td>{traffic?.unbound_first ? percent(first / traffic.unbound_first) : "—"}</td>
                         <td>{percent(item.current)}</td>
                         <td><strong>{percent(item.proposed)}</strong></td>
                         <td>{Math.abs(diff) < 0.05 ? "持平" : `${diff > 0 ? "+" : ""}${diff.toFixed(1)}`}</td>
@@ -77,6 +100,10 @@ export function RoutingPreview({ group, data, weights }: {
                     })}
                   </tbody>
                 </table>
+                <p className="settings-note">
+                  {traffic ? `近 1 小时实际投递 ${traffic.dispatched} 次，沿用绑定 ${traffic.reused} 次。首选占比只算 ${traffic.unbound_first} 次未命中绑定的首次投递，其中 ${traffic.reselected} 次为重新选路。历史值含当时可用的其他层。${traffic.capped ? "仅统计最近两万条。" : ""}`
+                    : !enabled ? "未保存请求记录，无法比较历史首选。" : trafficError || "正在读取首选记录…"}
+                </p>
                 <p className="settings-note">{result.total === 1 ? "只有一个可选账号，单独调整权重不会改变分配。" : "变化单位为百分点。仅显示当前首选层，其他优先级和备用账号按需接管。"}{result.total > result.items.length && " 列出调整后占比最高的 50 个账号。"}</p>
               </>
             )}

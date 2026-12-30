@@ -227,6 +227,10 @@ export function parseLimit(raw: string): number | null | undefined {
 const CHANGE_ACTION_LABELS: Record<string, string> = {
   update_settings: "修改系统设置",
   change_password: "修改管理员密码",
+  create_mcp_client: "新增 AI 授权",
+  revoke_mcp_client: "撤销 AI 授权",
+  mcp_apply_preset: "AI 修改调度预设",
+  mcp_refresh_multiplier: "AI 刷新倍率",
   create_group: "新建分组",
   update_group: "更新分组",
   delete_group: "删除分组",

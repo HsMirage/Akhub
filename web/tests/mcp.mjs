@@ -41,7 +41,7 @@ export async function checkMcp(page, base, directory) {
   });
   const catalog = await probe();
   assert.equal(catalog.status(), 200);
-  assert.equal((await catalog.json()).result.tools.length, 10);
+  assert.equal((await catalog.json()).result.tools.length, 11);
   await list.getByRole("button", { name: "撤销" }).click();
   await page.getByRole("button", { name: "确认撤销" }).click();
   await list.waitFor({ state: "hidden" });

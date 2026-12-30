@@ -461,6 +461,7 @@ export function Requests({
       "最后尝试结果",
       "命中会话绑定",
       "沿用绑定账号",
+      "原绑定失效后重选",
     ];
     const rows = records.map((record) => [
       new Date(record.started_at * 1000).toISOString(),
@@ -490,6 +491,7 @@ export function Requests({
       record.attempts_detail.at(-1)?.outcome ?? "",
       record.sticky_hit ? "是" : "否",
       record.sticky_kept == null ? "" : record.sticky_kept ? "是" : "否",
+      record.attempts === 0 ? "" : !record.sticky_hit && record.sticky_freshness != null ? "是" : "否",
     ]);
     const csv = [header, ...rows]
       .map((row) => row.map(csvCell).join(","))
@@ -1032,7 +1034,13 @@ export function Requests({
                               粘性等 {formatDuration(record.sticky_wait_ms)}
                             </span>
                           )}
+                          {!notDispatched && !record.sticky_hit && record.sticky_freshness != null && (
+                            <span title="原有会话绑定因缓存变冷或调度判断而释放，本次重新选路，可能再次选中原账号。">
+                              <Badge tone="neutral">重新选路</Badge>
+                            </span>
+                          )}
                           {!record.sticky_hit &&
+                            record.sticky_freshness == null &&
                             record.attempts === 1 &&
                             record.queued_ms === 0 &&
                             "直达"}

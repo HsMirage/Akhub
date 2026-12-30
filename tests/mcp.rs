@@ -198,7 +198,7 @@ async fn mcp_credentials_require_admin_csrf_and_are_isolated_revocable_and_not_e
         .await
         .unwrap();
     let names = tools["result"]["tools"].as_array().expect("tools/list");
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 9);
     assert!(
         names
             .iter()
@@ -269,7 +269,7 @@ async fn mcp_management_has_exact_scope_preview_conflict_protection_and_audit() 
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
     let v = lab.hub.state.config.version();
     for (name, args) in [
         ("akhub_status", json!({})),
@@ -277,6 +277,7 @@ async fn mcp_management_has_exact_scope_preview_conflict_protection_and_audit() 
         ("akhub_accounts", json!({})),
         ("akhub_models", json!({})),
         ("akhub_routing", json!({"model":"fixture"})),
+        ("akhub_traffic", json!({"model":"fixture"})),
         ("akhub_requests", json!({})),
         ("akhub_cost", json!({})),
     ] {
@@ -471,6 +472,10 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
     let grant = lab.issue("read", Some(group)).await;
     let token = grant["token"].as_str().unwrap();
     let version = lab.hub.state.config.version();
+    let coverage = lab.call(token, "akhub_models", json!({})).await;
+    let model = &coverage["result"]["structuredContent"]["items"][0];
+    assert_eq!(model["available_primary_accounts"], 3);
+    assert_eq!(model["available_backup_accounts"], 1);
     let x = lab
         .call(
             token,
@@ -536,4 +541,71 @@ async fn mcp_refresh_is_limited_and_never_returns_upstream_secrets() {
     let b = lab.call(token, "akhub_refresh_multiplier", args).await;
     assert_eq!(b["result"]["structuredContent"]["status"], 429);
     assert!(!a.to_string().contains(&up.base_url));
+}
+
+#[tokio::test]
+async fn mcp_backup_restore_revokes_grants_even_if_group_ids_are_identical() {
+    let lab = Lab::new().await;
+    let grant = lab.issue("manage", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let content = akhub::security::backup::export_backup(
+        &lab.hub.state.store,
+        &lab.hub.state.cipher,
+        "temporary-backup-example",
+    )
+    .await
+    .unwrap();
+    let r=lab.admin(reqwest::Method::POST,"backup/import")
+        .json(&json!({"content":String::from_utf8(content).unwrap(),"password":"temporary-backup-example"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        lab.rpc(token, "tools/list", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn mcp_rejects_another_authority_and_unknown_arguments_and_clamps_report_access() {
+    let lab = Lab::new().await;
+    let client = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = client["token"].as_str().unwrap();
+    let wrong_host = lab
+        .rpc(token, "ping", json!({}))
+        .header("host", "localhost:9999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_host.status(), 401);
+    let extra = lab
+        .call(token, "akhub_groups", json!({"include_secrets":true}))
+        .await;
+    assert_eq!(extra["error"]["code"], -32602);
+    for (name, args) in [
+        ("akhub_requests", json!({"minutes":1441})),
+        ("akhub_groups", json!({"limit":51})),
+        ("akhub_preview_preset", json!({"preset":"custom"})),
+    ] {
+        let body = lab.call(token, name, args).await;
+        assert_eq!(body["result"]["structuredContent"]["status"], 400);
+    }
+    let other = lab
+        .call(
+            token,
+            "akhub_traffic",
+            json!({"group_id":"other","model":"unknown"}),
+        )
+        .await;
+    assert_eq!(other["result"]["structuredContent"]["status"], 403);
+    let mut settings = (*lab.hub.state.settings.get()).clone();
+    settings.retention_days = 0;
+    lab.hub.state.settings.replace(settings);
+    let no_logs = lab.call(token, "akhub_requests", json!({})).await;
+    assert_eq!(no_logs["result"]["structuredContent"]["status"], 400);
+    let cost = lab.call(token, "akhub_cost", json!({})).await;
+    assert_eq!(cost["result"]["structuredContent"]["retention_off"], true);
 }

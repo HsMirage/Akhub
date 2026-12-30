@@ -5837,6 +5837,48 @@ fn target_rows<'a>(
 }
 
 #[derive(Deserialize)]
+pub struct TrafficQuery {
+    model: String,
+    minutes: Option<u16>,
+}
+
+pub async fn group_traffic(
+    State(state): State<SharedState>,
+    _: Admin,
+    Path(id): Path<String>,
+    Query(q): Query<TrafficQuery>,
+) -> AdminResult<Json<Value>> {
+    let data = traffic_for_model(&state, &id, &q.model, q.minutes).await?;
+    Ok(Json(json!(data)))
+}
+
+pub(super) async fn traffic_for_model(
+    state: &SharedState,
+    id: &str,
+    model: &str,
+    minutes: Option<u16>,
+) -> AdminResult<crate::storage::traffic::Traffic> {
+    if state.settings.get().retention_days == 0 {
+        return Err(AdminError::bad_request("未保存请求记录，无法统计历史首选"));
+    }
+    let duration = minutes.unwrap_or(60);
+    if !(1..=1440).contains(&duration) {
+        return Err(AdminError::bad_request("minutes 必须为 1 到 1440"));
+    }
+    let cfg = state.config.current();
+    let m = cfg
+        .group_by_id(id)
+        .and_then(|g| g.find_model(model))
+        .ok_or_else(|| AdminError::not_found("分组内不存在该模型"))?;
+    let now = crate::storage::now_unix();
+    state
+        .store
+        .model_traffic(id, &m.model.name, now - i64::from(duration) * 60, now)
+        .await
+        .map_err(AdminError::internal)
+}
+
+#[derive(Deserialize)]
 pub struct RoutingPreview {
     model: String,
     multiplier: u32,
@@ -5924,6 +5966,35 @@ pub(super) fn routing_projection(
         "backup":active.map(|r|!r.0),"total":count,"items":items,
         "current_weights":group.group.weights,"proposed_weights":proposed
     }))
+}
+
+/// 对模型的当前可选账号去重，按主用和备用分别返回。复用调度页的暂停判定，
+/// 具体请求的能力、配额和临时负载仍由实际调度处理。
+pub(super) fn available_accounts(
+    state: &SharedState,
+    group: &GroupView,
+    model: &LogicalModelView,
+) -> (usize, usize) {
+    let (mut normal, mut backup) = (HashSet::new(), HashSet::new());
+    for t in &model.targets {
+        if pause_reason(
+            state,
+            Some(&group.group),
+            Some(&model.model),
+            Some(&model.model.name),
+            &t.target,
+            Some(t),
+        )
+        .is_none()
+        {
+            if t.account.is_backup {
+                backup.insert(&t.account.id);
+            } else {
+                normal.insert(&t.account.id);
+            }
+        }
+    }
+    (normal.len(), backup.len())
 }
 
 /// 供受限接口复用管理页同层评分，不把完整的后台 DTO 直接交给客户端。
@@ -7413,22 +7484,10 @@ pub async fn cost(
         since,
         until,
         summary,
-    } = if retention_off {
-        let (since, data) = state.runtime.live.cost_snapshot(now);
-        Snapshot {
-            since,
-            until: now,
-            summary: Arc::new(data),
-        }
-    } else {
-        state
-            .cost_cache
-            .get_or_load(query.period, now, |since, until| {
-                state.store.cost_summary(since, until)
-            })
-            .await
-            .map_err(AdminError::internal)?
-    };
+    } = state
+        .cost_snapshot(query.period, now, retention_off)
+        .await
+        .map_err(AdminError::internal)?;
 
     let config = state.config.current();
     let multiplier_view = state.runtime.multipliers.view();
@@ -7475,12 +7534,7 @@ pub async fn cost(
         }
         let mult = &model.multiplier;
         let call = &model.call;
-        let billing_mode = match (call.requests > 0, mult.requests > 0) {
-            (true, true) => "mixed",
-            (true, false) => "per_call",
-            (false, true) => "multiplier",
-            (false, false) => "unpriced",
-        };
+        let billing_mode = model.billing_mode();
         // 按次、混合以及只上报了部分 Token 的历史都按成功请求数计算账号份额。
         let use_tokens = billing_mode == "multiplier"
             && model.tokens > 0
@@ -7588,7 +7642,7 @@ pub async fn cost(
 }
 
 /// 将放大 `10^6` 倍的 `i128` 定点金额格式化为无精度损失的十进制字符串（与 `Multiplier::Display` 口径一致）。
-fn format_fixed_i128(raw: i128) -> String {
+pub(super) fn format_fixed_i128(raw: i128) -> String {
     let scale = i128::from(crate::domain::fixed::SCALE);
     let sign = if raw < 0 { "-" } else { "" };
     let abs = raw.unsigned_abs();

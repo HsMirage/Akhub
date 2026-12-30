@@ -1104,6 +1104,26 @@ export interface CostModel {
   multiplier_saving_vs_cheapest?: number | null;
 }
 
+export interface ModelTraffic {
+  since: number;
+  until: number;
+  requests: number;
+  dispatched: number;
+  reused: number;
+  reselected: number;
+  unbound_first: number;
+  capped: boolean;
+  accounts: {
+    account_id: string;
+    first: number;
+    unbound_first: number;
+    final_success: number;
+    cache_hit: number | null;
+    mean_first_token_ms: number | null;
+    mean_output_tps: number | null;
+  }[];
+}
+
 export interface RoutingProjection {
   revision: number;
   priority: number | null;

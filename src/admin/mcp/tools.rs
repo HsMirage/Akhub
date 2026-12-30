@@ -95,6 +95,18 @@ enum Outcome {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
+struct TrafficQuery {
+    group_id: Option<String>,
+    model: String,
+    /// 1–1440 分钟。默认近 60 分钟，同模型最多读取最近两万条请求。
+    minutes: Option<u16>,
+    offset: Option<u32>,
+    limit: Option<u8>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 struct Records {
     group_id: Option<String>,
     model: Option<String>,
@@ -206,6 +218,12 @@ fn catalog(manage: bool) -> Vec<Tool> {
             true,
             false,
         ),
+        tool::<TrafficQuery>(
+            "akhub_traffic",
+            "按模型对照近期真实首选、无绑定首选、复用、最终成功、读缓存比例、首字延迟及输出速度。capped 表示仅取最近两万条。",
+            true,
+            false,
+        ),
         tool::<Records>(
             "akhub_requests",
             "查看分组近期请求或错误摘要，不返回正文、原始错误或凭据。",
@@ -283,6 +301,7 @@ impl ServerHandler for Handler {
             "akhub_models" => self.models(input(args)?),
             "akhub_routing" => self.routing(input(args)?),
             "akhub_requests" => self.requests(input(args)?).await,
+            "akhub_traffic" => self.traffic(input(args)?).await,
             "akhub_cost" => self.cost(input(args)?).await,
             "akhub_preview_preset" => self.preview(input(args)?),
             "akhub_apply_preset" if manage => self.apply(input(args)?).await,
@@ -334,10 +353,13 @@ impl Handler {
 
     async fn status(&self) -> AdminResult<Value> {
         let mut value = json!({
-            "version":crate::admin::version(),"ready":!self.state.runtime.is_shutting_down(),
-            "revision":self.state.config.version(),"access":self.client.access,
-            "group_id":self.client.group_id,"expires_at":self.client.expires_at,
-            "presets":*PRESETS,
+            "version": crate::admin::version(),
+            "ready": !self.state.runtime.is_shutting_down(),
+            "revision": self.state.config.version(),
+            "access": self.client.access,
+            "group_id": self.client.group_id,
+            "expires_at": self.client.expires_at,
+            "presets": *PRESETS,
         });
         if self.client.group_id.is_none() {
             let retention_off = self.state.settings.get().retention_days == 0;
@@ -354,7 +376,15 @@ impl Handler {
                     .map_err(AdminError::internal)?;
                 (x.total, x.success, x.disconnected, x.p95_latency_ms)
             };
-            value["summary"] = json!({"window":if retention_off{"utc_today"}else{"24h"},"requests":requests,"successful":success,"client_gone":disconnected,"recent_p95_ms":p95,"in_flight":self.state.runtime.in_flight()});
+            value["summary"] = json!({
+                "window": if retention_off { "utc_today" } else { "24h" },
+                "requests": requests,
+                "successful": success,
+                "failed": requests - success - disconnected,
+                "client_gone": disconnected,
+                "recent_p95_ms": p95,
+                "in_flight": self.state.runtime.in_flight(),
+            });
         }
         Ok(value)
     }
@@ -367,11 +397,16 @@ impl Handler {
             .filter(|g| self.client.allows(&g.group.id))
             .collect::<Vec<_>>();
         rows.sort_by_key(|g| &g.group.id);
-        page(
-            &rows,
-            args,
-            |v| json!({"id":v.group.id,"name":label(&v.group.name),"weights":v.group.weights,"models":v.models.len(),"multiplier_limit":v.group.multiplier_limit,"lowest_call_price_first":v.group.per_call_lowest_price_first}),
-        )
+        page(&rows, args, |v| {
+            json!({
+                "id": v.group.id,
+                "name": label(&v.group.name),
+                "weights": v.group.weights,
+                "models": v.models.len(),
+                "multiplier_limit": v.group.multiplier_limit,
+                "lowest_call_price_first": v.group.per_call_lowest_price_first,
+            })
+        })
     }
 
     async fn accounts(&self, args: GroupPage) -> AdminResult<Value> {
@@ -396,9 +431,17 @@ impl Handler {
             },
             |a| {
                 let eff = view.effective(a, group.group.multiplier_limit, now);
-                json!({"id":a.id,"name":label(&a.name),"enabled":a.enabled,"backup":a.is_backup,"priority":a.default_priority,
-            "multiplier_status":eff.status.as_str(),"effective_multiplier":eff.status.is_usable().then_some(eff.value),
-            "stale_seconds":eff.stale_for,"automatic":a.multiplier_mode.is_automatic()})
+                json!({
+                    "id": a.id,
+                    "name": label(&a.name),
+                    "enabled": a.enabled,
+                    "backup": a.is_backup,
+                    "priority": a.default_priority,
+                    "multiplier_status": eff.status.as_str(),
+                    "effective_multiplier": eff.status.is_usable().then_some(eff.value),
+                    "stale_seconds": eff.stale_for,
+                    "automatic": a.multiplier_mode.is_automatic(),
+                })
             },
         )
     }
@@ -415,7 +458,18 @@ impl Handler {
                 offset: args.offset,
                 limit: args.limit,
             },
-            |m| json!({"model":label(&m.model.name),"enabled":m.model.enabled,"exposed":m.is_exposed(),"targets":m.targets.len()}),
+            |m| {
+                let (primary, backup) = resources::available_accounts(&self.state, g, m);
+                json!({
+                    "id": m.model.id,
+                    "model": label(&m.model.name),
+                    "enabled": m.model.enabled,
+                    "exposed": m.is_exposed(),
+                    "targets": m.targets.len(),
+                    "available_primary_accounts": primary,
+                    "available_backup_accounts": backup,
+                })
+            },
         )
     }
 
@@ -445,6 +499,24 @@ impl Handler {
                 })
             },
         )
+    }
+
+    async fn traffic(&self, args: TrafficQuery) -> AdminResult<Value> {
+        let group = self.group_id(args.group_id.as_deref())?;
+        let (offset, limit) = Page {
+            offset: args.offset,
+            limit: args.limit,
+        }
+        .bounds()?;
+        let mut data =
+            resources::traffic_for_model(&self.state, &group, &args.model, args.minutes).await?;
+        let total = data.accounts.len();
+        data.accounts = data.accounts.into_iter().skip(offset).take(limit).collect();
+        let mut out = json!(data);
+        out["total"] = json!(total);
+        out["offset"] = json!(offset);
+        out["limit"] = json!(limit);
+        Ok(out)
     }
 
     async fn requests(&self, args: Records) -> AdminResult<Value> {
@@ -484,34 +556,40 @@ impl Handler {
             .await
             .map_err(AdminError::internal)?;
         let items=rows.iter().map(|r|json!({
-            "started_at":r.started_at,"model":r.logical_model.as_deref().map(label),
-            "account_id":r.account_id,"http_status":r.http_status,"error_code":r.error_code,
-            "first_token_ms":r.first_token_ms,"duration_ms":r.duration_ms,"attempts":r.attempts,
-            "upstream_status":r.upstream_status,"sticky_kept":r.sticky_kept,
-            "first_account_id":r.attempts_detail.first().and_then(|a|a.account_id.as_deref())
+            "started_at": r.started_at,
+            "model": r.logical_model.as_deref().map(label),
+            "account_id": r.account_id,
+            "http_status": r.http_status,
+            "error_code": r.error_code,
+            "first_token_ms": r.first_token_ms,
+            "duration_ms": r.duration_ms,
+            "attempts": r.attempts,
+            "effort_retries": r.effort_retries,
+            "upstream_status": r.upstream_status,
+            "sticky_kept": r.sticky_kept,
+            "reselected": r.attempts>0 && !r.sticky_hit && r.sticky_freshness.is_some(),
+            "first_account_id": r.attempts_detail.first().and_then(|a|a.account_id.as_deref()),
         })).collect::<Vec<_>>();
-        Ok(json!({"total":total,"items":items,"offset":offset,"limit":limit}))
+        Ok(json!({"total": total, "items": items, "offset": offset, "limit": limit}))
     }
 
     async fn cost(&self, args: GroupPage) -> AdminResult<Value> {
         let id = self.group_id(args.group_id.as_deref())?;
-        let query =
-            serde_json::from_value(json!({"period":"day"})).map_err(AdminError::internal)?;
-        let admin = crate::admin::Admin {
-            username: self.client.actor(),
-            revision: Revision::Any,
-        };
-        let axum::Json(report) = resources::cost(
-            axum::extract::State(self.state.clone()),
-            admin,
-            axum::extract::Query(query),
-        )
-        .await?;
-        let rows = report["models"]
-            .as_array()
-            .ok_or_else(|| AdminError::internal("成本统计结构不完整"))?
+        let retention_off = self.state.settings.get().retention_days == 0;
+        let snapshot = self
+            .state
+            .cost_snapshot(
+                crate::app::cost_cache::Period::Day,
+                now_unix(),
+                retention_off,
+            )
+            .await
+            .map_err(AdminError::internal)?;
+        let rows = snapshot
+            .summary
+            .models
             .iter()
-            .filter(|r| r["group_id"] == id)
+            .filter(|((g, _), _)| g == &id)
             .collect::<Vec<_>>();
         let mut out = page(
             &rows,
@@ -519,18 +597,26 @@ impl Handler {
                 offset: args.offset,
                 limit: args.limit,
             },
-            |m| {
+            |((_, name), m)| {
                 json!({
-                    "model":m["logical_model"].as_str().map(label),"requests":m["requests"],"tokens":m["tokens"],
-                    "token_requests":m["token_requests"],"billing_mode":m["billing_mode"],
-                    "weighted_avg_multiplier":m["weighted_avg_multiplier"],"weighted_avg_call_price":m["weighted_avg_call_price"],
-                    "total_call_cost":m["total_call_cost"],"multiplier_comparable":m["multiplier_comparable_requests"],
-                    "call_comparable":m["call_comparable_requests"]
+                    "model":label(name),
+                    "requests":m.requests,
+                    "tokens":m.tokens,
+                    "token_requests":m.token_requests,
+                    "billing_mode":m.billing_mode(),
+                    "weighted_avg_multiplier":m.multiplier.average(),
+                    "weighted_avg_call_price":m.call.average(),
+                    "total_call_cost":(m.call.requests>0).then(||resources::format_fixed_i128(m.call.total_raw)),
+                    "multiplier_comparable":m.multiplier.comparable,
+                    "call_comparable":m.call.comparable,
+                    "multiplier_saving":m.multiplier.saving(),
+                    "call_saving":m.call.saving()
                 })
             },
         )?;
-        out["since"] = report["since"].clone();
-        out["until"] = report["until"].clone();
+        out["since"] = json!(snapshot.since);
+        out["until"] = json!(snapshot.until);
+        out["retention_off"] = json!(retention_off);
         Ok(out)
     }
 

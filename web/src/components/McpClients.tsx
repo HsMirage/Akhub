@@ -149,7 +149,7 @@ export function McpClients({ groups }: { groups: Group[] }) {
         </div>
       </section>
 
-      <Drawer open={open} onClose={close} closeOnOverlay={false}
+      <Drawer open={open} onClose={close} closeOnOverlay={false} dirty={issued !== null}
         title={issued ? "保存 MCP 令牌" : "新增 MCP 授权"}
         description={issued ? "关闭后无法再次查看。" : "每个客户端使用一份独立授权。"}
         footer={issued ? <Button variant="primary" onClick={close}>我已保存</Button> : (
@@ -174,7 +174,7 @@ export function McpClients({ groups }: { groups: Group[] }) {
           </div>
         ) : (
           <div className="form-grid">
-            <Field label="客户端名称">{(id) => <input id={id} className="input" value={name} placeholder="例如：值班助手" maxLength={48} autoComplete="off" onChange={(e) => setName(e.target.value)} />}</Field>
+            <Field label="客户端名称">{(id) => <input id={id} className="input" value={name} placeholder="值班助手" maxLength={48} autoComplete="off" onChange={(e) => setName(e.target.value)} />}</Field>
             <Field label="分组范围">{(id) => (
               <select id={id} className="select" value={groupId} onChange={(e) => {
                 setGroupId(e.target.value); setAck(false); setMaintain(false);
