@@ -523,6 +523,83 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
 }
 
 #[tokio::test]
+async fn mcp_recovered_includes_endpoint_changes_without_inflating_dispatches() {
+    for preferred in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
+        let lab = Lab::new().await;
+        let up = FakeUpstream::spawn().await;
+        wire_target(
+            &lab.hub,
+            TargetSpec::new("front", &up.base_url, preferred, "demo", "demo", 50),
+        )
+        .await;
+        let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+        let token = grant["token"].as_str().unwrap();
+        let failures = if preferred == Protocol::OpenAiChat {
+            0
+        } else {
+            2
+        };
+        let input = json!({"model":"demo","input":"hi","stream":failures > 0});
+        up.script((0..failures).map(|_| common::Behavior::Status(404, None)));
+        for _ in 0..failures {
+            let response = common::responses(&lab.hub, input.clone()).await;
+            assert_eq!(response.status(), 503);
+            response.bytes().await.unwrap();
+        }
+        up.script([common::Behavior::HangThenJson(
+            404,
+            json!({"error":"missing"}),
+        )]);
+        let (response, ()) = tokio::join!(common::responses(&lab.hub, input), async {
+            up.wait_for_requests(failures + 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            up.release();
+        });
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        if failures > 0 {
+            assert!(body.contains("response.completed"));
+        }
+        lab.hub.state.recorder.flush().await;
+        let rows = lab
+            .call(
+                token,
+                "akhub_requests",
+                json!({"status":"recovered","include_attempts":true}),
+            )
+            .await;
+        let records = &rows["result"]["structuredContent"];
+        assert_eq!(records["total"], 1, "{preferred:?}: {records}");
+        let r = &records["items"][0];
+        assert_eq!(r["attempts"], 1);
+        assert_eq!(r["effort_retries"], 0);
+        assert_eq!(r["attempts_detail"].as_array().unwrap().len(), 2);
+        let steps = &r["attempts_detail"];
+        assert_eq!(steps[0]["upstream_status"], 404);
+        assert_eq!(steps[0]["endpoint"], "responses");
+        assert_eq!(steps[0]["outcome"], "missing_endpoint");
+        assert_eq!(steps[1]["upstream_status"], 200);
+        assert_eq!(steps[1]["endpoint"], "chat_completions");
+        assert_eq!(steps[1]["outcome"], "ok");
+        let first = steps[0]["duration_ms"].as_u64().unwrap();
+        let last = steps[1]["duration_ms"].as_u64().unwrap();
+        assert!(first >= 40);
+        assert!(first + last <= r["duration_ms"].as_u64().unwrap(), "{r}");
+        let traffic = lab
+            .call(token, "akhub_traffic", json!({"model":"demo"}))
+            .await;
+        let data = &traffic["result"]["structuredContent"];
+        assert_eq!(data["dispatched"], failures + 1);
+        assert_eq!(data["accounts"][0]["final_success"], 1);
+        let cost = lab.call(token, "akhub_cost", json!({})).await;
+        assert_eq!(
+            cost["result"]["structuredContent"]["items"][0]["requests"],
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn mcp_attempts_are_opt_in_ordered_and_omit_private_data() {
     let lab = Lab::new().await;
     let first = FakeUpstream::spawn().await;

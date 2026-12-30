@@ -149,6 +149,7 @@ function attemptOutcomeTone(
     case "session_unroutable":
     case "effort_exhausted":
     case "effort_retry":
+    case "missing_endpoint":
       return "warn";
     default:
       return "neutral";
@@ -847,6 +848,10 @@ export function Requests({
                 );
                 const notDispatched = record.attempts === 0 && record.attempts_detail.length === 0 &&
                   record.upstream_status === null;
+                const retriedEndpoint = record.attempts_detail.some((step, i, steps) =>
+                  step.outcome === "missing_endpoint" && step.target_id != null &&
+                  step.target_id === steps[i + 1]?.target_id && step.endpoint !== steps[i + 1]?.endpoint,
+                );
                 const noUsageExpected = notDispatched && record.input_tokens === null &&
                   record.output_tokens === null && !cacheTokens;
                 return (
@@ -1022,6 +1027,7 @@ export function Requests({
                           )}
                           {/* 档位重发不换目标，attempts 看不见它：一次请求打了几次
                               上游要能自己说话（§14.6）。 */}
+                          {retriedEndpoint && <Badge tone="warn">接口重试</Badge>}
                           {record.effort_retries > 0 && (
                             <Badge tone="warn">档位重发 {record.effort_retries} 次</Badge>
                           )}
@@ -1044,6 +1050,8 @@ export function Requests({
                           {!record.sticky_hit &&
                             record.sticky_freshness == null &&
                             record.attempts === 1 &&
+                            !retriedEndpoint &&
+                            record.effort_retries === 0 &&
                             record.queued_ms === 0 &&
                             (record.selected_layer != null ? "直达" :
                               record.attempts_detail.length ? "原资源直连" : "缺投递明细")}

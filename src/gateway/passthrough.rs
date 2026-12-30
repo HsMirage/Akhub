@@ -2434,8 +2434,12 @@ impl Walk<'_> {
         self.telemetry.upstream_status = None;
         self.telemetry.attempt_effort = None;
 
-        let started = Instant::now();
-        let result = self.walk_endpoints(candidate, credential.as_ref()).await;
+        // 评分保留目标的完整耗时，投递明细只计本次接口或档位实际花的时间。
+        let target_started = Instant::now();
+        let mut started = target_started;
+        let result = self
+            .walk_endpoints(candidate, credential.as_ref(), &mut started)
+            .await;
 
         // 图片端点可能按上游响应形状改了投递方式（见 `attempt`）：成功路径的
         // 结算、评分维度与请求记录都必须用**实际**那一种，否则记录会写"流式"
@@ -2514,7 +2518,8 @@ impl Walk<'_> {
                             keep_alive_interval: None,
                             target_id: candidate.target.target.id.clone(),
                             dimension,
-                            started,
+                            target_started,
+                            step_started: started,
                             request_started: self.forward.started_at,
                             first_token: success.first_token,
                             first_content: None,
@@ -2600,7 +2605,8 @@ impl Walk<'_> {
                             },
                             target_id: candidate.target.target.id.clone(),
                             dimension,
-                            started,
+                            target_started,
+                            step_started: started,
                             request_started: self.forward.started_at,
                             first_token: success.first_token,
                             // 心跳路径下由响应体记时（§13.4 修订）；其余路径为空。
@@ -2667,7 +2673,7 @@ impl Walk<'_> {
                                 // 输出速度双重计分，并把长回答错误惩罚成“首字慢”。传 None
                                 // 后评分侧会对全组无首字的维度动态重归一化权重。
                                 first_token: None,
-                                total: started.elapsed(),
+                                total: target_started.elapsed(),
                                 output_tokens: success.output_tokens,
                                 // 缓存命中率只有非流式才知道——流式在结算时补。
                                 cache_hit: success.usage_detail.and_then(stream::cache_hit_rate),
@@ -3189,7 +3195,7 @@ impl Walk<'_> {
                             // 走到这里已经排除了"与目标健康无关"的中性失败，
                             // 所以这一次必须反映在可靠性上（§12.1）。
                             first_token: None,
-                            total: started.elapsed(),
+                            total: target_started.elapsed(),
                             output_tokens: None,
                             // 失败请求没有用例可算命中率。
                             cache_hit: None,
@@ -3246,6 +3252,7 @@ impl Walk<'_> {
         &mut self,
         candidate: &routing::Candidate,
         credential: Option<&Arc<crate::credential::Credential>>,
+        step_started: &mut Instant,
     ) -> Result<Success, AttemptFailure> {
         let mut plan = candidate.endpoints.clone();
         let mut rejected = Vec::new();
@@ -3255,6 +3262,20 @@ impl Walk<'_> {
             let Some(choice) = plan.first().cloned() else {
                 break;
             };
+            // 确实转到下一个端点时才单独记录拒绝。没有后续端点时，
+            // 末次拒绝由 run_attempt 结算，不能重复记录或多算目标数。
+            if let Some(AttemptFailure::Switchable {
+                upstream_status: Some(status),
+                ..
+            }) = last_rejection.take()
+            {
+                self.telemetry.upstream_status = Some(status);
+                self.note_attempt(candidate, *step_started, "missing_endpoint", None, false);
+                *step_started = Instant::now();
+                self.telemetry.upstream_status = None;
+                self.telemetry.endpoint = Some(choice.endpoint);
+                self.telemetry.attempt_effort = None;
+            }
             let prep_budget = self.deadline.saturating_duration_since(Instant::now());
             if prep_budget.is_zero() {
                 return Err(AttemptFailure::Switchable {
@@ -3291,9 +3312,6 @@ impl Walk<'_> {
             let mut sent_shapes = vec![adaptive_shape(&prepared.body)];
             loop {
                 let timeout = self.deadline.saturating_duration_since(Instant::now());
-                // 这一跳的起点：档位重发时用它给被拒的那一次上游调用留一条
-                // 明细（§14.6），不然重发的延迟在库里查不到。
-                let hop_started = Instant::now();
                 self.telemetry.endpoint = Some(prepared.endpoint);
                 self.telemetry.degraded = prepared.degraded.clone();
                 // `sent_effort` 只喂"这一档在这个账号上可用"的证据，那是
@@ -3357,7 +3375,8 @@ impl Walk<'_> {
                         // 被拒的那一次上游调用也要在尝试明细里留痕：只记最终
                         // 那次的话，重发的延迟与上游状态码在库里就查不到了。
                         self.telemetry.upstream_status = Some(status);
-                        self.note_attempt(candidate, hop_started, "effort_retry", None, false);
+                        self.note_attempt(candidate, *step_started, "effort_retry", None, false);
+                        *step_started = Instant::now();
                         self.telemetry.upstream_status = None;
                         tracing::info!(
                             request_id = self.forward.request_id,
@@ -3375,10 +3394,7 @@ impl Walk<'_> {
                         failure @ AttemptFailure::Switchable {
                             code: ErrorCode::UpstreamExhausted,
                             upstream_status:
-                                Some(
-                                    status @ (StatusCode::NOT_FOUND
-                                    | StatusCode::METHOD_NOT_ALLOWED),
-                                ),
+                                Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
                             quota_exhausted: false,
                             key_invalid: false,
                             structural: false,
@@ -3388,10 +3404,6 @@ impl Walk<'_> {
                         let Some(chat) = self.recovery_chat_choice(candidate) else {
                             return Err(failure);
                         };
-                        // 保留真实首跳，第二个端点仍属于同一目标，不增加目标数。
-                        self.telemetry.upstream_status = Some(status);
-                        self.note_attempt(candidate, hop_started, "missing_endpoint", None, false);
-                        self.telemetry.upstream_status = None;
                         rejected.push(prepared.endpoint);
                         last_rejection = Some(failure);
                         plan = vec![chat];
@@ -3438,7 +3450,7 @@ impl Walk<'_> {
                         let detail = upstream_error_message(&body)
                             .map(|message| format!("：{message}"))
                             .unwrap_or_default();
-                        last_rejection = Some(AttemptFailure::Switchable {
+                        let failure = AttemptFailure::Switchable {
                             code: ErrorCode::UpstreamExhausted,
                             message: format!(
                                 "账号「{}」的 {} 返回 {}{}；本次请求没有其他可用端点",
@@ -3453,7 +3465,8 @@ impl Walk<'_> {
                             structural: false,
                             key_invalid: false,
                             quota_exhausted: false,
-                        });
+                        };
+                        last_rejection = Some(failure);
                         plan = next_plan;
                     }
                     other => return other,

@@ -2792,10 +2792,16 @@ fn push_request_filter(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &
             &mut first,
             "(http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL) AND error_code IS NOT 'client_gone'",
         ),
+        // 同一次调度也可能改用其他接口或档位。只查复合主键的第 2 步，
+        // 原资源的查询、跳转和下载没有调度层，不能算作失败后重试。
         Some("recovered") => clause(
             builder,
             &mut first,
-            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL AND attempts > 1)",
+            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL
+              AND (attempts > 1 OR effort_retries > 0 OR
+                (attempts = 1 AND selected_layer IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM request_attempts a
+                  WHERE a.request_id = request_records.request_id AND a.seq = 2))))",
         ),
         Some("error") => clause(
             builder,

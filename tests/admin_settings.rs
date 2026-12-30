@@ -952,6 +952,35 @@ async fn backup_restores_settings_and_every_group_column() {
 }
 
 #[tokio::test]
+async fn recovered_includes_effort_retry_but_not_a_redirected_resource() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    for id in ["effort", "resource", "direct"] {
+        insert_record(&hub, id, "demo", Some("t"), 200, None, 80, None, None).await;
+    }
+    let store = &hub.state.store;
+    sqlx::query("UPDATE request_records SET selected_layer = 50, effort_retries = (request_id = 'effort') WHERE request_id <> 'resource'")
+        .execute(store.pool()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO request_attempts
+           (request_id, seq, started_at, duration_ms, outcome, counts_against_budget)
+         VALUES ('resource', 1, 0, 20, 'ok', 0), ('resource', 2, 0, 60, 'ok', 0)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let filter = akhub::storage::store::RequestFilter {
+        status: Some("recovered".into()),
+        ..Default::default()
+    };
+    let (rows, total) = store
+        .list_request_records_filtered(&filter, 1, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].request_id, "effort");
+}
+
+#[tokio::test]
 async fn request_diagnostics_match_overview_and_sort_before_pagination() {
     let akhub = spawn_akhub_with(Settings::default(), |_| {}).await;
     let cookie = admin_cookie(&akhub).await;
