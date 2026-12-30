@@ -39,7 +39,7 @@ pub enum Ineligible {
         reason: String,
         scope: crate::downstream::MissingPriceScope,
     },
-    /// 自动倍率未知且已超过宽限期（§11.4）。
+    /// 上游明确拒绝计费权限，或自动倍率已超过宽限期（§11.4）。
     MultiplierUnknown,
     /// 这个账号**结构上**表达不了本次请求（没有可用端点，§14.3、§14.8）。
     ///
@@ -503,6 +503,23 @@ pub fn check_call_price_limit(
     None
 }
 
+fn multiplier_limit_for_model(
+    group: &GroupView,
+    target: &TargetView,
+    model: Option<&str>,
+    context: &Context<'_>,
+) -> Multiplier {
+    match (context.downstream, model.or(context.logical_model)) {
+        (Some(downstream), Some(name)) => downstream.effective_multiplier_limit_for_target(
+            &group.group,
+            target,
+            name,
+            context.now_unix,
+        ),
+        _ => group.group.multiplier_limit,
+    }
+}
+
 /// 判定单个目标在指定逻辑模型上是否合格（同时校验倍率上限、独立按次单价上限与下游 Sub2API 售价门控）。
 pub fn check_eligibility_for_model(
     group: &GroupView,
@@ -514,16 +531,7 @@ pub fn check_eligibility_for_model(
         return Err(Ineligible::Disabled);
     }
 
-    let resolved_model_name = logical_model.or(context.logical_model);
-    let effective_limit = match (context.downstream, resolved_model_name) {
-        (Some(downstream), Some(model_name)) => downstream.effective_multiplier_limit_for_target(
-            &group.group,
-            target,
-            model_name,
-            context.now_unix,
-        ),
-        _ => group.group.multiplier_limit,
-    };
+    let effective_limit = multiplier_limit_for_model(group, target, logical_model, context);
 
     let effective =
         context
@@ -1151,7 +1159,7 @@ fn build_pool_layers(
                 .multipliers
                 .effective(
                     &target.account,
-                    group.group.multiplier_limit,
+                    multiplier_limit_for_model(group, target, Some(&model.name), context),
                     context.now_unix,
                 )
                 .status
@@ -1309,7 +1317,7 @@ fn catalog_discouraged(target: &TargetView, requested: &[&'static str]) -> bool 
     })
 }
 
-/// 把候选按有效优先级切成层，层内用 `score^k` 加权随机排序（§9.2、§9.5）。
+/// 把候选按有效优先级切成层，层内用 Softmax 和探索权重随机排序（§9.2、§9.5）。
 ///
 /// 层内还有一道**硬**分界，按 §14.8 与 §16.6：能无损表达且目录没有异议的目标
 /// 排最前；能无损表达但目录存疑的排中间；只能降级表达的排最后。这就是
@@ -1593,7 +1601,7 @@ fn failure(
     }) {
         return SelectionFailure {
             code: ErrorCode::MultiplierUnknown,
-            message: format!("逻辑模型 {model_name} 的所有目标倍率未知且已超过宽限期"),
+            message: format!("逻辑模型 {model_name} 没有倍率和价格均可用的目标"),
             filtered,
             wait: None,
             missing_price_sync,
