@@ -68,6 +68,9 @@ try {
   await setupAdmin(page, directory);
   const post = adminWriter(context, base);
   const group = await post("/groups", { name: "验收分组", multiplier_limit: "2" });
+  assert.deepEqual(group.group.weights, {
+    multiplier: 20, reliability: 20, cache_hit: 20, throughput: 20, first_token: 20,
+  });
   const account = await post("/accounts", {
     group_id: group.group.id, name: "验收账号", base_url: `http://127.0.0.1:${upstream.address().port}`,
     keys: [{ api_key: "review-fake-key" }], preferred_protocol: "openai_chat", allow_private_network: true,
@@ -90,6 +93,27 @@ try {
   await page.goto(`${base}/admin#/groups`);
   await page.getByRole("button", { name: "新建分组", exact: true }).first().click();
   const drawer = page.getByRole("dialog", { name: "新建分组", exact: true });
+  await drawer.waitFor();
+  const weightInputs = drawer.locator(".weights input");
+  const weights = () => weightInputs.evaluateAll(inputs => inputs.map(input => Number(input.value)));
+  assert.deepEqual(await weights(), [20, 20, 20, 20, 20]);
+  for (const [label, expected] of [
+    ["成本优先", [50, 15, 15, 10, 10]],
+    ["均衡", [20, 20, 20, 20, 20]],
+    ["质量优先", [10, 30, 30, 15, 15]],
+    ["响应优先", [20, 30, 10, 10, 30]],
+    ["缓存优先", [15, 15, 40, 15, 15]],
+  ]) {
+    const preset = drawer.getByRole("button", { name: label, exact: true });
+    await preset.click();
+    assert.deepEqual(await weights(), expected);
+    assert.equal(await preset.getAttribute("aria-pressed"), "true");
+    assert.match(await drawer.locator(".weights-sum").innerText(), /100 \/ 100/);
+  }
+  await weightInputs.first().fill("17");
+  assert.equal(await drawer.locator('.preset-row [aria-pressed="true"]').count(), 0);
+  await drawer.getByRole("button", { name: "恢复默认", exact: true }).click();
+  assert.deepEqual(await weights(), [20, 20, 20, 20, 20]);
   await drawer.getByLabel("名称", { exact: true }).fill("未保存的分组");
   await page.keyboard.press("Escape");
   await page.getByRole("dialog", { name: "放弃未保存的修改？" }).waitFor();
@@ -98,6 +122,20 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "放弃修改", exact: true }).click();
   await drawer.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+  const groupEdit = page.getByRole("dialog", { name: "编辑「验收分组」", exact: true });
+  await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).click();
+  const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
+    response.url().endsWith(`/groups/${group.group.id}`));
+  await groupEdit.getByRole("button", { name: "保存", exact: true }).click();
+  assert((await savedWeights).ok());
+  await groupEdit.waitFor({ state: "hidden" });
+  await page.reload();
+  await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+  assert.equal(await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.screenshot({ path: join(directory, "weights.png"), fullPage: true, animations: "disabled" });
+  await groupEdit.getByRole("button", { name: "取消", exact: true }).click();
+  await groupEdit.waitFor({ state: "hidden" });
   await page.goto(`${base}/admin#/accounts`);
   // 修改管理地址后先预览，再确认保存、重开和清空均没有改变模型调用地址。
   const accountRow = page.locator(`tr[data-account-id="${account.id}"]`);

@@ -1783,7 +1783,10 @@ mod tests {
             "{:?}",
             scores[2]
         );
-        assert!(scores[2].total > 0.9);
+        // 均衡预设五项等权。缓存命中率为 0.5，其余三个非价格维度均为 1。
+        let expected = (0.50 / 0.51 + 1.0 + 0.5 + 1.0 + 1.0) / 5.0;
+        assert!((scores[2].total - expected).abs() < 1e-9);
+        assert!(scores[0].total - scores[2].total < 0.005);
     }
 
     #[test]
