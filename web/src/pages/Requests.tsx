@@ -149,6 +149,7 @@ function attemptOutcomeTone(
     case "session_unroutable":
     case "effort_exhausted":
     case "effort_retry":
+    case "missing_endpoint":
       return "warn";
     default:
       return "neutral";
@@ -435,6 +436,7 @@ export function Requests({
       "开始时间 (UTC)",
       "请求ID",
       "下游模型名",
+      "接口",
       "分组",
       "协议",
       "流式",
@@ -461,11 +463,13 @@ export function Requests({
       "最后尝试结果",
       "命中会话绑定",
       "沿用绑定账号",
+      "原绑定失效后重选",
     ];
     const rows = records.map((record) => [
       new Date(record.started_at * 1000).toISOString(),
       record.request_id,
       record.logical_model ?? "",
+      record.endpoint ?? "",
       groupName(record.group_id),
       PROTOCOL_LABELS[record.protocol] ?? record.protocol,
       record.streaming ? "是" : "否",
@@ -490,6 +494,7 @@ export function Requests({
       record.attempts_detail.at(-1)?.outcome ?? "",
       record.sticky_hit ? "是" : "否",
       record.sticky_kept == null ? "" : record.sticky_kept ? "是" : "否",
+      record.attempts === 0 || record.selected_layer == null ? "" : !record.sticky_hit && record.sticky_freshness != null ? "是" : "否",
     ]);
     const csv = [header, ...rows]
       .map((row) => row.map(csvCell).join(","))
@@ -843,6 +848,10 @@ export function Requests({
                 );
                 const notDispatched = record.attempts === 0 && record.attempts_detail.length === 0 &&
                   record.upstream_status === null;
+                const retriedEndpoint = record.attempts_detail.some((step, i, steps) =>
+                  step.outcome === "missing_endpoint" && step.target_id != null &&
+                  step.target_id === steps[i + 1]?.target_id && step.endpoint !== steps[i + 1]?.endpoint,
+                );
                 const noUsageExpected = notDispatched && record.input_tokens === null &&
                   record.output_tokens === null && !cacheTokens;
                 return (
@@ -1006,7 +1015,7 @@ export function Requests({
                       <td className="cell-dim">{formatDuration(record.duration_ms)}</td>
                       <td className="cell-dim" style={{ fontSize: 12 }}>
                         <span className="row" style={{ gap: 6 }}>
-                          {notDispatched && "未投递"}
+                          {notDispatched && (record.http_status >= 200 && record.http_status < 400 && !record.error_code ? "本地完成" : "未投递")}
                           {!notDispatched && record.sticky_hit &&
                             (record.sticky_kept === false ? (
                               <Badge tone="warn">粘性未保持</Badge>
@@ -1018,6 +1027,7 @@ export function Requests({
                           )}
                           {/* 档位重发不换目标，attempts 看不见它：一次请求打了几次
                               上游要能自己说话（§14.6）。 */}
+                          {retriedEndpoint && <Badge tone="warn">接口重试</Badge>}
                           {record.effort_retries > 0 && (
                             <Badge tone="warn">档位重发 {record.effort_retries} 次</Badge>
                           )}
@@ -1032,10 +1042,19 @@ export function Requests({
                               粘性等 {formatDuration(record.sticky_wait_ms)}
                             </span>
                           )}
+                          {!notDispatched && !record.sticky_hit && record.sticky_freshness != null && (
+                            <span title="原有会话绑定因缓存变冷或调度判断而释放，本次重新选路，可能再次选中原账号。">
+                              <Badge tone="neutral">重新选路</Badge>
+                            </span>
+                          )}
                           {!record.sticky_hit &&
+                            record.sticky_freshness == null &&
                             record.attempts === 1 &&
+                            !retriedEndpoint &&
+                            record.effort_retries === 0 &&
                             record.queued_ms === 0 &&
-                            "直达"}
+                            (record.selected_layer != null ? "直达" :
+                              record.attempts_detail.length ? "原资源直连" : "缺投递明细")}
                         </span>
                       </td>
                       <td className="mono cell-dim" style={{ fontSize: 12 }}>

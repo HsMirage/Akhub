@@ -17,6 +17,7 @@ import {
   PROTOCOL_LABELS,
 } from "../lib/types";
 import {
+  accountNeedsAttention,
   formatLimits,
   formatRelative,
   formatStaleFor,
@@ -274,17 +275,7 @@ export function Accounts({
         if (statusFilter === "disabled" && account.enabled) return false;
         if (statusFilter === "normal" && account.is_backup) return false;
         if (statusFilter === "backup" && !account.is_backup) return false;
-        if (
-          statusFilter === "unhealthy" &&
-          !(
-            account.enabled &&
-            (account.health.status !== "active" ||
-              account.multiplier_status === "multiplier_unknown" ||
-              account.multiplier_status === "multiplier_stale")
-          )
-        ) {
-          return false;
-        }
+        if (statusFilter === "unhealthy" && !accountNeedsAttention(account)) return false;
         return true;
       }),
     [data.accounts, groupFilter, protocolFilter, statusFilter, deferredSearch, overdue],
@@ -1609,8 +1600,9 @@ function AccountHealthBadge({
   // 未分配账号的"正常"是预期状态，但它是**不干活**的账号：绿色圆点会让人以为
   // 它正在服务流量。这里降成中性，并让徽标本身说清"还没分配"（§4.2.3）。
   const inactive = unassigned && health.status === "active";
-  const tone = inactive ? "neutral" : (tones[health.status] ?? "neutral");
-  const label = inactive ? "未分配" : (labels[health.status] ?? health.status);
+  const partial = health.status === "active" && health.keys.some((k) => k.enabled && k.status !== "active");
+  const tone = inactive ? "neutral" : partial ? "warn" : (tones[health.status] ?? "neutral");
+  const label = inactive ? "未分配" : partial ? "部分 Key 异常" : (labels[health.status] ?? health.status);
   // 不可用目标的计数只在有问题的显示，正常时不占版面。
   const unhealthy = Object.entries(health.targets)
     .filter(([status]) => status !== "active")
@@ -1880,10 +1872,11 @@ function AccountDrawer({
   );
   /** 正在清除失效标记的那把 Key（§12.3）。 */
   const [clearingKeyId, setClearingKeyId] = useState<string | null>(null);
-  const [initialSnapshot] = useState(() => JSON.stringify(form));
+  // 自动识别会独立写回倍率来源。只更新这个字段的比较基线，其他字段仍以开窗时为准。
+  const [initialForm, setInitialForm] = useState(form);
   const [initialKeys] = useState(() => JSON.stringify(keyDrafts));
   const dirty =
-    JSON.stringify(form) !== initialSnapshot || JSON.stringify(keyDrafts) !== initialKeys;
+    JSON.stringify(form) !== JSON.stringify(initialForm) || JSON.stringify(keyDrafts) !== initialKeys;
 
   const set = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
@@ -1971,6 +1964,7 @@ function AccountDrawer({
     try {
       const result = await api.detectMultiplierSource(account.id);
       set("multiplier_mode", result.multiplier_mode);
+      setInitialForm((f) => ({ ...f, multiplier_mode: result.multiplier_mode }));
       // 识别已经落库，本地表单跟着对齐即可；刷新结果由父组件拉回来。
       toast.success(result.notice);
       if (result.probe_error) {
@@ -2021,7 +2015,38 @@ function AccountDrawer({
     setScopeChangedNotice(null);
     try {
       if (editing) {
-        const updated = await api.updateAccount(account.id, payload);
+        // 从打开抽屉时的值生成差量。刷新配置后重试改名，不得回写其他人
+        // 已经改变的优先级、管理地址或整组凭据。
+        const changes: Partial<AccountInput> = { ...payload };
+        for (const field of [
+          "name", "group_id", "base_url", "management_url", "preferred_protocol",
+          "adaptive_protocol", "default_priority", "calibration",
+          "manual_multiplier", "allow_private_network", "auto_sync", "hide_original",
+        ] as const) {
+          if (changes[field] === account[field]) delete changes[field];
+        }
+        if (changes.multiplier_mode === initialForm.multiplier_mode) delete changes.multiplier_mode;
+        if (changes.new_api_user_id === (account.new_api_user_id ?? "")) delete changes.new_api_user_id;
+        if (changes.limits) {
+          const edited = { ...changes.limits };
+          for (const key of ["rpm", "tpm", "max_concurrency"] as const) {
+            if (edited[key] === account.limits[key]) delete edited[key];
+          }
+          if (Object.keys(edited).length) changes.limits = edited;
+          else delete changes.limits;
+        }
+        const originalPool = draftsToInputs(draftsFromKeys(account.keys));
+        if (JSON.stringify(changes.keys) === JSON.stringify(originalPool)) {
+          delete changes.keys;
+        } else if (liveAccount) {
+          const livePool = draftsToInputs(draftsFromKeys(liveAccount.keys));
+          if (JSON.stringify(livePool) !== JSON.stringify(originalPool) ||
+            liveAccount.keys.some((key, i) => key.digest_prefix !== account.keys[i]?.digest_prefix)) {
+            toast.error("其他会话也修改了密钥。请先保留草稿，再重新打开此账号核对密钥。");
+            return;
+          }
+        }
+        const updated = await api.updateAccount(account.id, changes);
         const syncedGroups = updated.synced_accounts
           ?.map((item) => item.group_name)
           .join("、");
@@ -2172,7 +2197,7 @@ function AccountDrawer({
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" onClick={submit} disabled={busy || invalid}>
+          <Button variant="primary" onClick={submit} disabled={busy || detecting || invalid}>
             {busy ? "保存中…" : "保存"}
           </Button>
         </>
@@ -2202,7 +2227,7 @@ function AccountDrawer({
               }
               hint={
                 syncSameName
-                  ? `同步至：${peerGroupNames}（启停、备用与优先级保持独立）。`
+                  ? `本次改动将同步到${peerGroupNames}。账号限额只同步改动项，密钥池改动后整体同步。启停、备用与优先级保持独立。`
                   : "仅修改当前账号。"
               }
             />

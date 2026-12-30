@@ -166,6 +166,15 @@ async fn a_container_with_a_writable_binary_can_one_click() {
         status["can_one_click"], false,
         "容器里的二进制不可替换时不能一键升级：{status}"
     );
+    assert!(
+        status["update_hint"]
+            .as_str()
+            .unwrap()
+            .contains("无法一键升级")
+    );
+    let command = status["update_command"].as_str().unwrap();
+    assert!(command.contains("ghcr.io/hsmirage/akhub:9.9.9"));
+    assert!(!command.contains(":v9.9.9"));
 
     // 入口脚本声明"二进制在可写卷里"之后，一键入口必须出现。
     state.runtime.update.set_can_self_replace_for_tests(true);

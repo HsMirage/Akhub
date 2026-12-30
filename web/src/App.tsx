@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react"
 import { api } from "./lib/api";
 import { useData, useNow, useRoute, useTheme } from "./lib/store";
 import { ROUTES, ROUTE_META, type Route } from "./routes";
-import { Button, ConfirmDialog, Skeleton, ToastProvider, useToast } from "./components/ui";
+import { Button, Modal, Skeleton, ToastProvider, useToast } from "./components/ui";
 import {
   IconBook,
   IconGauge,
@@ -21,7 +21,7 @@ import {
   IconSun,
 } from "./components/Icons";
 import type { Overview as OverviewData, UpdateStatus } from "./lib/types";
-import { formatUpdatedAgo } from "./lib/format";
+import { accountNeedsAttention, formatUpdatedAgo } from "./lib/format";
 import { Gate } from "./pages/Gate";
 import { Overview } from "./pages/Overview";
 
@@ -337,13 +337,7 @@ function Console({
   // 实时异常徽标：在侧边栏直接提示冷却/失效/倍率异常的账号与目标数量。
   const issues: Partial<Record<Route, number>> = data
     ? {
-        accounts: data.accounts.filter(
-          (a) =>
-            a.enabled &&
-            (a.health.status !== "active" ||
-              a.multiplier_status === "multiplier_unknown" ||
-              a.multiplier_status === "multiplier_stale"),
-        ).length,
+        accounts: data.accounts.filter(accountNeedsAttention).length,
         targets: Object.entries(data.overview.target_status).reduce(
           (sum, [status, count]) => ["active", "disabled", "missing_model"].includes(status)
             ? sum : sum + count,
@@ -640,17 +634,28 @@ function Console({
           />
         </Suspense>
       )}
-      <ConfirmDialog
+      <Modal
         open={conflictOpen}
         title="配置已被修改"
-        confirmLabel="刷新配置"
-        message="刷新后台数据以获取最新配置，已填内容会保留。"
-        onClose={() => setConflictOpen(false)}
-        onConfirm={() => {
-          void refresh();
-          setConflictOpen(false);
-        }}
-      />
+        onClose={() => { if (!refreshing) setConflictOpen(false); }}
+        closeOnOverlay={false}
+        footer={
+          <>
+            <Button disabled={refreshing} onClick={() => setConflictOpen(false)}>取消</Button>
+            <Button variant="primary" disabled={refreshing} onClick={async () => {
+              if (refreshing) return;
+              setRefreshing(true);
+              try {
+                if (await refresh()) setConflictOpen(false);
+                else toast.error("未能取回最新配置，请重试。");
+              } finally {
+                setRefreshing(false);
+              }
+            }}>{refreshing ? "正在刷新…" : "刷新配置"}</Button>
+          </>
+        }>
+        <p>其他会话更新了配置。本次保存已停止。刷新后会保留输入，请核对后再保存。</p>
+      </Modal>
     </div>
   );
 }

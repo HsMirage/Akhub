@@ -1,6 +1,6 @@
 # Akhub 部署指南（§25）
 
-四种部署方式，按「从最省事到最可控」排列。选一种就行，不用全看。
+可选择以下方式部署。AI 管理客户端的授权和反向代理配置见 [MCP 使用指南](MCP.md)。
 
 | 方式 | 适合 | 升级方式 | 文档 |
 |---|---|---|---|
@@ -10,8 +10,7 @@
 | **Windows** | Windows Server / 桌面 | 重装桌面端安装包 | [README.windows.md](README.windows.md) |
 | **源码构建** | 开发者、需要打补丁 | 自己重新编译 | 仓库根目录 README「开发」一节 |
 
-四种方式共用同一份二进制与同一个数据目录约定，数据可以在它们之间搬来搬去：
-数据目录里只有 `akhub.sqlite`（配置与请求元数据）和 `master.key`（主密钥）。
+各平台的可执行文件不同。迁移时应保留完整数据目录，尤其是 `akhub.sqlite`（配置与请求元数据）和 `master.key`（主密钥）。容器还可能在数据卷内保存运行程序。
 
 > **升级前必读**：数据目录里的 `master.key` 一旦丢失，数据库中加密保存的
 > 上游 API Key **无法恢复**。备份数据目录时务必带上它，或改用 `AKHUB_MASTER_KEY`
@@ -39,18 +38,18 @@
 
 ## 1. Docker / Compose
 
-镜像在 GHCR 上，多架构（`linux/amd64`、`linux/arm64`），
-非 root 运行，只暴露一个 `/data` 持久卷。
+当前发布的 GHCR 镜像为 `linux/amd64`，服务进程以非 root 用户运行，持久数据放在 `/data`。
 
 ### 1.1 开箱即用
 
-仓库里的 `docker-compose.yml` 默认拉 GHCR 镜像：
+Linux 发行包附带固定到该版本的 `docker-compose.yml` 和单实例升级脚本。仓库中的 `scripts/upgrade-fast.sh` 在发行包中与 Compose 配置放在同一层。新部署可在校验并解压后的目录中运行以下命令。升级已有实例时请在原部署目录操作，避免切换 Compose 项目名后创建另一个空卷。
 
 ```bash
 docker compose up -d
-# 或指定版本
-AKHUB_IMAGE=ghcr.io/hsmirage/akhub:1.1.17 docker compose up -d
+docker compose ps
 ```
+
+仓库源代码中的 Compose 默认拉取最新镜像，也可以通过 `AKHUB_IMAGE` 指定已发布标签。若从发行包改为源码构建，请使用仓库中的构建配置。
 
 没有 compose 时用裸 `docker run`：
 
@@ -62,7 +61,7 @@ docker run -d \
   -v akhub-data:/data \
   --stop-timeout 200 \
   -e RUST_LOG=akhub=info,warn \
-  ghcr.io/hsmirage/akhub:latest
+  "ghcr.io/hsmirage/akhub:${AKHUB_VERSION:?请先指定目标数字版本号}"
 ```
 
 `--stop-timeout 200` 不是可选项：Docker 默认只给 10 秒停止宽限，会在
@@ -93,10 +92,7 @@ docker compose up -d
 ./scripts/docker-build.sh --push --tag myregistry/akhub:dev
 ```
 
-> QEMU 下模拟 arm64 编译 Rust + `aws-lc-sys` 的 C 代码会慢一个数量级。
-> 需要多架构镜像时，请让每个架构都在自己的原生机器上构建
-> （CI 就是这么做的，见 `.github/workflows/release.yml`），别指望在 x86 上
-> `--platform linux/arm64` 一把梭。
+> 官方发布流程只构建 amd64。自行构建其他架构时，应在目标架构的机器上验证。
 
 ### 1.3 数据卷
 
@@ -116,21 +112,11 @@ sudo chown 10001:10001 /srv/akhub/data
 
 ### 1.4 备份
 
-```bash
-# 只备份配置与密钥（体积小，包含 SQLite + 主密钥）
-docker run --rm -v akhub-data:/data -v "$PWD:/backup" alpine \
-  tar -czf /backup/akhub-$(date +%F).tar.gz -C /data akhub.sqlite master.key
+先用 `docker inspect akhub` 核对实际挂载到 `/data` 的目录或卷。Compose 通常会为卷名加上项目名前缀。不要凭示例卷名另建空卷。
 
-# 恢复：先停容器，再解回去
-docker compose stop
-docker run --rm -v akhub-data:/data -v "$PWD:/backup" alpine \
-  tar -xzf /backup/akhub-2026-09-20.tar.gz -C /data
-docker compose start
-```
-
-SQLite 用 WAL 模式，所以直接拷 `akhub.sqlite` 可能拿到不一致的快照。
-上面的做法在容器停止后执行，是安全的；要热备份就用
-`sqlite3 /data/akhub.sqlite ".backup /data/backup.sqlite"`。
+- 在线备份请使用 SQLite 的一致性备份接口或 `.backup`。数据库使用 WAL 模式，运行中直接复制单个数据库文件可能漏掉已提交的数据。
+- 停机备份应等服务完全退出，再从实际挂载位置备份完整数据目录。备份原 Compose 文件、镜像标识和对应密钥，只允许管理员访问。
+- 还原前在隔离副本上执行 `PRAGMA quick_check` 和 `PRAGMA foreign_key_check`，核对文件校验和及密钥。先保留当前数据，不要用旧快照覆盖新增数据。生产数据目录只能同时运行一个写入实例。
 
 ### 1.5 健康检查
 
@@ -147,7 +133,7 @@ docker exec akhub /usr/local/bin/akhub --healthcheck        # 手动跑一次
 |---|---|---|
 | `/health/live` | 进程事件循环正常 | liveness 探针 |
 | `/health/ready` | 数据库、配置与主密钥已就绪 | readiness 探针、升级后的验收点 |
-| `/health/version` | `{"status":"ok","version":"1.1.17"}` | 确认部署的是哪个版本 |
+| `/health/version` | `{"status":"ok","version":"X.Y.Z"}` | 确认部署的是哪个版本 |
 
 三个端点都不需要凭据，也不暴露账号、模型或倍率信息。
 
@@ -166,7 +152,7 @@ curl -fsSL https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh | 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/HsMirage/Akhub/master/install.sh
 less install.sh
-sh install.sh --version v1.1.17 --service
+sh install.sh --service
 ```
 
 脚本做这些事：探测平台 → 下载对应资产 → 用 `checksums.txt` 校验 sha256 →
@@ -184,10 +170,7 @@ sh install.sh --version v1.1.17 --service
 | `--dry-run` | 只打印将要做什么 |
 | `AKHUB_BASE_URL` | 改用自建镜像下载根，目录结构为 `<根>/<tag>/<资产名>` |
 
-**Linux 只发 glibc 版**（`linux-x86_64`、`linux-aarch64`）：构建镜像与运行环境
-都是 Debian bookworm，需要 glibc 2.34+。此前同时发过静态链接的 musl 版，v1.1.7 起
-停发——两条 libc 线让自更新要在两个资产之间挑，而它们装出来的其实是两个不同的二进制。
-`--libc` 参数保留下来只是不让旧脚本直接报错。
+**Linux 当前仅发布 glibc 版 `linux-x86_64`。** 安装程序会检查平台并下载对应的归档及校验清单。
 
 ### 2.2 macOS（已停止支持）
 
@@ -207,11 +190,7 @@ cargo build --release   # 产物在 target/release/akhub
 
 ### 2.3 Windows
 
-见 [README.windows.md](README.windows.md)。一行版本：
-
-```powershell
-irm https://raw.githubusercontent.com/HsMirage/Akhub/master/install.ps1 | iex
-```
+从 GitHub Release 选择 `akhub-desktop-vX.Y.Z-windows-x86_64-setup.exe`。使用 `checksums.txt` 核对文件后再安装。也可以运行 `install.ps1` 校验并启动桌面安装器，参见 [Windows 部署指南](README.windows.md)。
 
 ---
 
@@ -225,8 +204,9 @@ irm https://raw.githubusercontent.com/HsMirage/Akhub/master/install.ps1 | iex
 
 ```bash
 # 1. 二进制
-tar -xzf akhub-v1.1.17-linux-x86_64.tar.gz
-sudo install -m755 akhub-v1.1.17-linux-x86_64/akhub /usr/local/bin/akhub
+tar -xzf "akhub-${AKHUB_TAG:?请先设置已校验的发行标签，例如 vX.Y.Z}-linux-x86_64.tar.gz"
+cd "akhub-$AKHUB_TAG-linux-x86_64"
+sudo install -m755 akhub /usr/local/bin/akhub
 
 # 2. 系统用户（单元里写死了 User=akhub）
 sudo useradd --system --home-dir /var/lib/akhub --create-home akhub
@@ -292,7 +272,7 @@ sudo systemctl restart akhub       # SIGTERM 等待在途请求完成，然后�
 1. **先备份。** 数据目录里的 `akhub.sqlite` 与 `master.key`，以及在后台导出的配置备份。
 2. 停服 → 换二进制 → 起服 → 等 `/health/ready` 返回 200 → 打一次真实请求。
 3. 失败了就换回上一份二进制。所有安装路径都会自动留一份
-   `akhub.bak-<时间戳>`（`install.sh`、`install.ps1`、`scripts/deploy.sh` 都是）。
+   `akhub.bak-<时间戳>`（Linux 安装脚本和 `scripts/deploy.sh`）。
 
 升级不会改动数据目录的布局，所以 Docker ↔ 原生之间可以直接搬数据目录
 （注意属主：容器里是 uid 10001）。
@@ -326,9 +306,10 @@ sudo systemctl start akhub
 ### 4.3 容器升级
 
 ```bash
-docker compose pull && docker compose up -d
-# 指定版本
-AKHUB_IMAGE=ghcr.io/hsmirage/akhub:1.1.17 docker compose up -d
+# 在原目录核对项目、数据卷及期望镜像，固定版本部署需先确认标签
+docker compose config --images
+docker compose pull akhub
+docker compose up -d --no-deps --no-build akhub
 ```
 
 回滚前先确认旧版能打开当前 SQLite 结构，再切回旧镜像。跨数据库版本恢复时先保留当前数据卷，以免覆盖升级后的配置和请求记录。
@@ -341,7 +322,7 @@ AKHUB_IMAGE=ghcr.io/hsmirage/akhub:1.1.17 docker compose up -d
 
 ```bash
 export COMPOSE_DIR="$PWD" HEALTH=http://127.0.0.1:8080/health/ready
-setsid nohup env DRAIN_SECS=10 ./upgrade-fast.sh 1.2.3 >upgrade.log 2>&1 </dev/null &
+setsid nohup env DRAIN_SECS=10 ./upgrade-fast.sh "${AKHUB_VERSION:?请先指定目标数字版本号}" >upgrade.log 2>&1 </dev/null &
 ```
 
 脚本先比对运行版本和镜像，预先拉取目标镜像。在 `db-backups/` 下保存 SQLite 在线快照、主密钥、原 Compose 文件、旧镜像编号和校验清单。备份通过完整性与外键检查后才切换。请为快照预留空间并妥善保管备份目录。
@@ -392,7 +373,7 @@ Akhub 用同样的思路，但不要求镜像层可写：**入口脚本把二进
 
 ```bash
 sudo akhub --update                    # 升到最新 Release
-sudo akhub --update --version v1.1.2   # 装指定版本（也是回退手段）
+# 如需指定版本，使用 sudo akhub --update --version vX.Y.Z
 sudo systemctl restart akhub
 ```
 
@@ -600,7 +581,7 @@ HTTPS 部署下没转发 `X-Forwarded-Proto`，会话 Cookie 的 `Secure` 判定
 
 | 文件 | 用途 |
 |---|---|
-| `install.sh` / `install.ps1` | 一键安装升级（Linux / Windows） |
+| `install.sh` / `install.ps1` | Linux 服务端与 Windows 桌面安装 |
 | `docker-compose.yml` / `Dockerfile` | 容器部署 |
 | `deploy/akhub.service` | systemd 单元 |
 | `deploy/docker-entrypoint.sh` | 容器入口，处理数据目录属主后降权 |

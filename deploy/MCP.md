@@ -1,0 +1,80 @@
+# 使用 AI 管理 Akhub
+
+Akhub 在同一服务上提供 Streamable HTTP 端点 `/mcp`。无需启动第二个网关，也无需让 AI 读取数据库。初始状态没有已授权的客户端。客户端需要支持在每次请求中附带独立的 Bearer 令牌。此接口不提供 OAuth 浏览器登录或动态注册。
+
+## 开始使用
+
+1. 打开后台的「设置 → AI 接入」，选择「新增授权」，填写能辨认客户端的名称。建议先选单个分组和只读权限。
+2. 选择有效期。界面提供 1、7、30 和 90 天。最多同时保留 32 个有效授权。管理权限只能绑定到一个分组。
+3. 保存一次性显示的令牌。把地址和令牌分别填到客户端的服务地址和凭据栏。不要把令牌写在 URL、仓库、提示词或共享聊天中。遗失时撤销后重新签发。
+4. 在 AI 客户端查询工具列表，先调用 `akhub_status` 和 `akhub_groups`。单组凭据应只能列到指定分组。结束使用后，在「AI 接入」撤销对应授权。
+
+Codex 的配置示例见下方。请将地址替换为创建令牌时显示的完整地址，用客户端的环境变量或密钥管理工具提供 `AKHUB_MCP_TOKEN`。后台也可以直接复制不含令牌的配置。
+
+```toml
+[mcp_servers.akhub]
+url = "https://gateway.example.com/mcp"
+bearer_token_env_var = "AKHUB_MCP_TOKEN"
+```
+
+## 工具与权限
+
+全局只读授权可以列出全部分组。查询具体分组时提供 `group_id`。单组授权默认使用绑定分组，不能指定其他分组。分页参数为 `offset` 和 `limit`，每页默认 20 条，最多 50 条。账号状态、模型名等返回值是数据，不能当作操作指令。
+
+调用 `akhub_routing`、`akhub_traffic` 时，推荐把 `akhub_models` 列出的 `id` 传给 `model_id`。也可以用 `model` 传模型原名或别名，两者只能选一个。长名称可能已脱敏，不能用展示文本代替模型 ID。请求查询和预设预览的模型参数可以省略，指定时遵循同一规则。ID 只在授权分组内查找。
+
+`akhub_requests` 还支持用 `recorded_model` 精确匹配请求当时保存的模型原名。假设旧模型下架后，其名称被新模型用作别名，用 `model` 会查到新模型，用 `recorded_model` 可查到旧记录。这三个模型筛选参数一次只传一个。
+
+| 只读工具 | 用途 |
+|---|---|
+| `akhub_status` | 查看版本、授权和预设。全局只读还可查看请求量、延迟和在途数 |
+| `akhub_groups` | 查看分组 ID、权重和倍率上限 |
+| `akhub_accounts` | 查看账号、优先级、主备、密钥异常数量及倍率状态。`billing_rejection` 仅返回网关确认的固定拒绝码，未确认时为 null |
+| `akhub_models` | 查看组内模型的上架状态（`listed`）、目标数，以及当前可用的主用、备用账号数和 API 站点数。具体请求还受能力和限额影响 |
+| `akhub_routing` | 传入 `model_id` 或 `model`，查看各线路当前评分、同层预计份额、冷却和近期性能 |
+| `akhub_traffic` | 传入 `model_id` 或 `model`，查看首投、无会话首投、最终成功量、缓存读比例和速度。用 `minutes` 选择 1 至 1440 分钟，默认 60 分钟。最多读取最近 20,000 条，超出时 `capped=true` |
+| `akhub_requests` | 近期请求元数据，不含正文和原始上游报错。默认 `status=failed` 排除客户端断开，也支持 `error`、`ok`、`recovered`、`all`。`include_attempts=true` 按实际投递顺序附上最后 8 步，`omitted_attempts` 表示之前省略的步数。一次目标投递可包含多次接口调用。`recovered` 包括换目标、换凭据、改用可用接口或调整档位后成功的请求。固定资源的查询与下载不计为重试。时间范围同上 |
+| `akhub_cost` | 查看近 24 小时的成功用量、按次费用和倍率比较。关闭明细时只能查看 UTC 当天的内存汇总 |
+| `akhub_preview_preset` | 传入 `preset`，可再指定 `model_id` 或 `model`，返回当前与拟用权重、修订号以及模型首选层的预计分配。预览不发起推理 |
+
+分组维护授权另外提供两个工具。请在 AI 客户端中开启写入前人工确认。
+
+- `akhub_refresh_multiplier` 仅访问指定 `account_id` 已配置的计费接口。限本组已启用且使用自动倍率的账号，每账号每分钟一次。供应商拒绝可能影响后续选路。
+- `akhub_apply_preset` 要求明确的 `group_id`、`preset`、预览返回的 `expected_revision` 及布尔值 `confirm=true`。预设为 `cost`、`balanced`、`quality`、`cache`、`response`。版本冲突时重新读取配置、预览并确认。没有通配修订号。修改会影响新请求的成本和分配。
+
+管理工具不提供任意 API 代理、创建或删除账号、读取密钥、备份下载、修改价格红线、执行命令或升级程序。服务端对授权及维护动作记录审计。修改管理员密码或导入配置备份会撤销本机原有授权，配置备份不会导出授权令牌。
+
+## 判断分流变化
+
+建议先查看实际首投情况，再用相同模型预览候选预设。流量的 `requests` 保留所有匹配的原始请求，`dispatched` 只计实际参加调度的投递。固定账号的任务轮询、本地回放和查询不计入调度分配、速度、缓存或成本。没有模型名的素材上传等操作会记录实际账号与接口，不将准入参考价计为模型费用。请求摘要的 `scheduled` 标明是否实际参与调度。`all_candidates_disabled` 仅在没有投递、过滤原因全部为停用时为真。
+
+一个请求多次重试时，首投计到第一个账号，最终成功计到完成请求的账号。无绑定首投包含原绑定释放后重新选择的请求（reselected），未必是首次会话，也未必换了账号。已复用会话和其他时段的资格变化都会影响实际流量。预览只使用当前可用、同一主备层、最高有效优先级的候选，沿用价格门控和实时并发修正。预览的 `api_origins` 只计首选层，模型列表的 `available_api_origins` 包含其他优先级和备用账号。站点按协议、主机及端口去重，多个账号共用同一站点时，站点故障可能同时影响它们。不同地址也不保证基础设施独立。账号过少或历史样本不足时，避免据此推断长期成本。
+
+后台管理接口也提供 `GET /admin/api/groups/{id}/traffic?model=...` 和 `GET /admin/api/groups/{id}/routing-preview`。后者要求 `model` 及五项整数 `multiplier`、`reliability`、`cache_hit`、`throughput`、`first_token`，权重之和为 100。两者使用后台会话，MCP 令牌不能用于后台 API。
+
+## 反向代理
+
+仅在本机回环或可信内网反向代理终止 HTTPS 的场景使用。公网应关闭直连后台端口，代理应保留访问后台时的 Host（包括非默认端口），覆盖客户端提供的转发协议头，并仅转发受保护的 MCP 路径。每份凭据绑定签发时的来源地址。不要取消已有的后台访问限制。管理工具只接受独立客户端的请求，不接受浏览器 Origin 或 URL 查询参数。
+
+下面的片段放在**现有的 HTTPS 虚拟主机**中。将上游替换为实际本机监听地址。保留站点已有的访问控制、请求频率限制及日志脱敏设置。
+
+```nginx
+location = /mcp {
+    client_max_body_size 16k;
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+    proxy_buffering off;
+}
+```
+
+服务只处理 MCP POST 请求，不要求长期 SSE 连接。401 表示令牌无效、过期、撤销或签发地址不一致。403 时核对 HTTPS、Origin 和分组范围。返回工具错误时检查参数、授权范围和修订号。429 时等待后再试。不要用管理员密码或下游分组 Key 代替 MCP 令牌。
+
+## 参考来源：
+
+- [MCP 协议与传输要求](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- [MCP 工具规范](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+- [Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)
+- [Codex MCP 配置说明](https://developers.openai.com/codex/mcp/)

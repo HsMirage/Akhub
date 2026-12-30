@@ -29,8 +29,11 @@ BINARY="${3:?缺少二进制路径}"
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
 [[ -n "$VERSION" ]] || { echo "无法从 Cargo.toml 读出版本号" >&2; exit 1; }
 
-# 允许用 AKHUB_TAG 覆盖：本地预演 vX.Y.Z 的资产名时不必真的打 tag。
+# 在创建归档路径前拦截错误标签，避免二进制、资产名称和镜像版本不一致。
 TAG="${AKHUB_TAG:-v$VERSION}"
+[[ "$TAG" == "v$VERSION" && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] ||
+    { echo "发行标签与程序版本不一致" >&2; exit 1; }
+[[ "$PLATFORM" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "平台名无效" >&2; exit 1; }
 ASSET="akhub-$TAG-$PLATFORM"
 STAGE="dist/$ASSET"
 
@@ -71,6 +74,16 @@ case "$TARGET" in
         ARTIFACT="$ASSET.exe"
         ;;
     *)
+        # 发布包没有源码构建上下文。沿用仓库的端口、卷、健康检查与停止宽限，
+        # 只保留运行配置，并将镜像固定到发行版，避免解压后误拉最新版本。
+        image="ghcr.io/hsmirage/akhub:$VERSION"
+        sed -e '/^services:$/,$!d' \
+            -e "s|^    image: .*|    image: $image|" \
+            -e '/^    build:$/,/^      target: runtime$/d' docker-compose.yml > "$STAGE/docker-compose.yml"
+        grep -Fxq "    image: $image" "$STAGE/docker-compose.yml"
+        grep -Fxq '    container_name: akhub' "$STAGE/docker-compose.yml"
+        grep -Fxq 'volumes:' "$STAGE/docker-compose.yml"
+        install -m755 scripts/upgrade-fast.sh "$STAGE/upgrade-fast.sh"
         tar -czf "dist/$ASSET.tar.gz" -C dist "$ASSET"
         ARTIFACT="$ASSET.tar.gz"
         ;;

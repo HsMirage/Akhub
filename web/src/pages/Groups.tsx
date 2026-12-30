@@ -1,9 +1,11 @@
 /** 分组：调度硬边界，签发下游 Key。 */
 import { useEffect, useMemo, useState } from "react";
-import { api } from "../lib/api";
+import { api, type GroupInput } from "../lib/api";
+import presets from "../../../assets/scheduling-presets.json";
+import { RoutingPreview } from "../components/RoutingPreview";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
 import { validateMultiplier, validateOptionalCallPrice } from "../lib/format";
-import type { Data, DataPatch } from "../lib/store";
+import { useRouteParams, type Data, type DataPatch } from "../lib/store";
 import {
   Badge,
   Button,
@@ -82,6 +84,14 @@ export function Groups({
   const [reveal, setReveal] = useState<KeyReveal | null>(null);
   const [query, setQuery] = useState("");
   const [onlyAlerts, setOnlyAlerts] = useState(false);
+  const groupId = useRouteParams().get("group_id");
+  const groupName = data.groups.find((g) => g.id === groupId)?.name;
+  useEffect(() => {
+    if (groupName) {
+      setOnlyAlerts(false);
+      setQuery(groupName);
+    }
+  }, [groupId, groupName]);
   const [confirm, setConfirm] = useState<
     { kind: "delete" | "regenerate"; group: Group } | null
   >(null);
@@ -96,6 +106,14 @@ export function Groups({
     }
     return map;
   }, [data.accounts]);
+
+  const unlisted = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of data.models) {
+      if (!m.listed && m.dispatch_targets > 0) counts.set(m.group_id, (counts.get(m.group_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [data.models]);
 
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -275,6 +293,12 @@ export function Groups({
                           <Badge tone={group.dispatch_targets > 0 ? "success" : "neutral"}>
                             {group.logical_models} / {group.dispatch_targets}
                           </Badge>
+                          {unlisted.has(group.id) && (
+                            <div><a className="link-button" href={`#/targets?unlisted=${encodeURIComponent(group.id)}`}
+                              title="查看有调度目标、但下游模型列表中不可见的型号">
+                              {unlisted.get(group.id)} 个未上架
+                            </a></div>
+                          )}
                         </td>
                         <td>
                           <GroupAlerts alerts={group.alerts} />
@@ -316,7 +340,7 @@ export function Groups({
       <GroupDrawer
         key={editing === "new" ? "new" : (editing?.id ?? "closed")}
         group={editing === "new" ? null : editing}
-        existingGroups={data.groups}
+        data={data}
         open={editing !== null}
         onClose={() => setEditing(null)}
         onSaved={async (created) => {
@@ -398,47 +422,18 @@ const WEIGHT_FIELDS: { key: keyof SchedulingWeights; label: string }[] = [
   { key: "first_token", label: "首字延迟" },
 ];
 
-const DEFAULT_WEIGHTS: SchedulingWeights = {
-  multiplier: 20,
-  reliability: 20,
-  cache_hit: 20,
-  throughput: 20,
-  first_token: 20,
-};
-
-const WEIGHT_PRESETS: { label: string; hint: string; weights: SchedulingWeights }[] = [
-  {
-    label: "成本优先",
-    hint: "更看重倍率，适合以省钱为目标的场景",
-    weights: { multiplier: 50, reliability: 15, cache_hit: 15, throughput: 10, first_token: 10 },
-  },
-  { label: "均衡", hint: "五个维度各占 20%，新建分组默认使用此配置。", weights: DEFAULT_WEIGHTS },
-  {
-    label: "质量优先",
-    hint: "优先考虑请求可靠性与缓存命中率，两项各占 30%。",
-    weights: { multiplier: 10, reliability: 30, cache_hit: 30, throughput: 15, first_token: 15 },
-  },
-  {
-    label: "缓存优先",
-    hint: "缓存命中率占 40%，适合反复使用相同上下文的请求。",
-    weights: { multiplier: 15, reliability: 15, cache_hit: 40, throughput: 15, first_token: 15 },
-  },
-  {
-    label: "响应优先",
-    hint: "提高首字速度和可靠性的权重，可能增加成本。保存后生效。",
-    weights: { multiplier: 20, reliability: 30, cache_hit: 10, throughput: 10, first_token: 30 },
-  },
-];
+const WEIGHT_PRESETS: { id:string; label: string; hint: string; weights: SchedulingWeights }[] = presets;
+const DEFAULT_WEIGHTS = presets.find((p) => p.id === "balanced")!.weights;
 
 function GroupDrawer({
   group,
-  existingGroups,
+  data,
   open,
   onClose,
   onSaved,
 }: {
   group: Group | null;
-  existingGroups: Group[];
+  data: Data;
   open: boolean;
   onClose: () => void;
   onSaved: (reveal: KeyReveal | null) => void | Promise<void>;
@@ -482,7 +477,7 @@ function GroupDrawer({
   const limitError = validateMultiplier(limit);
   const callPriceLimitError = validateOptionalCallPrice(callPriceLimit);
   // 后端会对重名返回 409；在这里先拦一次，避免用户白填一整屏再看到报错。
-  const duplicateName = existingGroups.some(
+  const duplicateName = data.groups.some(
     (candidate) => candidate.id !== group?.id && candidate.name === name.trim(),
   );
   const parsedWeights = WEIGHT_FIELDS.map(({ key }) => Number(weights[key]));
@@ -490,6 +485,13 @@ function GroupDrawer({
     WEIGHT_FIELDS.every(({ key }) => Number(weights[key]) === preset.weights[key]),
   );
   const weightsValid = parsedWeights.every((w) => Number.isInteger(w) && w >= 0);
+  const numericWeights = useMemo(() => ({
+    multiplier: Number(weights.multiplier),
+    reliability: Number(weights.reliability),
+    first_token: Number(weights.first_token),
+    throughput: Number(weights.throughput),
+    cache_hit: Number(weights.cache_hit),
+  }), [weights]);
   const weightSum = parsedWeights.reduce((sum, w) => sum + (Number.isFinite(w) ? w : 0), 0);
   const weightsError = !weightsValid
     ? "每一项都必须是非负整数"
@@ -574,20 +576,22 @@ function GroupDrawer({
         max_wait_secs: maxWaitValue,
         allow_degrade: allowDegrade,
         enforce_downstream_price: enforceDownstream,
-        weights: {
-          multiplier: Number(weights.multiplier),
-          reliability: Number(weights.reliability),
-          first_token: Number(weights.first_token),
-          throughput: Number(weights.throughput),
-          cache_hit: Number(weights.cache_hit),
-        },
+        weights: numericWeights,
       };
       if (editing) {
-        await api.updateGroup(group.id, {
-          ...basePayload,
-          downstream_group_id: downIdNum ?? 0,
-          downstream_group_name: downstreamGroupName.trim(),
-        });
+        // 以打开抽屉时的值判断用户编辑了哪些字段。刷新冲突后也不能把
+        // 旧的价格上限或调度预设当作本次改名的一部分写回。
+        const { weights: proposed, ...scalars } = basePayload;
+        const changes: Partial<GroupInput> = { ...scalars };
+        for (const field of Object.keys(scalars) as (keyof typeof scalars)[]) {
+          if (scalars[field] === group[field]) delete changes[field];
+        }
+        if (WEIGHT_FIELDS.some(({key}) => proposed[key] !== group.weights[key])) changes.weights = proposed;
+        if (downIdNum !== group.downstream_group_id) changes.downstream_group_id = downIdNum ?? 0;
+        if (downstreamGroupName.trim() !== (group.downstream_group_name ?? "")) {
+          changes.downstream_group_name = downstreamGroupName.trim();
+        }
+        if (Object.keys(changes).length) await api.updateGroup(group.id, changes);
         toast.success("分组已更新");
         await onSaved(null);
       } else {
@@ -806,6 +810,9 @@ function GroupDrawer({
               </div>
             )}
           </Field>
+          {group && open && (
+            <RoutingPreview group={group} data={data} weights={weightsError ? null : numericWeights} />
+          )}
         </FormSection>
 
         <FormSection

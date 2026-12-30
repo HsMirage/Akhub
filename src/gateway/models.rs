@@ -266,73 +266,44 @@ pub fn listable_model_names_by_model(
     let credentials = state.runtime.credentials.current();
     let now_unix = crate::storage::now_unix();
 
-    let mut ordered_models: Vec<_> = group.models.values().collect();
-    ordered_models.sort_by(|a, b| a.model.name.cmp(&b.model.name));
-
-    let mut active_by_model: Vec<(&crate::config::LogicalModelView, Vec<&TargetView>)> =
-        Vec::with_capacity(ordered_models.len());
-    // 预置分组内全部逻辑模型主名：与 `GroupView::find_model` 的主名优先规则保持严格一致，
-    // 防止某模型的上游别名撞上另一条已停用逻辑模型的主名导致“列表可见但调用落到停用模型”。
-    let mut claimed: HashSet<String> = group.models.keys().cloned().collect();
-    let mut result: HashMap<String, Vec<String>> = HashMap::new();
-
-    // 第一遍：先确定所有可暴露的主名并占位，避免别名反向覆盖主名。
-    for model in ordered_models {
-        if !model.model.enabled {
-            continue;
-        }
-        let active_targets: Vec<&TargetView> = model
-            .targets
-            .iter()
-            .map(std::sync::Arc::as_ref)
-            .filter(|target| {
-                is_target_listable_for_model(
-                    state,
-                    &group.group,
-                    Some(&model.model),
-                    &model.model.name,
-                    target,
-                    &multipliers,
-                    &downstream,
-                    &credentials,
-                    now_unix,
-                )
-            })
-            .collect();
-        if active_targets.is_empty() {
-            continue;
-        }
-        let main_exposed = active_targets.iter().any(|target| {
-            !target.account.hide_original || target.target.upstream_model != model.model.name
-        });
-        if !main_exposed {
-            continue;
-        }
-        claimed.insert(model.model.name.clone());
-        result.insert(model.model.name.clone(), vec![model.model.name.clone()]);
-        active_by_model.push((model.as_ref(), active_targets));
-    }
-
-    // 第二遍：仅由未停用且未隐藏原始名的目标补充额外上游别名。
-    for (model, active_targets) in active_by_model {
-        let mut aliases: Vec<String> = active_targets
-            .iter()
-            .filter(|target| {
-                !target.account.hide_original && target.target.upstream_model != model.model.name
-            })
-            .map(|target| target.target.upstream_model.clone())
-            .collect();
-        aliases.sort();
-        aliases.dedup();
-        if let Some(exposed) = result.get_mut(&model.model.name) {
-            for alias in aliases {
-                if claimed.insert(alias.clone()) {
-                    exposed.push(alias);
-                }
+    // 主名及别名归属已经在分组快照内唯一确定。此处只按实时状态收窄，
+    // 不可因为原持有者暂不可用，就把同名入口挂到另一条逻辑模型上。
+    let mut result = HashMap::new();
+    for model in group.models.values().filter(|model| model.is_exposed()) {
+        let mut exposed = false;
+        let mut aliases = HashSet::new();
+        for target in &model.targets {
+            if !is_target_listable_for_model(
+                state,
+                &group.group,
+                Some(&model.model),
+                &model.model.name,
+                target,
+                &multipliers,
+                &downstream,
+                &credentials,
+                now_unix,
+            ) {
+                continue;
+            }
+            let upstream = target.target.upstream_model.as_str();
+            exposed |= !target.account.hide_original || upstream != model.model.name;
+            if !target.account.hide_original && upstream != model.model.name {
+                aliases.insert(upstream);
             }
         }
+        if exposed {
+            let mut names = vec![model.model.name.clone()];
+            names.extend(
+                model
+                    .aliases
+                    .iter()
+                    .filter(|a| aliases.contains(a.as_str()))
+                    .cloned(),
+            );
+            result.insert(model.model.name.clone(), names);
+        }
     }
-
     result
 }
 

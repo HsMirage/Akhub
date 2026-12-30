@@ -521,6 +521,7 @@ export interface LogicalModel {
   effective_call_price_limit?: string | null;
   dispatch_targets: number;
   targets: TargetRef[];
+  aliases: string[];
   /** 是否会出现在 /v1/models 中。 */
   listed: boolean;
 }
@@ -1104,6 +1105,47 @@ export interface CostModel {
   multiplier_saving_vs_cheapest?: number | null;
 }
 
+export interface ModelTraffic {
+  since: number;
+  until: number;
+  requests: number;
+  dispatched: number;
+  reused: number;
+  reselected: number;
+  unbound_first: number;
+  capped: boolean;
+  accounts: {
+    account_id: string;
+    first: number;
+    unbound_first: number;
+    final_success: number;
+    cache_hit: number | null;
+    mean_first_token_ms: number | null;
+    mean_output_tps: number | null;
+  }[];
+}
+
+export interface RoutingProjection {
+  revision: number;
+  priority: number | null;
+  backup: boolean | null;
+  api_origins: number;
+  total: number;
+  items: { account_id: string; current: number; proposed: number }[];
+  current_weights: SchedulingWeights;
+  proposed_weights: SchedulingWeights;
+}
+
+export interface McpClient {
+  id: string;
+  name: string;
+  group_id: string | null;
+  access: "read" | "manage";
+  origin: string;
+  created_at: number;
+  expires_at: number;
+}
+
 export interface CostView {
   period: "day" | "month";
   since: number;
@@ -1525,6 +1567,7 @@ export interface ProfitAuditCounts {
   groups_checked: number;
   accounts_checked: number;
   active_models_checked: number;
+  active_targets_checked: number;
 }
 
 export interface ProfitAuditFinding {

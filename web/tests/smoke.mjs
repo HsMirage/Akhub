@@ -7,11 +7,13 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
 import { checkReporting } from "./reporting.mjs";
+import { checkMcp } from "./mcp.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
 const modelPaths = [];
 let rejectChat = false;
+let identifyBilling = false;
 const adminPaths = [];
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
@@ -29,6 +31,11 @@ const upstream = createServer((req, res) => {
   modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
   if (req.url === "/v1/sub2api/billing") {
+    if (identifyBilling) {
+      res.end(JSON.stringify({ object:"billing", version:1, scope:"key",
+        effective_multiplier:0.4, observed_at:Math.floor(Date.now()/1000) }));
+      return;
+    }
     res.writeHead(403);
     res.end(JSON.stringify({ error: { code: "GROUP_DELETED", message: "private-provider-diagnostic" } }));
     return;
@@ -85,14 +92,44 @@ try {
   assert.equal(inference.status(), 200, "测试模型必须能通过真实网关调用");
   await page.reload();
   await checkReporting(page, base, directory);
-  for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
+  // 不以骨架屏消失代替加载完成。等待实际内容，覆盖分块加载和二次请求。
+  const ready = {
+    overview: ".overview-list-grid",
+    profit: ".profit-head",
+    groups: 'input[aria-label="搜索分组"]',
+    accounts: "tr[data-account-id]",
+    targets: ".routing-model-block",
+    requests: ".request-row",
+    cost: ".cost-model-name",
+    settings: ".settings-tab-bar",
+  };
+  async function openRoute(route) {
     await page.goto(`${base}/admin#/${route}`);
-    await page.locator(".nav-item").first().waitFor();
-    await page.locator(".skeleton").first().waitFor({ state: "hidden" });
+    await page.locator(ready[route]).first().waitFor();
+    if (route === "profit") {
+      const status = page.locator(".profit-head-status");
+      assert.match(await status.innerText(), /未核对下游价格/);
+      assert.equal(await status.locator(".profit-status-dot.is-warning").count(), 1);
+    }
+    assert((await page.locator(".content-inner").innerText()).trim().length > 15, `${route} 缺少主要内容`);
+  }
+  for (const route of Object.keys(ready)) {
+    await openRoute(route);
     await page.screenshot({ path: join(directory, `${route}.png`), fullPage: true, animations: "disabled" });
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
+  await checkMcp(page, base, directory);
+  await post(`/accounts/${account.id}`, { enabled: false }, "PATCH");
   await page.goto(`${base}/admin#/groups`);
+  await page.reload();
+  await page.getByRole("link", { name: "1 个未上架" }).click();
+  await page.waitForURL(/targets\?unlisted=/);
+  await page.locator(".routing-model-block").first().waitFor();
+  assert.equal(await page.getByLabel("按分组筛选").inputValue(), group.group.id);
+  assert.equal(await page.getByLabel("按模型状态筛选").inputValue(), "unlisted");
+  await post(`/accounts/${account.id}`, { enabled: true }, "PATCH");
+  await page.goto(`${base}/admin#/groups`);
+  await page.reload();
   await page.getByRole("button", { name: "新建分组", exact: true }).first().click();
   const drawer = page.getByRole("dialog", { name: "新建分组", exact: true });
   await drawer.waitFor();
@@ -127,6 +164,12 @@ try {
   await page.getByRole("button", { name: "编辑", exact: true }).first().click();
   const groupEdit = page.getByRole("dialog", { name: "编辑「验收分组」", exact: true });
   await groupEdit.getByRole("button", { name: "缓存优先", exact: true }).click();
+  await groupEdit.getByText("预览账号分流", { exact: true }).click();
+  await groupEdit.locator(".routing-comparison").waitFor();
+  assert((await groupEdit.locator(".routing-comparison").innerText()).includes("100.0%"));
+  await groupEdit.getByText(/近 1 小时实际调度/).waitFor();
+  await groupEdit.locator(".routing-comparison").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
     response.url().endsWith(`/groups/${group.group.id}`));
   await groupEdit.getByRole("button", { name: "保存", exact: true }).click();
@@ -156,6 +199,20 @@ try {
     await form.waitFor({ state: "hidden" });
     return result.json();
   };
+  // 识别会立刻持久化来源。改回开窗时的来源也必须发起更新。
+  const detectionForm = await edit();
+  identifyBilling = true;
+  const detected = page.waitForResponse(r => r.url().endsWith("/detect-multiplier-source"));
+  await detectionForm.locator("button").filter({hasText:"识别倍率来源"}).click();
+  assert.equal((await (await detected).json()).multiplier_mode, "sub2api");
+  await detectionForm.locator("button:enabled").filter({hasText:"识别倍率来源"}).waitFor();
+  const source = detectionForm.getByLabel("倍率来源", {exact:true});
+  assert.equal(await source.inputValue(), "sub2api");
+  identifyBilling = false;
+  await source.selectOption("manual");
+  const reset = await saveEdit(detectionForm);
+  assert.equal(reset.multiplier_mode, "manual", "切回手动倍率必须真正保存");
+  await page.reload();
   const form = await edit();
   const address = form.getByLabel("管理地址（可选）", { exact: true });
   assert.equal(await address.inputValue(), "");
@@ -244,9 +301,8 @@ try {
   await refused.first().locator(".request-expand-button").click();
   await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
-    await page.goto(`${base}/admin#/${route}`);
-    await page.locator(".skeleton").first().waitFor({ state: "hidden" });
+  for (const route of Object.keys(ready)) {
+    await openRoute(route);
     await page.screenshot({ path: join(directory, `mobile-${route}.png`), fullPage: true, animations: "disabled" });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${route} 不应撑宽手机页面`);
     assert(await page.locator(".card-head").evaluateAll(heads => heads.every(head => {
@@ -274,7 +330,7 @@ try {
   assert.doesNotMatch(await accountRow.innerText(), /private-provider-diagnostic/);
   await page.screenshot({ path: join(directory, "billing-status.png"), fullPage: true, animations: "disabled" });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
-  console.log(`通过首次设置、模拟上游调用、503 诊断、七页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
+  console.log(`通过首次设置、模拟上游调用、503 诊断、八页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {
   await browser?.close();
   child.kill("SIGTERM");

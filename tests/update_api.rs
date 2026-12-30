@@ -128,6 +128,19 @@ async fn a_newer_release_is_reported_and_the_answer_is_cached() {
 }
 
 #[tokio::test]
+async fn unknown_version_is_not_offered_as_an_update() {
+    let github = FakeGithub::spawn("nightly", vec![]).await;
+    let (base, client, _dir, state) = spawn().await;
+    state.runtime.update.set_api_base(github.base_url.clone());
+    setup_admin(&base, &client).await;
+    let status = status_of(&base, &client, "").await;
+    assert_eq!(status["has_update"], false);
+    assert!(status["error"].as_str().unwrap().contains("版本号"));
+    assert!(status["update_command"].is_null());
+    assert_eq!(status["can_one_click"], false);
+}
+
+#[tokio::test]
 async fn an_unreachable_release_api_is_reported_as_an_error() {
     let (base, client, _dir, state) = spawn().await;
     // 127.0.0.1:1 上不会有东西应答。

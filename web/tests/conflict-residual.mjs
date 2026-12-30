@@ -54,30 +54,57 @@ try {
   await nameField.fill("用户正在输入的名字");
 
   // 后台同步不推进修订号。真正的冲突由另一位管理员写入同一份设置触发。
-  await post("/accounts/" + a.id, { name: "另一位管理员的修改" }, "PATCH");
+  await post("/accounts/" + a.id, {
+    name: "另一位管理员的修改", default_priority: 81,
+    keys: [{ api_key: "rotated-fixture" }, { api_key: "another-fixture" }],
+  }, "PATCH");
 
-  // 点保存：这次是真冲突，应当被拦下——但输入必须原地保留。
-  await drawer.getByRole("button", { name: "保存", exact: true }).click();
-  await page.waitForTimeout(1500);
-  const dialog = page.getByRole("dialog", { name: "这份配置已经变了" });
-  const shown = await dialog.count();
-  console.log("真冲突时弹窗 =", shown);
-  console.log("输入框内容仍在 =", JSON.stringify(await nameField.inputValue()));
-  assert.equal(shown, 1, "真的改了配置时必须如实提示");
-  assert.equal(await nameField.inputValue(), "用户正在输入的名字", "冲突不能抹掉用户输入");
+  async function save(editor, path) {
+    const result = page.waitForResponse((r) =>
+      r.request().method() === "PATCH" && r.url().endsWith(path));
+    await editor.getByRole("button", { name: "保存", exact: true }).click();
+    return result;
+  }
+  async function resolveConflict(editor, path, draft, serverName) {
+    const blocked = await save(editor, path);
+    assert.equal(blocked.status(), 409, "必须拦下旧版本表单");
+    const dialog = page.getByRole("dialog", { name: "配置已被修改", exact: true });
+    await dialog.waitFor();
+    const input = editor.getByLabel("名称", { exact: true });
+    assert.equal(await input.inputValue(), draft);
+    const reread = page.waitForResponse((r) => r.url().endsWith("/admin/api/overview"));
+    await dialog.getByRole("button", { name: "刷新配置", exact: true }).click();
+    assert((await reread).ok());
+    await page.locator("tbody tr").filter({hasText: serverName}).first().waitFor();
+    await dialog.waitFor({state:"hidden"});
+    assert.equal(await input.inputValue(), draft, "刷新后应保留草稿");
+    const saved = await save(editor, path);
+    assert.equal(saved.status(), 200);
+    await editor.waitFor({state:"hidden"});
+    return saved.request().postDataJSON();
+  }
 
-  // 点「取回最新配置」：不重载页面，表单与输入原地保留。
-  await dialog.getByRole("button", { name: "取回最新配置", exact: true }).click();
-  await page.waitForTimeout(1500);
-  console.log("取回后 URL 未变 =", page.url().includes("#/accounts"));
-  console.log("取回后输入仍在 =", JSON.stringify(await nameField.inputValue()));
+  const patch = await resolveConflict(drawer, "/accounts/" + a.id, "用户正在输入的名字", "另一位管理员的修改");
+  const list = await context.request.get(base + "/admin/api/accounts");
+  const saved = (await list.json()).data.find((x) => x.id === a.id);
+  assert.equal(saved.name, "用户正在输入的名字");
+  assert.equal(saved.default_priority, 81, "重试不能回写旧优先级");
+  assert.equal(saved.keys.length, 2, "重试不能回写旧凭据池");
+  assert.deepEqual(Object.keys(patch), ["name"]);
 
-  // 再点一次保存：这次必须成功，且内容落库。
-  await drawer.getByRole("button", { name: "保存", exact: true }).click();
-  await page.waitForTimeout(2000);
-  const listed = await context.request.get(base + "/admin/api/accounts");
-  const saved = (await listed.json()).data.find((x) => x.id === a.id);
-  console.log("最终落库 =", JSON.stringify(saved.name));
-  assert.equal(saved.name, "用户正在输入的名字", "取回后重试保存必须成功");
-  console.log("通过：真冲突被拦下 → 输入不丢 → 取回后原地重试成功");
+  // 同时修改分组时，重试改名不应撤销另一会话或 MCP 应用的预设。
+  await page.goto(base + "/admin#/groups");
+  await page.reload();
+  await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+  const editor = page.getByRole("dialog", {name:"编辑「G」",exact:true});
+  const draft = "用户修改的分组名称";
+  await editor.getByLabel("名称", {exact:true}).fill(draft);
+  const weights = { multiplier: 15, reliability: 15, cache_hit: 40, throughput: 15, first_token: 15 };
+  await post("/groups/" + g.group.id, {name:"远端改名",weights}, "PATCH");
+  const diff = await resolveConflict(editor, "/groups/" + g.group.id, draft, "远端改名");
+  const actual = await (await context.request.get(base + "/admin/api/groups/" + g.group.id)).json();
+  assert.equal(actual.name, draft);
+  assert.deepEqual(actual.weights, weights, "后台改名不能覆盖已应用的调度预设");
+  assert.deepEqual(Object.keys(diff), ["name"]);
+  console.log("通过：双会话冲突被拦下，草稿保留，优先级、凭据和调度权重均未回退");
 } finally { await browser?.close(); child.kill("SIGTERM"); await new Promise((d) => upstream.close(d)); }

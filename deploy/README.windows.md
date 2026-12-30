@@ -1,101 +1,33 @@
-# Windows 部署
+# Windows 安装与运行
 
-> **Windows 从 v1.1.17 起只发桌面应用**：Release 里能直接下载的是
-> `akhub-desktop-<tag>-windows-x86_64-setup.exe`（双击安装，装完就是同一个管理后台，
-> 见 [desktop/README.md](../desktop/README.md)）。命令行版 `akhub.exe` 与 `install.ps1`
-> 依赖的裸 exe 资产**不再发布**，本文保留给**从源码构建**在 Windows 上跑服务端的场景：
-> `cargo build --release` 出来的 `target\release\akhub.exe` 用法与下文完全一致。
->
-> 本机已验证过的桌面端安装包在 Release 页面；想把它当服务常驻，请用桌面端 + 下面的
-> 服务托管思路自行封装，或改用 Linux 服务器。
-
-Akhub 的 Windows 原生部署（§25.2）：**一个 `akhub.exe` 加一个数据目录**。发布矩阵里 Windows 只有 `windows-x86_64` 一个目标，Windows 10 / 11 与 Windows Server 2016 及以上均可直接运行，不需要 .NET、Node、Java 或任何容器运行时。
-
-官方没有把 Windows 做成服务安装包，所以本机跑起来只有两步：把 exe 放到 `C:\Program Files\Akhub` 目录下，把数据目录固定在 `C:\ProgramData\Akhub`，然后选一个服务托管方式（§4）。**最容易踩坑的一处是停止超时**：Akhub 收到停止信号后最多要给在途的长流式请求 180 秒（§25.3），Windows 侧不把停止超时调到 180 秒以上，就会把正在进行中的流式响应强杀掉。
-
-> 下文命令是 Windows PowerShell 5.1 与 PowerShell 7 通用语法；涉及注册服务、改 ACL、放行防火墙的部分必须在**管理员**窗口里执行。
-
----
+常规安装使用 Windows x86_64 桌面安装器。桌面端会启动仅供本机使用的服务并自动打开管理界面。升级前先导出配置备份、退出旧版，再运行安装器。请保留现有应用数据目录及主密钥。
 
 ## 1. 下载与校验
 
-每个 Release 提供**两种** Windows 资产，按需要挑一个：
+正式发行附件包括桌面安装器、Linux 服务端压缩包和校验清单。Windows 安装器的名称为 `akhub-desktop-vX.Y.Z-windows-x86_64-setup.exe`。其中 `vX.Y.Z` 是发行标签。可以直接从正式发行页获取对应版本，用 `Get-FileHash -Algorithm SHA256` 与同一版本的 `checksums.txt` 比对后打开安装器。
 
-| 资产 | 大小 | 适合 |
-|---|---|---|
-| `akhub-<Tag>-windows-x86_64.exe` | 约 18 MB | **只想跑起来**：下载双击即可，不用解压 |
-| `akhub-<Tag>-windows-x86_64.zip` | 约 7 MB | **要文档和一键脚本**：内含本文、`install.ps1`、`deploy\` 示例 |
+### PowerShell 安装脚本
 
-两者里的 `akhub.exe` **完全同一个文件**，只是 zip 压过、另外捎上了文档，所以体积只有三分之一。
-功能没有任何差别，随便挑；想省流量就下 zip，想省事就下 exe。
+从已核对的发行包或仓库取得 `install.ps1`，先核对来源并检查脚本内容。如果 PowerShell 提示禁止运行脚本，可先执行 `Get-ExecutionPolicy -List` 查看各级策略。仅在组织允许且本地会话受限时，才考虑对当前进程使用 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned`。关闭窗口后该设置失效。不要更改机器级策略。组织策略可能禁止调整，下载的未签名脚本也可能仍受限。遇到这些情况，按上文手动核验桌面安装器即可。
 
-下面按 zip 写（本文的路由、注册服务等章节都在包里）。只下了 exe 的话，
-把「解压」那一步跳过即可，其余命令把路径换成 exe 所在位置。
+在脚本所在目录分别执行预览和安装。
 
-Release 资产名与 `checksums.txt` 里的文件名完全一致，文件名里的版本号是 **Release 标签（带 `v`）**，例如 `akhub-v1.1.2-windows-x86_64.zip`。
-
-```
-$Tag   = 'v1.1.2'                 # Release 标签，带 v
-$Repo  = 'HsMirage/Akhub'
-$Asset = "akhub-$Tag-windows-x86_64.zip"
-$Base  = "https://github.com/$Repo/releases/download/$Tag"
-$Work  = "$env:USERPROFILE\Downloads\akhub-$Tag"
-
-New-Item -ItemType Directory -Force -Path $Work | Out-Null
-Set-Location $Work
-
-Invoke-WebRequest -UseBasicParsing -Uri "$Base/$Asset"        -OutFile $Asset
-Invoke-WebRequest -UseBasicParsing -Uri "$Base/checksums.txt" -OutFile checksums.txt
+```powershell
+.\install.ps1 -DryRun
+.\install.ps1
 ```
 
-> 只想要裸 exe 的话，把上面两行的 `$Asset` 换成
-> `"akhub-$Tag-windows-x86_64.exe"`，并跳过下面的 `Expand-Archive`。
+默认选择最新正式版。若要固定版本，在命令后加 `-Version vX.Y.Z`，并替换为真实标签。脚本会检查下载地址、清单中的完整文件名和 SHA-256。下载或校验失败时会停止，不会启动安装器。安装界面需要用户操作。脚本不会修改 PATH，也不会自动停止运行中的服务。
 
-对照 `checksums.txt` 校验 SHA256（`sha256sum` 格式是 `<hash>` 加两个空格再加 `./<文件名>`，所以取每行的第一段）：
+### 桌面端与独立服务
 
-```
-$line = Select-String -Path .\checksums.txt -Pattern 'windows-x86_64\.zip$' | Select-Object -First 1
-if (-not $line) { throw 'checksums.txt 里没有 windows-x86_64.zip' }
+桌面数据目录为 `%APPDATA%\com.hsmirage.akhub\data`。在后台的「设置 → AI 接入」可为支持 MCP 的客户端签发限时凭据，详见 [接入说明](MCP.md)。本机服务端口可能随重启变化，地址变化时需通过当前地址重新授权。
 
-$expected = ($line.Line -split '\s+')[0].ToUpper()
-$actual   = (Get-FileHash ".\$Asset" -Algorithm SHA256).Hash
-"期望 $expected"
-"实际 $actual"
-if ($actual -ne $expected) { throw 'SHA256 不匹配：不要解压，删掉重下' }
-```
-
-校验通过后再解压：
-
-```
-Expand-Archive -Path ".\$Asset" -DestinationPath . -Force
-Get-ChildItem ".\akhub-$Tag-windows-x86_64" | Select-Object Name, Length
-```
-
-压缩包根目录是 `akhub-<Tag>-windows-x86_64\`，里面有 `akhub.exe`、`README.md`、`NOTICES.md`、`LICENSE` 和 `deploy\`（本文也在里面）。
-
-仓库根目录还带一个官方的一键安装/升级脚本 `install.ps1`，它把上面下载、校验、解压、安装、备份旧版本这条链路做完了，适合做批量部署：
-
-```
-# 先下看一眼再跑（推荐）
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/HsMirage/Akhub/master/install.ps1' -OutFile install.ps1
-.\install.ps1 -Version v1.1.2 -AddToPath
-
-# 指定版本、自定义安装目录、只演练不落地
-.\install.ps1 -Version v1.1.2 -Dir 'C:\Program Files\Akhub'   # 指定安装目录
-.\install.ps1 -Version v1.1.2 -DryRun
-```
-
-脚本参数：`-Version`（默认取最新 Release）、`-Dir`（默认 `%LOCALAPPDATA%\Programs\Akhub`）、`-Repo`、`-NoVerify`（跳过 sha256，不推荐）、`-AddToPath`、`-DryRun`。它默认装到用户目录，本手册下面统一按 `C:\Program Files\Akhub` 写，两者取其一即可；用脚本装完照样可以继续按本文配服务。
-
-PowerShell 默认禁止运行未签名脚本时，只放开当前会话（不改系统设置）：
-
-```
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
+以下章节仅适用于自行从源码构建独立 Windows 服务的场景。桌面安装包不提供独立服务端压缩包。请准备已校验的服务端程序，并把其路径放入 PowerShell 变量 `$ServerBinary`。需要注册服务或更改防火墙设置时使用管理员 PowerShell。
 
 ---
 
-## 2. 解压与目录规划
+## 2. 独立服务的目录规划
 
 固定的两个位置，后面所有命令都按这两个路径写：
 
@@ -107,7 +39,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ```
 New-Item -ItemType Directory -Force -Path 'C:\Program Files\Akhub', 'C:\ProgramData\Akhub\logs' | Out-Null
-Copy-Item ".\akhub-$Tag-windows-x86_64\akhub.exe" 'C:\Program Files\Akhub\akhub.exe' -Force
+Copy-Item -LiteralPath $ServerBinary -Destination 'C:\Program Files\Akhub\akhub.exe' -Force
 & 'C:\Program Files\Akhub\akhub.exe' --version      # 输出形如 akhub 1.1.0，应与标签一致
 ```
 
@@ -468,7 +400,8 @@ New-NetFirewallRule -DisplayName 'Caddy HTTP/HTTPS' -Direction Inbound -Action A
 原则：**停服务之后再备份**。SQLite 在 WAL 模式下，运行中复制出来的 `akhub.sqlite` 可能是不一致快照，别把这种备份当救生圈。
 
 ```
-$Tag   = 'v1.1.2'
+# $ServerBinary 是已完成校验的新服务端程序路径
+if (-not (Test-Path -LiteralPath $ServerBinary -PathType Leaf)) { throw '请先准备服务端程序' }
 $Bin   = 'C:\Program Files\Akhub\akhub.exe'
 $Data  = 'C:\ProgramData\Akhub'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -482,13 +415,11 @@ Stop-Service Akhub
 New-Item -ItemType Directory -Force -Path $Bk | Out-Null
 Copy-Item $Bin "$Bk\akhub.exe.bak" -Force
 robocopy $Data "$Bk\data" /E /COPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS
+if ($LASTEXITCODE -ge 8) { throw '数据目录备份失败，已停止更新' }
 "备份在 $Bk"
 
-# 3) 校验并替换新二进制
-$Asset = "akhub-$Tag-windows-x86_64.zip"
-# ……此处按 §1 下载并用 checksums.txt 校验 $Asset……
-Expand-Archive -Path ".\$Asset" -DestinationPath . -Force
-Copy-Item ".\akhub-$Tag-windows-x86_64\akhub.exe" $Bin -Force
+# 3) 使用已校验的新服务端程序
+Copy-Item -LiteralPath $ServerBinary -Destination $Bin -Force
 & $Bin --version
 
 # 4) 启动并等待就绪
@@ -504,27 +435,19 @@ if (-not $ok) { throw "升级后健康检查失败，执行回滚：$Bk" }
 '升级成功'
 ```
 
-**回滚**（健康检查失败或服务起不来时）：
+### 回滚独立服务
 
-```
+升级未通过验收时先保留当前程序、数据目录和对应密钥。请在隔离副本上验证旧程序能读取当前数据库结构。若兼容，停止服务后只替换程序，保留升级后的全部数据。
+
+```powershell
 Stop-Service Akhub
 (Get-Service Akhub).WaitForStatus('Stopped', '00:06:00')
-
-# 先把数据目录还原回升级前：新版本可能已经把库迁移到更高的结构版本，
-# 旧二进制打开新库会被直接拒绝（§27：数据库结构版本高于二进制认识的版本）。
-robocopy "$Bk\data" $Data /MIR /COPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS
-
-Copy-Item "$Bk\akhub.exe.bak" $Bin -Force
+Copy-Item -LiteralPath "$Bk\akhub.exe.bak" -Destination $Bin -Force
 Start-Service Akhub
-& $Bin --healthcheck; "exit=$LASTEXITCODE"
+& $Bin --healthcheck
 ```
 
-两个必须知道的点：
-
-- **旧二进制打不开新数据库是设计行为，不是故障。** 结构版本随启动自动校验，用更旧的二进制打开更新的库会被拒绝并提示升级，不会写坏数据。正因为如此，回滚二进制时通常要连数据目录一起回滚；只回滚 exe 会卡在上面那条校验上。
-- 还原数据目录也会把请求记录和配置倒回备份时刻，升级到回滚之间在后台做的配置修改会丢失——这也是升级前先导出配置备份的原因。
-
-不保留旧版数据、只想换二进制时，第 3 步到第 4 步就够；但把 `master.key` 与 `akhub.sqlite` 放进同一个备份目录是硬要求。
+若旧程序无法读取当前数据库，先保留两份数据和各自的密钥，核对升级后新增的请求、配置和任务，单独确认恢复方案。不要直接覆盖当前数据目录。
 
 ---
 
@@ -646,7 +569,9 @@ Docker 与 Linux 原生的完整步骤见仓库里的 [`deploy/README.md`](READM
 
 ---
 
-参考：
+## 参考来源：
+
+- [PowerShell 执行策略与作用范围](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1)
 
 - 优雅关闭与停止超时：计划文档 §25.3；Linux 侧对应 `deploy/akhub.service` 的 `TimeoutStopSec=200`，容器侧对应 `docker-compose.yml` 的 `stop_grace_period: 200s`。
 - 环境变量全集与默认值见项目 `README.md`；`akhub.exe` `--help` 会打印最常用的一批。

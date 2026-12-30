@@ -65,7 +65,7 @@ impl Store {
              FROM request_records
              WHERE started_at BETWEEN ? AND ? AND {SUCCESS}
                AND attempts > 0 AND selected_layer IS NOT NULL
-               AND group_id IS NOT NULL AND logical_model IS NOT NULL AND account_id IS NOT NULL
+               AND group_id IS NOT NULL AND logical_model <> '' AND account_id IS NOT NULL
              GROUP BY group_id, logical_model, account_id, per_call, price, lowest"
         );
         let mut tx = self.reader_pool().begin().await?;

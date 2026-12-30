@@ -22,6 +22,7 @@ WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
+COPY assets/scheduling-presets.json /assets/scheduling-presets.json
 RUN npm run build
 
 # ---------------------------------------------------------------- 后端

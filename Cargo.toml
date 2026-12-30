@@ -1,6 +1,6 @@
 [package]
 name = "akhub"
-version = "1.1.92"
+version = "1.1.93"
 edition = "2024"
 license-file = "LICENSE"
 description = "AI 协议网关与组内负载均衡工具：同协议透传、跨协议互转、严格优先级调度"
@@ -20,9 +20,11 @@ getrandom = "0.4.3"
 hex = "0.4.3"
 hmac = "0.13.0"
 rand = "0.10.2"
+rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["charset", "http2", "json", "rustls", "stream"] }
 rust-embed = { version = "8.12.0", features = ["interpolate-folder-path"] }
 secrecy = "0.10.3"
+semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 sha2 = "0.11.0"

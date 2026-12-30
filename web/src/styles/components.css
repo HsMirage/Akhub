@@ -5319,3 +5319,84 @@ table.data tbody tr:focus-within {
   .overview-metrics .stat-icon { display: none; }
   .overview-metrics .stat-label { font-size: 11px; }
 }
+
+/* MCP 授权列表 */
+.mcp-clients {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.mcp-clients li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  line-height: 1.8;
+}
+.mcp-clients .row, .mcp-endpoint {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mcp-endpoint code, .mcp-example {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-example {
+  padding: var(--space-3);
+  background: var(--surface-active);
+  border-radius: var(--radius-md);
+}
+.settings-tab-bar .segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.routing-preview {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+.routing-preview summary {
+  color: var(--accent);
+  font-weight: 550;
+  cursor: pointer;
+}
+.routing-preview[open] > * + * {
+  margin-top: var(--space-3);
+}
+.routing-preview-meta {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.routing-comparison {
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+  margin: var(--space-2) 0;
+  font-size: 12px;
+}
+.routing-comparison th,
+.routing-comparison td {
+  padding: 7px 4px;
+  text-align: right;
+  border-bottom: 1px solid var(--border);
+}
+.routing-comparison th:first-child,
+.routing-comparison td:first-child {
+  text-align: left;
+  overflow-wrap: anywhere;
+  width: 30%;
+}
+.routing-comparison th {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.routing-comparison strong {
+  color: var(--accent);
+}

@@ -38,6 +38,30 @@ pub(crate) struct Snapshot {
     pub summary: Arc<CostSummary>,
 }
 
+impl crate::app::AppState {
+    pub(crate) async fn cost_snapshot(
+        &self,
+        period: Period,
+        now: i64,
+        retention_off: bool,
+    ) -> Result<Snapshot> {
+        if retention_off {
+            let (since, data) = self.runtime.live.cost_snapshot(now);
+            Ok(Snapshot {
+                since,
+                until: now,
+                summary: Arc::new(data),
+            })
+        } else {
+            self.cost_cache
+                .get_or_load(period, now, |since, until| {
+                    self.store.cost_summary(since, until)
+                })
+                .await
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CostCache {
     day: Mutex<Option<(Instant, Snapshot)>>,

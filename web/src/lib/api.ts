@@ -20,6 +20,10 @@ import type {
   Limits,
   LogicalModel,
   MediaCapability,
+  McpClient,
+  RoutingProjection,
+  ModelTraffic,
+  SchedulingWeights,
   Overview,
   Page,
   ProfitAuditReport,
@@ -242,7 +246,8 @@ export interface AccountInput {
   manual_multiplier?: string;
   new_api_token?: string;
   new_api_user_id?: string;
-  limits?: Limits;
+  /** PATCH 只提交改动项。null 取消相应限制，缺省保留原值。 */
+  limits?: Partial<Limits>;
   allow_private_network?: boolean;
   enabled?: boolean;
   /** 分组备用账号标记：开启后日常不参与调度，仅正常号全不可用时接管。 */
@@ -313,6 +318,18 @@ export const api = {
 
   overview: () => request<Overview>("/overview"),
   settings: () => request<Settings>("/settings"),
+  modelTraffic: (group: string, model: string, signal: AbortSignal) =>
+    request<ModelTraffic>(`/groups/${encodeURIComponent(group)}/traffic?${new URLSearchParams({ model })}`, { signal }),
+  routingPreview: (group: string, model: string, weights: SchedulingWeights, signal: AbortSignal) => {
+    const query = new URLSearchParams({ model });
+    for (const [key, value] of Object.entries(weights)) query.set(key, String(value));
+    return request<RoutingProjection>(`/groups/${encodeURIComponent(group)}/routing-preview?${query}`, { signal });
+  },
+  mcpClients: (signal?: AbortSignal) =>
+    request<{ clients: McpClient[]; now: number; limit: number }>("/mcp/clients", { signal }),
+  createMcpClient: (input: Pick<McpClient, "name" | "group_id" | "access"> & { days: number }) =>
+    post<{ client: McpClient; token: string }>("/mcp/clients", input),
+  revokeMcpClient: (id: string) => del(`/mcp/clients/${encodeURIComponent(id)}`),
 
   groups: () => requestAllPages<Group>("/groups"),
   availableGroupModels: (id: string) =>

@@ -195,15 +195,23 @@ impl Store {
 
     /// 覆盖管理员的密码哈希。返回是否真的改到了一行。
     pub async fn update_admin_password(&self, username: &str, password_hash: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let affected = sqlx::query(
             "UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE username = ?",
         )
         .bind(password_hash)
         .bind(now_unix())
         .bind(username)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        if affected > 0 {
+            sqlx::query("DELETE FROM app_settings WHERE key = ?")
+                .bind(crate::security::keyring::MCP_CLIENTS_KEY)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(affected > 0)
     }
 
@@ -829,7 +837,7 @@ impl Store {
     ) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query(
             "SELECT logical_model, COUNT(*) AS calls FROM request_records
-             WHERE account_id = ? AND started_at >= ? AND logical_model IS NOT NULL
+             WHERE account_id = ? AND started_at >= ? AND logical_model <> ''
                AND attempts > 0
              GROUP BY logical_model",
         )
@@ -1032,6 +1040,9 @@ impl Store {
         let mut records: Vec<RequestRecord> =
             rows.iter().map(row_to_record).collect::<Result<_>>()?;
         Self::attach_attempts(&mut tx, &mut records).await?;
+        for record in &mut records {
+            record.normalize_model_fields();
+        }
         // 单页或最后一个非空页已经知道准确总数。越界空页仍要查总数供界面纠正页码。
         let total = if records.len() < limit as usize && (offset == 0 || !records.is_empty()) {
             offset + records.len() as i64
@@ -1606,6 +1617,11 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM groups").execute(&mut *tx).await?;
+        // 恢复后同一 ID 可能代表另一批资源，旧的 AI 授权必须同时失效。
+        sqlx::query("DELETE FROM app_settings WHERE key = ?")
+            .bind(crate::security::keyring::MCP_CLIENTS_KEY)
+            .execute(&mut *tx)
+            .await?;
         // 在删除现有 sub2api_sites 之前读取代次水位，确保恢复后的站点代次严格单调递增，
         // 不会让恢复前仍在上游执行的旧刷新通过 CAS 覆盖刚恢复的凭据。
         let prev_gen_seq: i64 = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
@@ -2476,20 +2492,30 @@ impl Store {
         object: &str,
         result: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO admin_audit_log (id, occurred_at, actor, action, object, result)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id("aud"))
-        .bind(now_unix())
-        .bind(actor)
-        .bind(action)
-        .bind(object)
-        .bind(result)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_audit(&self.pool, actor, action, object, result).await
     }
+}
+
+pub(super) async fn insert_audit<'e>(
+    conn: impl sqlx::SqliteExecutor<'e>,
+    actor: &str,
+    action: &str,
+    object: &str,
+    result: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO admin_audit_log (id, occurred_at, actor, action, object, result)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id("aud"))
+    .bind(now_unix())
+    .bind(actor)
+    .bind(action)
+    .bind(object)
+    .bind(result)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// 一条不含正文的请求元数据（§24.1）。
@@ -2578,6 +2604,28 @@ pub struct RequestRecord {
     pub effort_retries: i64,
     /// 每次上游尝试的明细（§6.6）。写入时与主记录同一事务。
     pub attempts_detail: Vec<AttemptRecord>,
+}
+
+impl RequestRecord {
+    /// 文件和素材上传借用某个候选做账号准入。该候选不是用户调用的模型，
+    /// 不能用它的单价归因。读取和保存共用这个口径，保留账号、端点和真实尝试。
+    pub(crate) fn normalize_model_fields(&mut self) {
+        if self.logical_model.as_deref() != Some("") {
+            return;
+        }
+        self.logical_model = None;
+        self.upstream_model = None;
+        self.effective_multiplier = None;
+        self.cheapest_multiplier = None;
+        self.dearest_multiplier = None;
+        self.effective_call_price = None;
+        self.cheapest_call_price = None;
+        self.dearest_call_price = None;
+        self.multiplier_source = None;
+        for attempt in &mut self.attempts_detail {
+            attempt.upstream_model = None;
+        }
+    }
 }
 
 /// 一次上游尝试的明细（§6.6）。
@@ -2744,10 +2792,16 @@ fn push_request_filter(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &
             &mut first,
             "(http_status < 200 OR http_status >= 300 OR error_code IS NOT NULL) AND error_code IS NOT 'client_gone'",
         ),
+        // 同一次调度也可能改用其他接口或档位。只查复合主键的第 2 步，
+        // 原资源的查询、跳转和下载没有调度层，不能算作失败后重试。
         Some("recovered") => clause(
             builder,
             &mut first,
-            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL AND attempts > 1)",
+            "(http_status >= 200 AND http_status < 300 AND error_code IS NULL
+              AND (attempts > 1 OR effort_retries > 0 OR
+                (attempts = 1 AND selected_layer IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM request_attempts a
+                  WHERE a.request_id = request_records.request_id AND a.seq = 2))))",
         ),
         Some("error") => clause(
             builder,

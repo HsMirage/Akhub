@@ -81,8 +81,10 @@ pub struct StreamSettlement {
     pub keep_alive_interval: Option<Duration>,
     pub target_id: String,
     pub dimension: score::Dimension,
-    /// 上游尝试开始的时间，用于真实总耗时。
-    pub started: Instant,
+    /// 本次目标尝试的开始时间。性能统计包含目标内的重发。
+    pub target_started: Instant,
+    /// 最后一次投递的开始时间，避免重试延迟在多行明细中重复计算。
+    pub step_started: Instant,
     /// 请求开始时间，用于请求记录里的端到端耗时。
     pub request_started: Instant,
     /// 首个语义块时间（首字延迟）。
@@ -1049,7 +1051,7 @@ fn settle_one(
     input_estimate: Option<u64>,
 ) {
     let finished = Instant::now();
-    let attempt_elapsed = finished.saturating_duration_since(settlement.started);
+    let attempt_elapsed = finished.saturating_duration_since(settlement.target_started);
     // 先把"用户等到内容"的时刻取出来：后面 settlement 会被部分移动，借不到字段。
     let observed = observed_first_content(&settlement);
     let usage = accounting.usage_tokens();
@@ -1113,25 +1115,27 @@ fn settle_one(
         ) => score::SampleKind::Excluded,
         Ending::Completed | Ending::Failed(_) => score::SampleKind::Rated,
     };
-    settlement.state.runtime.perf.observe(
-        &settlement.target_id,
-        settlement.dimension,
-        &score::Sample {
-            kind,
-            success: kind != score::SampleKind::Rated || ending == Ending::Completed,
-            // 样本用首字节而不是首字：评分要反映用户实际等了多久（§9.3）。
-            // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
-            first_token: observed,
-            // 现在才是真正的"流结束时间"，不是首段提交时间。
-            total: attempt_elapsed,
-            output_tokens: accounting.output_tokens(),
-            // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
-            // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
-            cache_hit: crate::gateway::stream::cache_hit_rate(accounting.usage_breakdown()),
-            sticky_kept: settlement.record.sticky_kept == Some(true),
-        },
-        crate::storage::now_unix(),
-    );
+    if settlement.record.logical_model.is_some() {
+        settlement.state.runtime.perf.observe(
+            &settlement.target_id,
+            settlement.dimension,
+            &score::Sample {
+                kind,
+                success: kind != score::SampleKind::Rated || ending == Ending::Completed,
+                // 样本用首字节而不是首字：评分要反映用户实际等了多久（§9.3）。
+                // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
+                first_token: observed,
+                // 现在才是真正的"流结束时间"，不是首段提交时间。
+                total: attempt_elapsed,
+                output_tokens: accounting.output_tokens(),
+                // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
+                // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
+                cache_hit: crate::gateway::stream::cache_hit_rate(accounting.usage_breakdown()),
+                sticky_kept: settlement.record.sticky_kept == Some(true),
+            },
+            crate::storage::now_unix(),
+        );
+    }
 
     let mut record = settlement.record;
     let total_elapsed = finished.saturating_duration_since(settlement.request_started);
@@ -1178,7 +1182,9 @@ fn settle_one(
         && attempt.outcome == "ok"
         && attempt.target_id == record.target_id
     {
-        attempt.duration_ms = attempt_elapsed.as_millis() as i64;
+        attempt.duration_ms = finished
+            .saturating_duration_since(settlement.step_started)
+            .as_millis() as i64;
         if let Some(code) = ending.error_code() {
             attempt.outcome = match ending {
                 Ending::Aborted => crate::gateway::error::CLIENT_GONE,

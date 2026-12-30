@@ -126,6 +126,66 @@ async fn reveal_key(
 }
 
 #[tokio::test]
+async fn sync_only_changes_the_individual_limits_edited_on_the_source_account() {
+    let (base, client, _dir) = spawn().await;
+    setup_admin(&base, &client).await;
+    let mut ids = Vec::new();
+    for (group, rpm, tpm, concurrency) in [("甲", 10, 100, 2), ("乙", 20, 200, 4)] {
+        let group_id = create_group(&base, &client, group).await;
+        let account = create_account(
+            &base,
+            &client,
+            json!({
+                "group_id":group_id, "name":"shared", "base_url":"https://mock.example.com",
+                "keys":[{"api_key":"fixture-only"}], "preferred_protocol":"openai_chat",
+                "limits":{"rpm":rpm,"tpm":tpm,"max_concurrency":concurrency}
+            }),
+        )
+        .await;
+        ids.push(account["id"].as_str().unwrap().to_owned());
+    }
+    let limits = |rpm: u32, tpm: Option<u32>, concurrency: u32| json!({"rpm":rpm,"tpm":tpm,"max_concurrency":concurrency});
+    for (patch, source, expected) in [
+        (
+            limits(11, Some(100), 2),
+            limits(11, Some(100), 2),
+            limits(11, Some(200), 4),
+        ),
+        (
+            json!({"rpm":12}),
+            limits(12, Some(100), 2),
+            limits(12, Some(200), 4),
+        ),
+        (
+            json!({"tpm":null}),
+            limits(12, None, 2),
+            limits(12, None, 4),
+        ),
+        (
+            json!({"max_concurrency":5}),
+            limits(12, None, 5),
+            limits(12, None, 5),
+        ),
+    ] {
+        let response = write(
+            &client,
+            reqwest::Method::PATCH,
+            format!("{base}/admin/api/accounts/{}", ids[0]),
+        )
+        .json(&json!({"limits":patch,"sync_same_name":true}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(get_account(&base, &client, &ids[0]).await["limits"], source);
+        assert_eq!(
+            get_account(&base, &client, &ids[1]).await["limits"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn sync_updates_same_name_peers_and_isolates_others() {
     let (base, client, _dir) = spawn().await;
     setup_admin(&base, &client).await;

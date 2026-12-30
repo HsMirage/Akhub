@@ -677,10 +677,13 @@ fn artifact_naming_is_consistent_between_packager_and_installer() {
         "install.sh 的资产名模板与 package.sh 不一致"
     );
     assert!(
-        install_ps1.contains("$asset = \"akhub-$tag-$platform.exe\""),
-        "install.ps1 的资产名模板与 package.sh 不一致（Windows 只发裸 exe）"
+        install_ps1.contains("$asset = \"akhub-desktop-$tag-$platform-setup.exe\""),
+        "Windows 应下载公开的桌面安装器，不能指向流水线内部的裸程序"
     );
 
+    assert!(!install_ps1.contains("-NoVerify"));
+    assert!(install_ps1.contains("Get-FileHash"));
+    assert!(install_ps1.contains("checksums.txt"));
     // 发行包必须同时带上两个安装脚本：Windows 文档让用户去运行
     // install.ps1，包里没有它就会指向一个不存在的文件。
     assert!(

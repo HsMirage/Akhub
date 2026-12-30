@@ -1227,6 +1227,22 @@ async fn call_price_limit_lowest_first_and_video_pricing_closed_loop() {
     let patched: Value = patch_res.json().await.unwrap();
     assert_eq!(patched["call_price_limit"], "0.02");
     assert_eq!(patched["effective_call_price_limit"], "0.02");
+    let blocked_group: Value = client
+        .get(format!("{}/admin/api/groups/{group_id}", akhub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alerts = blocked_group["alerts"].as_array().unwrap();
+    assert!(
+        alerts.iter().any(|a| a["level"] == "danger"
+            && a["text"].as_str().is_some_and(|s| s.contains("全部不可用"))),
+        "超过按次上限的目标不能再算作可用：{alerts:?}"
+    );
 
     let v1_models: Value = common::client()
         .get(format!("{}/v1/models", akhub.base_url))

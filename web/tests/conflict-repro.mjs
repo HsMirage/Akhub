@@ -72,14 +72,14 @@ try {
   // 2) 后台跑一轮托管同步（等价于 30 分钟一轮的 tasks::model_sync）。
   await post("/accounts/" + account.id + "/models/sync");
 
-  // 3) 点保存：必须成功，且不能弹"这份配置已经变了"。
+  // 等本次保存得到明确响应，确认没有冲突对话框。
+  const saving = page.waitForResponse((r) =>
+    r.request().method() === "PATCH" && r.url().endsWith("/accounts/" + account.id));
   await drawer.getByRole("button", { name: "保存", exact: true }).click();
-  await page.waitForTimeout(2000);
-  const conflictCount = await page.getByRole("dialog", { name: "这份配置已经变了" }).count();
+  assert.equal((await saving).status(), 200);
+  await drawer.waitFor({state:"hidden"});
+  const conflictCount = await page.getByRole("dialog", { name: "配置已被修改", exact: true }).count();
   const bodyText = await page.locator("body").innerText();
-  console.log("冲突弹窗数量 =", conflictCount);
-  console.log("出现旧文案 =", bodyText.includes("配置已被其他会话修改"));
-  console.log("出现新文案 =", bodyText.includes("这份配置已经变了"));
 
   // 4) 保存必须真的落库。
   const listed = await context.request.get(base + "/admin/api/accounts");

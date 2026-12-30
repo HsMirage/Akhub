@@ -96,7 +96,11 @@ pub fn router(state: SharedState) -> Router {
 fn assemble(router: Router<SharedState>, state: SharedState) -> Router {
     let trace_layer = TraceLayer::new_for_http().make_span_with(
         |request: &axum::http::Request<axum::body::Body>| {
-            let raw_uri = request.uri().to_string();
+            let raw_uri = if request.uri().path() == "/mcp" {
+                "/mcp".to_owned()
+            } else {
+                request.uri().to_string()
+            };
             let safe_uri = crate::security::redact::redact_uri_query(&raw_uri);
             tracing::debug_span!(
                 "request",

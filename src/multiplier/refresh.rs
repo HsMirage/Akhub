@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use super::{Entry, Registry, Status, probe};
 use crate::domain::{Account, MultiplierMode};
 use crate::security::Cipher;
-use crate::storage::Store;
 use crate::storage::store::{AccountKeyRow, MultiplierSnapshotRow};
+use crate::storage::{ConfigTx, Store};
 use crate::upstream::UpstreamClient;
 
 /// 刷新失败后的退避阶梯（§11.3）。
@@ -220,6 +220,10 @@ pub(super) struct RefreshOrder {
 #[derive(Debug, thiserror::Error)]
 #[error("已有更新的倍率刷新结果，已丢弃本次旧结果")]
 pub(crate) struct Superseded;
+
+#[derive(Debug, thiserror::Error)]
+#[error("刷新授权已失效，已丢弃探测结果")]
+pub(crate) struct AuthorizationChanged;
 
 impl Registry {
     fn refresh_order(&self, account_id: &str) -> Arc<RefreshOrder> {
@@ -437,7 +441,7 @@ pub(crate) async fn run_round_with_gate<'a>(
             .get(&account.id)
             .and_then(|entry| entry.last_error);
         let _permit = gate.acquire(account.management_url()).await;
-        let result = refresh_one(context, account, now_unix, round_started).await;
+        let result = refresh_one(context, account, now_unix, round_started, async |_| true).await;
         (account, prev_error, result)
     };
     for account in pending.by_ref().take(window) {
@@ -487,6 +491,7 @@ async fn refresh_one(
     account: &Account,
     base_unix: i64,
     round_started: Instant,
+    can_commit: impl AsyncFnOnce(&mut ConfigTx) -> bool,
 ) -> Result<probe::Reading> {
     let order = context.registry.refresh_order(&account.id);
     let sequence = order.started.fetch_add(1, Ordering::Relaxed) + 1;
@@ -513,7 +518,15 @@ async fn refresh_one(
                 group: reading.group.clone(),
                 group_source: reading.group_source,
             };
-            persist(context, account, &source_keys, &entry, Status::Known).await?;
+            persist(
+                context,
+                account,
+                &source_keys,
+                &entry,
+                Status::Known,
+                can_commit,
+            )
+            .await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -525,6 +538,21 @@ async fn refresh_one(
                 entry.source_url == account.management_url()
                     && entry.source == account.multiplier_mode
             });
+            let rejected = error.is::<probe::BillingRejected>();
+            let mut message = sanitize(&error);
+            // 未收到新报价时，后续瞬时故障不能抹掉仍然生效的明确拒绝码。
+            if !rejected
+                && let Some(title) = previous
+                    .as_ref()
+                    .filter(|e| e.billing_rejection_code().is_some())
+                    .and_then(|e| e.last_error.as_deref())
+                    .and_then(|s| s.split(": ").next())
+            {
+                message = format!("{title}: 后续刷新失败，{message}")
+                    .chars()
+                    .take(200)
+                    .collect();
+            }
             let entry = Entry {
                 source_url: account.management_url().into(),
                 // 保留最后已知值：失败后这个值的信息量和成功时完全相同。
@@ -541,9 +569,8 @@ async fn refresh_one(
                     .as_ref()
                     .and_then(|entry| entry.stale_since)
                     .or(Some(finished_unix)),
-                rejected: error.is::<probe::BillingRejected>()
-                    || previous.as_ref().is_some_and(|entry| entry.rejected),
-                last_error: Some(sanitize(&error)),
+                rejected: rejected || previous.as_ref().is_some_and(|entry| entry.rejected),
+                last_error: Some(message),
                 peak: previous.as_ref().and_then(|entry| entry.peak.clone()),
                 // 失败时保留上一次判定出的分组：它是"这个旧倍率取自哪一档"的
                 // 解释，清掉会让后台在故障期间说不清这个数是怎么来的。
@@ -555,7 +582,7 @@ async fn refresh_one(
             } else {
                 Status::Stale
             };
-            persist(context, account, &source_keys, &entry, status).await?;
+            persist(context, account, &source_keys, &entry, status, can_commit).await?;
             context.registry.put(&account.id, entry);
             context
                 .registry
@@ -575,6 +602,15 @@ pub async fn refresh_account_now(
     state: &crate::app::SharedState,
     account: &Account,
 ) -> Result<probe::Reading> {
+    refresh_account_checked(state, account, async |_| true).await
+}
+
+/// 受限客户端在发起外部请求时和持久化结果前分别鉴权，网络请求期间不持有写锁。
+pub(crate) async fn refresh_account_checked(
+    state: &crate::app::SharedState,
+    account: &Account,
+    can_commit: impl AsyncFnOnce(&mut ConfigTx) -> bool,
+) -> Result<probe::Reading> {
     let context = Context {
         store: state.store.clone(),
         cipher: state.cipher.clone(),
@@ -586,6 +622,7 @@ pub async fn refresh_account_now(
         account,
         crate::storage::now_unix(),
         Instant::now(),
+        can_commit,
     )
     .await
 }
@@ -753,11 +790,14 @@ async fn persist(
     source_keys: &[AccountKeyRow],
     entry: &Entry,
     status: Status,
+    can_commit: impl AsyncFnOnce(&mut ConfigTx) -> bool,
 ) -> Result<()> {
     let mut tx = context.store.begin_config().await?;
     let current = tx.account(&account.id).await?;
     if !current.as_ref().is_some_and(|current| {
-        current.same_pricing_source(account) && current.enabled == account.enabled
+        current.same_pricing_source(account)
+            && current.enabled == account.enabled
+            && current.group_id == account.group_id
     }) || !tx.enabled_keys_match(&account.id, source_keys).await?
     {
         anyhow::bail!("倍率来源、账号状态或凭据已改变，已丢弃旧探测结果");
@@ -772,6 +812,10 @@ async fn persist(
         stale_since: entry.stale_since,
         last_error: entry.last_error.clone(),
     };
+    // 探测成功与失败都会写倍率状态，必须在同一写事务中复核授权。
+    if !can_commit(&mut tx).await {
+        return Err(AuthorizationChanged.into());
+    }
     tx.upsert_multiplier_snapshot(&row).await?;
     tx.commit().await
 }

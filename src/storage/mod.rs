@@ -3,6 +3,7 @@
 pub mod config;
 mod cost_days;
 pub mod store;
+pub(crate) mod traffic;
 
 use std::path::Path;
 use std::str::FromStr as _;

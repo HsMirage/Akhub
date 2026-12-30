@@ -47,6 +47,7 @@ export async function checkReporting(page, base, directory) {
   const row = readExport(csv).find((r) => r["下游模型名"] === "review-model");
   assert(row, "导出中缺少本次测试请求");
   assert.match(row["开始时间 (UTC)"], /T\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(row["接口"], "chat_completions");
   assert.equal(row["上游账号"], "验收账号");
   assert.equal(row["首次投递账号"], "验收账号");
   assert.equal(row["目标尝试次数"], "1");

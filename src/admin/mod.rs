@@ -1,5 +1,6 @@
 //! 管理后台 REST API 与会话（§7.4）。
 
+mod mcp;
 pub mod resources;
 pub mod system;
 pub mod ui;
@@ -259,6 +260,7 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/api/auth/password", post(r::change_password))
         .route("/admin/api/auth/login", post(login))
         .route("/admin/api/auth/logout", post(logout))
+        .merge(mcp::router())
         .route("/admin/api/overview", get(r::overview))
         .route("/admin/api/profit-audit", get(r::profit_audit))
         .route("/admin/api/balances/refresh", post(r::refresh_balances))
@@ -287,6 +289,11 @@ pub fn router() -> Router<SharedState> {
         .route(
             "/admin/api/groups/{id}/regenerate-key",
             post(r::regenerate_key),
+        )
+        .route("/admin/api/groups/{id}/traffic", get(r::group_traffic))
+        .route(
+            "/admin/api/groups/{id}/routing-preview",
+            get(r::preview_group_routing),
         )
         .route(
             "/admin/api/groups/{id}/available-models",
