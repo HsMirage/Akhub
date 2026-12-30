@@ -1104,6 +1104,31 @@ pub(crate) struct PoolPriceBounds {
     pub(crate) dearest_call_price: Option<Multiplier>,
 }
 
+impl PoolPriceBounds {
+    /// 同一候选只进入一种比价口径。按次价已经乘过倍率，不能再拿它的倍率
+    /// 作为按量计费请求的最低报价。常规路由和固定资源路由共用这一遍扫描。
+    pub(crate) fn from_candidates<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Self {
+        let mut bounds = Self::default();
+        for candidate in candidates {
+            let (min, max, price) = match candidate.call_price {
+                Some(price) => (
+                    &mut bounds.cheapest_call_price,
+                    &mut bounds.dearest_call_price,
+                    price,
+                ),
+                None => (
+                    &mut bounds.cheapest,
+                    &mut bounds.dearest,
+                    candidate.multiplier,
+                ),
+            };
+            *min = Some(min.map_or(price, |value| value.min(price)));
+            *max = Some(max.map_or(price, |value| value.max(price)));
+        }
+        bounds
+    }
+}
+
 /// 为单个角色池（正常池或备用池）独立计算评分参照系、构建优先级层并输出倍率与按次单价区间。
 #[allow(clippy::too_many_arguments)]
 fn build_pool_layers(
@@ -1268,12 +1293,7 @@ fn build_pool_layers(
         )
         .collect();
 
-    let bounds = PoolPriceBounds {
-        cheapest: candidates.iter().map(|(c, _)| c.multiplier).min(),
-        dearest: candidates.iter().map(|(c, _)| c.multiplier).max(),
-        cheapest_call_price: candidates.iter().filter_map(|(c, _)| c.call_price).min(),
-        dearest_call_price: candidates.iter().filter_map(|(c, _)| c.call_price).max(),
-    };
+    let bounds = PoolPriceBounds::from_candidates(candidates.iter().map(|(c, _)| c));
     let layers = into_layers(
         candidates,
         is_backup,
@@ -1982,6 +2002,38 @@ mod tests {
         assert!(!score_is_outpaced(1.0, 1.0, 0.03));
         // 门槛再大也不会高过天花板：0.99 的在位者配 0.5 的门槛，1.0 仍然抢得走。
         assert!(score_is_outpaced(0.99, 1.0, 0.5));
+    }
+
+    #[test]
+    fn mixed_pool_compares_per_call_and_multiplier_prices_separately() {
+        let fixture = Fixture::new();
+        let (view, _) = fixture.context();
+        let translation = fixture.translation();
+        let mut call = target("b", account("a2", "0.1", Protocol::OpenAiChat, true), 60);
+        Arc::get_mut(&mut call).unwrap().manual_call_price = Some(Multiplier::parse("2").unwrap());
+        let group = group_with(
+            "1",
+            vec![
+                target("a", account("a1", "1", Protocol::OpenAiChat, true), 60),
+                call,
+            ],
+        );
+        let pricing = plan(
+            &group,
+            "glm-4.6",
+            &context!(fixture, view, translation),
+            None,
+            &mut fixed(0.5),
+        )
+        .unwrap();
+        assert_eq!(pricing.layers[0].candidates.len(), 2);
+        assert_eq!(pricing.cheapest, Some(Multiplier::ONE));
+        assert_eq!(pricing.dearest, Some(Multiplier::ONE));
+        assert_eq!(
+            pricing.cheapest_call_price,
+            Some(Multiplier::parse("0.2").unwrap())
+        );
+        assert_eq!(pricing.dearest_call_price, pricing.cheapest_call_price);
     }
 
     #[test]

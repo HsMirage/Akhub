@@ -7979,32 +7979,14 @@ fn plan_model_less(
             candidates,
         });
     }
-    let cheapest = layers
-        .iter()
-        .flat_map(|l| l.candidates.iter())
-        .map(|c| c.multiplier)
-        .min();
-    let dearest = layers
-        .iter()
-        .flat_map(|l| l.candidates.iter())
-        .map(|c| c.multiplier)
-        .max();
-    let cheapest_call_price = layers
-        .iter()
-        .flat_map(|l| l.candidates.iter())
-        .filter_map(|c| c.call_price)
-        .min();
-    let dearest_call_price = layers
-        .iter()
-        .flat_map(|l| l.candidates.iter())
-        .filter_map(|c| c.call_price)
-        .max();
+    let bounds =
+        routing::PoolPriceBounds::from_candidates(layers.iter().flat_map(|l| l.candidates.iter()));
     Ok(routing::Plan {
         layers,
-        cheapest,
-        dearest,
-        cheapest_call_price,
-        dearest_call_price,
+        cheapest: bounds.cheapest,
+        dearest: bounds.dearest,
+        cheapest_call_price: bounds.cheapest_call_price,
+        dearest_call_price: bounds.dearest_call_price,
         filtered: Vec::new(),
         missing_price_sync: routing::MissingPriceSyncNeeds::default(),
     })

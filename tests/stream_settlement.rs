@@ -410,6 +410,10 @@ async fn a_client_that_disconnects_mid_stream_is_recorded_as_client_gone() {
     assert_eq!(last.outcome, "client_gone");
     assert_eq!(last.error_code.as_deref(), Some("client_gone"));
     assert_eq!(last.upstream_status, Some(200));
+    assert!(
+        last.duration_ms >= 250,
+        "最后一跳必须计入断开后等待上游收尾的时间"
+    );
     assert!(last.duration_ms <= record.duration_ms);
     // 这个夹具送出了第一个语义事件，所以首字延迟是真实值；关键是不再凭空
     // 写一个 0（"未知"与"0 毫秒"在记录页是两种不同的结论）。
@@ -1474,6 +1478,20 @@ async fn responses_stream_failures_are_classified_separately_in_records() {
             ]
             .concat()
         };
+        if body.contains("unknown_err") {
+            let mut prefix = frames;
+            let tail = prefix.split_off(prefix.find("event: response.failed").unwrap());
+            let stream = async_stream::stream! {
+                yield Ok::<_,std::io::Error>(axum::body::Bytes::from(prefix));
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                yield Ok(axum::body::Bytes::from(tail));
+            };
+            return (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response();
+        }
         ([("content-type", "text/event-stream")], frames).into_response()
     }
     let app = Router::new().route("/v1/responses", post(handler));
@@ -1571,6 +1589,7 @@ async fn responses_stream_failures_are_classified_separately_in_records() {
     assert_eq!(last.outcome, "failed");
     assert_eq!(last.error_code, rec_unk.error_code);
     assert_eq!(last.upstream_status, Some(200));
+    assert!(last.duration_ms >= 100, "只记录首段耗时会漏掉后续等待");
     assert!(last.duration_ms <= rec_unk.duration_ms);
     assert_eq!(
         rec_unk.error_code.as_deref(),

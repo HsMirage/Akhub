@@ -20,6 +20,8 @@ export async function checkReporting(page, base, directory) {
   const csv = await readFile(await (await download).path(), "utf8");
   assert(csv.includes("开始时间 (UTC)") && csv.includes("首次投递账号") && csv.includes("最后尝试结果"));
   assert(csv.includes('"review-model"') && csv.includes('"ok"'));
+  assert(csv.includes('"目标尝试次数","档位重发次数","上游状态码"'));
+  assert(csv.includes('"1","0","200","ok"'), "正常请求只尝试一个目标且没有档位重发");
 
   const monthly = /\/admin\/api\/cost\?period=month$/;
   let resume;
