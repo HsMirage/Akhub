@@ -301,19 +301,29 @@ impl Coordinator {
         background: bool,
     ) -> Option<watch::Receiver<bool>> {
         let cooldown = *crate::sync::lock(&self.upstream_cooldown);
+        // 至少保留两个最长冷却周期，让刚恢复探测资格的账号还能累积退避。
+        let history_ttl = BACKGROUND_COOLDOWN_CAP.max(cooldown).saturating_mul(2);
         let (done_tx, rx, started_gen, started_global_gen) = {
             let mut up = crate::sync::lock(&self.upstream);
-            if up.slots.len() > MAX_UPSTREAM_SLOTS {
+            // 仅新增账号时批量清理，避免在大账号池的每个热请求上扫描整张表。
+            if up.slots.len() >= MAX_UPSTREAM_SLOTS && !up.slots.contains_key(account_id) {
                 up.slots.retain(|_, slot| {
                     slot.in_flight.is_some()
                         || slot
                             .last_finished
-                            .is_some_and(|at| at.elapsed() < slot.background_cooldown(cooldown))
+                            .is_some_and(|at| at.elapsed() < history_ttl)
                 });
             }
-            if let Some(existing) = up.slots.get(account_id) {
+            if let Some(existing) = up.slots.get_mut(account_id) {
                 if let Some(rx) = &existing.in_flight {
                     return Some(rx.clone());
+                }
+                // 小账号池也遵循相同的历史有效期。
+                if existing
+                    .last_finished
+                    .is_some_and(|at| at.elapsed() >= history_ttl)
+                {
+                    existing.clear_cooldown();
                 }
                 // 只剩缺价目标时仍按原来的短冷却尝试，不能被后台退避挡住。
                 let wait = if background {
@@ -587,6 +597,42 @@ mod tests {
         assert!(rx.same_channel(&joined));
         coord.clear_upstream_cooldown(id);
         assert_eq!(background_secs(), 30);
+    }
+
+    #[tokio::test]
+    async fn slot_cleanup_keeps_recent_backoff_past_the_first_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let coord = &state.price_sync;
+        tokio::time::pause();
+        {
+            let mut up = crate::sync::lock(&coord.upstream);
+            for i in 0..=MAX_UPSTREAM_SLOTS {
+                up.slots.insert(
+                    format!("recent-{i}"),
+                    SyncSlot {
+                        last_finished: Some(Instant::now()),
+                        unchanged_streak: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        tokio::time::advance(DEFAULT_UPSTREAM_COOLDOWN).await;
+        // 新账号触发清理。旧账号可以再次同步，但历史仍用于计算下一轮退避。
+        let _new = coord.ensure_upstream(&state, "new", true).unwrap();
+        let _next = coord.ensure_upstream(&state, "recent-0", true).unwrap();
+        assert_eq!(
+            crate::sync::lock(&coord.upstream).slots["recent-0"].unchanged_streak,
+            1
+        );
+        tokio::time::advance(BACKGROUND_COOLDOWN_CAP * 2).await;
+        let _later = coord.ensure_upstream(&state, "later", true).unwrap();
+        let up = crate::sync::lock(&coord.upstream);
+        assert!(!up.slots.contains_key("recent-1"), "过期历史应被回收");
+        assert!(up.slots.contains_key("later"));
     }
 
     #[tokio::test]
