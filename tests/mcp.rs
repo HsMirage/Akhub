@@ -523,6 +523,87 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
 }
 
 #[tokio::test]
+async fn mcp_attempts_are_opt_in_ordered_and_omit_private_data() {
+    let lab = Lab::new().await;
+    let first = FakeUpstream::spawn().await;
+    first.fallback(common::Behavior::Status(503, Some(10)));
+    let second = FakeUpstream::spawn().await;
+    let a = wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "front",
+            &first.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "m",
+            50,
+        ),
+    )
+    .await;
+    let b = wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "second",
+            &second.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "m",
+            10,
+        ),
+    )
+    .await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let response = lab
+        .http
+        .post(format!("{}/v1/chat/completions", lab.base))
+        .bearer_auth(&lab.hub.key)
+        .json(
+            &json!({"model":"demo","messages":[{"role":"user","content":"fixture-private-text"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    lab.hub.state.recorder.flush().await;
+    let basic = lab
+        .call(token, "akhub_requests", json!({"status":"recovered"}))
+        .await;
+    let row = &basic["result"]["structuredContent"]["items"][0];
+    assert_eq!(row["attempts"], 2);
+    assert!(row.get("attempts_detail").is_none());
+    let detail = lab
+        .call(
+            token,
+            "akhub_requests",
+            json!({"status":"recovered","include_attempts":true}),
+        )
+        .await;
+    let item = &detail["result"]["structuredContent"]["items"][0];
+    assert_eq!(item["omitted_attempts"], 0);
+    let events = item["attempts_detail"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["account_id"], a.account_id);
+    assert_eq!(events[0]["upstream_status"], 503);
+    assert_eq!(events[0]["endpoint"], "chat_completions");
+    assert_eq!(events[1]["account_id"], b.account_id);
+    assert_eq!(events[1]["upstream_status"], 200);
+    assert_eq!(events[1]["outcome"], "ok");
+    let text = detail.to_string();
+    for private in [
+        "fixture-private-text",
+        "key_id",
+        "key_label",
+        a.api_key.as_str(),
+        b.api_key.as_str(),
+        first.base_url.as_str(),
+        second.base_url.as_str(),
+    ] {
+        assert!(!text.contains(private));
+    }
+}
+
+#[tokio::test]
 async fn mcp_accounts_return_confirmed_billing_codes_without_provider_text_or_key_data() {
     use akhub::domain::MultiplierMode;
     let lab = Lab::new().await;

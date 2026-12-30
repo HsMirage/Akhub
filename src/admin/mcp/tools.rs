@@ -112,6 +112,9 @@ struct Records {
     model: Option<String>,
     /// 默认 failed 排除客户端断开；error 包含断开；recovered 为重试成功。
     status: Option<Outcome>,
+    /// 按实际投递顺序附带最后 8 步的接口、结果和耗时。默认关闭。
+    #[serde(default)]
+    include_attempts: bool,
     /// 最近 1–1440 分钟，默认 60 分钟。
     minutes: Option<u16>,
     limit: Option<u8>,
@@ -226,7 +229,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Records>(
             "akhub_requests",
-            "查看分组近期请求或错误摘要，不返回正文、原始错误或凭据。",
+            "查看分组近期请求或错误摘要。include_attempts 可检查实际的上游状态和重试。不返回正文、原始错误或凭据。",
             true,
             false,
         ),
@@ -338,6 +341,57 @@ fn page<T>(rows: &[T], args: Page, project: impl Fn(&T) -> Value) -> AdminResult
         .map(project)
         .collect::<Vec<_>>();
     Ok(json!({"total":rows.len(),"offset":offset,"limit":limit,"items":items}))
+}
+
+// 单独投影请求，避免将过滤明细、凭据 ID 或供应商原始错误传给外部客户端。
+fn request_summary(r: &crate::storage::store::RequestRecord, include_attempts: bool) -> Value {
+    let disabled = r.attempts == 0
+        && r.error_code.as_deref() == Some("no_eligible_target")
+        && r.filter_summary
+            .as_deref()
+            .and_then(|s| s.strip_prefix("已停用×"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|count| count > 0);
+    let mut item = json!({
+        "started_at": r.started_at,
+        "model": r.logical_model.as_deref().map(label),
+        "endpoint": r.endpoint.as_deref().map(label),
+        "account_id": r.account_id,
+        "http_status": r.http_status,
+        "error_code": r.error_code.as_deref().map(label),
+        "first_token_ms": r.first_token_ms,
+        "duration_ms": r.duration_ms,
+        "attempts": r.attempts,
+        "scheduled": r.attempts > 0 && r.selected_layer.is_some(),
+        "all_candidates_disabled": disabled,
+        "effort_retries": r.effort_retries,
+        "upstream_status": r.upstream_status,
+        "sticky_kept": r.sticky_kept,
+        "reselected": r.attempts > 0 && !r.sticky_hit && r.sticky_freshness.is_some(),
+        "first_account_id": r.attempts_detail.first().and_then(|a| a.account_id.as_deref()),
+    });
+    if include_attempts {
+        let skip = r.attempts_detail.len().saturating_sub(8);
+        let steps = r
+            .attempts_detail
+            .iter()
+            .skip(skip)
+            .map(|a| {
+                json!({
+                    "seq": a.seq,
+                    "account_id": a.account_id,
+                    "endpoint": a.endpoint.as_deref().map(label),
+                    "upstream_status": a.upstream_status,
+                    "error_code": a.error_code.as_deref().map(label),
+                    "outcome": label(&a.outcome),
+                    "duration_ms": a.duration_ms,
+                })
+            })
+            .collect();
+        item["omitted_attempts"] = json!(skip);
+        item["attempts_detail"] = Value::Array(steps);
+    }
+    item
 }
 
 impl Handler {
@@ -568,27 +622,14 @@ impl Handler {
             .list_request_records_filtered(&filter, limit as i64, offset as i64)
             .await
             .map_err(AdminError::internal)?;
-        let items=rows.iter().map(|r|json!({
-            "started_at": r.started_at,
-            "model": r.logical_model.as_deref().map(label),
-            "endpoint": r.endpoint.as_deref().map(label),
-            "account_id": r.account_id,
-            "http_status": r.http_status,
-            "error_code": r.error_code,
-            "first_token_ms": r.first_token_ms,
-            "duration_ms": r.duration_ms,
-            "attempts": r.attempts,
-            "scheduled": r.attempts > 0 && r.selected_layer.is_some(),
-            "all_candidates_disabled": r.attempts == 0 && r.error_code.as_deref() == Some("no_eligible_target")
-              && r.filter_summary.as_deref().and_then(|s|s.strip_prefix("已停用×"))
-                .and_then(|n|n.parse::<usize>().ok()).is_some_and(|count|count>0),
-            "effort_retries": r.effort_retries,
-            "upstream_status": r.upstream_status,
-            "sticky_kept": r.sticky_kept,
-            "reselected": r.attempts>0 && !r.sticky_hit && r.sticky_freshness.is_some(),
-            "first_account_id": r.attempts_detail.first().and_then(|a|a.account_id.as_deref()),
-        })).collect::<Vec<_>>();
-        Ok(json!({"total": total, "items": items, "offset": offset, "limit": limit}))
+        let items = rows
+            .iter()
+            .map(|r| request_summary(r, args.include_attempts))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "total": total, "items": items, "offset": offset, "limit": limit,
+            "since": filter.since, "until": filter.until
+        }))
     }
 
     async fn cost(&self, args: GroupPage) -> AdminResult<Value> {

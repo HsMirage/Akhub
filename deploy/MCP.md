@@ -29,7 +29,7 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 | `akhub_models` | 查看组内模型的上架状态（`listed`）、目标数，以及当前可用的主用、备用账号数和 API 站点数。具体请求还受能力和限额影响 |
 | `akhub_routing` | 传入 `model`，查看各线路当前评分、同层预计份额、冷却和近期性能 |
 | `akhub_traffic` | 传入 `model`，查看首投、无会话首投、最终成功量、缓存读比例和速度。用 `minutes` 选择 1 至 1440 分钟，默认 60 分钟。最多读取最近 20,000 条，超出时 `capped=true` |
-| `akhub_requests` | 近期请求元数据，不含正文和原始上游报错。默认 `status=failed` 排除客户端断开，也支持 `error`、`ok`、`recovered`、`all`。时间范围同上 |
+| `akhub_requests` | 近期请求元数据，不含正文和原始上游报错。默认 `status=failed` 排除客户端断开，也支持 `error`、`ok`、`recovered`、`all`。`include_attempts=true` 按实际投递顺序附上最后 8 步，`omitted_attempts` 表示之前省略的步数。一次目标投递可包含多次接口调用。时间范围同上 |
 | `akhub_cost` | 查看近 24 小时的成功用量、按次费用和倍率比较。关闭明细时只能查看 UTC 当天的内存汇总 |
 | `akhub_preview_preset` | 传入 `preset`，可再指定 `model`，返回当前与拟用权重、修订号以及模型首选层的预计分配。预览不发起推理 |
 
