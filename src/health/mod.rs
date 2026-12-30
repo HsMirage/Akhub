@@ -1168,7 +1168,7 @@ impl Admission {
         &mut self,
         downstream: Endpoint,
         resolve: impl FnOnce() -> [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
-    ) -> Result<(), Duration> {
+    ) -> Result<(), Instant> {
         if !self.bypassed_target_circuit
             || self.shared_key
             || !crate::sync::lock(&self.target.circuit).structural
@@ -1185,16 +1185,16 @@ impl Admission {
         if !circuit.structural || circuit.generation != self.target_generation {
             return Ok(());
         }
-        let Some(remaining) = circuit.cooldown_remaining(now) else {
+        let Some(until) = circuit.cooldown_until.filter(|&until| until > now) else {
             return Ok(());
         };
         if let Some((rejected, at)) = circuit.rejected_fallback
             && rejected == route
-            && let Some(wait) =
-                ALL_COOLING_PROBE_INTERVAL.checked_sub(now.saturating_duration_since(at))
-            && !wait.is_zero()
         {
-            return Err(wait.min(remaining));
+            let retry_at = (at + ALL_COOLING_PROBE_INTERVAL).min(until);
+            if retry_at > now {
+                return Err(retry_at);
+            }
         }
         self.probe_route = Some(route);
         Ok(())
@@ -3602,7 +3602,7 @@ mod tests {
         let mut repeated = probe();
         assert_eq!(
             repeated.check_fallback_route(route, native),
-            Err(ALL_COOLING_PROBE_INTERVAL)
+            Err(Instant::now() + ALL_COOLING_PROBE_INTERVAL)
         );
         repeated.cancel_before_upstream();
         for (entry, plan) in [(route, converted), (Endpoint::Messages, native())] {

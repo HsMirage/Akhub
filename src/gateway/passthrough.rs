@@ -673,6 +673,8 @@ struct Walk<'a> {
     /// 存原文而不是解析结果：换 Key 重试时要用**同一份**上游恢复时间给额度熔断
     /// 定时，而 `Duration` 在解析失败时与"没有恢复时间"无法区分。
     last_retry_after: Option<Duration>,
+    /// 本次尚未投递时，已跳过的路由中最早恢复试探的时刻。其他候选可能还要排队。
+    local_retry_at: Option<tokio::time::Instant>,
     /// 已经为"不归因的 400"换过几个目标（§13.7）。
     opaque_rejection_retries: u8,
     /// 本次请求已返回"无法归因的 400"的上游站点（`host:port` 归一化键）。
@@ -1155,6 +1157,7 @@ async fn forward_inner(
         last: None,
         last_public: None,
         last_retry_after: None,
+        local_retry_at: None,
         opaque_rejection_retries: 0,
         opaque_rejected_hosts: std::collections::HashSet::new(),
         content_filtered: false,
@@ -2275,14 +2278,14 @@ impl Walk<'_> {
                 && !self.forward.endpoint.is_native_only()
                 && self.forward.chain.reference.is_none()
                 && self.pinned_key_digest.is_none()
-                && let Err(wait) = current_admission
+                && let Err(retry_at) = current_admission
                     .check_fallback_route(self.forward.endpoint, || {
                         self.fallback_endpoints(candidate)
                     })
             {
                 current_admission.cancel_before_upstream();
                 if self.attempt_log.is_empty() {
-                    if self.last_retry_after.is_none() {
+                    if self.local_retry_at.is_none() {
                         let details = self
                             .telemetry
                             .filter_details
@@ -2292,8 +2295,10 @@ impl Walk<'_> {
                         }
                         details.push_str("上游路由反复返回 404/405，暂缓重复试探");
                     }
-                    self.last_retry_after =
-                        Some(self.last_retry_after.map_or(wait, |prev| prev.min(wait)));
+                    self.local_retry_at = Some(
+                        self.local_retry_at
+                            .map_or(retry_at, |prev| prev.min(retry_at)),
+                    );
                     self.last = Some((
                         ErrorCode::UpstreamExhausted,
                         "上游路由连续拒绝，等待再次试探".into(),
@@ -4350,17 +4355,14 @@ impl Walk<'_> {
         {
             error = error.with_public_message(detail);
         }
-        // 503 用本地路由暂缓的剩余时间，或最后一次真实 503 的上游建议。
-        // 限制不可信等待值，其他失败不能沿用更早候选的提示。
         if code == ErrorCode::UpstreamExhausted
-            && self.attempt_log.last().is_none_or(|attempt| {
-                attempt.upstream_status == Some(i64::from(StatusCode::SERVICE_UNAVAILABLE.as_u16()))
-            })
-            && let Some(wait) = self.last_retry_after
-            && !wait.is_zero()
+            && let Some(seconds) = service_retry_after(
+                self.local_retry_at,
+                self.attempt_log.last(),
+                self.last_retry_after,
+            )
         {
-            error =
-                error.with_retry_after(wait.min(health::COOLDOWN_CAP).as_secs_f64().ceil() as u64);
+            error = error.with_retry_after(seconds);
         } else if code == ErrorCode::RateLimited
             && let Some(wait) = self.last_retry_after
         {
@@ -4692,6 +4694,22 @@ fn classify_outcome(
             _ => health::Outcome::Fault,
         },
     }
+}
+
+/// 本地暂缓按响应发出时的剩余时间计算。实际投递过则只采信最后一次 503 的建议。
+fn service_retry_after(
+    local_retry_at: Option<tokio::time::Instant>,
+    last_attempt: Option<&AttemptRecord>,
+    upstream_wait: Option<Duration>,
+) -> Option<u64> {
+    let wait = match last_attempt {
+        None => local_retry_at?.saturating_duration_since(tokio::time::Instant::now()),
+        Some(attempt) if attempt.upstream_status == Some(503) => {
+            upstream_wait.filter(|d| !d.is_zero())?
+        }
+        Some(_) => return None,
+    };
+    Some(wait.min(health::COOLDOWN_CAP).as_secs_f64().ceil() as u64)
 }
 
 pub(crate) fn unavailable_code(reason: health::Unavailable) -> ErrorCode {
@@ -9770,6 +9788,21 @@ fn append_capped(buffer: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn local_retry_deadline_discounts_time_spent_waiting_for_other_candidates() {
+        let first = tokio::time::Instant::now() + Duration::from_secs(20);
+        tokio::time::advance(Duration::from_millis(5200)).await;
+        let second = tokio::time::Instant::now() + Duration::from_secs(20);
+        let earliest = Some(first.min(second));
+        assert_eq!(service_retry_after(earliest, None, None), Some(15));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(service_retry_after(earliest, None, None), Some(0));
+        assert_eq!(
+            service_retry_after(None, None, Some(Duration::from_secs(30))),
+            None
+        );
+    }
 
     #[test]
     fn an_unattributable_400_is_worth_retrying_on_another_channel() {
