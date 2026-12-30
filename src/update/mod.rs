@@ -67,7 +67,7 @@ fn now_unix() -> u64 {
 pub enum Deploy {
     /// 原生二进制（一键脚本 / systemd / 手工安装），可以自更新。
     Binary,
-    /// 容器：换的是镜像，不是二进制。
+    /// 容器：后台可更新持久卷内的程序，也可以在宿主机切换固定版本的镜像。
     Docker,
     /// 源码构建（cargo run / cargo build）：换的是源码。
     Source,
@@ -194,23 +194,27 @@ pub fn restart_command() -> String {
 
 /// 升级的引导命令：按部署形态给出**能直接粘进终端**的那一条。
 pub fn update_command(deploy: Deploy, latest: Option<&str>) -> Option<String> {
-    let tag = latest.map(|value| format!("v{value}")).unwrap_or_default();
+    let version = latest.map(release_version).transpose().ok()?;
     match deploy {
-        Deploy::Binary => Some(if tag.is_empty() {
-            "sudo akhub --update".to_string()
-        } else {
-            format!("sudo akhub --update --version {tag}")
+        Deploy::Binary => Some(match version {
+            Some(v) => format!("sudo akhub --update --version v{v}"),
+            None => "sudo akhub --update".to_string(),
         }),
-        Deploy::Docker => Some(if tag.is_empty() {
-            "docker compose pull && docker compose up -d".to_string()
-        } else {
-            format!("AKHUB_IMAGE=ghcr.io/hsmirage/akhub:{tag} docker compose up -d")
-        }),
-        Deploy::Source => Some("git pull && cargo build --release".to_string()),
-        Deploy::Windows => Some(
-            "irm https://raw.githubusercontent.com/HsMirage/Akhub/master/install.ps1 | iex"
-                .to_string(),
-        ),
+        Deploy::Docker => {
+            let Some(v) = version else {
+                return Some("docker compose pull akhub && docker compose up -d --no-build --no-deps akhub".into());
+            };
+            if !v.build.is_empty() {
+                return None;
+            }
+            // GHCR 镜像标签没有 v。Compose 直接固定镜像时先核对配置，防止误用旧镜像。
+            Some(format!(r#"(export AKHUB_IMAGE=ghcr.io/hsmirage/akhub:{v} && test "$(docker compose config --images akhub)" = "$AKHUB_IMAGE" && docker compose up -d --pull always --no-build --no-deps akhub)"#))
+        }
+        Deploy::Source => Some("git pull --ff-only && (cd web && npm ci && npm run build) && cargo build --release --locked".to_string()),
+        Deploy::Windows => {
+            let page = version.map_or_else(|| "latest".to_string(), |v|format!("tag/v{v}"));
+            Some(format!("Start-Process 'https://github.com/{REPO}/releases/{page}'"))
+        }
     }
 }
 
@@ -524,18 +528,17 @@ impl Registry {
             })
         } else {
             Some(match status.deploy {
-                Deploy::Binary => {
-                    "可以直接点「立即更新」：下载 → 校验 sha256 → 原子替换二进制，重启服务后生效。"
-                        .to_string()
-                }
-                Deploy::Docker => {
-                    "可以直接点「一键升级」：下载 → 校验 sha256 → 替换容器内的二进制，                     然后自动重启容器。"
-                        .to_string()
-                }
-                Deploy::Source => "源码构建请更新源码后重新编译。".to_string(),
-                Deploy::Windows => {
-                    "Windows 下运行中的 exe 无法自我覆盖，请下载新版本或重跑安装脚本。".to_string()
-                }
+                Deploy::Binary if status.can_one_click =>
+                    "可一键升级。程序校验并替换成功后会自动重启。".to_string(),
+                Deploy::Binary =>
+                    "请在有安装权限的环境中更新，完成后重启服务。".to_string(),
+                Deploy::Docker if status.can_one_click =>
+                    "可一键升级数据卷中的程序并重启容器。若改用镜像升级，请先同步 Compose 中的固定版本。".to_string(),
+                Deploy::Docker =>
+                    "当前容器无法一键升级。请先备份并在原 Compose 目录核对镜像。若已固定版本，请先修改镜像标签再执行命令。".to_string(),
+                Deploy::Source => "源码构建请同步更新前端和服务端，完成后重启。".to_string(),
+                Deploy::Windows =>
+                    "请退出桌面应用，使用对应版本的 Windows 安装包。下方命令会打开正式发行页。".to_string(),
             })
         };
         status
@@ -561,17 +564,13 @@ impl Registry {
             .json()
             .await
             .map_err(|error| format!("解析 Release 响应失败：{error}"))?;
-        Ok(self.status_from(release))
-    }
-
-    fn status_from(&self, release: Release) -> Status {
         let deploy = self.deploy();
-        let latest = normalize_tag(&release.tag_name);
-        let has_update = compare_versions(&latest, current()).is_gt();
-        Status {
+        let latest = release_version(&release.tag_name)?;
+        let has_update = latest.cmp_precedence(&release_version(current())?).is_gt();
+        Ok(Status {
             enabled: true,
             current: current().to_string(),
-            latest: Some(latest),
+            latest: Some(latest.to_string()),
             has_update,
             release_url: release.html_url,
             release_name: release.name,
@@ -588,7 +587,7 @@ impl Registry {
             pending_version: None,
             can_one_click: false,
             progress: self.progress(),
-        }
+        })
     }
 
     /// 对某个具体版本再查一次，拿到它的资产列表（自更新要按平台挑文件）。
@@ -666,7 +665,7 @@ impl Registry {
     ///
     /// 与 [\`Self::install\`] 的区别是不需要调用方再点一次"重启服务"：
     /// 原生二进制走"替换 → 自己触发优雅关闭 → systemd 拉起新进程"，
-    /// 容器走"宿主代理换镜像 → 重建容器"，两条路都是点一下就结束。
+    /// 容器走“替换持久卷中的程序，退出后由容器重启策略拉起”。
     ///
     /// \`restart\` 是"替调用方触发重启"的钩子（生产是 \`Runtime::begin_shutdown\`）；
     /// 传 None 表示只替换、由调用方自己收尾。抽成参数是为了让测试能在不真的
@@ -796,15 +795,16 @@ impl Registry {
     fn one_click_refusal(&self) -> String {
         match self.deploy() {
             Deploy::Binary | Deploy::Docker => format!(
-                "当前部署不支持一键升级（二进制不可替换，或没有监督进程会把它拉起来）。                 请手工执行：{}",
+                "当前部署不支持一键升级。请核对安装权限、目标版本和重启方式，再手动更新。{}",
                 update_command(self.deploy(), None).unwrap_or_default()
             ),
-            Deploy::Source => {
-                "源码构建不支持一键升级。请更新源码后重新编译（git pull && cargo build --release）。"
-                    .to_string()
-            }
+            Deploy::Source => format!(
+                "源码构建不支持一键升级，请同步更新前后端。{}",
+                update_command(Deploy::Source, None).unwrap_or_default()
+            ),
             Deploy::Windows => {
-                "Windows 下运行中的程序无法覆盖自身。请下载新版 exe 或重跑 install.ps1。".to_string()
+                "Windows 桌面版不支持一键升级。请退出应用后使用桌面安装器或运行 install.ps1。"
+                    .to_string()
             }
         }
     }
@@ -854,18 +854,7 @@ impl Registry {
     async fn install_inner(&self, target: &Path, version: Option<&str>) -> Result<Outcome, String> {
         let deploy = self.deploy();
         if matches!(deploy, Deploy::Source | Deploy::Windows) {
-            return Err(match deploy {
-                Deploy::Source => {
-                    "源码构建不支持自更新。请更新源码后重新编译（git pull && cargo build --release）。"
-                        .to_string()
-                }
-                Deploy::Windows => {
-                    "Windows 下运行中的程序无法覆盖自身。请下载新版 exe 或重跑 install.ps1。"
-                        .to_string()
-                }
-                // 上面已用 matches! 排除；这里只是让 match 穷尽。
-                Deploy::Binary | Deploy::Docker => unreachable!(),
-            });
+            return Err(self.one_click_refusal());
         }
 
         // 目标路径优先取真实路径：`/usr/local/bin/akhub` 可能是软链，直接 rename
@@ -877,25 +866,24 @@ impl Registry {
             .to_path_buf();
         ensure_writable(&directory)?;
 
-        let explicit = version.map(|value| value.trim().trim_start_matches('v').to_string());
-        let release = match &explicit {
-            Some(value) => self.fetch_release(&format!("v{value}")).await?,
-            None => {
-                let status = self.check(true).await;
-                if let Some(error) = status.error {
-                    return Err(error);
-                }
-                let latest = status
-                    .latest
-                    .ok_or_else(|| "没能从 Release 里读出版本号".to_string())?;
-                if !status.has_update {
-                    return Err(format!("当前已经是最新版本 v{}。", status.current));
-                }
-                self.fetch_release(&format!("v{latest}")).await?
+        let latest = if let Some(version) = version {
+            release_version(version)?.to_string()
+        } else {
+            let status = self.check(true).await;
+            if let Some(error) = status.error {
+                return Err(error);
             }
+            if !status.has_update {
+                return Err(format!("当前已经是最新版本 v{}。", status.current));
+            }
+            status
+                .latest
+                .ok_or_else(|| "没能从 Release 里读出版本号".to_string())?
         };
-
-        let latest = normalize_tag(&release.tag_name);
+        let release = self.fetch_release(&format!("v{latest}")).await?;
+        if release_version(&release.tag_name)?.to_string() != latest {
+            return Err("返回的发行标签与目标版本不一致，已停止更新。".to_string());
+        }
         let asset = pick_asset(&release.assets, &latest).ok_or_else(|| no_asset_hint(&latest))?;
         let checksums = release
             .assets
@@ -1007,63 +995,10 @@ pub struct Outcome {
 
 // ------------------------------------------------------------------ 版本号
 
-/// 解析 `v1.2.3` / `1.2.3` / `1.2.3-rc.2` 这类标签。
-///
-/// 只认「主.次.补丁」，缺的段按 0 补；预发布后缀整体作为一个字符串参与比较。
-/// 刻意不引入 semver 依赖：发行流程只用得到这一种形状。
-pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
-    let raw = raw.trim().trim_start_matches(['v', 'V']);
-    if raw.is_empty() {
-        return None;
-    }
-    let (core, pre) = match raw.split_once('-') {
-        Some((core, pre)) => (core, Some(pre.to_string())),
-        None => (raw, None),
-    };
-    // `+build` 元数据不参与比较。
-    let core = core.split('+').next().unwrap_or(core);
-    let mut parts = core.split('.');
-    let major = parts.next()?.trim().parse::<u64>().ok()?;
-    let minor = parts
-        .next()
-        .map(|value| value.trim().parse::<u64>())
-        .transpose()
-        .ok()?
-        .unwrap_or(0);
-    let patch = parts
-        .next()
-        .map(|value| value.trim().parse::<u64>())
-        .transpose()
-        .ok()?
-        .unwrap_or(0);
-    Some((major, minor, patch, pre.filter(|value| !value.is_empty())))
-}
-
-/// 去掉标签前缀，得到纯粹的版本号字符串。
-pub fn normalize_tag(tag: &str) -> String {
-    tag.trim().trim_start_matches(['v', 'V']).to_string()
-}
-
-/// 比较两个版本：`a > b` 时返回 `Ordering::Greater`。
-///
-/// 预发布版本小于同号正式版（`1.0.0-rc.1 < 1.0.0`），这与 semver 一致，
-/// 也让"最新 Release 是 rc、当前是正式版"时不会被误判成有更新。
-pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let (Some(left), Some(right)) = (parse_version(a), parse_version(b)) else {
-        // 解析不了就按字符串比，至少不会永远说"已是最新"。
-        return a.trim().cmp(b.trim());
-    };
-    let core = (left.0, left.1, left.2).cmp(&(right.0, right.1, right.2));
-    if core != Ordering::Equal {
-        return core;
-    }
-    match (&left.3, &right.3) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(one), Some(other)) => one.cmp(other),
-    }
+/// 只解析正式发行标签。构建元数据不参与版本排序，预发布数字按数值比较。
+fn release_version(tag: &str) -> Result<semver::Version, String> {
+    let value = tag.strip_prefix('v').unwrap_or(tag);
+    semver::Version::parse(value).map_err(|_| "发行标签不是有效的版本号，已停止更新。".to_string())
 }
 
 // ------------------------------------------------------------------ 平台与资产
@@ -1306,7 +1241,11 @@ fn verify_staged_version(staged: &Path, expected: &str) -> Result<(), String> {
         .map_err(|error| format!("新版本二进制无法执行（{error}），已放弃更新"))?;
     let reported = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let version = reported.split_whitespace().nth(1).map(normalize_tag);
+    let version = reported
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| release_version(s).ok())
+        .map(|v| v.to_string());
     if output.status.success() && version.as_deref() == Some(expected) {
         Ok(())
     } else if !output.status.success() {
@@ -1528,25 +1467,49 @@ mod tests {
     }
 
     #[test]
-    fn versions_compare_numerically_not_lexically() {
-        assert_eq!(compare_versions("1.10.0", "1.9.9"), Ordering::Greater);
-        assert_eq!(compare_versions("v1.1.2", "1.1.2"), Ordering::Equal);
-        assert_eq!(compare_versions("1.1", "1.1.0"), Ordering::Equal);
-        assert_eq!(compare_versions("1.1.2", "1.1.2+build.7"), Ordering::Equal);
-        assert_eq!(compare_versions("2.0.0", "1.99.99"), Ordering::Greater);
+    fn release_tags_use_semver_precedence() {
+        for (a, b, want) in [
+            ("1.10.0", "1.9.9", Ordering::Greater),
+            ("v1.1.2", "1.1.2", Ordering::Equal),
+            ("1.1.2", "1.1.2+build.7", Ordering::Equal),
+            ("2.0.0", "1.99.99", Ordering::Greater),
+            ("1.0.0-rc.1", "1.0.0", Ordering::Less),
+            ("1.0.0", "1.0.0-rc.1", Ordering::Greater),
+            ("1.0.0-rc.1", "1.0.0-rc.2", Ordering::Less),
+            ("1.0.0-rc.10", "1.0.0-rc.2", Ordering::Greater),
+        ] {
+            assert_eq!(
+                release_version(a)
+                    .unwrap()
+                    .cmp_precedence(&release_version(b).unwrap()),
+                want
+            );
+        }
     }
 
     #[test]
-    fn prereleases_rank_below_the_final_release() {
-        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
-        assert_eq!(compare_versions("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
-        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0-rc.2"), Ordering::Less);
+    fn invalid_release_tags_do_not_produce_commands() {
+        for tag in ["", "nightly", "1.1", "v1.2.3.4", "vv2.0.0", "1.2.3 extra"] {
+            assert!(release_version(tag).is_err());
+            assert!(update_command(Deploy::Binary, Some(tag)).is_none());
+            assert!(update_command(Deploy::Docker, Some(tag)).is_none());
+        }
     }
 
     #[test]
-    fn unparsable_tags_do_not_crash() {
-        assert!(parse_version("nightly").is_none());
-        assert_eq!(compare_versions("nightly", "1.0.0"), Ordering::Greater);
+    fn update_commands_target_published_images_and_installers() {
+        let docker = update_command(Deploy::Docker, Some("v1.2.3")).unwrap();
+        assert!(docker.contains("ghcr.io/hsmirage/akhub:1.2.3"));
+        assert!(docker.contains("docker compose config --images akhub"));
+        assert!(docker.contains("--no-deps akhub"));
+        let windows = update_command(Deploy::Windows, Some("1.2.3")).unwrap();
+        assert!(windows.ends_with("/releases/tag/v1.2.3'"));
+        assert!(!windows.contains("iex"));
+        assert!(
+            update_command(Deploy::Source, None)
+                .unwrap()
+                .contains("npm run build")
+        );
     }
 
     #[test]

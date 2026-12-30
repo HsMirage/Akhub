@@ -25,6 +25,7 @@ Akhub 直接依赖的第三方库及其许可证。运行 `cargo generate-lockfi
 | reqwest | 0.13.4 | MIT OR Apache-2.0 |
 | rust-embed | 8.12.0 | MIT |
 | secrecy | 0.10.3 | MIT OR Apache-2.0 |
+| semver | 1.0.28 | MIT OR Apache-2.0 |
 | serde / serde_json | 1.0.229 / 1.0.151 | MIT OR Apache-2.0 |
 | sha2 | 0.11.0 | MIT OR Apache-2.0 |
 | sqlx | 0.9.0 | MIT OR Apache-2.0 |

@@ -42,7 +42,7 @@
 
 ### 1.1 开箱即用
 
-Linux 发行包附带固定到该版本的 `docker-compose.yml` 和单实例升级脚本 `upgrade-fast.sh`。新部署可在校验并解压后的目录中运行以下命令。升级已有实例时请在原部署目录操作，避免切换 Compose 项目名后创建另一个空卷。
+Linux 发行包附带固定到该版本的 `docker-compose.yml` 和单实例升级脚本。仓库中的 `scripts/upgrade-fast.sh` 在发行包中与 Compose 配置放在同一层。新部署可在校验并解压后的目录中运行以下命令。升级已有实例时请在原部署目录操作，避免切换 Compose 项目名后创建另一个空卷。
 
 ```bash
 docker compose up -d
@@ -190,7 +190,7 @@ cargo build --release   # 产物在 target/release/akhub
 
 ### 2.3 Windows
 
-从 GitHub Release 选择 `akhub-desktop-vX.Y.Z-windows-x86_64-setup.exe`。使用 `checksums.txt` 核对文件后再安装。当前版本不提供独立的 Windows 服务端压缩包。
+从 GitHub Release 选择 `akhub-desktop-vX.Y.Z-windows-x86_64-setup.exe`。使用 `checksums.txt` 核对文件后再安装。也可以运行 `install.ps1` 校验并启动桌面安装器，参见 [Windows 部署指南](README.windows.md)。
 
 ---
 
@@ -272,7 +272,7 @@ sudo systemctl restart akhub       # SIGTERM 等待在途请求完成，然后�
 1. **先备份。** 数据目录里的 `akhub.sqlite` 与 `master.key`，以及在后台导出的配置备份。
 2. 停服 → 换二进制 → 起服 → 等 `/health/ready` 返回 200 → 打一次真实请求。
 3. 失败了就换回上一份二进制。所有安装路径都会自动留一份
-   `akhub.bak-<时间戳>`（`install.sh`、`install.ps1`、`scripts/deploy.sh` 都是）。
+   `akhub.bak-<时间戳>`（Linux 安装脚本和 `scripts/deploy.sh`）。
 
 升级不会改动数据目录的布局，所以 Docker ↔ 原生之间可以直接搬数据目录
 （注意属主：容器里是 uid 10001）。
@@ -581,7 +581,7 @@ HTTPS 部署下没转发 `X-Forwarded-Proto`，会话 Cookie 的 `Secure` 判定
 
 | 文件 | 用途 |
 |---|---|
-| `install.sh` | Linux 安装升级 |
+| `install.sh` / `install.ps1` | Linux 服务端与 Windows 桌面安装 |
 | `docker-compose.yml` / `Dockerfile` | 容器部署 |
 | `deploy/akhub.service` | systemd 单元 |
 | `deploy/docker-entrypoint.sh` | 容器入口，处理数据目录属主后降权 |

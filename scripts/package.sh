@@ -51,7 +51,7 @@ for entry in README.md NOTICES.md LICENSE; do
         echo "警告：缺少 $entry，发行包将不包含它" >&2
     fi
 done
-for entry in deploy install.sh; do
+for entry in deploy install.sh install.ps1; do
     if [[ -e "$entry" ]]; then
         cp -R "$entry" "$STAGE/"
     else
