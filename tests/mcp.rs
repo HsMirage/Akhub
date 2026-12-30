@@ -474,6 +474,7 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
     let version = lab.hub.state.config.version();
     let coverage = lab.call(token, "akhub_models", json!({})).await;
     let model = &coverage["result"]["structuredContent"]["items"][0];
+    assert_eq!(model["listed"], true);
     assert_eq!(model["available_primary_accounts"], 3);
     assert_eq!(model["available_backup_accounts"], 1);
     assert_eq!(model["available_api_origins"], 1);
@@ -522,6 +523,67 @@ async fn mcp_projection_uses_the_same_unmodified_snapshot_as_the_admin_page() {
 }
 
 #[tokio::test]
+async fn mcp_accounts_return_confirmed_billing_codes_without_provider_text_or_key_data() {
+    use akhub::domain::MultiplierMode;
+    let lab = Lab::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api = axum::Router::new().route(
+        "/v1/sub2api/billing",
+        axum::routing::get(|| async {
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "error":{"code":"GROUP_DELETED","message":"private-billing-response"}
+                })),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let target = wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "billing",
+            &base,
+            Protocol::OpenAiChat,
+            "example",
+            "example",
+            50,
+        )
+        .multiplier(MultiplierMode::Sub2Api, "0.2"),
+    )
+    .await;
+    let grant = lab.issue("manage", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let refresh = lab
+        .call(
+            token,
+            "akhub_refresh_multiplier",
+            json!({"account_id":target.account_id}),
+        )
+        .await;
+    assert_eq!(refresh["result"]["structuredContent"]["status"], 502);
+    let report = lab.call(token, "akhub_accounts", json!({})).await;
+    let account = &report["result"]["structuredContent"]["items"][0];
+    assert_eq!(account["billing_rejection"], "GROUP_DELETED");
+    assert_eq!(account["enabled_keys"], 1);
+    assert_eq!(account["invalid_keys"], 0);
+    assert_eq!(account["multiplier_status"], "multiplier_unknown");
+    assert!(account["effective_multiplier"].is_null());
+    for response in [report, refresh] {
+        let text = response.to_string();
+        for sensitive in [
+            base.as_str(),
+            target.api_key.as_str(),
+            "private-billing-response",
+            "credential_digest",
+        ] {
+            assert!(!text.contains(sensitive));
+        }
+    }
+}
+
+#[tokio::test]
 async fn mcp_distinguishes_disabled_routes_from_failed_upstream_calls() {
     let lab = Lab::new().await;
     let up = FakeUpstream::spawn().await;
@@ -567,6 +629,11 @@ async fn mcp_distinguishes_disabled_routes_from_failed_upstream_calls() {
     assert_eq!(row["all_candidates_disabled"], true);
     assert_eq!(row["scheduled"], false);
     assert_eq!(row["attempts"], 0);
+    let models = lab.call(token, "akhub_models", json!({})).await;
+    assert_eq!(
+        models["result"]["structuredContent"]["items"][0]["listed"],
+        false
+    );
     assert!(row["first_account_id"].is_null());
     assert!(!report.to_string().contains("local-only"));
     assert_eq!(up.requests(), 0);

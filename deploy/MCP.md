@@ -25,8 +25,8 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 |---|---|
 | `akhub_status` | 查看版本、授权和预设。全局只读还可查看请求量、延迟和在途数 |
 | `akhub_groups` | 查看分组 ID、权重和倍率上限 |
-| `akhub_accounts` | 查看账号、优先级、主备、倍率状态 |
-| `akhub_models` | 查看组内模型和目标数，以及当前可用的主用、备用账号数和 API 站点数。具体请求还受能力和限额影响 |
+| `akhub_accounts` | 查看账号、优先级、主备、密钥异常数量及倍率状态。`billing_rejection` 仅返回网关确认的固定拒绝码，未确认时为 null |
+| `akhub_models` | 查看组内模型的上架状态（`listed`）、目标数，以及当前可用的主用、备用账号数和 API 站点数。具体请求还受能力和限额影响 |
 | `akhub_routing` | 传入 `model`，查看各线路当前评分、同层预计份额、冷却和近期性能 |
 | `akhub_traffic` | 传入 `model`，查看首投、无会话首投、最终成功量、缓存读比例和速度。用 `minutes` 选择 1 至 1440 分钟，默认 60 分钟。最多读取最近 20,000 条，超出时 `capped=true` |
 | `akhub_requests` | 近期请求元数据，不含正文和原始上游报错。默认 `status=failed` 排除客户端断开，也支持 `error`、`ok`、`recovered`、`all`。时间范围同上 |

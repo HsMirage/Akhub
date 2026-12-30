@@ -428,6 +428,27 @@ const SUB2API_VERSION: u32 = 1;
 #[error("{0}")]
 pub(super) struct BillingRejected(&'static str);
 
+const BILLING_REJECTIONS: &[(u16, &str, &str)] = &[
+    (403, "GROUP_DELETED", "上游分组已删除 (GROUP_DELETED)"),
+    (403, "GROUP_DISABLED", "上游分组已停用 (GROUP_DISABLED)"),
+    (
+        403,
+        "GROUP_NOT_ALLOWED",
+        "上游分组未授权 (GROUP_NOT_ALLOWED)",
+    ),
+    (401, "INVALID_API_KEY", "上游密钥无效 (INVALID_API_KEY)"),
+    (401, "API_KEY_DISABLED", "上游密钥已停用 (API_KEY_DISABLED)"),
+    (403, "API_KEY_EXPIRED", "上游密钥已过期 (API_KEY_EXPIRED)"),
+];
+
+/// 只允许把网关生成的固定拒绝码给受限客户端。原错误可能含站点地址。
+pub(super) fn rejection_code(message: &str) -> Option<&'static str> {
+    let title = message.split(": ").next()?;
+    BILLING_REJECTIONS
+        .iter()
+        .find_map(|&(_, code, label)| (title == label).then_some(code))
+}
+
 fn billing_rejection(status: u16, body: &[u8]) -> Option<BillingRejected> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let error = value
@@ -435,15 +456,11 @@ fn billing_rejection(status: u16, body: &[u8]) -> Option<BillingRejected> {
         .filter(|e| e.is_object())
         .unwrap_or(&value);
     let code = error.get("code").or_else(|| error.get("type"))?.as_str()?;
-    Some(BillingRejected(match (status, code) {
-        (403, "GROUP_DELETED") => "上游分组已删除 (GROUP_DELETED)",
-        (403, "GROUP_DISABLED") => "上游分组已停用 (GROUP_DISABLED)",
-        (403, "GROUP_NOT_ALLOWED") => "上游分组未授权 (GROUP_NOT_ALLOWED)",
-        (401, "INVALID_API_KEY") => "上游密钥无效 (INVALID_API_KEY)",
-        (401, "API_KEY_DISABLED") => "上游密钥已停用 (API_KEY_DISABLED)",
-        (403, "API_KEY_EXPIRED") => "上游密钥已过期 (API_KEY_EXPIRED)",
-        _ => return None,
-    }))
+    BILLING_REJECTIONS
+        .iter()
+        .find_map(|&(http, expected, label)| {
+            (status == http && code == expected).then_some(BillingRejected(label))
+        })
 }
 
 /// 调用 Key 级 `/v1/sub2api/billing`。一把 API Key 即可，不需要额外凭据。

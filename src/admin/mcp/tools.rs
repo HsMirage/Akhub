@@ -202,7 +202,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<GroupPage>(
             "akhub_accounts",
-            "查看指定分组的账号、主备、优先级与有效倍率状态。",
+            "查看指定分组的账号、主备、优先级、密钥异常数量、倍率状态和已确认的计费拒绝码。",
             true,
             false,
         ),
@@ -422,6 +422,7 @@ impl Handler {
         rows.retain(|a| a.group_id.as_deref() == Some(&id));
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         let view = self.state.runtime.multipliers.view();
+        let pool = self.state.runtime.credentials.current();
         let now = now_unix();
         page(
             &rows,
@@ -431,13 +432,22 @@ impl Handler {
             },
             |a| {
                 let eff = view.effective(a, group.group.multiplier_limit, now);
+                let reason = view
+                    .account_entry(a)
+                    .and_then(|e| e.billing_rejection_code());
+                let (enabled, invalid, quota) = resources::key_counts(&self.state, &pool, &a.id);
                 json!({
                     "id": a.id,
                     "name": label(&a.name),
                     "enabled": a.enabled,
                     "backup": a.is_backup,
                     "priority": a.default_priority,
+                    "enabled_keys": enabled,
+                    "invalid_keys": invalid,
+                    "quota_exhausted_keys": quota,
+                    "account_quota_exhausted": self.state.runtime.health.account(&a.id).quota_exhausted(),
                     "multiplier_status": eff.status.as_str(),
+                    "billing_rejection": reason,
                     "effective_multiplier": eff.status.is_usable().then_some(eff.value),
                     "stale_seconds": eff.stale_for,
                     "automatic": a.multiplier_mode.is_automatic(),
@@ -450,6 +460,7 @@ impl Handler {
         let id = self.group_id(args.group_id.as_deref())?;
         let cfg = self.state.config.current();
         let g = cfg.group_by_id(&id).ok_or_else(denied)?;
+        let listed = crate::gateway::models::listable_model_names_by_model(&self.state, g);
         let mut rows = g.models.values().collect::<Vec<_>>();
         rows.sort_by_key(|m| &m.model.name);
         page(
@@ -465,6 +476,7 @@ impl Handler {
                     "model": label(&m.model.name),
                     "enabled": m.model.enabled,
                     "exposed": m.is_exposed(),
+                    "listed": listed.contains_key(&m.model.name),
                     "targets": m.targets.len(),
                     "available_primary_accounts": primary,
                     "available_backup_accounts": backup,

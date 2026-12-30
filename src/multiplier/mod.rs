@@ -99,6 +99,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn billing_rejection_code(&self) -> Option<&'static str> {
+        if !self.rejected {
+            return None;
+        }
+        probe::rejection_code(self.last_error.as_deref()?)
+    }
+
     /// 手动来源的初值：状态永远是"已知"。
     fn manual(account: &Account, now: i64) -> Self {
         Self {
@@ -175,9 +182,7 @@ impl View {
             };
         }
 
-        match self.entries.get(&account.id).filter(|entry| {
-            entry.source_url == account.management_url() && entry.source == account.multiplier_mode
-        }) {
+        match self.account_entry(account) {
             Some(entry) => self.evaluate(entry, account, limit, now),
             // 表里还没有这个账号（刚创建、尚未进入刷新轮次）：按待刷新处理。
             None => self.evaluate(&Entry::pending(account, now), account, limit, now),
@@ -218,6 +223,12 @@ impl View {
     /// 探针侧系统性故障是否正在生效，供概览页红色告警。
     pub fn systemic_failure(&self, now: i64) -> bool {
         now < self.systemic_until
+    }
+
+    pub(crate) fn account_entry(&self, account: &Account) -> Option<&Entry> {
+        self.get(&account.id).filter(|entry| {
+            entry.source_url == account.management_url() && entry.source == account.multiplier_mode
+        })
     }
 
     /// 按账号 ID 做 O(1) 读取条目，避免管理台列表退化为线性扫描。

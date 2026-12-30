@@ -461,6 +461,28 @@ fn group_dto(state: &SharedState, group: &Group) -> GroupDto {
     }
 }
 
+/// 聚合已启用、已失效和额度耗尽的密钥数，不对外提供单把凭据的信息。
+pub(super) fn key_counts(
+    state: &SharedState,
+    pool: &crate::credential::CredentialPool,
+    account_id: &str,
+) -> (usize, usize, usize) {
+    let (mut enabled, mut invalid, mut quota) = (0, 0, 0);
+    for key in pool.keys_of(account_id).iter().filter(|key| key.enabled) {
+        enabled += 1;
+        let key_state = state.runtime.health.key(&crate::credential::credential_id(
+            &key.account_id,
+            &key.credential_digest,
+        ));
+        match key_state.status() {
+            crate::health::TargetStatus::KeyInvalid => invalid += 1,
+            crate::health::TargetStatus::QuotaExhausted => quota += 1,
+            _ => {}
+        }
+    }
+    (enabled, invalid, quota)
+}
+
 /// 汇总一个分组当前的告警（§6.3）。
 ///
 /// 只报**这个分组自己**的问题：账号硬停、倍率过期/未知、目标全不可用、
@@ -591,25 +613,7 @@ fn group_alerts(
             crate::multiplier::Status::Known => {}
         }
         let account = state.runtime.health.account(&target.account.id);
-        let mut enabled = 0usize;
-        let mut invalid = 0usize;
-        let mut quota = 0usize;
-        for key in pool
-            .keys_of(&target.account.id)
-            .iter()
-            .filter(|key| key.enabled)
-        {
-            enabled += 1;
-            let key_state = state.runtime.health.key(&crate::credential::credential_id(
-                &key.account_id,
-                &key.credential_digest,
-            ));
-            match key_state.status() {
-                crate::health::TargetStatus::KeyInvalid => invalid += 1,
-                crate::health::TargetStatus::QuotaExhausted => quota += 1,
-                _ => {}
-            }
-        }
+        let (enabled, invalid, quota) = key_counts(state, &pool, &target.account.id);
         let name = &target.account.name;
         if enabled == 0 {
             hard_stopped.push(format!("{name}（没有启用的 API Key）"));
@@ -1483,7 +1487,7 @@ fn account_dto_in_context(
         .map(|group| group.group.multiplier_limit)
         .unwrap_or(Multiplier::ONE);
     let effective = ctx.multipliers.effective(account, limit, ctx.now);
-    let entry = ctx.multipliers.get(&account.id);
+    let entry = ctx.multipliers.account_entry(account);
     let last_error = entry.and_then(|entry| entry.last_error.clone());
 
     let multiplier_group = entry.and_then(|entry| entry.group.clone());

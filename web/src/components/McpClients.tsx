@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
+import { useNow } from "../lib/store";
 import type { Group, McpClient } from "../lib/types";
 import { Badge, Button, ConfirmDialog, CopyButton, Drawer, Field, Skeleton, useToast } from "./ui";
 
@@ -15,7 +16,9 @@ export function McpClients({ groups }: { groups: Group[] }) {
   const toast = useToast();
   const [entries, setEntries] = useState<McpClient[] | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [clock, setClock] = useState({ now: 0, limit: 0 });
+  const [clock, setClock] = useState({ now: 0, received: 0, limit: 0 });
+  const currentTime = useNow();
+  const serverTime = clock.now + Math.max(0, Math.floor((currentTime - clock.received) / 1000));
   const [loadError, setLoadError] = useState("");
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -33,7 +36,7 @@ export function McpClients({ groups }: { groups: Group[] }) {
     api.mcpClients(controller.signal).then((data) => {
       if (controller.signal.aborted) return;
       setEntries(data.clients);
-      setClock({ now: data.now, limit: data.limit });
+      setClock({ now: data.now, received: Date.now(), limit: data.limit });
       setLoadError("");
     }).catch((err: unknown) => {
       if (!controller.signal.aborted) setLoadError(err instanceof Error ? err.message : "无法读取授权");
@@ -43,7 +46,7 @@ export function McpClients({ groups }: { groups: Group[] }) {
 
   const origin = issued?.client.origin ?? window.location.origin;
   const groupName = (id: string | null) => id ? groups.find((g) => g.id === id)?.name ?? "分组已删除" : "全部分组";
-  const active = entries?.filter((row) => row.expires_at > clock.now).length ?? 0;
+  const active = entries?.filter((row) => row.expires_at > serverTime).length ?? 0;
   const secure = window.location.protocol === "https:" ||
     ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
   const close = () => {
@@ -104,6 +107,9 @@ export function McpClients({ groups }: { groups: Group[] }) {
         <div className="stack" style={{ gap: 12 }}>
           {!secure && <div className="callout callout-warn">请通过 HTTPS 或本机回环地址打开后台后创建授权。</div>}
           {loadError && <div role="alert" className="callout callout-danger">{loadError}</div>}
+          {entries && active >= clock.limit && (
+            <div className="callout callout-warn">有效授权已达上限，请先撤销不再使用的授权。</div>
+          )}
           {!entries && !loadError && <Skeleton rows={2} />}
           {entries && entries.length === 0 && (
             <div className="table-empty">尚未授权客户端。可为每个 AI 单独签发令牌，并随时撤销。</div>
@@ -116,7 +122,7 @@ export function McpClients({ groups }: { groups: Group[] }) {
                     <div className="row">
                       <strong>{row.name}</strong>
                       <Badge tone={row.access === "manage" ? "warn" : "neutral"}>{row.access === "manage" ? "分组维护" : "只读"}</Badge>
-                      {row.expires_at <= clock.now && <Badge tone="danger">已过期</Badge>}
+                      {row.expires_at <= serverTime && <Badge tone="danger">已过期</Badge>}
                     </div>
                     <div>{groupName(row.group_id)} · 到期 {date(row.expires_at)}</div>
                     <span className="mono text-faint">{row.id}</span>
