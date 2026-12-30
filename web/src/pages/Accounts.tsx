@@ -2028,13 +2028,11 @@ function AccountDrawer({
         if (changes.multiplier_mode === initialForm.multiplier_mode) delete changes.multiplier_mode;
         if (changes.new_api_user_id === (account.new_api_user_id ?? "")) delete changes.new_api_user_id;
         if (changes.limits) {
-          const merged = { ...changes.limits };
-          let touched = false;
+          const edited = { ...changes.limits };
           for (const key of ["rpm", "tpm", "max_concurrency"] as const) {
-            if (merged[key] !== account.limits[key]) touched = true;
-            else if (liveAccount) merged[key] = liveAccount.limits[key];
+            if (edited[key] === account.limits[key]) delete edited[key];
           }
-          if (touched) changes.limits = merged;
+          if (Object.keys(edited).length) changes.limits = edited;
           else delete changes.limits;
         }
         const originalPool = draftsToInputs(draftsFromKeys(account.keys));
@@ -2229,7 +2227,7 @@ function AccountDrawer({
               }
               hint={
                 syncSameName
-                  ? `仅同步本次改动到${peerGroupNames}，启停、备用与优先级保持独立。`
+                  ? `本次改动将同步到${peerGroupNames}。账号限额只同步改动项，密钥池改动后整体同步。启停、备用与优先级保持独立。`
                   : "仅修改当前账号。"
               }
             />

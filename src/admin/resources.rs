@@ -1069,6 +1069,17 @@ pub struct AccountPayload {
     pub hide_original: Option<bool>,
 }
 
+/// 账号 PATCH 逐项合并限额。省略保留原值，显式 null 取消限制。
+#[derive(Deserialize)]
+pub struct AccountLimitsPatch {
+    #[serde(default, deserialize_with = "double_option")]
+    rpm: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "double_option")]
+    tpm: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "double_option")]
+    max_concurrency: Option<Option<u32>>,
+}
+
 #[derive(Deserialize)]
 pub struct AccountPatch {
     /// 改所属分组（§4.2.2）。缺省表示"不搬家"；只有与当前分组不同才触发
@@ -1094,7 +1105,7 @@ pub struct AccountPatch {
     pub new_api_token: Option<String>,
     pub new_api_user_id: Option<String>,
     pub new_api_group: Option<String>,
-    pub limits: Option<Limits>,
+    pub limits: Option<AccountLimitsPatch>,
     pub allow_private_network: Option<bool>,
     pub enabled: Option<bool>,
     pub is_backup: Option<bool>,
@@ -1103,7 +1114,8 @@ pub struct AccountPatch {
     /// 是否将本次配置修改同步到其他已分配分组的同名账号。
     ///
     /// 同步范围：名称（若本次改名）、URL、Key 池、协议、倍率/校准/New API 配置、
-    /// 限额、自动同步与隐藏原始模型开关；各分组的所属分组、启停状态、备用角色与默认优先级保持独立。
+    /// 自动同步、隐藏原始模型开关及逐项改动的账号限额。
+    /// 所属分组、启停状态、备用角色与默认优先级保持独立。
     #[serde(default)]
     pub sync_same_name: bool,
     /// 可选：前端预览同步范围时看到的源账号原名。传入后会在写事务内校验其未变化。
@@ -2267,7 +2279,16 @@ async fn sync_same_name_in_tx(
             peer.manual_multiplier = source.manual_multiplier;
         }
         if flags.limits {
-            peer.limits = source.limits;
+            // 即使客户端提交完整限额，也只同步相对事务内旧值有改动的项。
+            if source.limits.rpm != tx_source.limits.rpm {
+                peer.limits.rpm = source.limits.rpm;
+            }
+            if source.limits.tpm != tx_source.limits.tpm {
+                peer.limits.tpm = source.limits.tpm;
+            }
+            if source.limits.max_concurrency != tx_source.limits.max_concurrency {
+                peer.limits.max_concurrency = source.limits.max_concurrency;
+            }
         }
         if flags.auto_sync {
             peer.auto_sync = source.auto_sync;
@@ -2528,7 +2549,13 @@ pub async fn update_account(
         account.new_api_group = None;
     }
     if let Some(limits) = patch.limits {
-        account.limits = validate_limits(limits)?;
+        account.limits = validate_limits(Limits {
+            rpm: limits.rpm.unwrap_or(account.limits.rpm),
+            tpm: limits.tpm.unwrap_or(account.limits.tpm),
+            max_concurrency: limits
+                .max_concurrency
+                .unwrap_or(account.limits.max_concurrency),
+        })?;
     }
     if let Some(enabled) = patch.enabled {
         account.enabled = enabled;

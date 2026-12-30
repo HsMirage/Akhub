@@ -246,7 +246,8 @@ export interface AccountInput {
   manual_multiplier?: string;
   new_api_token?: string;
   new_api_user_id?: string;
-  limits?: Limits;
+  /** PATCH 只提交改动项。null 取消相应限制，缺省保留原值。 */
+  limits?: Partial<Limits>;
   allow_private_network?: boolean;
   enabled?: boolean;
   /** 分组备用账号标记：开启后日常不参与调度，仅正常号全不可用时接管。 */

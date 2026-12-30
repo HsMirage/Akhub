@@ -116,8 +116,10 @@ struct TrafficQuery {
 struct Records {
     group_id: Option<String>,
     model: Option<String>,
-    /// 可用组内模型 ID 筛选。不能同时提供 model。
+    /// 可用组内模型 ID 筛选。
     model_id: Option<String>,
+    /// 精确匹配请求当时记录的模型原名，不解析当前别名。与 model、model_id 互斥。
+    recorded_model: Option<String>,
     /// 默认 failed 排除客户端断开；error 包含断开；recovered 为重试成功。
     status: Option<Outcome>,
     /// 按实际投递顺序附带最后 8 步的接口、结果和耗时。默认关闭。
@@ -239,7 +241,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Records>(
             "akhub_requests",
-            "查看分组近期请求或错误摘要。include_attempts 可检查实际的上游状态和重试。不返回正文、原始错误或凭据。",
+            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。include_attempts 可检查实际的上游状态和重试。不返回正文、原始错误或凭据。",
             true,
             false,
         ),
@@ -649,12 +651,26 @@ impl Handler {
         let now = now_unix();
         let cfg = self.state.config.current();
         let g = cfg.group_by_id(&id).ok_or_else(denied)?;
-        let name = model_name(g, args.model.as_deref(), args.model_id.as_deref())?;
+        // 历史名称可以被新模型用作别名，精确查询必须绕开当前的名称解析。
+        let logical_model = match args.recorded_model {
+            Some(_) if args.model.is_some() || args.model_id.is_some() => {
+                return Err(AdminError::bad_request(
+                    "recorded_model、model 和 model_id 只能选一个",
+                ));
+            }
+            Some(name) if name.trim().is_empty() => {
+                return Err(AdminError::bad_request("历史模型原名不能为空"));
+            }
+            Some(name) => Some(name),
+            None => {
+                model_name(g, args.model.as_deref(), args.model_id.as_deref())?.map(str::to_owned)
+            }
+        };
         let filter = RequestFilter {
             since: Some(now - i64::from(minutes) * 60),
             until: Some(now),
             group_id: Some(id),
-            logical_model: name.map(str::to_owned),
+            logical_model,
             status: status.map(str::to_owned),
             ..Default::default()
         };

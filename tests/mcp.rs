@@ -1100,6 +1100,69 @@ async fn mcp_model_ids_work_for_redacted_names_and_reject_ambiguous_lookups() {
 }
 
 #[tokio::test]
+async fn mcp_recorded_model_is_exact_when_an_old_name_becomes_a_current_alias() {
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "account",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "current",
+            "old",
+            50,
+        ),
+    )
+    .await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let input = json!({"model":"current","messages":[{"role":"user","content":"hi"}]});
+    assert_eq!(common::chat(&lab.hub, input.clone()).await.status(), 200);
+    lab.hub.state.recorder.flush().await;
+    // 造一份历史请求，当时的原名已成为另一个模型的别名。
+    sqlx::query("UPDATE request_records SET logical_model = 'old' WHERE logical_model = 'current'")
+        .execute(lab.hub.state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(common::chat(&lab.hub, input).await.status(), 200);
+    lab.hub.state.recorder.flush().await;
+    for (args, expected) in [
+        (json!({"model":"old","status":"ok"}), "current"),
+        (json!({"recorded_model":"old","status":"ok"}), "old"),
+    ] {
+        let result = lab.call(token, "akhub_requests", args).await;
+        let data = &result["result"]["structuredContent"];
+        assert_eq!(data["total"], 1, "{result}");
+        assert_eq!(data["items"][0]["model"], expected);
+    }
+    for args in [
+        json!({"recorded_model":"old","model":"current"}),
+        json!({"recorded_model":"old","model_id":"id"}),
+        json!({"recorded_model":"  "}),
+    ] {
+        let result = lab.call(token, "akhub_requests", args).await;
+        assert_eq!(result["result"]["structuredContent"]["status"], 400);
+    }
+    let denied = lab
+        .call(
+            token,
+            "akhub_requests",
+            json!({"recorded_model":"old","group_id":"outside"}),
+        )
+        .await;
+    assert_eq!(denied["result"]["structuredContent"]["status"], 403);
+    let routes = lab
+        .call(token, "akhub_routing", json!({"model":"old"}))
+        .await;
+    assert_eq!(routes["result"]["structuredContent"]["total"], 1);
+    let traffic = lab
+        .call(token, "akhub_traffic", json!({"model":"old"}))
+        .await;
+    assert_eq!(traffic["result"]["structuredContent"]["dispatched"], 1);
+}
+
+#[tokio::test]
 async fn half_open_preview_admits_only_a_free_probe_slot() {
     use akhub::domain::Limits;
     use akhub::health::{Caller, Outcome};
