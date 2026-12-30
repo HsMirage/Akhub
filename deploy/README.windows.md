@@ -8,7 +8,9 @@
 
 ### PowerShell 安装脚本
 
-从已核对的发行包或仓库取得 `install.ps1`，检查脚本后在其所在目录使用 PowerShell 执行。以下两行分别用于预览和安装。
+从已核对的发行包或仓库取得 `install.ps1`，先核对来源并检查脚本内容。如果 PowerShell 提示禁止运行脚本，可先执行 `Get-ExecutionPolicy -List` 查看各级策略。仅在组织允许且本地会话受限时，才考虑对当前进程使用 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned`。关闭窗口后该设置失效。不要更改机器级策略。组织策略可能禁止调整，下载的未签名脚本也可能仍受限。遇到这些情况，按上文手动核验桌面安装器即可。
+
+在脚本所在目录分别执行预览和安装。
 
 ```powershell
 .\install.ps1 -DryRun
@@ -567,7 +569,9 @@ Docker 与 Linux 原生的完整步骤见仓库里的 [`deploy/README.md`](READM
 
 ---
 
-参考：
+## 参考来源：
+
+- [PowerShell 执行策略与作用范围](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1)
 
 - 优雅关闭与停止超时：计划文档 §25.3；Linux 侧对应 `deploy/akhub.service` 的 `TimeoutStopSec=200`，容器侧对应 `docker-compose.yml` 的 `stop_grace_period: 200s`。
 - 环境变量全集与默认值见项目 `README.md`；`akhub.exe` `--help` 会打印最常用的一批。

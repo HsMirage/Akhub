@@ -1872,10 +1872,11 @@ function AccountDrawer({
   );
   /** 正在清除失效标记的那把 Key（§12.3）。 */
   const [clearingKeyId, setClearingKeyId] = useState<string | null>(null);
-  const [initialSnapshot] = useState(() => JSON.stringify(form));
+  // 自动识别会独立写回倍率来源。只更新这个字段的比较基线，其他字段仍以开窗时为准。
+  const [initialForm, setInitialForm] = useState(form);
   const [initialKeys] = useState(() => JSON.stringify(keyDrafts));
   const dirty =
-    JSON.stringify(form) !== initialSnapshot || JSON.stringify(keyDrafts) !== initialKeys;
+    JSON.stringify(form) !== JSON.stringify(initialForm) || JSON.stringify(keyDrafts) !== initialKeys;
 
   const set = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
@@ -1963,6 +1964,7 @@ function AccountDrawer({
     try {
       const result = await api.detectMultiplierSource(account.id);
       set("multiplier_mode", result.multiplier_mode);
+      setInitialForm((f) => ({ ...f, multiplier_mode: result.multiplier_mode }));
       // 识别已经落库，本地表单跟着对齐即可；刷新结果由父组件拉回来。
       toast.success(result.notice);
       if (result.probe_error) {
@@ -2018,11 +2020,12 @@ function AccountDrawer({
         const changes: Partial<AccountInput> = { ...payload };
         for (const field of [
           "name", "group_id", "base_url", "management_url", "preferred_protocol",
-          "adaptive_protocol", "default_priority", "calibration", "multiplier_mode",
+          "adaptive_protocol", "default_priority", "calibration",
           "manual_multiplier", "allow_private_network", "auto_sync", "hide_original",
         ] as const) {
           if (changes[field] === account[field]) delete changes[field];
         }
+        if (changes.multiplier_mode === initialForm.multiplier_mode) delete changes.multiplier_mode;
         if (changes.new_api_user_id === (account.new_api_user_id ?? "")) delete changes.new_api_user_id;
         if (changes.limits) {
           const merged = { ...changes.limits };
@@ -2196,7 +2199,7 @@ function AccountDrawer({
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" onClick={submit} disabled={busy || invalid}>
+          <Button variant="primary" onClick={submit} disabled={busy || detecting || invalid}>
             {busy ? "保存中…" : "保存"}
           </Button>
         </>

@@ -13,6 +13,7 @@ import { adminWriter, setupAdmin } from "./setup.mjs";
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
 const modelPaths = [];
 let rejectChat = false;
+let identifyBilling = false;
 const adminPaths = [];
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
@@ -30,6 +31,11 @@ const upstream = createServer((req, res) => {
   modelPaths.push(new URL(req.url, "http://localhost").pathname);
   res.setHeader("content-type", "application/json");
   if (req.url === "/v1/sub2api/billing") {
+    if (identifyBilling) {
+      res.end(JSON.stringify({ object:"billing", version:1, scope:"key",
+        effective_multiplier:0.4, observed_at:Math.floor(Date.now()/1000) }));
+      return;
+    }
     res.writeHead(403);
     res.end(JSON.stringify({ error: { code: "GROUP_DELETED", message: "private-provider-diagnostic" } }));
     return;
@@ -193,6 +199,20 @@ try {
     await form.waitFor({ state: "hidden" });
     return result.json();
   };
+  // 识别会立刻持久化来源。改回开窗时的来源也必须发起更新。
+  const detectionForm = await edit();
+  identifyBilling = true;
+  const detected = page.waitForResponse(r => r.url().endsWith("/detect-multiplier-source"));
+  await detectionForm.locator("button").filter({hasText:"识别倍率来源"}).click();
+  assert.equal((await (await detected).json()).multiplier_mode, "sub2api");
+  await detectionForm.locator("button:enabled").filter({hasText:"识别倍率来源"}).waitFor();
+  const source = detectionForm.getByLabel("倍率来源", {exact:true});
+  assert.equal(await source.inputValue(), "sub2api");
+  identifyBilling = false;
+  await source.selectOption("manual");
+  const reset = await saveEdit(detectionForm);
+  assert.equal(reset.multiplier_mode, "manual", "切回手动倍率必须真正保存");
+  await page.reload();
   const form = await edit();
   const address = form.getByLabel("管理地址（可选）", { exact: true });
   assert.equal(await address.inputValue(), "");

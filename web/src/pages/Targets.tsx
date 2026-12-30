@@ -664,7 +664,7 @@ const ModelBlock = memo(function ModelBlock({
   const isTargetActive = ({ target, account }: ResolvedTarget) =>
     target.enabled &&
     account?.enabled !== false &&
-    (target.status === "active" || target.status === "multiplier_stale") &&
+    (target.status === "active" || target.status === "multiplier_stale" || target.status === "half_open") &&
     target.pause_reason === null;
   const activeCount = targets.filter(isTargetActive).length;
   const normalTargets = targets.filter((item) => !item.isBackup);
@@ -1548,7 +1548,7 @@ function TargetStatusBadge({
     case "half_open":
       return (
         <Badge tone="info" dot>
-          {TARGET_STATUS_LABELS.half_open}
+          {target.pause_reason ? TARGET_STATUS_LABELS.half_open : "可试运行一次"}
         </Badge>
       );
     case "no_key":

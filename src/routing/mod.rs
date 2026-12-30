@@ -583,7 +583,12 @@ pub fn check_eligibility_for_model(
 
     // Key 级资格：账号必须至少有一把启用的 Key。先于端点与能力判定：没有可用
     // 凭据的账号，谈"能不能表达这个请求"没有意义。
-    let key = resolve_key(context, target, context.bound_credential.as_deref())?;
+    let key = resolve_key(
+        context.credentials,
+        context.health,
+        target,
+        context.bound_credential.as_deref(),
+    )?;
 
     let choices = endpoints::choices_with_media(
         &target.account,
@@ -623,7 +628,12 @@ pub(crate) fn is_target_callable_ignoring_price(
     target: &TargetView,
     context: &Context<'_>,
 ) -> bool {
-    let Ok(key) = resolve_key(context, target, context.bound_credential.as_deref()) else {
+    let Ok(key) = resolve_key(
+        context.credentials,
+        context.health,
+        target,
+        context.bound_credential.as_deref(),
+    ) else {
         return false;
     };
     if endpoints::choices_with_media(
@@ -684,11 +694,12 @@ fn key_scope_digest(reason: health::Unavailable, digest: &str) -> Option<String>
 /// 真正用哪把由发请求那一刻的 [`crate::credential::select_key`] 决定（那里才有
 /// 并发与限额的实时状态）；这里只回答"这个账号此刻还有没有可用的凭据"。
 fn resolve_key<'a>(
-    context: &'a Context<'_>,
+    credentials: &'a crate::credential::CredentialPool,
+    health: &health::Registry,
     target: &TargetView,
     pinned: Option<&str>,
 ) -> Result<&'a Arc<crate::credential::Credential>, Ineligible> {
-    let keys = context.credentials.keys_of(&target.account.id);
+    let keys = credentials.keys_of(&target.account.id);
     let enabled = || keys.iter().filter(|key| key.enabled);
 
     // 钉住时只认那一把，连"退而求其次"都不允许：换 Key 续一条链在上游必然
@@ -722,7 +733,7 @@ fn resolve_key<'a>(
             key_id: Some(key.credential_digest.as_str()),
             target_id: &target.target.id,
         };
-        match context.health.check(caller, limits) {
+        match health.check(caller, limits) {
             Ok(()) => return Ok(key),
             Err(reason) if reason.is_queueable() => {
                 queueable.get_or_insert_with(|| {
@@ -740,6 +751,18 @@ fn resolve_key<'a>(
     }
     let (reason, digest) = queueable.or(hard).expect("至少有一把启用的 Key");
     Err(Ineligible::Unavailable(reason, digest))
+}
+
+/// 管理页共用普通未绑定请求的只读资格检查。忙碌可排队，半开仅在探测名额空闲时可选。
+pub(crate) fn eligible_for_plan(
+    credentials: &crate::credential::CredentialPool,
+    health: &health::Registry,
+    target: &TargetView,
+) -> bool {
+    match resolve_key(credentials, health, target, None) {
+        Ok(_) => true,
+        Err(reason) => reason.is_queueable(),
+    }
 }
 
 /// 为一个逻辑模型排出完整的尝试计划。

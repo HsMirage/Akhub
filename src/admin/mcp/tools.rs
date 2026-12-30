@@ -33,6 +33,7 @@ pub(super) struct Handler {
     pub state: SharedState,
     pub client: Client,
     pub gate: Arc<Gate>,
+    pub _slot: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -75,8 +76,10 @@ struct GroupPage {
 #[serde(deny_unknown_fields)]
 struct Model {
     group_id: Option<String>,
-    /// 对外的模型名，使用 akhub_models 返回的名称。
-    model: String,
+    /// 模型原名或别名。与 model_id 必填其一。
+    model: Option<String>,
+    /// 推荐使用 akhub_models 返回的 id，避免使用脱敏后的展示名称。
+    model_id: Option<String>,
     offset: Option<u32>,
     limit: Option<u8>,
 }
@@ -97,7 +100,10 @@ enum Outcome {
 #[serde(deny_unknown_fields)]
 struct TrafficQuery {
     group_id: Option<String>,
-    model: String,
+    /// 模型原名或别名。与 model_id 必填其一。
+    model: Option<String>,
+    /// 仅允许当前授权组的模型 ID。
+    model_id: Option<String>,
     /// 1–1440 分钟。默认近 60 分钟，同模型最多读取最近两万条请求。
     minutes: Option<u16>,
     offset: Option<u32>,
@@ -110,6 +116,8 @@ struct TrafficQuery {
 struct Records {
     group_id: Option<String>,
     model: Option<String>,
+    /// 可用组内模型 ID 筛选。不能同时提供 model。
+    model_id: Option<String>,
     /// 默认 failed 排除客户端断开；error 包含断开；recovered 为重试成功。
     status: Option<Outcome>,
     /// 按实际投递顺序附带最后 8 步的接口、结果和耗时。默认关闭。
@@ -136,6 +144,8 @@ struct Preview {
     group_id: Option<String>,
     /// 可指定一个模型，同时比较当前可选账号的预计分配比例。
     model: Option<String>,
+    /// 可用组内模型 ID 预览。不能同时提供 model。
+    model_id: Option<String>,
     /// 预设 ID，见 akhub_status。
     preset: String,
 }
@@ -343,6 +353,28 @@ fn page<T>(rows: &[T], args: Page, project: impl Fn(&T) -> Value) -> AdminResult
     Ok(json!({"total":rows.len(),"offset":offset,"limit":limit,"items":items}))
 }
 
+// 查询参数显式区分 ID 和名字。历史查询允许按已下架的模型原名查找。
+fn model_name<'a>(
+    group: &'a crate::config::GroupView,
+    name: Option<&'a str>,
+    id: Option<&str>,
+) -> AdminResult<Option<&'a str>> {
+    match (name, id) {
+        (Some(_), Some(_)) => Err(AdminError::bad_request("model 和 model_id 只能选一个")),
+        (_, Some(id)) => group
+            .models
+            .values()
+            .find(|m| m.model.id == id)
+            .map(|m| Some(m.model.name.as_str()))
+            .ok_or_else(|| AdminError::not_found("分组内不存在该模型")),
+        (Some(s), _) if s.trim().is_empty() => Err(AdminError::bad_request("模型名称不能为空")),
+        (Some(s), _) => Ok(Some(
+            group.find_model(s).map_or(s, |m| m.model.name.as_str()),
+        )),
+        _ => Ok(None),
+    }
+}
+
 // 单独投影请求，避免将过滤明细、凭据 ID 或供应商原始错误传给外部客户端。
 fn request_summary(r: &crate::storage::store::RequestRecord, include_attempts: bool) -> Value {
     let disabled = r.attempts == 0
@@ -544,8 +576,11 @@ impl Handler {
         let id = self.group_id(args.group_id.as_deref())?;
         let cfg = self.state.config.current();
         let g = cfg.group_by_id(&id).ok_or_else(denied)?;
+        let name = model_name(g, args.model.as_deref(), args.model_id.as_deref())?
+            .ok_or_else(|| AdminError::bad_request("请指定 model_id 或 model"))?;
         let m = g
-            .find_model(&args.model)
+            .models
+            .get(name)
             .ok_or_else(|| AdminError::not_found("模型不存在"))?;
         let mut rows = resources::model_targets(&self.state, &cfg, m);
         rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -575,8 +610,12 @@ impl Handler {
             limit: args.limit,
         }
         .bounds()?;
+        let cfg = self.state.config.current();
+        let g = cfg.group_by_id(&group).ok_or_else(denied)?;
+        let name = model_name(g, args.model.as_deref(), args.model_id.as_deref())?
+            .ok_or_else(|| AdminError::bad_request("请指定 model_id 或 model"))?;
         let mut data =
-            resources::traffic_for_model(&self.state, &group, &args.model, args.minutes).await?;
+            resources::traffic_for_model(&self.state, &group, name, args.minutes).await?;
         let total = data.accounts.len();
         data.accounts = data.accounts.into_iter().skip(offset).take(limit).collect();
         let mut out = json!(data);
@@ -608,11 +647,14 @@ impl Handler {
             Outcome::All => None,
         };
         let now = now_unix();
+        let cfg = self.state.config.current();
+        let g = cfg.group_by_id(&id).ok_or_else(denied)?;
+        let name = model_name(g, args.model.as_deref(), args.model_id.as_deref())?;
         let filter = RequestFilter {
             since: Some(now - i64::from(minutes) * 60),
             until: Some(now),
             group_id: Some(id),
-            logical_model: args.model,
+            logical_model: name.map(str::to_owned),
             status: status.map(str::to_owned),
             ..Default::default()
         };
@@ -684,9 +726,7 @@ impl Handler {
         let cfg = self.state.config.current();
         let g = cfg.group_by_id(&id).ok_or_else(denied)?;
         let proposed = preset(&args.preset)?;
-        let routing = args
-            .model
-            .as_deref()
+        let routing = model_name(g, args.model.as_deref(), args.model_id.as_deref())?
             .map(|name| resources::routing_projection(&self.state, &cfg, g, name, proposed))
             .transpose()?;
         Ok(json!({
@@ -763,7 +803,21 @@ impl Handler {
             .record_audit(&actor, "mcp_refresh_multiplier", &account.id, "started")
             .await
             .map_err(AdminError::internal)?;
-        let result = refresh::refresh_account_now(&self.state, &account).await;
+        let result = refresh::refresh_account_checked(&self.state, &account, async |tx| {
+            self.client.check_write(tx, &id).await.is_ok()
+        })
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<refresh::AuthorizationChanged>())
+        {
+            self.state
+                .store
+                .record_audit(&actor, "mcp_refresh_multiplier", &account.id, "denied")
+                .await
+                .map_err(AdminError::internal)?;
+            return Err(denied());
+        }
         if !result
             .as_ref()
             .is_err_and(|e| e.is::<refresh::Superseded>())

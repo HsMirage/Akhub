@@ -181,6 +181,19 @@ async fn backup_stays_idle_during_normal_traffic_takes_over_on_outage_and_revert
     for i in 0..5 {
         let resp = send_session_chat(&akhub, "sess-1", &format!("after-recovery-{i}")).await;
         assert_eq!(resp.status(), 200);
+        if i == 0 {
+            akhub.state.recorder.flush().await;
+            let records = akhub.state.store.list_request_records(30, 0).await.unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.account_id.as_ref() == Some(&normal.account_id)
+                        && !r.sticky_hit
+                        && r.sticky_freshness.is_some()
+                        && r.attempts == 1),
+                "从备用恢复到主用的首次重选必须有已失效的绑定证据"
+            );
+        }
     }
     assert_eq!(
         hits(&normal_up),

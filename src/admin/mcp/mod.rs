@@ -28,7 +28,7 @@ const BODY_LIMIT: usize = 16 * 1024;
 
 pub(super) fn router() -> Router<SharedState> {
     let gate = Arc::new(Gate {
-        slots: Semaphore::new(12),
+        slots: Arc::new(Semaphore::new(12)),
         refreshed: Mutex::new(HashMap::new()),
     });
     Router::new()
@@ -41,7 +41,7 @@ pub(super) fn router() -> Router<SharedState> {
 }
 
 struct Gate {
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     refreshed: Mutex<HashMap<String, Instant>>,
 }
 
@@ -109,7 +109,7 @@ async fn serve(
     endpoint: Endpoint,
     mut request: Request,
 ) -> AdminResult<Response> {
-    let Ok(_slot) = gate.slots.try_acquire() else {
+    let Ok(slot) = Arc::clone(&gate.slots).try_acquire_owned() else {
         return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "3")]).into_response());
     };
     let mut credentials = request.headers().get_all(header::AUTHORIZATION).iter();
@@ -154,7 +154,9 @@ async fn serve(
     let handler = tools::Handler {
         state,
         client,
-        gate: gate.clone(),
+        gate,
+        // 请求断开后，SDK 仍可能继续已开始的工具。最后一个处理器释放时才能归还名额。
+        _slot: Arc::new(slot),
     };
     let service: StreamableHttpService<_, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(handler.clone()), Default::default(), config);

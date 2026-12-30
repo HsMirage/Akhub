@@ -682,26 +682,8 @@ fn group_alerts(
         for target in &model.targets {
             total += 1;
             let enabled = target.account.enabled && target.target.enabled;
-            let account = state.runtime.health.account(&target.account.id);
-            let target_state = state.runtime.health.target(&target.target.id);
-            // 冷却与半开算"暂时不可用"，和 /v1/models 的口径一致（§7.3）。
-            // 逐把 Key 看一遍：只要还有一把能把请求送出去，这个目标就算可用。
             let usable = price_eligible.contains(target.target.id.as_str())
-                && pool
-                    .keys_of(&target.account.id)
-                    .iter()
-                    .filter(|key| key.enabled)
-                    .any(|key| {
-                        let key_state =
-                            state.runtime.health.key(&crate::credential::credential_id(
-                                &key.account_id,
-                                &key.credential_digest,
-                            ));
-                        matches!(
-                            target_state.status(&account, Some(&key_state)),
-                            crate::health::TargetStatus::Active
-                        )
-                    });
+                && crate::routing::eligible_for_plan(&pool, &state.runtime.health, target);
             if usable {
                 total_usable += 1;
             }
@@ -5087,14 +5069,23 @@ fn pause_reason(
     if !target.enabled {
         return Some("上游已不再提供该模型".to_string());
     }
+    if let Some(v) = view
+        && crate::routing::eligible_for_plan(
+            &state.runtime.credentials.current(),
+            &state.runtime.health,
+            v,
+        )
+    {
+        return multiplier_pause_reason(state, group, logical_model, logical_model_name, view);
+    }
     let account = state.runtime.health.account(&target.account_id);
     let health = state.runtime.health.target(&target.id);
     let key = best_key_state(state, &target.account_id);
     match target_health(&health, &account, key.as_deref()) {
-        crate::health::TargetStatus::Active => {
-            // 参与调度也可能因为倍率、按次上限或下游售价门控被拦，这里把原因补上。
-            multiplier_pause_reason(state, group, logical_model, logical_model_name, view)
+        crate::health::TargetStatus::Active if view.is_some() => {
+            Some("账号或密钥暂时没有可用的试运行名额".to_string())
         }
+        crate::health::TargetStatus::Active => None,
         crate::health::TargetStatus::Cooldown => {
             let secs = health
                 .cooldown_remaining(tokio::time::Instant::now())
@@ -5102,7 +5093,7 @@ fn pause_reason(
                 .unwrap_or_default();
             Some(format!("冷却中，剩余 {secs} 秒"))
         }
-        crate::health::TargetStatus::HalfOpen => Some("半开试运行中，只放行一个请求".to_string()),
+        crate::health::TargetStatus::HalfOpen => Some("半开试运行名额已占用".to_string()),
         crate::health::TargetStatus::QuotaExhausted => Some("额度耗尽，等待恢复时间".to_string()),
         crate::health::TargetStatus::KeyInvalid => {
             Some("账号内所有 Key 都已失效，需重新配置凭据".to_string())

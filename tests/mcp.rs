@@ -609,15 +609,25 @@ async fn mcp_accounts_return_confirmed_billing_codes_without_provider_text_or_ke
     let lab = Lab::new().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let api = axum::Router::new().route(
         "/v1/sub2api/billing",
-        axum::routing::get(|| async {
-            (
-                axum::http::StatusCode::FORBIDDEN,
-                axum::Json(json!({
-                    "error":{"code":"GROUP_DELETED","message":"private-billing-response"}
-                })),
-            )
+        axum::routing::get(move || {
+            let first = first.clone();
+            async move {
+                if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        axum::Json(json!({"error":"temporary"})),
+                    );
+                }
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error":{"code":"GROUP_DELETED","message":"private-billing-response"}
+                    })),
+                )
+            }
         }),
     );
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
@@ -651,7 +661,32 @@ async fn mcp_accounts_return_confirmed_billing_codes_without_provider_text_or_ke
     assert_eq!(account["invalid_keys"], 0);
     assert_eq!(account["multiplier_status"], "multiplier_unknown");
     assert!(account["effective_multiplier"].is_null());
-    for response in [report, refresh] {
+    let state = &lab.hub.state;
+    let original = state
+        .store
+        .account(&target.account_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        akhub::multiplier::refresh::refresh_account_now(state, &original)
+            .await
+            .is_err()
+    );
+    let restored = lab.call(token, "akhub_accounts", json!({})).await;
+    assert_eq!(
+        restored["result"]["structuredContent"]["items"][0]["billing_rejection"],
+        "GROUP_DELETED"
+    );
+    let persisted = state.store.list_multiplier_snapshots().await.unwrap();
+    assert!(
+        persisted[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("GROUP_DELETED")
+    );
+    for response in [report, refresh, restored] {
         let text = response.to_string();
         for sensitive in [
             base.as_str(),
@@ -810,4 +845,289 @@ async fn mcp_rejects_another_authority_and_unknown_arguments_and_clamps_report_a
     assert_eq!(no_logs["result"]["structuredContent"]["status"], 400);
     let cost = lab.call(token, "akhub_cost", json!({})).await;
     assert_eq!(cost["result"]["structuredContent"]["retention_off"], true);
+}
+
+async fn pausing_billing() -> (
+    String,
+    std::sync::Arc<tokio::sync::Semaphore>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+) {
+    let incoming = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let signals = (incoming.clone(), release.clone());
+    let routes=axum::Router::new().route("/v1/sub2api/billing",axum::routing::get(move ||{
+        let (incoming,release)=signals.clone();
+        async move {
+            incoming.add_permits(1);
+            release.acquire().await.unwrap().forget();
+            axum::Json(json!({"object":"billing","version":1,"scope":"key","effective_multiplier":0.4,"observed_at":1700000000}))
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (base, incoming, release)
+}
+
+#[tokio::test]
+async fn mcp_inflight_billing_refresh_checks_authority_at_commit() {
+    for mode in ["revoked", "expired", "valid"] {
+        let lab = Lab::new().await;
+        let (base, started, release) = pausing_billing().await;
+        let target = wire_target(
+            &lab.hub,
+            TargetSpec::new("t", &base, Protocol::OpenAiChat, "m", "m", 20)
+                .multiplier(akhub::domain::MultiplierMode::Sub2Api, "0.2"),
+        )
+        .await;
+        let grant = lab.issue("manage", Some(&lab.hub.group_id)).await;
+        let token = grant["token"].as_str().unwrap();
+        let req = lab.rpc(
+            token,
+            "tools/call",
+            json!({"name":"akhub_refresh_multiplier","arguments":{"account_id":target.account_id}}),
+        );
+        let pending = tokio::spawn(req.send());
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let state = &lab.hub.state;
+        match mode {
+            "expired" => {
+                let key = akhub::security::keyring::MCP_CLIENTS_KEY;
+                let mut rows: Value =
+                    serde_json::from_str(&state.store.app_setting(key).await.unwrap().unwrap())
+                        .unwrap();
+                rows[0]["client"]["expires_at"] = json!(akhub::storage::now_unix() - 1);
+                state
+                    .store
+                    .set_app_setting(key, &rows.to_string())
+                    .await
+                    .unwrap();
+            }
+            "revoked" => {
+                let path = format!("mcp/clients/{}", grant["client"]["id"].as_str().unwrap());
+                let revoked = lab
+                    .admin(reqwest::Method::DELETE, &path)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(revoked.status(), 204);
+            }
+            _ => {}
+        }
+        let before = state
+            .runtime
+            .multipliers
+            .view()
+            .get(&target.account_id)
+            .map(|e| e.upstream);
+        release.add_permits(1);
+        let out = pending
+            .await
+            .unwrap()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let row = &out["result"]["structuredContent"];
+        let saved = state.store.list_multiplier_snapshots().await.unwrap();
+        let after = state
+            .runtime
+            .multipliers
+            .view()
+            .get(&target.account_id)
+            .map(|e| e.upstream);
+        if mode == "valid" {
+            assert_eq!(row["multiplier"], "0.4");
+            assert_eq!(saved.len(), 1);
+            assert_eq!(after, Some(saved[0].multiplier));
+        } else {
+            assert_eq!(row["status"], 403, "{mode}");
+            assert!(saved.is_empty(), "{mode}");
+            assert_eq!(after, before, "{mode}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_model_ids_work_for_redacted_names_and_reject_ambiguous_lookups() {
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    let name = "a-long-model-identifier-20261231-thinking";
+    wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "target",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            name,
+            "alias",
+            10,
+        ),
+    )
+    .await;
+    let answer = lab
+        .http
+        .post(format!("{}/v1/chat/completions", lab.base))
+        .bearer_auth(&lab.hub.key)
+        .json(&json!({"model":name,"messages":[{"role":"user","content":"test"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    lab.hub.state.recorder.flush().await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let list = lab.call(token, "akhub_models", json!({})).await;
+    let model = &list["result"]["structuredContent"]["items"][0];
+    assert_ne!(model["model"], name);
+    let id = model["id"].as_str().unwrap();
+    for tool in [
+        "akhub_routing",
+        "akhub_traffic",
+        "akhub_preview_preset",
+        "akhub_requests",
+    ] {
+        let mut args = json!({"model_id":id});
+        if tool == "akhub_preview_preset" {
+            args["preset"] = json!("balanced");
+        }
+        if tool == "akhub_requests" {
+            args["status"] = json!("all");
+        }
+        let result = lab.call(token, tool, args.clone()).await;
+        let data = &result["result"]["structuredContent"];
+        assert_eq!(data.get("routing").unwrap_or(data)["total"], 1, "{tool}");
+        assert!(!result.to_string().contains(name));
+        let mut both = args.clone();
+        both["model"] = json!("alias");
+        let rejected = lab.call(token, tool, both).await;
+        assert_eq!(rejected["result"]["structuredContent"]["status"], 400);
+        args["model_id"] = json!("outside-this-group");
+        let missing = lab.call(token, tool, args).await;
+        assert_eq!(missing["result"]["structuredContent"]["status"], 404);
+    }
+    let by_alias = lab
+        .call(
+            token,
+            "akhub_requests",
+            json!({"model":"alias","status":"all"}),
+        )
+        .await;
+    assert_eq!(by_alias["result"]["structuredContent"]["total"], 1);
+}
+
+#[tokio::test]
+async fn half_open_preview_admits_only_a_free_probe_slot() {
+    use akhub::domain::Limits;
+    use akhub::health::{Caller, Outcome};
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    let a = wire_target(
+        &lab.hub,
+        TargetSpec::new("main", &up.base_url, Protocol::OpenAiChat, "m", "m", 40),
+    )
+    .await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new("spare", &up.base_url, Protocol::OpenAiChat, "m", "m", 90).backup(),
+    )
+    .await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let query = || {
+        lab.call(
+            token,
+            "akhub_preview_preset",
+            json!({"model":"m","preset":"cost"}),
+        )
+    };
+    let health = &lab.hub.state.runtime.health;
+    let who = Caller {
+        account_id: &a.account_id,
+        key_id: None,
+        target_id: &a.target_id,
+    };
+    tokio::time::pause();
+    health.try_admit(who, Limits::default(), 0).unwrap().settle(
+        Outcome::ServiceUnavailable {
+            retry_after: std::time::Duration::from_secs(3),
+        },
+        None,
+    );
+    tokio::time::advance(std::time::Duration::from_secs(8)).await;
+    tokio::time::resume();
+    let check = |value: Value, backup: bool| {
+        let routing = &value["result"]["structuredContent"]["routing"];
+        assert_eq!(routing["backup"], backup);
+        assert_eq!(routing["total"], 1);
+        assert_eq!(routing["items"][0]["current"], 1.0);
+    };
+    assert!(health.check(who, Limits::default()).is_ok());
+    check(query().await, false);
+    let held = health.try_admit(who, Limits::default(), 0).unwrap();
+    assert!(health.check(who, Limits::default()).is_err());
+    check(query().await, true);
+    held.settle(Outcome::Success, None);
+    check(query().await, false);
+    assert_eq!(up.requests(), 0);
+}
+
+#[tokio::test]
+async fn mcp_disconnect_does_not_release_a_running_tools_slot() {
+    let lab = Lab::new().await;
+    let (base, started, release) = pausing_billing().await;
+    let mut ids = vec![];
+    for i in 0..12 {
+        let t = wire_target(
+            &lab.hub,
+            TargetSpec::new(
+                &format!("slot-{i}"),
+                &base,
+                Protocol::OpenAiChat,
+                "m",
+                "m",
+                10,
+            )
+            .multiplier(akhub::domain::MultiplierMode::Sub2Api, "0.2"),
+        )
+        .await;
+        ids.push(t.account_id);
+    }
+    let grant = lab.issue("manage", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let mut pending = vec![];
+    for id in &ids {
+        let req = lab.rpc(
+            token,
+            "tools/call",
+            json!({"name":"akhub_refresh_multiplier","arguments":{"account_id":id}}),
+        );
+        pending.push(tokio::spawn(req.send()));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.acquire_many(12))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let ping = || lab.rpc(token, "ping", json!({})).send();
+    let full = ping().await.unwrap();
+    assert_eq!(full.status(), 429);
+    assert_eq!(full.headers()["retry-after"], "3");
+    let disconnected = pending.pop().unwrap();
+    disconnected.abort();
+    let _ = disconnected.await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let blocked = ping().await.unwrap();
+    release.add_permits(12);
+    for req in pending {
+        assert_eq!(req.await.unwrap().unwrap().status(), 200);
+    }
+    assert_eq!(blocked.status(), 429);
+    assert_eq!(ping().await.unwrap().status(), 200);
 }

@@ -1443,12 +1443,12 @@ async fn forward_inner(
                 || ((rewritten || !cooling)
                     && routing::pin_is_outpaced(&plan, &binding.target_id, margin))
         });
+    // 保留被守门放行或因目标不再合格而清除的原绑定信息。
+    let previous_freshness = existing
+        .as_ref()
+        .map(|binding| sticky::freshness_for(now_unix - binding.last_used_at));
     if escaped {
-        // 没走绑定，就不是粘性命中；但仍然把新鲜度写下来，这样请求记录里
-        // "hit=false 且 freshness>0.1" 就是"守门放行"的签名（§24.1）。
-        walk.telemetry.sticky_freshness = existing
-            .as_ref()
-            .map(|binding| sticky::freshness_for(now_unix - binding.last_used_at));
+        walk.telemetry.sticky_freshness = previous_freshness;
     }
 
     // 强身份粘性命中的请求不参与抽签，直接走已绑定目标（§9.5）；弱身份
@@ -1492,6 +1492,9 @@ async fn forward_inner(
         // 守门放行（escaped）不走这里：绑定依然有效，只是这一次不划算，
         // 清掉它会顺手把迁移迟滞的锚点也一起丢掉。
         forward.state.runtime.sticky.clear(key);
+        if let Some(freshness) = previous_freshness {
+            walk.telemetry.sticky_freshness = Some(freshness);
+        }
     }
 
     // 弱绑定不做第一步：它不抢占，只以"Key 亲和"的形式参与（§10.1 修订）。
