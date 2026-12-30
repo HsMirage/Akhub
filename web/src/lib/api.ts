@@ -410,8 +410,8 @@ export const api = {
     request<{ data: CalibrationRecord[] }>(`/accounts/${id}/calibrations`),
 
   /** 成本页：按逻辑模型分组，绝不跨模型加总（§6.8）。 */
-  cost: (period: "day" | "month" = "day") =>
-    request<CostView>(`/cost?period=${period}`),
+  cost: (period: "day" | "month" = "day", signal?: AbortSignal) =>
+    request<CostView>(`/cost?period=${period}`, { signal }),
 
   /** 导出加密配置备份，返回信封 JSON 文本（§23.5）。 */
   exportBackup: async (password: string) =>

@@ -1,5 +1,7 @@
 import {
   computeEffectiveCallPrice,
+  csvCell,
+  formatAttemptOutcome,
   formatTokenPair,
   outputUsageNote,
   statusTone,
@@ -32,3 +34,10 @@ equal(computeEffectiveCallPrice(null, "0.5"), null);
 equal(validateOptionalCallPrice(""), null);
 equal(validateOptionalCallPrice("0.00075"), null);
 equal(validateOptionalCallPrice("-0.1"), "只能填写非负十进制数");
+equal(formatAttemptOutcome("client_gone"), "客户端断开");
+equal(csvCell('模型, "预览"'), '"模型, ""预览"""');
+equal(csvCell(null), '""');
+equal(csvCell(-1), '"-1"');
+for (const value of ["=2+2", " +2", "-3", "@cost", "\tmodel", "\n=1", "＝1"]) {
+  equal(csvCell(value), `"'${value}"`);
+}

@@ -14,6 +14,7 @@ import {
   type RequestStatus,
 } from "../lib/types";
 import {
+  csvCell,
   formatAttemptOutcome,
   formatBytes,
   formatDuration,
@@ -141,6 +142,7 @@ function attemptOutcomeTone(
     case "failed":
       return "danger";
     // 上游拒了但责任不在请求上：这不是"网关失败"，用 warn 区分（§13.7）。
+    case "client_gone":
     case "opaque_rejection":
     case "content_filtered":
     case "session_unroutable":
@@ -169,10 +171,6 @@ function sameProtocol(protocol: string, endpoint: string): boolean {
 function statusLabel(status: string | null): string {
   if (!status) return "—";
   return (TARGET_STATUS_LABELS as Record<string, string>)[status] ?? status;
-}
-
-function csvCell(value: unknown): string {
-  return `"${String(value ?? "").replace(/"/g, '""')}"`;
 }
 
 function formFromParams(initialParams?: URLSearchParams): RequestFilterForm {
@@ -433,7 +431,7 @@ export function Requests({
 
   const exportCsv = () => {
     const header = [
-      "时间",
+      "开始时间 (UTC)",
       "请求ID",
       "下游模型名",
       "分组",
@@ -455,9 +453,15 @@ export function Requests({
       "状态码",
       "错误码",
       "降级",
+      "首次投递账号",
+      "尝试次数",
+      "上游状态码",
+      "最后尝试结果",
+      "命中会话绑定",
+      "沿用绑定账号",
     ];
     const rows = records.map((record) => [
-      formatTime(record.started_at),
+      new Date(record.started_at * 1000).toISOString(),
       record.request_id,
       record.logical_model ?? "",
       groupName(record.group_id),
@@ -477,6 +481,12 @@ export function Requests({
       record.http_status,
       record.error_code ?? "",
       record.degraded ?? "",
+      record.attempts_detail[0]?.account_id ? accountName(record.attempts_detail[0].account_id) : "",
+      record.attempts,
+      record.upstream_status ?? "",
+      record.attempts_detail.at(-1)?.outcome ?? "",
+      record.sticky_hit ? "是" : "否",
+      record.sticky_kept == null ? "" : record.sticky_kept ? "是" : "否",
     ]);
     const csv = [header, ...rows]
       .map((row) => row.map(csvCell).join(","))

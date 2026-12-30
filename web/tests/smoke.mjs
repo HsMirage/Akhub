@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
+import { checkReporting } from "./reporting.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
@@ -69,6 +70,7 @@ try {
   });
   assert.equal(inference.status(), 200, "测试模型必须能通过真实网关调用");
   await page.reload();
+  await checkReporting(page, base, directory);
   for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
     await page.goto(`${base}/admin#/${route}`);
     await page.locator(".nav-item").first().waitFor();
@@ -115,17 +117,19 @@ try {
   await form.getByLabel("用户 ID", { exact: true }).fill("42");
   await form.getByText(/自动识别所属 New API 分组与倍率/).waitFor();
   assert.equal(await form.getByRole("button", { name: "拉取分组", exact: true }).count(), 0);
+  // 设置独立管理地址之前，价格和余额探测合法地使用 API 站点。只检查分离后的请求。
+  const beforeSplit = modelPaths.length;
   const split = await saveEdit(form);
   assert.equal(split.base_url, account.base_url);
   assert.equal(split.management_url, site);
   const refreshed = await post(`/accounts/${account.id}/refresh-multiplier`);
   assert.equal(refreshed.effective_multiplier, "0.5");
-  await accountRow.getByTitle(`管理地址 · ${site}`).waitFor();
+  await accountRow.getByTitle(`管理 · ${site}`, { exact: true }).waitFor();
   await edit();
   assert.equal(await address.inputValue(), site);
   await form.getByText(/当前自动识别分组：「review」/).waitFor();
   assert(adminPaths.includes("/api/user/self/groups"));
-  assert(!modelPaths.some((path) => path.startsWith("/api/")));
+  assert(!modelPaths.slice(beforeSplit).some((path) => path.startsWith("/api/")));
   assert(!adminPaths.some((path) => path.startsWith("/v1/")));
   await address.fill("");
   await form.getByLabel("倍率来源", { exact: true }).selectOption("manual");

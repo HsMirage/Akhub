@@ -225,10 +225,20 @@ export function formatChangeResult(result: string): string {
 }
 
 /** 尝试结果枚举 → 中文标签。 */
+/** 导出时让表格软件按纯文本读取模型名、标签等可能以公式符号开头的值。 */
+export function csvCell(value: unknown): string {
+  let text = String(value ?? "");
+  if (typeof value === "string" && /^(?:[\t\r\n]|\s*[=+@\-＝＋＠－])/.test(text)) {
+    text = "'" + text;
+  }
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
 export function formatAttemptOutcome(outcome: string): string {
   const labels: Record<string, string> = {
     ok: "成功",
     failed: "失败",
+    client_gone: "客户端断开",
     missing_endpoint: "端点不存在",
     // 换渠道重试后的三种收手原因（§13.3、§13.7）：都说明"这个目标拒绝了，
     // 但不是请求本身的问题"，与网关自己判定的失败区分开。
