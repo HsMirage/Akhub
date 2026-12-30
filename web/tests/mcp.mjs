@@ -3,8 +3,24 @@ import { join } from "node:path";
 
 // 仅操作本轮创建的临时实例，凭据不写入日志或截图。
 export async function checkMcp(page, base, directory) {
-  await page.goto(`${base}/admin#/settings`);
-  await page.getByRole("tab", { name: "AI 接入" }).click();
+  async function jump(term, name) {
+    await page.getByRole("button", { name: "搜索与跳转", exact: true }).click();
+    await page.getByRole("textbox", { name: "搜索与跳转" }).fill(term);
+    await page.getByRole("option", { name }).click();
+  }
+
+  await jump("验收分组", /验收分组.*分组配置/);
+  await page.waitForURL(/groups\?group_id=/);
+  await page.locator('input[aria-label="搜索分组"]').waitFor();
+  assert.equal(await page.getByLabel("搜索分组").inputValue(), "验收分组");
+  await jump("review-model", /模型.*review-model.*验收分组/);
+  await page.waitForURL(/targets\?model=/);
+  await page.locator(".routing-table tbody tr").first().waitFor();
+  assert.equal(await page.getByLabel("搜索调度视图").inputValue(), "review-model");
+  await jump("MCP", /AI 接入/);
+  await page.waitForURL(/settings\?tab=mcp/);
+  await page.reload();
+  await page.getByRole("tab", { name: "AI 接入", selected: true }).waitFor();
   await page.getByRole("button", { name: "新增授权" }).click();
   const drawer = page.getByRole("dialog", { name: "新增 MCP 授权" });
   await drawer.getByLabel("客户端名称").fill("本机验收");

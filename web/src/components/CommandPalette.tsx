@@ -40,13 +40,22 @@ export function CommandPalette({
       group: "页面",
       run: () => navigate(route),
     }));
+    list.push({
+      id: "settings-mcp",
+      label: "AI 接入",
+      hint: "MCP 客户端与授权",
+      keywords: "mcp token codex claude 令牌",
+      group: "设置",
+      run: () => navigate("settings", { tab: "mcp" }),
+    });
+    const groupNames = new Map(data.groups.map((g) => [g.id, g.name]));
     data.groups.forEach((group) =>
       list.push({
         id: `group-${group.id}`,
         label: group.name,
         hint: "分组配置",
         group: "分组",
-        run: () => navigate("groups"),
+        run: () => navigate("groups", { group_id: group.id }),
       }),
     );
     data.accounts.forEach((account) =>
@@ -62,9 +71,9 @@ export function CommandPalette({
       list.push({
         id: `model-${model.id}`,
         label: model.name,
-        hint: "下游模型名",
+        hint: groupNames.get(model.group_id) ?? "下游模型名",
         group: "模型",
-        run: () => navigate("targets"),
+        run: () => navigate("targets", { model: model.id }),
       }),
     );
     data.targets.forEach((target) =>

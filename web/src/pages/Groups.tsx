@@ -5,7 +5,7 @@ import presets from "../../../assets/scheduling-presets.json";
 import { RoutingPreview } from "../components/RoutingPreview";
 import type { Group, GroupAlert, KeyReveal, SchedulingWeights } from "../lib/types";
 import { validateMultiplier, validateOptionalCallPrice } from "../lib/format";
-import type { Data, DataPatch } from "../lib/store";
+import { useRouteParams, type Data, type DataPatch } from "../lib/store";
 import {
   Badge,
   Button,
@@ -84,6 +84,14 @@ export function Groups({
   const [reveal, setReveal] = useState<KeyReveal | null>(null);
   const [query, setQuery] = useState("");
   const [onlyAlerts, setOnlyAlerts] = useState(false);
+  const groupId = useRouteParams().get("group_id");
+  const groupName = data.groups.find((g) => g.id === groupId)?.name;
+  useEffect(() => {
+    if (groupName) {
+      setOnlyAlerts(false);
+      setQuery(groupName);
+    }
+  }, [groupId, groupName]);
   const [confirm, setConfirm] = useState<
     { kind: "delete" | "regenerate"; group: Group } | null
   >(null);

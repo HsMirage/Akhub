@@ -139,6 +139,14 @@ function TargetList({
   const params = useRouteParams();
   const highlightId = params.get("target");
   const [highlight, setHighlight] = useState<string | null>(highlightId);
+  const focusedModel = data.models.find((m) => m.id === params.get("model"));
+  useEffect(() => {
+    if (!focusedModel || highlightId) return;
+    setGroupFilter(focusedModel.group_id);
+    setBillingFilter("all");
+    setOnlyIssues(false);
+    setQuery(focusedModel.name);
+  }, [focusedModel?.id, focusedModel?.name, focusedModel?.group_id, highlightId]);
 
   useEffect(() => {
     if (!highlightId) {
@@ -167,6 +175,7 @@ function TargetList({
     );
     setQuery("");
     setGroupFilter("all");
+    setBillingFilter("all");
     setOnlyIssues(false);
     // 筛选复位与展开都要先渲染一帧，行才会真的在 DOM 里。
     const scrollTimer = window.setTimeout(() => {

@@ -1,7 +1,7 @@
 /** 设置页：按页签分区的运行参数、站点凭据、存储维护、安全与备份。 */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
-import type { Data, DataPatch } from "../lib/store";
+import { navigateTo, useRouteParams, type Data, type DataPatch } from "../lib/store";
 import type { Route } from "../routes";
 import type {
   DownstreamPreviewBlock,
@@ -173,7 +173,9 @@ export function Settings({
 }) {
   const toast = useToast();
   const settings = data.settings;
-  const [tab, setTab] = useState<SettingsTab>("runtime");
+  const requestedTab = useRouteParams().get("tab");
+  const tab = SETTINGS_TABS.find((item) => item.value === requestedTab)?.value ?? "runtime";
+  const setTab = (next: SettingsTab) => navigateTo("settings", { tab: next });
   const [storageInfo, setStorageInfo] = useState<StorageStatsResponse | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [maintBusy, setMaintBusy] = useState<string | null>(null);
