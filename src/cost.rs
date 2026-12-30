@@ -67,8 +67,10 @@ impl Prices {
     }
 
     pub fn saving(&self) -> Option<f64> {
-        (self.difference > 0 && self.comparable_total > 0)
-            .then(|| self.difference as f64 / self.comparable_total as f64)
+        if self.difference <= 0 || self.comparable_total <= 0 {
+            return None;
+        }
+        Some(self.difference as f64 / self.comparable_total as f64)
     }
 }
 
