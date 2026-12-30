@@ -191,6 +191,8 @@ try {
   await page.goto(`${base}/admin#/requests`);
   const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
   await blocked.locator(".request-expand-button").click();
+  assert.match(await blocked.innerText(), /未投递/);
+  assert.doesNotMatch(await blocked.innerText(), /直达|上游未上报/);
   await page.locator(".request-details").getByText(/暂缓重复试探/).waitFor();
   const refused = page.locator(".request-row").filter({ hasText: "上游 404" });
   assert.equal(await refused.count(), 3);
