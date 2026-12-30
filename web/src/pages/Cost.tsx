@@ -4,7 +4,7 @@
  * 倍率是折扣不是价格——跨模型相加会被模型组合严重扭曲。全局区域只显示
  * 不失真的请求总数与账号占比；每个模型卡片再展开该模型内部的倍率口径。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Data } from "../lib/store";
 import { api } from "../lib/api";
 import type { CostModel, CostView } from "../lib/types";
@@ -75,6 +75,14 @@ export function Cost({
   const [billingFilter, setBillingFilter] = useState<BillingFilter>("all");
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<CostSort>("requests");
+  // 全局刷新不能反复中断同一查询，尤其是首次打开月报时。
+  const seenTick = useRef(refreshTick);
+  useEffect(() => {
+    if (seenTick.current === refreshTick) return;
+    seenTick.current = refreshTick;
+    if (!pending) refresh((v) => v + 1);
+  }, [refreshTick, pending]);
+
   // 慢速月报不能覆盖随后选择的 24 小时报表。只有当前查询可以更新结果和错误提示。
   useEffect(() => {
     const controller = new AbortController();
@@ -91,7 +99,7 @@ export function Cost({
       if (!signal.aborted) setPending(false);
     });
     return () => controller.abort();
-  }, [period, refreshTick, revision, memoryOnly]);
+  }, [period, revision, memoryOnly]);
 
   const groupNames = useMemo(
     () => new Map(data.groups.map((group) => [group.id, group.name])),
@@ -196,7 +204,12 @@ export function Cost({
         </div>
       )}
       {loading ? (
-        <Skeleton rows={4} />
+        <div role="status">
+          <p className="section-desc">{period === "month" && !memoryOnly
+            ? "正在汇总本月用量。首次读取可能稍久，可随时切回近 24 小时。"
+            : "正在读取用量…"}</p>
+          <Skeleton rows={4} />
+        </div>
       ) : view === null && loadError ? null : view === null || view.models.length === 0 ? (
         <EmptyState
           icon={<IconGauge size={19} />}

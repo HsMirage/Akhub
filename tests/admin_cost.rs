@@ -1212,8 +1212,8 @@ async fn cost_window_memory_and_database_use_the_same_successes_and_price_eviden
         .unwrap();
     assert_eq!(
         calls,
-        vec![("m".to_string(), 5)],
-        "移除模型提示应涵盖失败调度，但排除轮询"
+        vec![("m".to_string(), 6)],
+        "移除模型提示应涵盖失败调度和原账号直连，但排除本地回放"
     );
     let db = cost_view(&hub, &client, "day").await;
     let mut settings = (*hub.state.settings.get()).clone();

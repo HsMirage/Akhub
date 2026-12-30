@@ -59,7 +59,9 @@ export async function checkReporting(page, base, directory) {
   const pause = new Promise((resolve) => { resume = resolve; });
   let finish;
   const finished = new Promise((resolve) => { finish = resolve; });
+  let monthLoads = 0;
   await page.route(monthly, async (route) => {
+    monthLoads++;
     try {
       const original = await route.fetch();
       const body = await original.json();
@@ -76,8 +78,13 @@ export async function checkReporting(page, base, directory) {
   await page.getByRole("tab", { name: "本月 (UTC)" }).click();
   await opening;
   await name.waitFor({ state: "hidden" });
-  const updated = page.waitForResponse(/\/admin\/api\/cost\?period=day$/);
   try {
+    await page.getByText(/正在汇总本月用量/).waitFor();
+    const overview = page.waitForResponse(/\/admin\/api\/overview(?:\?.*)?$/);
+    await page.getByRole("button", { name: "刷新数据", exact: true }).click();
+    assert((await overview).ok());
+    await page.locator('button[aria-label="刷新数据"]:enabled').waitFor();
+    const updated = page.waitForResponse(/\/admin\/api\/cost\?period=day$/);
     await page.getByRole("tab", { name: "近 24 小时" }).click();
     const daily = await updated;
     assert.equal(daily.status(), 200);
@@ -89,6 +96,7 @@ export async function checkReporting(page, base, directory) {
   }
   await finished;
   await page.unroute(monthly);
+  assert.equal(monthLoads, 1, "全局刷新应保留仍在进行的月报查询");
   await page.screenshot({ path: join(directory, "cost-current.png"), fullPage: true, animations: "disabled" });
   assert(await name.isVisible(), "迟到的月报不能替换当前的日统计");
   assert((await page.locator(".section-desc").first().innerText()).includes("UTC"));

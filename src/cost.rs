@@ -74,7 +74,7 @@ impl Prices {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct CostBatch {
     pub group_id: String,
     pub logical_model: String,

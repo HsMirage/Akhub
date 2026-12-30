@@ -20,7 +20,7 @@ pub const MAX_RESPONSE_STATE_BODY: usize = 8 * 1024 * 1024;
 ///
 /// 用一次 [`format!`] 拼进各条聚合查询：`sqlx::query` 只接受字面量 SQL，而
 /// 拼接进去的只有这个常量，不含任何外部输入。
-const SUCCESS: &str = "http_status >= 200 AND http_status < 300 AND error_code IS NULL";
+pub(super) const SUCCESS: &str = "http_status >= 200 AND http_status < 300 AND error_code IS NULL";
 /// 恢复账号 Key 池，返回每个账号第一把 Key 的密文（供写回镜像用）。
 ///
 /// 两条路径：
@@ -119,6 +119,7 @@ pub struct Store {
     pool: SqlitePool,
     /// 专用只读池：隔离大窗口聚合/分页读，避免挤占落盘与配置写连接。
     reader: SqlitePool,
+    pub(super) cost_days: super::cost_days::CostDays,
 }
 
 fn new_id(prefix: &str) -> String {
@@ -130,6 +131,7 @@ impl Store {
         Self {
             reader: pool.clone(),
             pool,
+            cost_days: Default::default(),
         }
     }
 
@@ -137,6 +139,7 @@ impl Store {
         Self {
             pool: writer,
             reader,
+            cost_days: Default::default(),
         }
     }
 
@@ -817,7 +820,8 @@ impl Store {
         })
     }
 
-    /// 该账号各逻辑模型最近一段时间内的请求次数（§16.3 的取消勾选警告）。
+    /// 取消勾选前统计所有实际投递，包括固定账号的资源轮询。即使不计入模型
+    /// 成本，停用账号仍可能影响这些请求。本地回放未发往上游，不触发警告。
     pub async fn recent_request_counts_by_account(
         &self,
         account_id: &str,
@@ -826,7 +830,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT logical_model, COUNT(*) AS calls FROM request_records
              WHERE account_id = ? AND started_at >= ? AND logical_model IS NOT NULL
-               AND attempts > 0 AND selected_layer IS NOT NULL
+               AND attempts > 0
              GROUP BY logical_model",
         )
         .bind(account_id)
@@ -846,11 +850,13 @@ impl Store {
             return Ok(());
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut replaced = false;
         for record in records {
             // 绝大多数记录都是全新的 request_id：先走 INSERT OR IGNORE，只有撞主键覆写时才
             // 替换主行并清理旧尝试明细，避免每条新请求白做一次 request_attempts DELETE 查找。
             let inserted = Self::exec_request_record_insert(&mut tx, false, record).await?;
             if inserted == 0 {
+                replaced = true;
                 Self::exec_request_record_insert(&mut tx, true, record).await?;
                 sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
                     .bind(&record.request_id)
@@ -885,6 +891,7 @@ impl Store {
             }
         }
         tx.commit().await?;
+        self.cost_days.written(records, replaced);
         Ok(())
     }
 
@@ -1237,39 +1244,10 @@ impl Store {
         delete_attempts.execute(&mut *tx).await?;
         let affected = delete_records.execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
-        Ok(affected)
-    }
-
-    /// 同一次查询读取成功用量与价格。按当次最低价分桶，避免不同报价期交叉比价。
-    pub(crate) async fn cost_summary(
-        &self,
-        since: i64,
-        until: i64,
-    ) -> Result<crate::cost::CostSummary> {
-        use futures::TryStreamExt;
-        let sql = format!(
-            "SELECT group_id, logical_model, account_id, COUNT(*) AS requests,
-                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
-                    COUNT(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN 1 END) AS token_requests,
-                    effective_call_price IS NOT NULL AS per_call,
-                    COALESCE(effective_call_price, effective_multiplier) AS price,
-                    CASE WHEN effective_call_price IS NOT NULL THEN cheapest_call_price ELSE cheapest_multiplier END AS lowest,
-                    MAX(CASE WHEN effective_call_price IS NOT NULL THEN dearest_call_price ELSE dearest_multiplier END) AS highest
-             FROM request_records
-             WHERE started_at BETWEEN ? AND ? AND {SUCCESS}
-               AND attempts > 0 AND selected_layer IS NOT NULL
-               AND group_id IS NOT NULL AND logical_model IS NOT NULL AND account_id IS NOT NULL
-             GROUP BY group_id, logical_model, account_id, per_call, price, lowest"
-        );
-        let mut rows = sqlx::query_as::<_, crate::cost::CostBatch>(sqlx::AssertSqlSafe(sql))
-            .bind(since)
-            .bind(until)
-            .fetch(&self.reader);
-        let mut summary = crate::cost::CostSummary::default();
-        while let Some(row) = rows.try_next().await? {
-            summary.add(row);
+        if affected > 0 {
+            self.cost_days.pruned(older_than);
         }
-        Ok(summary)
+        Ok(affected)
     }
 
     // ------------------------------------------------------------ 配置备份
