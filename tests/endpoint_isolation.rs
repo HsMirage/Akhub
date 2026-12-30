@@ -148,6 +148,44 @@ async fn repeated_route_rejections_never_cool_the_shared_account_or_key() {
 }
 
 #[tokio::test]
+async fn refused_native_only_fallback_does_not_block_a_convertible_request() {
+    for status in [404, 405] {
+        let up = FakeUpstream::spawn().await;
+        let hub = spawn_akhub().await;
+        wire_target(
+            &hub,
+            TargetSpec::new("A", &up.base_url, Protocol::OpenAiChat, GOOD, GOOD, 50),
+        )
+        .await;
+        up.script((0..4).map(|_| Behavior::Status(status, None)));
+        for _ in 0..3 {
+            let failed = responses(&hub, native_only(GOOD, false)).await;
+            assert_eq!(failed.status(), 503);
+            failed.bytes().await.unwrap();
+        }
+        let converted = responses(&hub, json!({"model": GOOD, "input": "hi"})).await;
+        assert_eq!(
+            converted.status(),
+            200,
+            "普通输入应能在原生接口被拒后转到 Chat"
+        );
+        converted.bytes().await.unwrap();
+        let seen = up.seen.lock().unwrap();
+        let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/responses",
+                "/v1/responses",
+                "/v1/responses",
+                "/v1/responses",
+                "/v1/chat/completions"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn conversion_is_local_to_the_request_and_each_endpoint_is_tried_once() {
     for status in [404, 405] {
         let up = FakeUpstream::spawn().await;

@@ -2276,7 +2276,9 @@ impl Walk<'_> {
                 && self.forward.chain.reference.is_none()
                 && self.pinned_key_digest.is_none()
                 && let Err(wait) = current_admission
-                    .check_fallback_route(self.forward.endpoint, &candidate.endpoints)
+                    .check_fallback_route(self.forward.endpoint, || {
+                        self.fallback_endpoints(candidate)
+                    })
             {
                 current_admission.cancel_before_upstream();
                 if self.attempt_log.is_empty() {
@@ -3417,6 +3419,23 @@ impl Walk<'_> {
                 ),
             )
         }))
+    }
+
+    /// 原生快路径只预排首个端点。按 walk_endpoints 的拒绝规则补齐第二跳，
+    /// 让仅限原生的请求与可转换请求分别试探。404 和 405 共用同一转换规则。
+    fn fallback_endpoints(
+        &self,
+        candidate: &routing::Candidate,
+    ) -> [Option<Endpoint>; endpoints::MAX_ENDPOINTS_PER_TARGET] {
+        let first = candidate.endpoints.first().map(|choice| choice.endpoint);
+        let second = first.and_then(|endpoint| {
+            if !endpoints::may_try_other_endpoint(&candidate.target.account, endpoint, 404) {
+                return None;
+            }
+            let plan = self.endpoint_plan(candidate, &[endpoint])?;
+            plan.first().map(|choice| choice.endpoint)
+        });
+        [first, second]
     }
 
     /// 只排除当前请求已经拒绝过的端点。

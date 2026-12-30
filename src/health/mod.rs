@@ -1167,11 +1167,19 @@ impl Admission {
     pub(crate) fn check_fallback_route(
         &mut self,
         downstream: Endpoint,
-        choices: &[crate::upstream::endpoints::Choice],
+        resolve: impl FnOnce() -> [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
     ) -> Result<(), Duration> {
-        if !self.bypassed_target_circuit || self.shared_key {
+        if !self.bypassed_target_circuit
+            || self.shared_key
+            || !crate::sync::lock(&self.target.circuit).structural
+        {
             return Ok(());
         }
+        // 协议转换可能需要解析请求体。只在结构性冷却时计算，且在锁外完成。
+        let route = ProbeRoute {
+            downstream,
+            upstream: resolve(),
+        };
         let circuit = crate::sync::lock(&self.target.circuit);
         let now = Instant::now();
         if !circuit.structural || circuit.generation != self.target_generation {
@@ -1179,10 +1187,6 @@ impl Admission {
         }
         let Some(remaining) = circuit.cooldown_remaining(now) else {
             return Ok(());
-        };
-        let route = ProbeRoute {
-            downstream,
-            upstream: std::array::from_fn(|i| choices.get(i).map(|choice| choice.endpoint)),
         };
         if let Some((rejected, at)) = circuit.rejected_fallback
             && rejected == route
@@ -3572,17 +3576,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn repeated_route_refusal_throttles_only_the_same_fallback_until_recovery() {
-        use crate::protocol::degrade::Fidelity;
-        use crate::upstream::endpoints::Choice;
-
         let registry = Registry::new();
         let c = caller("acc", "tgt");
         let limits = Limits::default();
         let route = Endpoint::Responses;
-        let choices = [
-            Choice::native(route, Fidelity::Lossless),
-            Choice::native(Endpoint::ChatCompletions, Fidelity::Lossless),
-        ];
+        let native = || [Some(route), None];
+        let converted = [Some(route), Some(Endpoint::ChatCompletions)];
         let probe = || registry.try_admit_fallback_probe(c, limits, 0).unwrap();
         for _ in 0..STRUCTURAL_TRIP {
             registry.try_admit(c, limits, 0).unwrap().settle_with_diag(
@@ -3594,34 +3593,32 @@ mod tests {
         }
         // 短暂 503 不应触发路由限频。随后第一次 405 兜底拒绝才计入。
         let mut transient = probe();
-        transient
-            .check_fallback_route(route, &choices[..1])
-            .unwrap();
+        transient.check_fallback_route(route, native).unwrap();
         transient.settle_with_diag(Outcome::Fault, None, None, Some(503));
         let mut first = probe();
-        first.check_fallback_route(route, &choices[..1]).unwrap();
+        first.check_fallback_route(route, native).unwrap();
         first.settle_with_diag(Outcome::StructuralFault, None, None, Some(405));
 
         let mut repeated = probe();
         assert_eq!(
-            repeated.check_fallback_route(route, &choices[..1]),
+            repeated.check_fallback_route(route, native),
             Err(ALL_COOLING_PROBE_INTERVAL)
         );
         repeated.cancel_before_upstream();
-        for (entry, plan) in [(route, &choices[..]), (Endpoint::Messages, &choices[..1])] {
+        for (entry, plan) in [(route, converted), (Endpoint::Messages, native())] {
             let mut different = probe();
-            different.check_fallback_route(entry, plan).unwrap();
+            different.check_fallback_route(entry, || plan).unwrap();
             different.cancel_before_upstream();
         }
         let mut shared = probe().with_shared_key(true);
-        shared.check_fallback_route(route, &choices[..1]).unwrap();
+        shared
+            .check_fallback_route(route, || panic!("多 Key 不应解析转换计划"))
+            .unwrap();
         shared.cancel_before_upstream();
 
         tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
         let mut recovered = probe();
-        recovered
-            .check_fallback_route(route, &choices[..1])
-            .unwrap();
+        recovered.check_fallback_route(route, native).unwrap();
         recovered.settle(Outcome::Success, None);
         assert_eq!(registry.check(c, limits), Ok(()));
         assert_eq!(registry.target("tgt").inflight(), 0);
