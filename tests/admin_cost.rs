@@ -130,7 +130,7 @@ fn base_record(
         quota_status: None,
         filter_summary: None,
         filter_details: None,
-        selected_layer: None,
+        selected_layer: Some(50),
         key_id: None,
         key_label: None,
         effort_retries: 0,
@@ -278,10 +278,19 @@ async fn weighted_multiplier_uses_request_level_samples_and_saving_is_visible() 
         .multiplier(akhub::domain::MultiplierMode::Manual, "0.8"),
     )
     .await;
-    for _ in 0..3 {
-        record(&akhub, &a, "glm-4.6", "0.5").await;
+    let mut rows = Vec::new();
+    for (target, price) in [(&a, "0.5"), (&a, "0.5"), (&a, "0.5"), (&b, "0.8")] {
+        let mut r = base_record(&akhub, target, "glm-4.6", price, 100, 20);
+        r.cheapest_multiplier = Some(Multiplier::parse("0.5").unwrap());
+        r.dearest_multiplier = Some(Multiplier::parse("0.8").unwrap());
+        rows.push(r);
     }
-    record(&akhub, &b, "glm-4.6", "0.8").await;
+    akhub
+        .state
+        .store
+        .insert_request_records(&rows)
+        .await
+        .unwrap();
 
     let view: Value = client
         .get(format!("{}/admin/api/cost?period=day", akhub.base_url))
@@ -1018,17 +1027,13 @@ async fn restoring_a_backup_clears_the_in_memory_usage_summary() {
         ),
     )
     .await;
-    // 往内存汇总里塞一条用量（保留期为 0 时成本页就靠它）。
-    let now = akhub::storage::now_unix();
-    akhub
-        .state
-        .runtime
-        .live
-        .record(&base_record(&akhub, &wired, "glm-4.6", "1.0", 100, 20));
-    assert!(
-        !akhub.state.runtime.live.usage(now).is_empty(),
-        "前置条件：内存汇总里应当有这一条"
-    );
+    let mut settings = (*akhub.state.settings.get()).clone();
+    settings.retention_days = 0;
+    akhub.state.settings.replace(settings);
+    let mut usage = base_record(&akhub, &wired, "glm-4.6", "1.0", 100, 20);
+    usage.started_at = akhub::storage::now_unix();
+    akhub.state.runtime.live.record(&usage);
+    assert_eq!(cost_view(&akhub, &client, "day").await["total_requests"], 1);
 
     // 导出一份只有当前配置的备份，再导回去：这会把账号与模型整体重建。
     let backup = akhub::security::backup::export_backup(
@@ -1051,8 +1056,186 @@ async fn restoring_a_backup_clears_the_in_memory_usage_summary() {
         .unwrap();
     assert_eq!(response.status(), 200);
 
-    assert!(
-        akhub.state.runtime.live.usage(now).is_empty(),
-        "备份恢复之后内存汇总必须清空，否则成本页会按恢复前的账号显示用量"
+    assert_eq!(cost_view(&akhub, &client, "day").await["total_requests"], 0);
+}
+
+async fn cost_view(hub: &Akhub, client: &reqwest::Client, period: &str) -> Value {
+    client
+        .get(format!("{}/admin/api/cost?period={period}", hub.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cost_window_starts_at_midnight_utc_and_excludes_future_records() {
+    let (hub, client) = spawn_admin().await;
+    let upstream = FakeUpstream::spawn().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new("A", &upstream.base_url, Protocol::OpenAiChat, "m", "m", 50),
+    )
+    .await;
+    let now = time::OffsetDateTime::now_utc();
+    let start = now
+        .date()
+        .replace_day(1)
+        .unwrap()
+        .midnight()
+        .assume_utc()
+        .unix_timestamp();
+    let data = [start - 1, start, now.unix_timestamp() + 86400].map(|ts| {
+        let mut v = base_record(&hub, &wired, "m", "1", 10, 2);
+        v.started_at = ts;
+        v
+    });
+    hub.state.store.insert_request_records(&data).await.unwrap();
+    let x = cost_view(&hub, &client, "month").await;
+    assert_eq!(x["since"], start);
+    assert_eq!(x["total_requests"], 1);
+    let y = cost_view(&hub, &client, "day").await;
+    assert_eq!(
+        y["until"].as_i64().unwrap() - y["since"].as_i64().unwrap(),
+        86400
+    );
+    assert_eq!(
+        y["total_requests"],
+        data.iter()
+            .filter(|r| r.started_at >= y["since"].as_i64().unwrap()
+                && r.started_at <= y["until"].as_i64().unwrap())
+            .count()
+    );
+}
+
+#[tokio::test]
+async fn cost_window_reprices_each_request_separately_and_keeps_billing_types_apart() {
+    let (hub, client) = spawn_admin().await;
+    let upstream = FakeUpstream::spawn().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new("A", &upstream.base_url, Protocol::OpenAiChat, "m", "m", 50),
+    )
+    .await;
+    let price = |text: &str| Some(Multiplier::parse(text).unwrap());
+    let mut records = Vec::new();
+    for floor in ["0.1", "0.5"] {
+        let mut r = base_record(&hub, &wired, "m", "0.5", 10, 2);
+        r.cheapest_multiplier = price(floor);
+        records.push(r);
+    }
+    for floor in ["0.4", "0.8"] {
+        let mut r = base_record(&hub, &wired, "m", "0.2", 0, 0);
+        r.cheapest_multiplier = price("0.05");
+        r.effective_call_price = price("0.8");
+        r.cheapest_call_price = price(floor);
+        r.input_tokens = None;
+        r.output_tokens = None;
+        records.push(r);
+    }
+    hub.state
+        .store
+        .insert_request_records(&records)
+        .await
+        .unwrap();
+    let v = cost_view(&hub, &client, "day").await;
+    let model = &v["models"][0];
+    assert_eq!(model["billing_mode"], "mixed");
+    assert_eq!(model["weighted_avg_multiplier"], "0.5");
+    assert_eq!(model["multiplier_saving_vs_cheapest"], 0.4);
+    assert_eq!(model["weighted_avg_call_price"], "0.8");
+    assert_eq!(model["call_saving_vs_cheapest"], 0.25);
+    assert_eq!(model["total_call_cost"], "1.6");
+    assert_eq!(model["share_basis"], "requests");
+    assert_eq!(v["share_basis"], "requests");
+    assert_eq!(v["token_requests"], 2);
+    assert_eq!(model["call_comparable_requests"], 2);
+    assert_eq!(model["multiplier_comparable_requests"], 2);
+    assert_eq!(model["saving_vs_cheapest"], Value::Null);
+}
+
+#[tokio::test]
+async fn cost_window_memory_and_database_use_the_same_successes_and_price_evidence() {
+    let (hub, client) = spawn_admin().await;
+    let upstream = FakeUpstream::spawn().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new("A", &upstream.base_url, Protocol::OpenAiChat, "m", "m", 50),
+    )
+    .await;
+    let mut records = Vec::new();
+    for error in [
+        None,
+        Some("client_gone"),
+        Some("upstream_protocol_error"),
+        Some("upstream_exhausted"),
+    ] {
+        let mut r = base_record(&hub, &wired, "m", "0.8", 10, 2);
+        r.started_at = akhub::storage::now_unix();
+        r.error_code = error.map(str::to_string);
+        r.http_status = if error == Some("upstream_exhausted") {
+            503
+        } else {
+            200
+        };
+        r.cheapest_multiplier = Some(Multiplier::parse("0.6").unwrap());
+        records.push(r);
+    }
+    let mut no_baseline = base_record(&hub, &wired, "m", "0.4", 10, 2);
+    no_baseline.started_at = records[0].started_at;
+    records.push(no_baseline);
+    // 同一笔生成任务会反复轮询，轮询可能带有模型、账号和重复的 usage。
+    // 这些请求保留在概览，不能按新的调度或生成计费。
+    for attempts in [0, 1] {
+        let mut poll = base_record(&hub, &wired, "m", "1", 800, 200);
+        poll.started_at = records[0].started_at;
+        poll.selected_layer = None;
+        poll.effective_multiplier = None;
+        poll.endpoint = Some("images_tasks".into());
+        poll.attempts = attempts;
+        records.push(poll);
+    }
+    hub.state
+        .store
+        .insert_request_records(&records)
+        .await
+        .unwrap();
+    let calls = hub
+        .state
+        .store
+        .recent_request_counts_by_account(&wired.account_id, records[0].started_at)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls,
+        vec![("m".to_string(), 6)],
+        "移除模型提示应涵盖失败调度和原账号直连，但排除本地回放"
+    );
+    let db = cost_view(&hub, &client, "day").await;
+    let mut settings = (*hub.state.settings.get()).clone();
+    settings.retention_days = 0;
+    hub.state.settings.replace(settings);
+    for r in &records {
+        hub.state.runtime.live.record(r);
+    }
+    let live = cost_view(&hub, &client, "month").await;
+    assert_eq!(live["total_requests"], 2);
+    assert_eq!(live["total_tokens"], 24);
+    assert_eq!(live["models"], db["models"]);
+    assert_eq!(live["models"][0]["multiplier_comparable_requests"], 1);
+    assert_eq!(live["models"][0]["saving_vs_cheapest"], 0.25);
+    assert_eq!(live["since"].as_i64().unwrap() % 86400, 0);
+    assert_eq!(live["retention_off"], true);
+    assert_eq!(
+        hub.state
+            .runtime
+            .live
+            .snapshot(akhub::storage::now_unix())
+            .requests,
+        7
     );
 }

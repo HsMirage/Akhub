@@ -811,7 +811,7 @@ export interface AttemptRecord {
   endpoint: string | null;
   started_at: number;
   duration_ms: number;
-  /** ok / failed / missing_endpoint / opaque_rejection / content_filtered / effort_exhausted / effort_retry。 */
+  /** ok / failed / client_gone / missing_endpoint / opaque_rejection / content_filtered / effort_exhausted / effort_retry。 */
   outcome: string;
   error_code: string | null;
   /** 这一次尝试真正从上游拿到的状态码；网关自己判定的失败是 null（§6.6）。 */
@@ -1057,6 +1057,7 @@ export interface CostAccountRow {
   requests: number;
   /** 该账号在该逻辑模型上的 Token 用量（上游没上报时为 0）。 */
   tokens: number;
+  token_requests: number;
   share: number;
   effective_multiplier: string | null;
   base_call_price?: string | null;
@@ -1071,7 +1072,11 @@ export interface CostModel {
   group_id: string;
   logical_model: string;
   /** 该模型的计费口径：纯按次、按次与按倍率混合、或纯按倍率。 */
-  billing_mode?: "per_call" | "mixed" | "multiplier";
+  billing_mode: "per_call" | "mixed" | "multiplier" | "unpriced";
+  multiplier_requests: number;
+  multiplier_comparable_requests: number;
+  call_comparable_requests: number;
+  token_requests: number;
   requests: number;
   tokens: number;
   /** 该模型块的占比口径：tokens 或 requests。 */
@@ -1080,11 +1085,11 @@ export interface CostModel {
   weighted_avg_multiplier: string | null;
   cheapest_multiplier: string | null;
   dearest_multiplier: string | null;
-  /** 全用最便宜目标还能再省的比例；单目标或无样本时为 null。 */
+  /** 只比较请求当时的合格最低价。混合计费分别显示，不合并成单一比例。 */
   saving_vs_cheapest: number | null;
   single_target: boolean;
   /** 按次计费样本请求数。 */
-  call_requests?: number;
+  call_requests: number;
   /** 加权平均有效按次单价。 */
   weighted_avg_call_price?: string | null;
   /** 区间内累计按次总花费（同模型同币种口径）。 */
@@ -1100,13 +1105,15 @@ export interface CostModel {
 }
 
 export interface CostView {
-  period: string;
+  period: "day" | "month";
   since: number;
+  until: number;
+  token_requests: number;
   total_requests: number;
   total_tokens: number;
   /** 保留期为 0：只统计当日，选了"本月"也只有当天数据（§24.2）。 */
   retention_off: boolean;
-  /** 全局占比口径：区间内出现过 Token 就按 Token，否则退回请求数。 */
+  /** 用量完整且总量大于零时按 Token；否则按请求数。 */
   share_basis: "tokens" | "requests";
   account_shares: {
     account_id: string;

@@ -1048,6 +1048,8 @@ fn settle_one(
     accounting: &StreamAccounting,
     input_estimate: Option<u64>,
 ) {
+    let finished = Instant::now();
+    let attempt_elapsed = finished.saturating_duration_since(settlement.started);
     // 先把"用户等到内容"的时刻取出来：后面 settlement 会被部分移动，借不到字段。
     let observed = observed_first_content(&settlement);
     let usage = accounting.usage_tokens();
@@ -1121,7 +1123,7 @@ fn settle_one(
             // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
             first_token: observed,
             // 现在才是真正的"流结束时间"，不是首段提交时间。
-            total: settlement.started.elapsed(),
+            total: attempt_elapsed,
             output_tokens: accounting.output_tokens(),
             // 这次请求的缓存命中率：喂给评分，让"缓存亲和"成为可被选择的证据。
             // 字段缺失时是 `None`（上游没上报），绝不拿 0 冒充"没命中"。
@@ -1132,7 +1134,7 @@ fn settle_one(
     );
 
     let mut record = settlement.record;
-    let total_elapsed = settlement.request_started.elapsed();
+    let total_elapsed = finished.saturating_duration_since(settlement.request_started);
     record.duration_ms = total_elapsed.as_millis() as i64;
     // 流式的用量与首字延迟只有在这里才拿得到（§6.6、§6.8）。
     // 记录里写**首字节**：一次排了 20 秒队、首个事件随即到达的请求，
@@ -1169,6 +1171,22 @@ fn settle_one(
     // （§18.1、§24.1）。这是"这次为什么没有输入/输出"的第一手答案。
     if let Some(code) = ending.error_code() {
         record.error_code = Some(code.to_string());
+    }
+    // 收到首段时先记了一条 ok，流结束后才知道最后一次尝试的真实耗时和结局。
+    // 保留上游已经发送的 HTTP 状态码、之前的重试和预算记录。
+    if let Some(attempt) = record.attempts_detail.last_mut()
+        && attempt.outcome == "ok"
+        && attempt.target_id == record.target_id
+    {
+        attempt.duration_ms = attempt_elapsed.as_millis() as i64;
+        if let Some(code) = ending.error_code() {
+            attempt.outcome = match ending {
+                Ending::Aborted => crate::gateway::error::CLIENT_GONE,
+                _ => "failed",
+            }
+            .to_string();
+            attempt.error_code = Some(code.to_string());
+        }
     }
     // 把流中途记下的能力降级并进请求记录（§14.8）。去重后与发射阶段的
     // 降级合并，避免同一项出现两次。

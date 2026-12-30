@@ -356,21 +356,14 @@ pub(crate) mod tests {
         first.group_id = Some("g1".into());
         first.logical_model = Some("glm-4.6".into());
         first.account_id = Some("acc1".into());
+        first.selected_layer = Some(50);
         first.effective_multiplier = Some(crate::domain::Multiplier::parse("0.5").unwrap());
         live.record(&first);
 
-        let usage = live.usage(crate::storage::now_unix());
-        let entry = usage
-            .get(&("g1".to_string(), "glm-4.6".to_string()))
-            .unwrap();
+        let (_, summary) = live.cost_snapshot(crate::storage::now_unix());
+        let entry = &summary.models[&("g1".to_string(), "glm-4.6".to_string())];
         assert_eq!(entry.requests, 1);
-        assert_eq!(entry.per_account.get("acc1").unwrap().0, 1);
-
-        let samples = live.samples(crate::storage::now_unix());
-        let by_multiplier = &samples
-            .get(&("g1".to_string(), "glm-4.6".to_string()))
-            .unwrap()
-            .by_multiplier;
-        assert_eq!(by_multiplier.len(), 1);
+        assert_eq!(entry.accounts["acc1"].requests, 1);
+        assert_eq!(entry.multiplier.requests, 1);
     }
 }

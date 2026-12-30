@@ -4,7 +4,7 @@
  * 倍率是折扣不是价格——跨模型相加会被模型组合严重扭曲。全局区域只显示
  * 不失真的请求总数与账号占比；每个模型卡片再展开该模型内部的倍率口径。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Data } from "../lib/store";
 import { api } from "../lib/api";
 import type { CostModel, CostView } from "../lib/types";
@@ -20,7 +20,7 @@ import { IconGauge, IconRefresh, IconSearch } from "../components/Icons";
 
 const PERIODS: { value: "day" | "month"; label: string }[] = [
   { value: "day", label: "近 24 小时" },
-  { value: "month", label: "本月" },
+  { value: "month", label: "本月 (UTC)" },
 ];
 
 type CostSort =
@@ -30,7 +30,16 @@ type CostSort =
   | "multiplier"
   | "call_price"
   | "call_price_asc";
-type BillingFilter = "all" | "per_call" | "multiplier";
+type BillingFilter = "all" | "per_call" | "multiplier" | "unpriced";
+
+function utcTime(seconds: number) {
+  return new Date(seconds * 1000).toISOString().slice(5, 19).replace("T", " ");
+}
+
+function displaySaving(value: number | null | undefined, comparable: number) {
+  if (comparable === 0) return "无可比报价";
+  return `${((value ?? 0) * 100).toFixed(1)}%`;
+}
 
 const VIZ_COLORS = [
   "var(--viz-1)",
@@ -54,36 +63,43 @@ export function Cost({
   refreshTick?: number;
 }) {
   const [period, setPeriod] = useState<"day" | "month">("day");
-  const [view, setView] = useState<CostView | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [result, setResult] = useState<CostView | null>(null);
+  const [revision, refresh] = useState(0);
+  const [pending, setPending] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const memoryOnly = data.settings.retention_days === 0;
+  const view = result?.period === period ? result : null;
+  const loading = view === null && !loadError;
+  const refreshing = pending && view !== null;
   const [groupFilter, setGroupFilter] = useState("all");
   const [billingFilter, setBillingFilter] = useState<BillingFilter>("all");
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<CostSort>("requests");
-  // 用 ref 读取"是否已有数据"，避免 load 依赖 view 造成循环。
-  const hasView = useRef(false);
-  hasView.current = view !== null;
-
-  const load = useCallback(async () => {
-    if (hasView.current) setRefreshing(true);
-    else setLoading(true);
-    setLoadError(null);
-    try {
-      const next = await api.cost(period);
-      setView(next);
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "加载成本数据失败");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [period]);
-
+  // 全局刷新不能反复中断同一查询，尤其是首次打开月报时。
+  const seenTick = useRef(refreshTick);
   useEffect(() => {
-    void load();
-  }, [load, refreshTick]);
+    if (seenTick.current === refreshTick) return;
+    seenTick.current = refreshTick;
+    if (!pending) refresh((v) => v + 1);
+  }, [refreshTick, pending]);
+
+  // 慢速月报不能覆盖随后选择的 24 小时报表。只有当前查询可以更新结果和错误提示。
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setPending(true);
+    setLoadError(null);
+    void api.cost(period, signal).then((next) => {
+      if (!signal.aborted) setResult(next);
+    }).catch((cause: unknown) => {
+      if (!signal.aborted) {
+        setLoadError(cause instanceof Error ? cause.message : "加载成本数据失败");
+      }
+    }).finally(() => {
+      if (!signal.aborted) setPending(false);
+    });
+    return () => controller.abort();
+  }, [period, revision, memoryOnly]);
 
   const groupNames = useMemo(
     () => new Map(data.groups.map((group) => [group.id, group.name])),
@@ -102,9 +118,10 @@ export function Cost({
     const needle = search.trim().toLowerCase();
     const list = view.models.filter((model) => {
       if (groupFilter !== "all" && model.group_id !== groupFilter) return false;
-      const mode = model.billing_mode ?? "multiplier";
-      if (billingFilter === "per_call" && mode === "multiplier") return false;
-      if (billingFilter === "multiplier" && mode === "per_call") return false;
+      const mode = model.billing_mode;
+      if (billingFilter === "per_call" && mode !== "per_call" && mode !== "mixed") return false;
+      if (billingFilter === "multiplier" && mode !== "multiplier") return false;
+      if (billingFilter === "unpriced" && mode !== "unpriced") return false;
       if (!needle) return true;
       return (
         model.logical_model.toLowerCase().includes(needle) ||
@@ -149,15 +166,17 @@ export function Cost({
     <section className="section">
       <header className="section-head">
         <span className="section-desc">
-          仅在同模型内比价
+          {view ? `${utcTime(view.since)} 至 ${utcTime(view.until)} UTC` : "仅在同模型内比价"}
         </span>
         <div className="section-actions">
-          <Segmented
-            value={period}
-            options={PERIODS}
-            onChange={setPeriod}
-            label="统计周期"
-          />
+          {(view?.retention_off ?? memoryOnly) ? <Badge tone="neutral">今日 (UTC)</Badge> : (
+            <Segmented
+              value={period}
+              options={PERIODS}
+              onChange={setPeriod}
+              label="统计周期"
+            />
+          )}
           <Button
             size="sm"
             variant="ghost"
@@ -168,8 +187,8 @@ export function Cost({
                 <IconRefresh size={14} />
               )
             }
-            onClick={() => void load()}
-            disabled={refreshing}
+            onClick={() => refresh((v) => v + 1)}
+            disabled={pending}
             title="刷新成本数据"
           >
             刷新
@@ -179,18 +198,23 @@ export function Cost({
       {loadError && (
         <div className="callout callout-danger" role="alert" style={{ margin: "12px 18px 0" }}>
           <span style={{ flex: 1 }}>加载成本视图失败：{loadError}</span>
-          <Button size="sm" variant="secondary" onClick={() => void load()}>
+          <Button size="sm" variant="secondary" onClick={() => refresh((v) => v + 1)}>
             重试
           </Button>
         </div>
       )}
       {loading ? (
-        <Skeleton rows={4} />
+        <div role="status">
+          <p className="section-desc">{period === "month" && !memoryOnly
+            ? "正在汇总本月用量。首次读取可能稍久，可随时切回近 24 小时。"
+            : "正在读取用量…"}</p>
+          <Skeleton rows={4} />
+        </div>
       ) : view === null && loadError ? null : view === null || view.models.length === 0 ? (
         <EmptyState
           icon={<IconGauge size={19} />}
           title="无成功请求"
-          description="仅统计成功调用。"
+          description="仅统计成功的模型调度。任务轮询和本地查询可在请求记录中查看。"
           action={
             <Button variant="secondary" onClick={() => navigate("requests")}>
               查看请求记录
@@ -211,7 +235,7 @@ export function Cost({
           />
           {view.retention_off && (
             <div className="callout callout-warn">
-              保留天数为 0，当前仅统计当天数据。
+              未保存请求明细，仅统计 UTC 当天的内存数据，服务重启后重新累计。
             </div>
           )}
           <div className="toolbar">
@@ -247,6 +271,7 @@ export function Cost({
               <option value="all">全部计费方式</option>
               <option value="per_call">按次计费（含混合）</option>
               <option value="multiplier">仅按倍率计费</option>
+              <option value="unpriced">缺少计价记录</option>
             </select>
             <select
               className="select toolbar-select"
@@ -263,7 +288,7 @@ export function Cost({
             </select>
             <span className="toolbar-spacer" />
             <InfoTip label="说明">
-              按倍率模型比较有效倍率，按次模型比较有效单次价。可再省比例指全部改走最便宜目标的差额。
+              按请求当时可用的最低报价逐笔比较。仅纳入有价格基准的请求，倍率和按次分别统计。倍率差额按请求数计算，不等于账单节省。
             </InfoTip>
             <span className="toolbar-count tabular">
               {filteredModels.length} / {view.models.length} 个模型
@@ -279,10 +304,6 @@ export function Cost({
                   model={model}
                   groupName={groupNames.get(model.group_id) ?? model.group_id}
                   accountColors={accountColors}
-                  showTokenFallbackNote={
-                    (model.billing_mode ?? "multiplier") !== "per_call" &&
-                    model.share_basis === "requests"
-                  }
                   onSelectAccount={(accountId) =>
                     navigate("accounts", { account: accountId })
                   }
@@ -313,12 +334,15 @@ function CostOverview({
       <div className="cost-total">
         <div className="cost-total-stats">
           <div className="cost-kpi">
-            <div className="cost-label">成功请求总数</div>
+            <div className="cost-label" title="仅含经过调度且成功的请求，已排除任务轮询和本地查询">成功调度总数</div>
             <div className="cost-total-value mono">{view.total_requests.toLocaleString()}</div>
           </div>
           <div className="cost-kpi">
-            <div className="cost-label">Token 总用量</div>
-            <div className="cost-total-value mono">{view.total_tokens.toLocaleString()}</div>
+            <div className="cost-label">已记录 Token</div>
+            <div className="cost-total-value mono">{view.total_tokens > 0 || view.token_requests > 0 ? view.total_tokens.toLocaleString() : "—"}</div>
+            {view.token_requests < view.total_requests && (
+              <span className="text-faint">完整用量 {view.token_requests.toLocaleString()} / {view.total_requests.toLocaleString()} 次</span>
+            )}
           </div>
         </div>
       </div>
@@ -333,7 +357,7 @@ function CostOverview({
               .join("，")}
           >
             {view.account_shares.map((share, index) => {
-              const pct = Math.max(0.5, share.share * 100);
+              const pct = share.share * 100;
               const color = accountColors.get(share.account_id) ?? VIZ_COLORS[index % VIZ_COLORS.length]!;
               const isActive = hoveredAccount === share.account_id;
               const isDimmed = hoveredAccount !== null && !isActive;
@@ -389,20 +413,19 @@ function ModelCostCard({
   model,
   groupName,
   accountColors,
-  showTokenFallbackNote,
   onSelectAccount,
 }: {
   model: CostModel;
   groupName: string;
   accountColors: Map<string, string>;
-  showTokenFallbackNote: boolean;
   onSelectAccount: (accountId: string) => void;
 }) {
-  const billingMode = model.billing_mode ?? "multiplier";
-  const isPerCall = billingMode === "per_call";
-  const isMixed = billingMode === "mixed";
-  const saving = model.saving_vs_cheapest;
-  const savingValue = saving == null ? "—" : `${(saving * 100).toFixed(1)}%`;
+  const isPerCall = model.billing_mode === "per_call";
+  const isMixed = model.billing_mode === "mixed";
+  const unpriced = model.billing_mode === "unpriced";
+  const missing = model.requests - model.call_requests - model.multiplier_requests;
+  const multSaving = displaySaving(model.multiplier_saving_vs_cheapest, model.multiplier_comparable_requests);
+  const callSaving = displaySaving(model.call_saving_vs_cheapest, model.call_comparable_requests);
   const callRange = `${model.cheapest_call_price ? `${model.cheapest_call_price}/次` : "—"} → ${
     model.dearest_call_price ? `${model.dearest_call_price}/次` : "—"
   }`;
@@ -414,20 +437,21 @@ function ModelCostCard({
           <span className="cost-model-name mono">{model.logical_model}</span>
           <span className="cost-model-group">{groupName}</span>
           {isPerCall && <Badge tone="accent">按次计费</Badge>}
+          {unpriced && <Badge tone="warn">缺少计价记录</Badge>}
           {isMixed && (
             <span title="该模型下同时存在按次计费与按倍率计费的账号目标">
               <Badge tone="warn">混合计费</Badge>
             </span>
           )}
           {model.single_target && (
-            <span title="仅一个账号提供该模型">
-              <Badge tone="neutral">单目标</Badge>
+            <span title="该时段仅有一个账号完成过请求">
+              <Badge tone="neutral">单账号有用量</Badge>
             </span>
           )}
         </div>
         <div className="cost-model-meta">
           <span className="cost-model-requests mono">请求 {model.requests.toLocaleString()} 次</span>
-          {(model.tokens > 0 || !isPerCall) && (
+          {(model.tokens > 0 || model.token_requests > 0) && (
             <span className="cost-model-tokens mono">Token {model.tokens.toLocaleString()}</span>
           )}
         </div>
@@ -435,66 +459,26 @@ function ModelCostCard({
 
       <div className="cost-model-main">
         <div className="cost-metrics">
-          {isPerCall ? (
+          {unpriced && <span className="text-faint">已计入请求量，没有足够的报价记录用于比价。</span>}
+          {(isPerCall || isMixed) && (
             <>
-              <CostMetric
-                label="加权均单次价"
-                value={
-                  model.weighted_avg_call_price
-                    ? `${model.weighted_avg_call_price}/次`
-                    : "—"
-                }
-              />
-              <CostMetric label="最便宜 → 最贵（按次）" value={callRange} />
+              <CostMetric label="加权均单次价" value={model.weighted_avg_call_price ? `${model.weighted_avg_call_price}/次` : "—"} />
+              <CostMetric label="按次价格区间" value={callRange} />
               <CostMetric label="累计按次花费" value={model.total_call_cost ?? "—"} />
-              <CostMetric
-                label="可再省比例"
-                value={savingValue}
-                accent={saving != null && saving > 0}
-              />
+              <CostMetric label="按次可省比例" value={callSaving} accent={(model.call_saving_vs_cheapest ?? 0) > 0} />
             </>
-          ) : isMixed ? (
-            <>
-              <CostMetric
-                label="加权均单次价"
-                value={
-                  model.weighted_avg_call_price
-                    ? `${model.weighted_avg_call_price}/次`
-                    : "—"
-                }
-              />
-              <CostMetric label="按次区间" value={callRange} />
-              <CostMetric label="加权均倍率" value={model.weighted_avg_multiplier ?? "—"} />
-              <CostMetric
-                label="可再省比例"
-                value={
-                  model.call_saving_vs_cheapest != null
-                    ? `${(model.call_saving_vs_cheapest * 100).toFixed(1)}%`
-                    : savingValue
-                }
-                accent={
-                  (model.call_saving_vs_cheapest ?? saving ?? 0) > 0
-                }
-              />
-            </>
-          ) : (
+          )}
+          {!isPerCall && !unpriced && (
             <>
               <CostMetric label="加权均倍率" value={model.weighted_avg_multiplier ?? "—"} />
-              <CostMetric
-                label="最便宜 → 最贵"
-                value={`${model.cheapest_multiplier ?? "—"} → ${model.dearest_multiplier ?? "—"}`}
-              />
-              <CostMetric
-                label="可再省比例"
-                value={savingValue}
-                accent={saving != null && saving > 0}
-              />
+              <CostMetric label="倍率区间" value={`${model.cheapest_multiplier ?? "—"} → ${model.dearest_multiplier ?? "—"}`} />
+              <CostMetric label="倍率可省比例" value={multSaving} accent={(model.multiplier_saving_vs_cheapest ?? 0) > 0} />
             </>
           )}
         </div>
 
         <div className="cost-account-list">
-          <div className="cost-label">账号明细</div>
+          <div className="cost-label">账号明细 · {model.share_basis === "tokens" ? "Token" : "成功请求"}占比</div>
           {model.accounts.map((account, index) => (
             <CostAccountRow
               key={account.account_id}
@@ -507,9 +491,12 @@ function ModelCostCard({
         </div>
       </div>
 
-      {showTokenFallbackNote && (
-        <p className="cost-footnote cost-token-note">未上报 Token，按请求数计占比</p>
-      )}
+      <p className="cost-footnote">
+        {model.call_requests > 0 && <span>按次可比 {model.call_comparable_requests.toLocaleString()} / {model.call_requests.toLocaleString()} 次　</span>}
+        {model.multiplier_requests > 0 && <span>倍率可比 {model.multiplier_comparable_requests.toLocaleString()} / {model.multiplier_requests.toLocaleString()} 次　</span>}
+        {missing > 0 && <span>缺少计价记录 {missing.toLocaleString()} 次　</span>}
+        {model.token_requests < model.requests && !isPerCall && <span>Token 上报不完整，按请求数计算占比。</span>}
+      </p>
     </article>
   );
 }
@@ -550,11 +537,11 @@ function CostAccountRow({
   if (account.call_cost != null) {
     priceDetailParts.push(`小计 ${account.call_cost}`);
   }
-  if (account.effective_multiplier != null) {
+  if (hasCallPrice && account.effective_multiplier != null) {
     priceDetailParts.push(`倍率 ${account.effective_multiplier}`);
   }
   if (!isPerCallModel || account.tokens > 0) {
-    priceDetailParts.push(`${account.tokens.toLocaleString()} Token`);
+    priceDetailParts.push(account.token_requests || account.tokens ? `${account.tokens.toLocaleString()} Token` : "用量未上报");
   }
   return (
     <div className="cost-account-row">
@@ -583,14 +570,14 @@ function CostAccountRow({
                   : undefined
               }
             >
-              {account.effective_call_price}/次
+              当前 {account.effective_call_price}/次
             </span>
             <span className="cost-account-tokens mono">{priceDetailParts.join(" · ")}</span>
           </>
         ) : (
           <>
-            <span className="mono">{account.effective_multiplier ?? "—"}</span>
-            <span className="cost-account-tokens mono">{account.tokens.toLocaleString()} Token</span>
+            <span className="mono">{account.effective_multiplier == null ? "暂无有效倍率" : `当前倍率 ${account.effective_multiplier}`}</span>
+            <span className="cost-account-tokens mono">{priceDetailParts.join(" · ")}</span>
           </>
         )}
       </div>

@@ -319,8 +319,7 @@ async fn sub2api_and_new_api_per_call_pricing_end_to_end_comparison() {
         "0.30/次 的期望流量份额必须高于 0.60/次：{t_sub2} vs {t_newapi}"
     );
 
-    // 4. 发送真实网关推理请求（包括切换演示：让一跳落到 0.30/次，再暂时把 Sub2 返一次 503 让一跳切换到 0.60/次），
-    //    验证请求记录与成本页按次价格对比与可再省比例计算。
+    // 4. 第一单有两档合格价格。停用低价目标后第二单只能使用 0.60。
     let gw_client = reqwest::Client::new();
     let r1 = gw_client
         .post(format!("{}/v1/chat/completions", akhub.base_url))
@@ -334,7 +333,7 @@ async fn sub2api_and_new_api_per_call_pricing_end_to_end_comparison() {
         .unwrap();
     assert_eq!(r1.status(), 200);
 
-    // 停用 Sub2API 账号发一次请求让流量走 0.60/次，再重新启用 Sub2API 账号，形成 0.30 + 0.60 的真实样本对比。
+    // 停用 Sub2API 账号后发第二单，随后恢复。
     client
         .patch(format!("{}/admin/api/accounts/{acc_sub2}", akhub.base_url))
         .header("x-akhub-csrf", "1")
@@ -423,10 +422,21 @@ async fn sub2api_and_new_api_per_call_pricing_end_to_end_comparison() {
         (total_cost - 0.9).abs() < 1e-6 || (total_cost - 1.2).abs() < 1e-6,
         "累计按次花费异常：{model_cost}"
     );
+    // 两单当时可选的最低价格之和为 0.90，第二单无法使用已经停用的目标。
+    assert_eq!(model_cost["call_comparable_requests"], 2);
+    let floors: Vec<_> = req_items
+        .iter()
+        .map(|r| r["cheapest_call_price"].as_str().unwrap())
+        .collect();
     assert!(
-        model_cost["saving_vs_cheapest"].as_f64().unwrap() > 0.0,
-        "走过 0.60/次 目标后按次可再省比例应大于 0：{model_cost}"
+        floors.contains(&"0.3") && floors.contains(&"0.6"),
+        "{floors:?}"
     );
+    if (total_cost - 0.9).abs() < 1e-6 {
+        assert_eq!(model_cost["saving_vs_cheapest"], Value::Null);
+    } else {
+        assert_eq!(model_cost["saving_vs_cheapest"], 0.25);
+    }
 
     // 5. 验证「同步按次价格」接口在上游改价后原地更新 `upstream_call_price`，以及备份导出/恢复保留按次单价。
     newapi.set_pricing(Some(json!({

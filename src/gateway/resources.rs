@@ -45,7 +45,7 @@ use crate::gateway::stream;
 use crate::health;
 use crate::security::redact::ErrorRedactor;
 use crate::security::url_guard::{self, UrlGuardError};
-use crate::storage::store::{RequestRecord, UpstreamResourceRow};
+use crate::storage::store::{AttemptRecord, RequestRecord, UpstreamResourceRow};
 use crate::upstream::{self, Endpoint, ResourceKind};
 
 /// 轻量化 JSON 轮询/查询/删除接口的上游超时。
@@ -361,7 +361,7 @@ impl DirectResourceProxy {
                     resource_id = row.resource_id,
                     "删除本地跨协议视频资源映射失败"
                 );
-                admission.settle(health::Outcome::Fault, None);
+                admission.settle(health::Outcome::Neutral, None);
                 record_resource_call(
                     &state,
                     &group.group.id,
@@ -369,12 +369,12 @@ impl DirectResourceProxy {
                     protocol,
                     logical_model.as_deref(),
                     Some(&target),
-                    Some(&upstream_cred),
+                    None,
                     &request_id,
                     request_bytes,
                     started_unix,
                     started,
-                    None,
+                    &ResourceTrace::default(),
                     ErrorCode::InternalError.status(),
                     Some(ErrorCode::InternalError),
                     stream::UsageBreakdown::default(),
@@ -388,7 +388,7 @@ impl DirectResourceProxy {
                 .with_request_id(request_id)
                 .into_response();
             }
-            admission.settle(health::Outcome::Success, None);
+            admission.settle(health::Outcome::Neutral, None);
             record_resource_call(
                 &state,
                 &group.group.id,
@@ -396,12 +396,12 @@ impl DirectResourceProxy {
                 protocol,
                 logical_model.as_deref(),
                 Some(&target),
-                Some(&upstream_cred),
+                None,
                 &request_id,
                 request_bytes,
                 started_unix,
                 started,
-                Some(StatusCode::OK.as_u16()),
+                &ResourceTrace::default(),
                 StatusCode::OK,
                 None,
                 stream::UsageBreakdown::default(),
@@ -425,11 +425,25 @@ impl DirectResourceProxy {
         if req.endpoint == Endpoint::MinimaxFileRetrieve
             && video_adapter == Some(VideoResourceMeta::ADAPTER_MINIMAX_TO_OPENAI)
         {
+            let mut trace = ResourceTrace::default();
+            let probe = probe_openai_video_download_url(
+                &state,
+                &target,
+                &upstream_cred,
+                &row.resource_id,
+                &mut trace,
+            )
+            .await;
             let download_url =
-                probe_openai_video_download_url(&state, &target, &upstream_cred, &row.resource_id)
-                    .await
-                    .unwrap_or_else(|| format!("/v1/videos/{}/content", row.resource_id));
-            admission.settle(health::Outcome::Success, None);
+                probe.unwrap_or_else(|| format!("/v1/videos/{}/content", row.resource_id));
+            admission.settle(
+                if trace.last_status().is_some_and(|s| s < 400) {
+                    health::Outcome::Success
+                } else {
+                    health::Outcome::Neutral
+                },
+                None,
+            );
             record_resource_call(
                 &state,
                 &group.group.id,
@@ -442,7 +456,7 @@ impl DirectResourceProxy {
                 request_bytes,
                 started_unix,
                 started,
-                Some(StatusCode::OK.as_u16()),
+                &trace,
                 StatusCode::OK,
                 None,
                 stream::UsageBreakdown::default(),
@@ -497,6 +511,7 @@ impl DirectResourceProxy {
             return state.runtime.track_response(resp);
         }
 
+        let mut trace = ResourceTrace::default();
         // 6. 构造防穿越且带白名单查询参数的上游 URL（`?key=` 强制剥离）。
         // 若资源由跨协议视频适配器创建，将轮询/删除/取消/下载路径、方法及鉴权端点动态映射到实际承接的上游协议。
         let encoded_mm_query = (req.endpoint == Endpoint::VideosRetrieve
@@ -524,7 +539,11 @@ impl DirectResourceProxy {
                 Some(VideoResourceMeta::ADAPTER_OPENAI_TO_ARK),
             ) => (
                 req.method.clone(),
-                Endpoint::ArkVideoTasksGet,
+                if req.endpoint == Endpoint::VideosDelete {
+                    Endpoint::ArkVideoTasksDelete
+                } else {
+                    Endpoint::ArkVideoTasksGet
+                },
                 false,
                 &row.resource_id,
                 "api/v3/contents/generations/tasks".to_string(),
@@ -545,7 +564,11 @@ impl DirectResourceProxy {
                 Some(VideoResourceMeta::ADAPTER_ARK_TO_OPENAI),
             ) => (
                 req.method.clone(),
-                Endpoint::VideosRetrieve,
+                if req.endpoint == Endpoint::ArkVideoTasksDelete {
+                    Endpoint::VideosDelete
+                } else {
+                    Endpoint::VideosRetrieve
+                },
                 false,
                 &row.resource_id,
                 "v1/videos".to_string(),
@@ -718,6 +741,7 @@ impl DirectResourceProxy {
         {
             let mut probe_headers = upstream_headers.clone();
             probe_headers.remove(header::CONTENT_TYPE);
+            trace.sent(Endpoint::ArkVideoTasksGet, true);
             let probe_res = client
                 .get(url.clone())
                 .headers(probe_headers)
@@ -742,7 +766,7 @@ impl DirectResourceProxy {
                         request_bytes,
                         started_unix,
                         started,
-                        None,
+                        &trace,
                         code.status(),
                         Some(code),
                         stream::UsageBreakdown::default(),
@@ -758,6 +782,7 @@ impl DirectResourceProxy {
                 }
             };
             let probe_status = probe_response.status();
+            trace.received(probe_status);
             let probe_headers = probe_response.headers().clone();
             let probe_bytes = match passthrough::read_upstream_body(
                 probe_response,
@@ -780,7 +805,7 @@ impl DirectResourceProxy {
                         request_bytes,
                         started_unix,
                         started,
-                        Some(probe_status.as_u16()),
+                        &trace,
                         ErrorCode::UpstreamProtocolError.status(),
                         Some(ErrorCode::UpstreamProtocolError),
                         stream::UsageBreakdown::default(),
@@ -814,7 +839,7 @@ impl DirectResourceProxy {
                     request_bytes,
                     started_unix,
                     started,
-                    Some(probe_status.as_u16()),
+                    &trace,
                     probe_status,
                     None,
                     stream::UsageBreakdown::default(),
@@ -861,7 +886,7 @@ impl DirectResourceProxy {
                     request_bytes,
                     started_unix,
                     started,
-                    Some(probe_status.as_u16()),
+                    &trace,
                     StatusCode::CONFLICT,
                     None,
                     stream::UsageBreakdown::default(),
@@ -892,6 +917,7 @@ impl DirectResourceProxy {
             builder = builder.body(body_bytes);
         }
 
+        trace.sent(effective_upstream_endpoint, true);
         let send_result = if req.binary_stream {
             tokio::time::timeout(STREAM_HEADER_TIMEOUT, builder.send())
                 .await
@@ -927,7 +953,7 @@ impl DirectResourceProxy {
                     request_bytes,
                     started_unix,
                     started,
-                    None,
+                    &trace,
                     code.status(),
                     Some(code),
                     stream::UsageBreakdown::default(),
@@ -943,8 +969,10 @@ impl DirectResourceProxy {
             }
         };
 
+        trace.received(response.status());
         if req.binary_stream {
             let resp = handle_binary_response(BinaryContext {
+                trace,
                 state: Arc::clone(&state),
                 group_id: group.group.id.clone(),
                 target,
@@ -966,6 +994,7 @@ impl DirectResourceProxy {
         }
 
         let resp = handle_json_response(JsonContext {
+            trace,
             state: Arc::clone(&state),
             group_id: group.group.id.clone(),
             row,
@@ -1003,6 +1032,7 @@ impl SendFail {
 }
 
 struct BinaryContext<'a> {
+    trace: ResourceTrace,
     state: SharedState,
     group_id: String,
     target: TargetView,
@@ -1020,7 +1050,7 @@ struct BinaryContext<'a> {
     response: reqwest::Response,
 }
 
-async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
+async fn handle_binary_response(mut ctx: BinaryContext<'_>) -> Response {
     let mut current_url = ctx.upstream_url;
     let mut response = ctx.response;
     let mut hops = 0usize;
@@ -1054,7 +1084,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                     ctx.request_bytes,
                     ctx.started_unix,
                     ctx.started,
-                    Some(status.as_u16()),
+                    &ctx.trace,
                     StatusCode::BAD_GATEWAY,
                     Some(ErrorCode::UpstreamProtocolError),
                     stream::UsageBreakdown::default(),
@@ -1086,7 +1116,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                     ctx.request_bytes,
                     ctx.started_unix,
                     ctx.started,
-                    Some(status.as_u16()),
+                    &ctx.trace,
                     status,
                     None,
                     stream::UsageBreakdown::default(),
@@ -1116,7 +1146,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                         ctx.request_bytes,
                         ctx.started_unix,
                         ctx.started,
-                        Some(status.as_u16()),
+                        &ctx.trace,
                         StatusCode::BAD_GATEWAY,
                         Some(ErrorCode::UpstreamProtocolError),
                         stream::UsageBreakdown::default(),
@@ -1133,6 +1163,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                 hops += 1;
                 let mut safe_headers = HeaderMap::new();
                 upstream::copy_range_headers(ctx.downstream_headers, &mut safe_headers);
+                ctx.trace.sent(ctx.endpoint, false);
                 let next_resp = tokio::time::timeout(
                     STREAM_HEADER_TIMEOUT,
                     ctx.state
@@ -1145,6 +1176,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                 .await;
                 match next_resp {
                     Ok(Ok(next)) => {
+                        ctx.trace.received(next.status());
                         current_url = redirect_url;
                         response = next;
                         continue;
@@ -1168,7 +1200,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                             ctx.request_bytes,
                             ctx.started_unix,
                             ctx.started,
-                            Some(status.as_u16()),
+                            &ctx.trace,
                             code.status(),
                             Some(code),
                             stream::UsageBreakdown::default(),
@@ -1193,7 +1225,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                             ctx.request_bytes,
                             ctx.started_unix,
                             ctx.started,
-                            Some(status.as_u16()),
+                            &ctx.trace,
                             ErrorCode::UpstreamTimeout.status(),
                             Some(ErrorCode::UpstreamTimeout),
                             stream::UsageBreakdown::default(),
@@ -1221,7 +1253,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                     ctx.request_bytes,
                     ctx.started_unix,
                     ctx.started,
-                    Some(status.as_u16()),
+                    &ctx.trace,
                     StatusCode::BAD_GATEWAY,
                     Some(ErrorCode::UpstreamProtocolError),
                     stream::UsageBreakdown::default(),
@@ -1264,7 +1296,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
                     ctx.request_bytes,
                     ctx.started_unix,
                     ctx.started,
-                    Some(upstream_status.as_u16()),
+                    &ctx.trace,
                     ErrorCode::UpstreamTimeout.status(),
                     Some(ErrorCode::UpstreamTimeout),
                     stream::UsageBreakdown::default(),
@@ -1294,7 +1326,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
             ctx.request_bytes,
             ctx.started_unix,
             ctx.started,
-            Some(upstream_status.as_u16()),
+            &ctx.trace,
             upstream_status,
             None,
             stream::UsageBreakdown::default(),
@@ -1336,6 +1368,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
         .and_then(|value| value.trim().parse::<u64>().ok());
 
     let mut guard = BinaryStreamGuard {
+        trace: ctx.trace,
         state: ctx.state,
         group_id: ctx.group_id,
         target: ctx.target,
@@ -1399,6 +1432,7 @@ async fn handle_binary_response(ctx: BinaryContext<'_>) -> Response {
 }
 
 struct BinaryStreamGuard {
+    trace: ResourceTrace,
     state: SharedState,
     group_id: String,
     target: TargetView,
@@ -1443,7 +1477,7 @@ impl BinaryStreamGuard {
             self.request_bytes,
             self.started_unix,
             self.started,
-            Some(self.upstream_status),
+            &self.trace,
             http_status,
             error_code,
             stream::UsageBreakdown::default(),
@@ -1468,6 +1502,7 @@ impl Drop for BinaryStreamGuard {
 }
 
 struct JsonContext {
+    trace: ResourceTrace,
     state: SharedState,
     group_id: String,
     row: UpstreamResourceRow,
@@ -1485,7 +1520,7 @@ struct JsonContext {
     response: reqwest::Response,
 }
 
-async fn handle_json_response(ctx: JsonContext) -> Response {
+async fn handle_json_response(mut ctx: JsonContext) -> Response {
     let upstream_status = ctx.response.status();
     let upstream_headers = ctx.response.headers().clone();
     let logical_model = (!ctx.row.logical_model.is_empty()).then(|| ctx.row.logical_model.clone());
@@ -1509,7 +1544,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                     ctx.request_bytes,
                     ctx.started_unix,
                     ctx.started,
-                    Some(upstream_status.as_u16()),
+                    &ctx.trace,
                     StatusCode::BAD_GATEWAY,
                     Some(ErrorCode::UpstreamProtocolError),
                     stream::UsageBreakdown::default(),
@@ -1583,7 +1618,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             ctx.request_bytes,
             ctx.started_unix,
             ctx.started,
-            Some(upstream_status.as_u16()),
+            &ctx.trace,
             upstream_status,
             None,
             stream::UsageBreakdown::default(),
@@ -1623,7 +1658,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
             ctx.request_bytes,
             ctx.started_unix,
             ctx.started,
-            Some(upstream_status.as_u16()),
+            &ctx.trace,
             upstream_status,
             None,
             stream::UsageBreakdown::default(),
@@ -1745,6 +1780,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         &ctx.target,
                         &ctx.credential,
                         &ctx.row.resource_id,
+                        &mut ctx.trace,
                     )
                     .await;
                 }
@@ -1829,7 +1865,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                             ctx.request_bytes,
                             ctx.started_unix,
                             ctx.started,
-                            Some(upstream_status.as_u16()),
+                            &ctx.trace,
                             ErrorCode::InternalError.status(),
                             Some(ErrorCode::InternalError),
                             usage,
@@ -1899,6 +1935,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
                         &ctx.target,
                         &ctx.credential,
                         upstream_vid,
+                        &mut ctx.trace,
                     )
                     .await
                     .or_else(|| Some(format!("/v1/videos/{upstream_vid}/content")))
@@ -1944,7 +1981,7 @@ async fn handle_json_response(ctx: JsonContext) -> Response {
         ctx.request_bytes,
         ctx.started_unix,
         ctx.started,
-        Some(upstream_status.as_u16()),
+        &ctx.trace,
         upstream_status,
         None,
         usage,
@@ -1982,6 +2019,129 @@ struct AdaptedContentContext<'a> {
     raw_query: Option<&'a str>,
 }
 
+impl AdaptedContentContext<'_> {
+    fn record(
+        &self,
+        trace: &ResourceTrace,
+        status: StatusCode,
+        code: Option<ErrorCode>,
+        streaming: bool,
+    ) {
+        record_resource_call(
+            &self.state,
+            &self.group_id,
+            self.endpoint,
+            self.protocol,
+            (!self.row.logical_model.is_empty()).then_some(self.row.logical_model.as_str()),
+            Some(&self.target),
+            Some(&self.credential),
+            &self.request_id,
+            0,
+            self.started_unix,
+            self.started,
+            trace,
+            status,
+            code,
+            stream::UsageBreakdown::default(),
+            streaming,
+        );
+    }
+
+    fn fail(self, trace: &ResourceTrace, code: ErrorCode, message: impl Into<String>) -> Response {
+        self.record(trace, code.status(), Some(code), false);
+        let outcome = if trace.steps.is_empty() {
+            health::Outcome::Neutral
+        } else {
+            health::Outcome::Fault
+        };
+        self.admission.settle(outcome, None);
+        GatewayError::new(code, message)
+            .with_protocol(self.protocol)
+            .with_request_id(self.request_id)
+            .into_response()
+    }
+
+    fn query_failed(
+        self,
+        trace: &ResourceTrace,
+        status: StatusCode,
+        code: Option<ErrorCode>,
+        payload: Value,
+    ) -> Response {
+        self.record(trace, status, code, false);
+        let outcome = if trace.steps.is_empty() {
+            health::Outcome::Neutral
+        } else if status.is_server_error() {
+            health::Outcome::Fault
+        } else {
+            health::Outcome::Success
+        };
+        self.admission.settle(outcome, None);
+        let redactor = ErrorRedactor::new(
+            &self.target.account.name,
+            &self.target.account.base_url,
+            self.credential.secret.as_ref(),
+        );
+        crate::gateway::error::upstream_response(
+            status,
+            self.protocol,
+            &self.request_id,
+            redactor.payload(&payload),
+        )
+    }
+
+    async fn download(
+        self,
+        mut trace: ResourceTrace,
+        url: Url,
+        headers: HeaderMap,
+        authenticated: bool,
+    ) -> Response {
+        let endpoint = if authenticated {
+            Endpoint::GeminiFiles
+        } else {
+            Endpoint::VideosContent
+        };
+        trace.sent(endpoint, authenticated);
+        let sent = tokio::time::timeout(
+            STREAM_HEADER_TIMEOUT,
+            self.state
+                .upstream
+                .http_for(self.target.account.allow_private_network)
+                .get(url.clone())
+                .headers(headers)
+                .send(),
+        )
+        .await
+        .map_err(|_| SendFail::Timeout)
+        .and_then(|r| r.map_err(SendFail::Reqwest));
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => return self.fail(&trace, error.error_code(), "获取上游视频内容失败"),
+        };
+        trace.received(response.status());
+        handle_binary_response(BinaryContext {
+            trace,
+            state: self.state,
+            group_id: self.group_id,
+            target: self.target,
+            credential: self.credential,
+            endpoint: self.endpoint,
+            protocol: self.protocol,
+            logical_model: (!self.row.logical_model.is_empty()).then_some(self.row.logical_model),
+            request_id: self.request_id,
+            request_bytes: 0,
+            started_unix: self.started_unix,
+            started: self.started,
+            admission: self.admission,
+            upstream_url: url,
+            downstream_headers: self.downstream_headers,
+            response,
+        })
+        .await
+    }
+}
+
 /// 判断两个 URL 是否严格同源（scheme + host + port 完全一致），用于防止鉴权头跨源泄露。
 fn is_same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
@@ -2003,12 +2163,14 @@ async fn fetch_adapted_task_json(
     ctx: &AdaptedContentContext<'_>,
     url: &Url,
     auth_endpoint: Endpoint,
-) -> Result<Value, (StatusCode, Value)> {
+    trace: &mut ResourceTrace,
+) -> Result<Value, (StatusCode, Option<ErrorCode>, Value)> {
     if let Err(error) =
         url_guard::assert_resolvable(url, ctx.target.account.allow_private_network).await
     {
         return Err((
             StatusCode::BAD_GATEWAY,
+            Some(ErrorCode::UpstreamProtocolError),
             json!({"error": {"message": format!("目标地址被安全策略拒绝：{error}")}}),
         ));
     }
@@ -2024,9 +2186,11 @@ async fn fetch_adapted_task_json(
     .map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Some(ErrorCode::InternalError),
             json!({"error": {"message": format!("构造上游查询请求头失败：{error}")}}),
         )
     })?;
+    trace.sent(auth_endpoint, true);
     let resp = ctx
         .state
         .upstream
@@ -2044,16 +2208,25 @@ async fn fetch_adapted_task_json(
             };
             (
                 status,
+                Some(SendFail::Reqwest(error).error_code()),
                 json!({"error": {"message": "查询上游视频下载地址失败"}}),
             )
         })?;
     let status = resp.status();
+    trace.received(status);
     let body = passthrough::read_upstream_body(resp, passthrough::MAX_UPSTREAM_BODY_BYTES)
         .await
         .unwrap_or_default();
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !status.is_success() {
-        return Err((status, parsed));
+        return Err((status, None, parsed));
+    }
+    if parsed.is_null() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Some(ErrorCode::UpstreamProtocolError),
+            json!({"error":{"message":"上游视频查询没有返回有效结果"}}),
+        ));
     }
     Ok(parsed)
 }
@@ -2064,7 +2237,7 @@ async fn fetch_adapted_task_json(
 /// 3. 其余公网 URL 返回 `302 Found` + `Location`（零双倍带宽）；
 /// 4. 内网 URL 在账号显式允许内网时脱鉴权头流式回落代取（支持 Range），否则按 SSRF 拒绝。
 async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Response {
-    let logical_model = (!ctx.row.logical_model.is_empty()).then(|| ctx.row.logical_model.clone());
+    let mut trace = ResourceTrace::default();
     let want_thumbnail = extract_query_param(ctx.raw_query, "variant")
         .is_some_and(|v| v.eq_ignore_ascii_case("thumbnail"));
     let adapter = ctx
@@ -2085,14 +2258,11 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     let base_parsed = match Url::parse(&ctx.target.account.base_url) {
         Ok(u) => u,
         Err(error) => {
-            ctx.admission.settle(health::Outcome::Neutral, None);
-            return GatewayError::new(
+            return ctx.fail(
+                &trace,
                 ErrorCode::InternalError,
                 format!("解析账号 Base URL 失败：{error}"),
-            )
-            .with_protocol(ctx.protocol)
-            .with_request_id(ctx.request_id)
-            .into_response();
+            );
         }
     };
 
@@ -2134,43 +2304,27 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     let task_url = match task_url {
         Ok(u) => u,
         Err(error) => {
-            ctx.admission.settle(health::Outcome::Neutral, None);
-            return GatewayError::new(
+            return ctx.fail(
+                &trace,
                 ErrorCode::InternalError,
                 format!("构造上游视频任务查询地址失败：{error}"),
-            )
-            .with_protocol(ctx.protocol)
-            .with_request_id(ctx.request_id)
-            .into_response();
+            );
         }
     };
 
+    // 只有实际发出请求才追加一次接口明细。后续准备失败时保留前一跳真实结果。
     if raw_url.is_none() {
         let mut meta_changed = false;
-        let query_fail = |ctx: AdaptedContentContext<'_>, status: StatusCode, payload: Value| {
-            ctx.admission.settle(
-                if status.is_server_error() {
-                    health::Outcome::Fault
-                } else {
-                    health::Outcome::Success
-                },
-                None,
-            );
-            let redactor = ErrorRedactor::new(
-                &ctx.target.account.name,
-                &ctx.target.account.base_url,
-                ctx.credential.secret.as_ref(),
-            );
-            crate::gateway::error::upstream_response(
-                status,
-                ctx.protocol,
-                &ctx.request_id,
-                redactor.payload(&payload),
-            )
-        };
         match adapter {
             VideoResourceMeta::ADAPTER_OPENAI_TO_ARK => {
-                match fetch_adapted_task_json(&ctx, &task_url, Endpoint::ArkVideoTasksGet).await {
+                match fetch_adapted_task_json(
+                    &ctx,
+                    &task_url,
+                    Endpoint::ArkVideoTasksGet,
+                    &mut trace,
+                )
+                .await
+                {
                     Ok(ark_json) => {
                         let (v_url, lf_url) = media::extract_ark_media_urls(&ark_json);
                         if v_url.is_some() {
@@ -2189,13 +2343,20 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                             meta.video_url.clone()
                         };
                     }
-                    Err((status, payload)) => return query_fail(ctx, status, payload),
+                    Err((status, code, payload)) => {
+                        return ctx.query_failed(&trace, status, code, payload);
+                    }
                 }
             }
             VideoResourceMeta::ADAPTER_OPENAI_TO_MINIMAX => {
                 if meta.file_id.is_none() {
-                    match fetch_adapted_task_json(&ctx, &task_url, Endpoint::MinimaxVideoQuery)
-                        .await
+                    match fetch_adapted_task_json(
+                        &ctx,
+                        &task_url,
+                        Endpoint::MinimaxVideoQuery,
+                        &mut trace,
+                    )
+                    .await
                     {
                         Ok(mm_json) => {
                             if let Some(fid) = media::extract_minimax_file_id(&mm_json) {
@@ -2203,7 +2364,9 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                                 meta_changed = true;
                             }
                         }
-                        Err((status, payload)) => return query_fail(ctx, status, payload),
+                        Err((status, code, payload)) => {
+                            return ctx.query_failed(&trace, status, code, payload);
+                        }
                     }
                 }
                 if let Some(fid) = meta.file_id.clone() {
@@ -2219,6 +2382,7 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                                 &ctx,
                                 &file_url,
                                 Endpoint::MinimaxFileRetrieve,
+                                &mut trace,
                             )
                             .await
                             {
@@ -2231,34 +2395,37 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                                     }
                                     raw_url = meta.video_url.clone();
                                 }
-                                Err((status, payload)) => return query_fail(ctx, status, payload),
+                                Err((status, code, payload)) => {
+                                    return ctx.query_failed(&trace, status, code, payload);
+                                }
                             }
                         }
                         Err(error) => {
-                            ctx.admission.settle(health::Outcome::Neutral, None);
-                            return GatewayError::new(
+                            return ctx.fail(
+                                &trace,
                                 ErrorCode::InternalError,
                                 format!("构造 MiniMax 文件检索地址失败：{error}"),
-                            )
-                            .with_protocol(ctx.protocol)
-                            .with_request_id(ctx.request_id)
-                            .into_response();
+                            );
                         }
                     }
                 }
             }
             VideoResourceMeta::ADAPTER_OPENAI_TO_GEMINI_VEO => {
                 if meta.operation_name.as_deref().is_none_or(str::is_empty) {
-                    ctx.admission.settle(health::Outcome::Fault, None);
-                    return GatewayError::new(
+                    return ctx.fail(
+                        &trace,
                         ErrorCode::UpstreamProtocolError,
                         "Gemini Veo 视频定位记录缺少原始 operation name",
-                    )
-                    .with_protocol(ctx.protocol)
-                    .with_request_id(ctx.request_id)
-                    .into_response();
+                    );
                 }
-                match fetch_adapted_task_json(&ctx, &task_url, Endpoint::GeminiOperations).await {
+                match fetch_adapted_task_json(
+                    &ctx,
+                    &task_url,
+                    Endpoint::GeminiOperations,
+                    &mut trace,
+                )
+                .await
+                {
                     Ok(op_json) => {
                         if let Some(uri) = media::extract_gemini_veo_video_uri(&op_json) {
                             meta.video_url = Some(uri);
@@ -2266,7 +2433,9 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                         }
                         raw_url = meta.video_url.clone();
                     }
-                    Err((status, payload)) => return query_fail(ctx, status, payload),
+                    Err((status, code, payload)) => {
+                        return ctx.query_failed(&trace, status, code, payload);
+                    }
                 }
             }
             _ => {}
@@ -2288,25 +2457,13 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     }
 
     let Some(raw_media_url) = raw_url else {
-        ctx.admission.settle(health::Outcome::Success, None);
-        record_resource_call(
-            &ctx.state,
-            &ctx.group_id,
-            ctx.endpoint,
-            ctx.protocol,
-            logical_model.as_deref(),
-            Some(&ctx.target),
-            Some(&ctx.credential),
-            &ctx.request_id,
-            0,
-            ctx.started_unix,
-            ctx.started,
-            Some(StatusCode::NOT_FOUND.as_u16()),
+        ctx.record(
+            &trace,
             StatusCode::NOT_FOUND,
             Some(ErrorCode::ResourceNotFound),
-            stream::UsageBreakdown::default(),
             false,
         );
+        ctx.admission.settle(health::Outcome::Success, None);
         return GatewayError::new(
             ErrorCode::ResourceNotFound,
             "视频任务尚未完成或未提供可下载的视频地址",
@@ -2319,14 +2476,11 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
     let media_url = match resolve_redirect_url(&task_url, &raw_media_url) {
         Ok(u) => u,
         Err(reason) => {
-            ctx.admission.settle(health::Outcome::Fault, None);
-            return GatewayError::new(
+            return ctx.fail(
+                &trace,
                 ErrorCode::UpstreamProtocolError,
                 format!("上游视频下载地址不合法：{reason}"),
-            )
-            .with_protocol(ctx.protocol)
-            .with_request_id(ctx.request_id)
-            .into_response();
+            );
         }
     };
 
@@ -2338,14 +2492,11 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
         if let Err(error) =
             url_guard::assert_resolvable(&media_url, ctx.target.account.allow_private_network).await
         {
-            ctx.admission.settle(health::Outcome::Fault, None);
-            return GatewayError::new(
+            return ctx.fail(
+                &trace,
                 ErrorCode::UpstreamProtocolError,
                 format!("上游视频下载地址被安全策略拒绝：{error}"),
-            )
-            .with_protocol(ctx.protocol)
-            .with_request_id(ctx.request_id)
-            .into_response();
+            );
         }
         let mut auth_headers = match upstream::build_headers(
             Endpoint::GeminiOperations,
@@ -2354,92 +2505,28 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
         ) {
             Ok(h) => h,
             Err(error) => {
-                ctx.admission.settle(health::Outcome::Neutral, None);
-                return GatewayError::new(
+                return ctx.fail(
+                    &trace,
                     ErrorCode::InternalError,
                     format!("构造 Gemini 下载请求头失败：{error}"),
-                )
-                .with_protocol(ctx.protocol)
-                .with_request_id(ctx.request_id)
-                .into_response();
+                );
             }
         };
         auth_headers.remove(header::CONTENT_TYPE);
         upstream::copy_range_headers(ctx.downstream_headers, &mut auth_headers);
-        let fetch = tokio::time::timeout(
-            STREAM_HEADER_TIMEOUT,
-            ctx.state
-                .upstream
-                .http_for(ctx.target.account.allow_private_network)
-                .get(media_url.clone())
-                .headers(auth_headers)
-                .send(),
-        )
-        .await;
-        return match fetch {
-            Ok(Ok(response)) => {
-                handle_binary_response(BinaryContext {
-                    state: ctx.state,
-                    group_id: ctx.group_id,
-                    target: ctx.target,
-                    credential: ctx.credential,
-                    endpoint: ctx.endpoint,
-                    protocol: ctx.protocol,
-                    logical_model,
-                    request_id: ctx.request_id,
-                    request_bytes: 0,
-                    started_unix: ctx.started_unix,
-                    started: ctx.started,
-                    admission: ctx.admission,
-                    upstream_url: media_url,
-                    downstream_headers: ctx.downstream_headers,
-                    response,
-                })
-                .await
-            }
-            Ok(Err(error)) => {
-                ctx.admission.settle(health::Outcome::Fault, None);
-                let code = if error.is_timeout() {
-                    ErrorCode::UpstreamTimeout
-                } else {
-                    ErrorCode::UpstreamExhausted
-                };
-                GatewayError::new(code, "流式获取 Gemini 视频内容失败")
-                    .with_protocol(ctx.protocol)
-                    .with_request_id(ctx.request_id)
-                    .into_response()
-            }
-            Err(_) => {
-                ctx.admission.settle(health::Outcome::Fault, None);
-                GatewayError::new(ErrorCode::UpstreamTimeout, "流式获取 Gemini 视频内容超时")
-                    .with_protocol(ctx.protocol)
-                    .with_request_id(ctx.request_id)
-                    .into_response()
-            }
-        };
+        return ctx.download(trace, media_url, auth_headers, true).await;
     }
 
     match url_guard::assert_resolvable(&media_url, false).await {
         Ok(()) => {
-            // 公网视频地址：直接返回 302 + Location 给客户端（零双倍带宽）。
-            ctx.admission.settle(health::Outcome::Success, None);
-            record_resource_call(
-                &ctx.state,
-                &ctx.group_id,
-                ctx.endpoint,
-                ctx.protocol,
-                logical_model.as_deref(),
-                Some(&ctx.target),
-                Some(&ctx.credential),
-                &ctx.request_id,
-                0,
-                ctx.started_unix,
-                ctx.started,
-                Some(StatusCode::FOUND.as_u16()),
-                StatusCode::FOUND,
+            ctx.record(&trace, StatusCode::FOUND, None, true);
+            ctx.admission.settle(
+                if trace.steps.is_empty() {
+                    health::Outcome::Neutral
+                } else {
+                    health::Outcome::Success
+                },
                 None,
-                stream::UsageBreakdown::default(),
-                true,
             );
             Response::builder()
                 .status(StatusCode::FOUND)
@@ -2450,71 +2537,15 @@ async fn handle_adapted_video_content(ctx: AdaptedContentContext<'_>) -> Respons
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }
         Err(UrlGuardError::BlockedAddress(_)) if ctx.target.account.allow_private_network => {
-            // 内网视频地址且账号允许内网：脱鉴权头流式回落代取，透传 Range 头。
             let mut safe_headers = HeaderMap::new();
             upstream::copy_range_headers(ctx.downstream_headers, &mut safe_headers);
-            let fetch = tokio::time::timeout(
-                STREAM_HEADER_TIMEOUT,
-                ctx.state
-                    .upstream
-                    .http_for(true)
-                    .get(media_url.clone())
-                    .headers(safe_headers)
-                    .send(),
-            )
-            .await;
-            match fetch {
-                Ok(Ok(response)) => {
-                    handle_binary_response(BinaryContext {
-                        state: ctx.state,
-                        group_id: ctx.group_id,
-                        target: ctx.target,
-                        credential: ctx.credential,
-                        endpoint: ctx.endpoint,
-                        protocol: ctx.protocol,
-                        logical_model,
-                        request_id: ctx.request_id,
-                        request_bytes: 0,
-                        started_unix: ctx.started_unix,
-                        started: ctx.started,
-                        admission: ctx.admission,
-                        upstream_url: media_url,
-                        downstream_headers: ctx.downstream_headers,
-                        response,
-                    })
-                    .await
-                }
-                Ok(Err(error)) => {
-                    ctx.admission.settle(health::Outcome::Fault, None);
-                    let code = if error.is_timeout() {
-                        ErrorCode::UpstreamTimeout
-                    } else {
-                        ErrorCode::UpstreamExhausted
-                    };
-                    GatewayError::new(code, "回落流式获取视频内容失败")
-                        .with_protocol(ctx.protocol)
-                        .with_request_id(ctx.request_id)
-                        .into_response()
-                }
-                Err(_) => {
-                    ctx.admission.settle(health::Outcome::Fault, None);
-                    GatewayError::new(ErrorCode::UpstreamTimeout, "回落流式获取视频内容超时")
-                        .with_protocol(ctx.protocol)
-                        .with_request_id(ctx.request_id)
-                        .into_response()
-                }
-            }
+            ctx.download(trace, media_url, safe_headers, false).await
         }
-        Err(_) => {
-            ctx.admission.settle(health::Outcome::Fault, None);
-            GatewayError::new(
-                ErrorCode::UpstreamProtocolError,
-                "上游视频下载地址被安全策略拒绝",
-            )
-            .with_protocol(ctx.protocol)
-            .with_request_id(ctx.request_id)
-            .into_response()
-        }
+        Err(_) => ctx.fail(
+            &trace,
+            ErrorCode::UpstreamProtocolError,
+            "上游视频下载地址被安全策略拒绝",
+        ),
     }
 }
 
@@ -2526,6 +2557,7 @@ async fn probe_openai_video_download_url(
     target: &TargetView,
     credential: &Arc<crate::credential::Credential>,
     video_id: &str,
+    trace: &mut ResourceTrace,
 ) -> Option<String> {
     let fallback = format!("/v1/videos/{video_id}/content");
     let url = upstream::build_dynamic_url(
@@ -2549,7 +2581,8 @@ async fn probe_openai_video_download_url(
         return Some(fallback);
     };
     headers.remove(header::CONTENT_TYPE);
-    let resp = state
+    trace.sent(Endpoint::VideosContent, true);
+    let resp = match state
         .upstream
         .http_for(target.account.allow_private_network)
         .get(url.clone())
@@ -2557,7 +2590,14 @@ async fn probe_openai_video_download_url(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            trace.failed(SendFail::Reqwest(error).error_code());
+            return None;
+        }
+    };
+    trace.received(resp.status());
     if is_redirect_status(resp.status())
         && let Some(raw_loc) = resp
             .headers()
@@ -2768,7 +2808,7 @@ async fn list_resources(
         0,
         started_unix,
         started,
-        None,
+        &ResourceTrace::default(),
         StatusCode::OK,
         None,
         stream::UsageBreakdown::default(),
@@ -2872,6 +2912,8 @@ async fn forward_single_account_list(
         };
     upstream_headers.remove(header::CONTENT_TYPE);
 
+    let mut trace = ResourceTrace::default();
+    trace.sent(endpoint, true);
     let response = match state
         .upstream
         .http_for(target.account.allow_private_network)
@@ -2901,7 +2943,7 @@ async fn forward_single_account_list(
                 0,
                 started_unix,
                 started,
-                None,
+                &trace,
                 code.status(),
                 Some(code),
                 stream::UsageBreakdown::default(),
@@ -2917,6 +2959,7 @@ async fn forward_single_account_list(
         }
     };
 
+    trace.received(response.status());
     let upstream_status = response.status();
     let upstream_headers = response.headers().clone();
     let bytes =
@@ -2937,7 +2980,7 @@ async fn forward_single_account_list(
                     0,
                     started_unix,
                     started,
-                    Some(upstream_status.as_u16()),
+                    &trace,
                     StatusCode::BAD_GATEWAY,
                     Some(ErrorCode::UpstreamProtocolError),
                     stream::UsageBreakdown::default(),
@@ -2971,7 +3014,7 @@ async fn forward_single_account_list(
         0,
         started_unix,
         started,
-        Some(upstream_status.as_u16()),
+        &trace,
         upstream_status,
         None,
         stream::UsageBreakdown::default(),
@@ -3307,7 +3350,7 @@ fn missing_resource(
         0,
         started_unix,
         started,
-        None,
+        &ResourceTrace::default(),
         ErrorCode::ResourceNotFound.status(),
         Some(ErrorCode::ResourceNotFound),
         stream::UsageBreakdown::default(),
@@ -3322,8 +3365,100 @@ fn missing_resource(
     .into_response()
 }
 
+/// 固定资源只选择一次目标，但同一目标可先查任务、再取文件。
+/// 分别保留实际发送的接口与响应，不从下游 HTTP 状态推断上游结果。
+#[derive(Default)]
+pub(super) struct ResourceTrace {
+    steps: Vec<ResourceStep>,
+}
+
+struct ResourceStep {
+    endpoint: Endpoint,
+    started: Instant,
+    status: Option<u16>,
+    authenticated: bool,
+    error: Option<ErrorCode>,
+}
+
+impl ResourceTrace {
+    pub(super) fn poll(endpoint: Endpoint, started: Instant, status: Option<u16>) -> Self {
+        Self {
+            steps: vec![ResourceStep {
+                endpoint,
+                started,
+                status,
+                authenticated: true,
+                error: None,
+            }],
+        }
+    }
+
+    fn sent(&mut self, endpoint: Endpoint, authenticated: bool) {
+        self.steps.push(ResourceStep {
+            endpoint,
+            started: Instant::now(),
+            status: None,
+            error: None,
+            authenticated,
+        });
+    }
+
+    fn received(&mut self, status: StatusCode) {
+        self.steps.last_mut().expect("响应对应已发出的请求").status = Some(status.as_u16());
+    }
+
+    fn failed(&mut self, error: ErrorCode) {
+        self.steps.last_mut().expect("错误对应已发出的请求").error = Some(error);
+    }
+
+    fn last_status(&self) -> Option<u16> {
+        self.steps.last().and_then(|s| s.status)
+    }
+
+    fn attach(&self, record: &mut RequestRecord, started: Instant, finished: Instant) {
+        for (index, step) in self.steps.iter().enumerate() {
+            let next = self.steps.get(index + 1);
+            let last = next.is_none();
+            let error = step.error.map(ErrorCode::as_str).or(if last {
+                record.error_code.as_deref()
+            } else {
+                None
+            });
+            let status = step.status.map(i64::from);
+            let outcome = match error {
+                Some(CLIENT_GONE) => CLIENT_GONE,
+                Some(_) => "failed",
+                None if status.is_some_and(|s| (200..400).contains(&s))
+                    && (!last || (200..400).contains(&record.http_status)) =>
+                {
+                    "ok"
+                }
+                _ => "failed",
+            };
+            let end = next.map_or(finished, |s| s.started);
+            record.attempts_detail.push(AttemptRecord {
+                seq: index as i64 + 1,
+                target_id: record.target_id.clone(),
+                account_id: record.account_id.clone(),
+                upstream_model: record.upstream_model.clone(),
+                endpoint: Some(step.endpoint.as_str().to_string()),
+                started_at: record.started_at
+                    + step.started.saturating_duration_since(started).as_secs() as i64,
+                duration_ms: end.saturating_duration_since(step.started).as_millis() as i64,
+                outcome: outcome.into(),
+                error_code: error.map(str::to_string),
+                upstream_status: status,
+                effort: None,
+                counts_against_budget: false,
+                key_id: record.key_id.clone().filter(|_| step.authenticated),
+                key_label: record.key_label.clone().filter(|_| step.authenticated),
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn record_resource_call(
+pub(super) fn record_resource_call(
     state: &SharedState,
     group_id: &str,
     endpoint: Endpoint,
@@ -3335,7 +3470,7 @@ fn record_resource_call(
     request_bytes: usize,
     started_unix: i64,
     started: Instant,
-    upstream_status: Option<u16>,
+    trace: &ResourceTrace,
     http_status: StatusCode,
     error_code: Option<ErrorCode>,
     usage: stream::UsageBreakdown,
@@ -3353,7 +3488,7 @@ fn record_resource_call(
         request_bytes,
         started_unix,
         started,
-        upstream_status,
+        trace,
         http_status,
         error_code.map(ErrorCode::as_str),
         usage,
@@ -3374,16 +3509,18 @@ fn record_resource_call_raw_code(
     request_bytes: usize,
     started_unix: i64,
     started: Instant,
-    upstream_status: Option<u16>,
+    trace: &ResourceTrace,
     http_status: StatusCode,
     error_code: Option<&str>,
     usage: stream::UsageBreakdown,
     streaming: bool,
 ) {
-    state.recorder.record(RequestRecord {
+    let finished = Instant::now();
+    let credential = credential.filter(|_| trace.steps.iter().any(|s| s.authenticated));
+    let mut record = RequestRecord {
         request_id: request_id.to_string(),
         started_at: started_unix,
-        duration_ms: started.elapsed().as_millis() as i64,
+        duration_ms: finished.saturating_duration_since(started).as_millis() as i64,
         protocol,
         streaming,
         group_id: Some(group_id.to_string()),
@@ -3392,7 +3529,7 @@ fn record_resource_call_raw_code(
         account_id: target.map(|t| t.account.id.clone()),
         upstream_model: target.map(|t| t.target.upstream_model.clone()),
         request_bytes: request_bytes as i64,
-        upstream_status: upstream_status.map(i64::from),
+        upstream_status: trace.last_status().map(i64::from),
         http_status: http_status.as_u16() as i64,
         error_code: error_code.map(str::to_string),
         endpoint: Some(endpoint.as_str().to_string()),
@@ -3403,7 +3540,7 @@ fn record_resource_call_raw_code(
         effective_call_price: None,
         cheapest_call_price: None,
         dearest_call_price: None,
-        attempts: 1,
+        attempts: i64::from(!trace.steps.is_empty()),
         queued_ms: 0,
         sticky_hit: false,
         sticky_kept: None,
@@ -3427,7 +3564,9 @@ fn record_resource_call_raw_code(
         key_label: credential.map(|k| k.label.clone()),
         effort_retries: 0,
         attempts_detail: Vec::new(),
-    });
+    };
+    trace.attach(&mut record, started, finished);
+    state.recorder.record(record);
 }
 
 // =============================================================================

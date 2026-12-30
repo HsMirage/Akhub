@@ -1,6 +1,7 @@
 //! SQLite 持久层：连接池、结构初始化与仓储访问。
 
 pub mod config;
+mod cost_days;
 pub mod store;
 
 use std::path::Path;

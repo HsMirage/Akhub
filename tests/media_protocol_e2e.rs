@@ -424,6 +424,20 @@ async fn images_to_chat_adapter_handles_json_sse_multipart_edits_and_async() {
         before_poll,
         "合成异步任务轮询不应再打上游"
     );
+    hub.state.recorder.flush().await;
+    let replay = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("images_tasks"))
+        .unwrap();
+    assert!(replay.account_id.is_some(), "保留原任务归属");
+    assert_eq!(replay.attempts, 0);
+    assert!(replay.attempts_detail.is_empty());
+    assert!(replay.upstream_status.is_none());
 }
 
 /// 3. 对话 → 生图适配（ChatToImages）：仅对显式声明 `chat_to_images` 的模型生效，
@@ -885,6 +899,24 @@ async fn openai_videos_to_ark_full_lifecycle_and_paid_safety() {
     assert_eq!(del.json::<Value>().await.unwrap()["deleted"], true);
 
     // 5f. 504 计费创建单次防重：绝不故障转移到 backup 账号
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(30, 0).await.unwrap();
+    let del = rows
+        .iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_delete"))
+        .unwrap();
+    assert_eq!(
+        del.attempts_detail[0].endpoint.as_deref(),
+        Some("ark_video_tasks_delete")
+    );
+    let download = rows
+        .iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_content") && r.http_status == 200)
+        .unwrap();
+    assert!(
+        download.attempts_detail.last().unwrap().key_id.is_none(),
+        "脱鉴权获取视频不能把凭据记在该跳上"
+    );
     let t504 = client()
         .post(format!("{}/v1/videos", hub.base_url))
         .bearer_auth(&hub.key)
@@ -1875,6 +1907,40 @@ async fn openai_videos_adapt_to_minimax_create_poll_content_delete_and_no_504_fa
     );
 
     // 11d. DELETE /v1/videos/{id} 清理本地定位表，后续轮询返回 404。
+    let before_repeat = mm_seen.lock().unwrap().len();
+    let cached = no_redirect_client()
+        .get(format!("{}/v1/videos/mm-adapted-1/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), StatusCode::FOUND);
+    assert_eq!(mm_seen.lock().unwrap().len(), before_repeat);
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(20, 0).await.unwrap();
+    let redirects = rows
+        .iter()
+        .filter(|r| r.endpoint.as_deref() == Some("videos_content"))
+        .collect::<Vec<_>>();
+    assert_eq!(redirects.len(), 2);
+    let poll_record = rows
+        .iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_retrieve"))
+        .unwrap();
+    assert_eq!(
+        poll_record.attempts_detail[0].endpoint.as_deref(),
+        Some("minimax_video_query")
+    );
+    assert!(redirects.iter().any(|r| r.attempts == 1
+        && r.upstream_status == Some(200)
+        && r.attempts_detail.len() == 1
+        && r.attempts_detail[0].endpoint.as_deref() == Some("minimax_file_retrieve")));
+    assert!(
+        redirects.iter().any(|r| r.attempts == 0
+            && r.upstream_status.is_none()
+            && r.attempts_detail.is_empty())
+    );
+
     let deleted = client()
         .delete(format!("{}/v1/videos/mm-adapted-1", hub.base_url))
         .bearer_auth(&hub.key)
@@ -1891,6 +1957,20 @@ async fn openai_videos_adapt_to_minimax_create_poll_content_delete_and_no_504_fa
         .await
         .unwrap();
     assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    hub.state.recorder.flush().await;
+    let deletion = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_delete"))
+        .unwrap();
+    assert_eq!(deletion.attempts, 0);
+    assert!(deletion.attempts_detail.is_empty());
+    assert!(deletion.upstream_status.is_none());
+    assert!(deletion.key_id.is_none());
 
     // 11e. 非幂等创建 504 不得换号重发。
     let (fail_url, _) = MockUpstream::spawn(|_| StatusCode::GATEWAY_TIMEOUT.into_response()).await;
@@ -2040,6 +2120,24 @@ async fn minimax_video_adapts_to_openai_videos_create_query_and_file_retrieve() 
         file.json::<Value>().await.unwrap()["file"]["download_url"],
         "https://1.1.1.1/oai-for-mm.mp4"
     );
+    hub.state.recorder.flush().await;
+    let probe = hub
+        .state
+        .store
+        .list_request_records(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.endpoint.as_deref() == Some("minimax_file_retrieve"))
+        .unwrap();
+    assert_eq!(probe.http_status, 200);
+    assert_eq!(probe.upstream_status, Some(302));
+    assert_eq!(probe.attempts, 1);
+    assert_eq!(probe.attempts_detail[0].upstream_status, Some(302));
+    assert_eq!(
+        probe.attempts_detail[0].endpoint.as_deref(),
+        Some("videos_content")
+    );
 
     let content = no_redirect_client()
         .get(format!("{}/v1/videos/vid_mm_src_1/content", hub.base_url))
@@ -2168,6 +2266,15 @@ async fn openai_videos_adapt_to_gemini_veo_create_poll_content_and_delete() {
         .unwrap();
     assert_eq!(content.status(), StatusCode::OK);
     assert_eq!(content.bytes().await.unwrap().as_ref(), b"FAKE-MP4-BYTES");
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(20, 0).await.unwrap();
+    let read = rows
+        .iter()
+        .find(|r| r.endpoint.as_deref() == Some("videos_content"))
+        .unwrap();
+    let last = read.attempts_detail.last().unwrap();
+    assert_eq!(last.endpoint.as_deref(), Some("gemini_files"));
+    assert!(last.key_id.is_some());
 
     let del = client()
         .delete(format!("{}/v1/videos/{vid}", hub.base_url))
@@ -2460,5 +2567,174 @@ async fn minimax_base_resp_error_is_redacted_before_returning() {
     assert!(
         !msg.contains("key-mm-redact-acct"),
         "upstream secret leaked in MiniMax error message: {msg}"
+    );
+}
+
+/// 使用实际的资源入口，核对每个投递阶段。每个样本都使用新账号，避免故障冷却串扰。
+async fn recorded_video_download(
+    base: &str,
+    meta: Value,
+    expected: StatusCode,
+) -> akhub::storage::store::RequestRecord {
+    let hub = spawn_akhub().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "adapter",
+            base,
+            Protocol::OpenAiChat,
+            "movie",
+            "movie-up",
+            50,
+        )
+        .media_capabilities([MediaCapability::MinimaxVideo]),
+    )
+    .await;
+    let now = akhub::storage::now_unix();
+    hub.state
+        .store
+        .upsert_upstream_resource(&akhub::storage::store::UpstreamResourceRow {
+            group_id: hub.group_id.clone(),
+            kind: "video".into(),
+            resource_id: "vid_77".into(),
+            account_id: wired.account_id.clone(),
+            target_id: wired.target_id,
+            key_digest: String::new(),
+            logical_model: "movie".into(),
+            upstream_model: "movie-up".into(),
+            protocol: "openai_chat".into(),
+            endpoint: "videos_create".into(),
+            meta_json: Some(meta.to_string()),
+            created_at: now,
+            expires_at: now + 3600,
+        })
+        .await
+        .unwrap();
+    let reply = no_redirect_client()
+        .get(format!("{}/v1/videos/vid_77/content", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), expected);
+    let _ = reply.bytes().await;
+    hub.state.recorder.flush().await;
+    let mut rows = hub.state.store.list_request_records(10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1, "每次下载应只产生一条请求记录");
+    let record = rows.pop().unwrap();
+    assert_eq!(record.endpoint.as_deref(), Some("videos_content"));
+    assert_eq!(
+        record.account_id.as_deref(),
+        Some(wired.account_id.as_str())
+    );
+    assert_eq!(record.http_status, i64::from(expected.as_u16()));
+    record
+}
+
+#[tokio::test]
+async fn video_download_retains_real_query_and_failed_file_retrieval() {
+    let (base, seen) = MockUpstream::spawn(|req| match req.path.as_str() {
+        "/v1/query/video_generation" => {
+            axum::Json(json!({"status":"Success","file_id":"file-77"})).into_response()
+        }
+        "/v1/files/retrieve" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error":{"message":"later"}})),
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+    let r = recorded_video_download(
+        &base,
+        json!({"upstream_adapter":"openai_videos_to_minimax"}),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(r.attempts, 1, "两个接口仍属于一个固定目标");
+    assert_eq!(r.upstream_status, Some(503));
+    let steps = r.attempts_detail;
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].seq, 1);
+    assert_eq!(steps[0].endpoint.as_deref(), Some("minimax_video_query"));
+    assert_eq!(steps[0].upstream_status, Some(200));
+    assert_eq!(steps[0].outcome, "ok");
+    assert_eq!(steps[1].seq, 2);
+    assert_eq!(steps[1].endpoint.as_deref(), Some("minimax_file_retrieve"));
+    assert_eq!(steps[1].upstream_status, Some(503));
+    assert_eq!(steps[1].outcome, "failed");
+    assert!(r.key_id.is_some());
+    assert!(steps.iter().all(|s| s.key_id == r.key_id));
+}
+
+#[tokio::test]
+async fn video_download_separates_local_rejection_from_real_connection_failure() {
+    let (base, seen) = MockUpstream::spawn(|_| StatusCode::NOT_FOUND.into_response()).await;
+    let r = recorded_video_download(
+        &base,
+        json!({"upstream_adapter":"openai_videos_to_minimax","video_url":"invalid:location"}),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(r.attempts, 0);
+    assert!(r.key_id.is_none() && r.upstream_status.is_none() && r.attempts_detail.is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let offline = format!("http://{}", socket.local_addr().unwrap());
+    drop(socket);
+    let r = recorded_video_download(
+        &offline,
+        json!({"upstream_adapter":"openai_videos_to_minimax"}),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(r.attempts, 1);
+    assert_eq!(r.error_code.as_deref(), Some("upstream_exhausted"));
+    assert_eq!(r.attempts_detail.len(), 1);
+    assert_eq!(
+        r.attempts_detail[0].endpoint.as_deref(),
+        Some("minimax_video_query")
+    );
+    assert!(r.upstream_status.is_none() && r.attempts_detail[0].upstream_status.is_none());
+    assert!(r.key_id.is_some());
+    let r=recorded_video_download(
+        &offline,json!({
+            "upstream_adapter":"openai_videos_to_gemini_veo",
+            "operation_name":"operations/demo","video_url":format!("{offline}/v1beta/files/demo:download")
+        }),StatusCode::SERVICE_UNAVAILABLE
+    ).await;
+    assert_eq!(r.attempts, 1);
+    assert_eq!(r.error_code.as_deref(), Some("upstream_exhausted"));
+    assert!(r.upstream_status.is_none());
+    assert_eq!(
+        r.attempts_detail[0].endpoint.as_deref(),
+        Some("gemini_files")
+    );
+    assert!(r.attempts_detail[0].key_id.is_some());
+}
+
+#[tokio::test]
+async fn video_download_keeps_upstream_status_on_invalid_media_url() {
+    let (base, seen) = MockUpstream::spawn(|_| {
+        axum::Json(json!({
+            "file":{"file_id":"x","download_url":"invalid:location"}
+        }))
+        .into_response()
+    })
+    .await;
+    let r = recorded_video_download(
+        &base,
+        json!({"upstream_adapter":"openai_videos_to_minimax","file_id":"x"}),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(r.attempts, 1);
+    assert_eq!(r.upstream_status, Some(200));
+    assert_eq!(r.error_code.as_deref(), Some("upstream_protocol_error"));
+    assert_eq!(
+        r.attempts_detail[0].endpoint.as_deref(),
+        Some("minimax_file_retrieve")
     );
 }

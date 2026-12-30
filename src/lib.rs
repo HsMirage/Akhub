@@ -9,6 +9,7 @@ pub mod auth;
 pub mod balance;
 pub mod capability;
 pub mod config;
+mod cost;
 pub mod credential;
 pub mod discovery;
 pub mod domain;

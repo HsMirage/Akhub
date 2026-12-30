@@ -20,7 +20,7 @@ pub const MAX_RESPONSE_STATE_BODY: usize = 8 * 1024 * 1024;
 ///
 /// 用一次 [`format!`] 拼进各条聚合查询：`sqlx::query` 只接受字面量 SQL，而
 /// 拼接进去的只有这个常量，不含任何外部输入。
-const SUCCESS: &str = "http_status >= 200 AND http_status < 300 AND error_code IS NULL";
+pub(super) const SUCCESS: &str = "http_status >= 200 AND http_status < 300 AND error_code IS NULL";
 /// 恢复账号 Key 池，返回每个账号第一把 Key 的密文（供写回镜像用）。
 ///
 /// 两条路径：
@@ -119,6 +119,7 @@ pub struct Store {
     pool: SqlitePool,
     /// 专用只读池：隔离大窗口聚合/分页读，避免挤占落盘与配置写连接。
     reader: SqlitePool,
+    pub(super) cost_days: std::sync::Arc<tokio::sync::Mutex<super::cost_days::CostDays>>,
 }
 
 fn new_id(prefix: &str) -> String {
@@ -130,6 +131,7 @@ impl Store {
         Self {
             reader: pool.clone(),
             pool,
+            cost_days: Default::default(),
         }
     }
 
@@ -137,6 +139,7 @@ impl Store {
         Self {
             pool: writer,
             reader,
+            cost_days: Default::default(),
         }
     }
 
@@ -817,7 +820,8 @@ impl Store {
         })
     }
 
-    /// 该账号各逻辑模型最近一段时间内的请求次数（§16.3 的取消勾选警告）。
+    /// 取消勾选前统计所有实际投递，包括固定账号的资源轮询。即使不计入模型
+    /// 成本，停用账号仍可能影响这些请求。本地回放未发往上游，不触发警告。
     pub async fn recent_request_counts_by_account(
         &self,
         account_id: &str,
@@ -825,7 +829,9 @@ impl Store {
     ) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query(
             "SELECT logical_model, COUNT(*) AS calls FROM request_records
-             WHERE account_id = ? AND started_at >= ? GROUP BY logical_model",
+             WHERE account_id = ? AND started_at >= ? AND logical_model IS NOT NULL
+               AND attempts > 0
+             GROUP BY logical_model",
         )
         .bind(account_id)
         .bind(since)
@@ -844,11 +850,13 @@ impl Store {
             return Ok(());
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut replaced = false;
         for record in records {
             // 绝大多数记录都是全新的 request_id：先走 INSERT OR IGNORE，只有撞主键覆写时才
             // 替换主行并清理旧尝试明细，避免每条新请求白做一次 request_attempts DELETE 查找。
             let inserted = Self::exec_request_record_insert(&mut tx, false, record).await?;
             if inserted == 0 {
+                replaced = true;
                 Self::exec_request_record_insert(&mut tx, true, record).await?;
                 sqlx::query("DELETE FROM request_attempts WHERE request_id = ?")
                     .bind(&record.request_id)
@@ -882,6 +890,10 @@ impl Store {
                 .await?;
             }
         }
+        // 先使旧缓存失效并持锁到提交完成。失败时最多重算，不会将已生效的
+        // 数据库变更与失效前的日汇总混读。
+        let mut history = self.cost_days.lock().await;
+        history.written(records, replaced);
         tx.commit().await?;
         Ok(())
     }
@@ -1234,229 +1246,12 @@ impl Store {
         }
         delete_attempts.execute(&mut *tx).await?;
         let affected = delete_records.execute(&mut *tx).await?.rows_affected();
+        let mut history = self.cost_days.lock().await;
+        if affected > 0 {
+            history.pruned(older_than);
+        }
         tx.commit().await?;
         Ok(affected)
-    }
-
-    /// 成本页聚合（§6.8）：按"逻辑模型 + 账号"统计成功的请求数与 Token 用量。
-    ///
-    /// 只统计成功请求（2xx 且无错误码）：失败请求没有产生任何上游消耗，
-    /// 把它算进流量占比会扭曲加权倍率。聚合在 SQL 里完成，成本页不拉明细行。
-    ///
-    /// Token 口径说明：`request_records` 有意不存正文与 usage（§6.6），所以
-    /// 这里的 Token 用量以响应侧上报的输出 Token 之和为准——它已经随健康
-    /// 评分进入内存，但按元数据表可得的口径只有请求数。Token 列当前恒为 0，
-    /// 前端在缺 Token 时退化为按请求数占比展示，绝不虚构 token 数。
-    /// 一次 SQL 扫描同时聚合成本页的账号用量、倍率样本与按次价格样本，将大窗口（本月 30 天）I/O 减半。
-    pub async fn cost_summary(
-        &self,
-        since: i64,
-    ) -> Result<(
-        Vec<CostUsageRow>,
-        Vec<CostSampleRow>,
-        Vec<CostCallSampleRow>,
-    )> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT group_id, logical_model, account_id, effective_multiplier, effective_call_price,
-                    COUNT(*) AS requests,
-                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
-                    MIN(cheapest_multiplier) AS cheapest,
-                    MAX(dearest_multiplier) AS dearest,
-                    MIN(cheapest_call_price) AS cheapest_call,
-                    MAX(dearest_call_price) AS dearest_call
-             FROM request_records
-             WHERE started_at >= ? AND {SUCCESS}
-               AND group_id IS NOT NULL AND logical_model IS NOT NULL
-             GROUP BY group_id, logical_model, account_id, effective_multiplier, effective_call_price"
-        )))
-        .bind(since)
-        .fetch_all(&self.reader)
-        .await?;
-
-        #[derive(Default)]
-        struct SampleAcc {
-            requests: i64,
-            cheapest: Option<i64>,
-            dearest: Option<i64>,
-        }
-
-        #[derive(Default)]
-        struct UsageAcc {
-            requests: i64,
-            tokens: i64,
-            call_requests: i64,
-            call_cost_raw: i128,
-        }
-
-        let mut usage_map: std::collections::BTreeMap<(String, String, String), UsageAcc> =
-            std::collections::BTreeMap::new();
-        let mut sample_map: std::collections::BTreeMap<(String, String, i64), SampleAcc> =
-            std::collections::BTreeMap::new();
-        let mut call_sample_map: std::collections::BTreeMap<(String, String, i64), SampleAcc> =
-            std::collections::BTreeMap::new();
-
-        for row in &rows {
-            let group_id: String = row.try_get("group_id")?;
-            let logical_model: String = row.try_get("logical_model")?;
-            let account_id: Option<String> = row.try_get("account_id")?;
-            let effective_multiplier: Option<i64> = row.try_get("effective_multiplier")?;
-            let effective_call_price: Option<i64> = row.try_get("effective_call_price")?;
-            let requests: i64 = row.try_get("requests")?;
-            let tokens: i64 = row.try_get::<Option<i64>, _>("tokens")?.unwrap_or(0);
-            let cheapest: Option<i64> = row.try_get("cheapest")?;
-            let dearest: Option<i64> = row.try_get("dearest")?;
-            let cheapest_call: Option<i64> = row.try_get("cheapest_call")?;
-            let dearest_call: Option<i64> = row.try_get("dearest_call")?;
-
-            if let Some(account_id) = account_id {
-                let entry = usage_map
-                    .entry((group_id.clone(), logical_model.clone(), account_id))
-                    .or_default();
-                entry.requests += requests;
-                entry.tokens += tokens;
-                if let Some(raw_call) = effective_call_price {
-                    entry.call_requests += requests;
-                    entry.call_cost_raw += i128::from(raw_call) * i128::from(requests);
-                }
-            }
-            if let Some(raw_multiplier) = effective_multiplier {
-                let entry = sample_map
-                    .entry((group_id.clone(), logical_model.clone(), raw_multiplier))
-                    .or_default();
-                entry.requests += requests;
-                if let Some(c) = cheapest {
-                    entry.cheapest = Some(entry.cheapest.map_or(c, |prev| prev.min(c)));
-                }
-                if let Some(d) = dearest {
-                    entry.dearest = Some(entry.dearest.map_or(d, |prev| prev.max(d)));
-                }
-            }
-            if let Some(raw_call) = effective_call_price {
-                let entry = call_sample_map
-                    .entry((group_id, logical_model, raw_call))
-                    .or_default();
-                entry.requests += requests;
-                if let Some(c) = cheapest_call {
-                    entry.cheapest = Some(entry.cheapest.map_or(c, |prev| prev.min(c)));
-                }
-                if let Some(d) = dearest_call {
-                    entry.dearest = Some(entry.dearest.map_or(d, |prev| prev.max(d)));
-                }
-            }
-        }
-
-        let usage = usage_map
-            .into_iter()
-            .map(
-                |((group_id, logical_model, account_id), acc)| CostUsageRow {
-                    group_id,
-                    logical_model,
-                    account_id,
-                    requests: acc.requests,
-                    tokens: acc.tokens,
-                    call_requests: acc.call_requests,
-                    call_cost_raw: acc.call_cost_raw,
-                },
-            )
-            .collect();
-        let samples = sample_map
-            .into_iter()
-            .map(|((group_id, logical_model, raw), acc)| CostSampleRow {
-                group_id,
-                logical_model,
-                effective_multiplier: Multiplier::from_raw(raw),
-                requests: acc.requests,
-                cheapest_available: acc.cheapest.map(Multiplier::from_raw),
-                dearest_available: acc.dearest.map(Multiplier::from_raw),
-            })
-            .collect();
-        let call_samples = call_sample_map
-            .into_iter()
-            .map(|((group_id, logical_model, raw), acc)| CostCallSampleRow {
-                group_id,
-                logical_model,
-                effective_call_price: Multiplier::from_raw(raw),
-                requests: acc.requests,
-                cheapest_available: acc.cheapest.map(Multiplier::from_raw),
-                dearest_available: acc.dearest.map(Multiplier::from_raw),
-            })
-            .collect();
-        Ok((usage, samples, call_samples))
-    }
-
-    pub async fn cost_usage(&self, since: i64) -> Result<Vec<CostUsageRow>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT group_id, logical_model, account_id, COUNT(*) AS requests,
-                    SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
-                    SUM(CASE WHEN effective_call_price IS NOT NULL THEN 1 ELSE 0 END) AS call_requests,
-                    SUM(COALESCE(effective_call_price, 0)) AS call_cost_raw
-             FROM request_records
-             WHERE started_at >= ? AND {SUCCESS}
-               AND group_id IS NOT NULL AND logical_model IS NOT NULL
-               AND account_id IS NOT NULL
-             GROUP BY group_id, logical_model, account_id"
-        )))
-        .bind(since)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(CostUsageRow {
-                    group_id: row.try_get("group_id")?,
-                    logical_model: row.try_get("logical_model")?,
-                    account_id: row.try_get("account_id")?,
-                    requests: row.try_get::<i64, _>("requests")?,
-                    // 上游没上报 usage 的历史记录按 0 计，前端在整段区间都没有
-                    // Token 时退化为请求数口径，绝不虚构 token 数（§6.8）。
-                    tokens: row.try_get::<Option<i64>, _>("tokens")?.unwrap_or(0),
-                    call_requests: row.try_get::<Option<i64>, _>("call_requests")?.unwrap_or(0),
-                    call_cost_raw: i128::from(
-                        row.try_get::<Option<i64>, _>("call_cost_raw")?.unwrap_or(0),
-                    ),
-                })
-            })
-            .collect()
-    }
-
-    /// 同一统计区间内的加权倍率素材：该区间每个成功请求的有效倍率样本。
-    ///
-    /// 加权均倍率必须按请求级样本平均，而不是按账号倍率平均——后者会被
-    /// 流量占比扭曲（§6.8 的口径要求）。SQL 聚合给出 (模型, 倍率, 次数)。
-    pub async fn cost_multiplier_samples(&self, since: i64) -> Result<Vec<CostSampleRow>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            // `cheapest_multiplier` / `dearest_multiplier` 是**请求发生时**同一逻辑模型
-            // 内最便宜/最贵合格目标的倍率，§11.6 记它就是为了给成本页当反事实基准：
-            // 只从"实际用过的倍率"里取 min 会系统性偏低——流量从没落到最便宜的那个
-            // 目标上时，算出来的"还能再省多少"就是 0，而真实优化空间大于 0（§6.8）。
-            "SELECT group_id, logical_model, effective_multiplier, COUNT(*) AS requests,
-                    MIN(cheapest_multiplier) AS cheapest, MAX(dearest_multiplier) AS dearest
-             FROM request_records
-             WHERE started_at >= ? AND {SUCCESS}
-               AND group_id IS NOT NULL AND logical_model IS NOT NULL
-               AND effective_multiplier IS NOT NULL
-             GROUP BY group_id, logical_model, effective_multiplier"
-        )))
-        .bind(since)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(CostSampleRow {
-                    group_id: row.try_get("group_id")?,
-                    logical_model: row.try_get("logical_model")?,
-                    effective_multiplier: Multiplier::from_raw(
-                        row.try_get("effective_multiplier")?,
-                    ),
-                    requests: row.try_get::<i64, _>("requests")?,
-                    cheapest_available: row
-                        .try_get::<Option<i64>, _>("cheapest")?
-                        .map(Multiplier::from_raw),
-                    dearest_available: row
-                        .try_get::<Option<i64>, _>("dearest")?
-                        .map(Multiplier::from_raw),
-                })
-            })
-            .collect()
     }
 
     // ------------------------------------------------------------ 配置备份
@@ -2795,7 +2590,7 @@ pub struct AttemptRecord {
     pub endpoint: Option<String>,
     pub started_at: i64,
     pub duration_ms: i64,
-    /// `ok` / `failed` / `missing_endpoint` / `opaque_rejection` /
+    /// `ok` / `failed` / `client_gone` / `missing_endpoint` / `opaque_rejection` /
     /// `content_filtered` / `effort_exhausted` / `effort_retry`。
     pub outcome: String,
     pub error_code: Option<String>,
@@ -3091,49 +2886,6 @@ pub struct AuditEntry {
     pub action: String,
     pub object: String,
     pub result: String,
-}
-
-/// 成本页的一行流量聚合：某分组某逻辑模型在某账号上的成功请求数（§6.8）。
-#[derive(Debug, Clone)]
-pub struct CostUsageRow {
-    pub group_id: String,
-    pub logical_model: String,
-    pub account_id: String,
-    pub requests: i64,
-    /// request_records 不存 usage，恒为 0；留作阶段 5C 的分钟聚合接入口。
-    pub tokens: i64,
-    /// 该账号在该逻辑模型上按次计费的成功请求数。
-    pub call_requests: i64,
-    /// 该账号在该逻辑模型上累计按次花费（定点 10^6 原值之和）。
-    pub call_cost_raw: i128,
-}
-
-/// 成本页的一行倍率样本：某分组某逻辑模型在某个有效倍率上的请求次数。
-/// 加权均倍率按请求级样本平均，而不是按账号倍率平均（§6.8 口径）。
-#[derive(Debug, Clone)]
-pub struct CostSampleRow {
-    pub group_id: String,
-    pub logical_model: String,
-    pub effective_multiplier: Multiplier,
-    pub requests: i64,
-    /// 这批请求发生时，同一逻辑模型内**最便宜合格目标**的有效倍率（§11.6）。
-    ///
-    /// 成本页的「还能再省多少」必须用它做基准，而不是从"实际用过的倍率"里取
-    /// min——流量从没落到最便宜那个目标上时，后者算出的节省恒为 0。
-    pub cheapest_available: Option<Multiplier>,
-    /// 同上，最贵合格目标的倍率。
-    pub dearest_available: Option<Multiplier>,
-}
-
-/// 成本页的一行按次价格样本：某分组某逻辑模型在某个有效按次价上的请求次数。
-#[derive(Debug, Clone)]
-pub struct CostCallSampleRow {
-    pub group_id: String,
-    pub logical_model: String,
-    pub effective_call_price: Multiplier,
-    pub requests: i64,
-    pub cheapest_available: Option<Multiplier>,
-    pub dearest_available: Option<Multiplier>,
 }
 
 /// 校准助手的一条对账记录（§6.8）。
@@ -3745,7 +3497,7 @@ mod tests {
                 quota_status: None,
                 filter_summary: None,
                 filter_details: None,
-                selected_layer: None,
+                selected_layer: Some(50),
                 key_id: None,
                 key_label: None,
                 effort_retries: 0,
@@ -3778,12 +3530,12 @@ mod tests {
         assert_eq!(trend.iter().map(|p| p.success).sum::<i64>(), 1);
 
         // 成本口径：中断的请求没有产生可归因的消耗，不得进流量占比。
-        let usage = store.cost_usage(0).await.unwrap();
-        assert_eq!(usage.len(), 1);
-        assert_eq!(usage[0].requests, 1);
-        let samples = store.cost_multiplier_samples(0).await.unwrap();
-        assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].requests, 1);
+        let summary = store.cost_summary(0, 2_000).await.unwrap();
+        assert_eq!(summary.models.len(), 1);
+        let model = summary.models.values().next().unwrap();
+        assert_eq!(model.requests, 1);
+        assert_eq!(model.multiplier.requests, 1);
+        assert_eq!(model.accounts.len(), 1);
     }
 
     #[tokio::test]

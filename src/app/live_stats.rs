@@ -8,7 +8,8 @@
 //! - 最近错误只保留 RECENT_ERRORS 条；
 //! - 其余全是定长计数器，按天滚动。
 
-use std::collections::{HashMap, VecDeque};
+use crate::cost::CostSummary;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::storage::store::{RequestRecord, percentile};
@@ -35,31 +36,6 @@ pub struct LiveError {
     pub error_code: Option<String>,
 }
 
-/// 一个（分组, 逻辑模型）的当日用量。
-#[derive(Debug, Clone, Default)]
-pub struct LiveModelUsage {
-    pub requests: i64,
-    pub tokens: i64,
-    /// 账号 ID → （请求数, token 数, 按次请求数, 按次累计花费定点原值）。
-    pub per_account: HashMap<String, (i64, i64, i64, i128)>,
-}
-
-/// 一个（分组, 逻辑模型）的倍率与按次价格样本：定点原值 → 请求数。
-#[derive(Debug, Clone, Default)]
-pub struct LiveMultiplierSample {
-    pub by_multiplier: HashMap<i64, i64>,
-    pub by_call_price: HashMap<i64, i64>,
-    pub cheapest_call: Option<i64>,
-    pub dearest_call: Option<i64>,
-}
-
-/// 当日成本快照（一次加锁同时取出用量与倍率样本）。
-#[derive(Debug, Clone)]
-pub struct LiveCostSnapshot {
-    pub usage: HashMap<(String, String), LiveModelUsage>,
-    pub samples: HashMap<(String, String), LiveMultiplierSample>,
-}
-
 #[derive(Debug, Default)]
 struct Inner {
     /// 当前统计的自然日（unix 秒的日起点）；跨天自动清零。
@@ -72,8 +48,7 @@ struct Inner {
     tokens: i64,
     latencies: VecDeque<i64>,
     recent_errors: VecDeque<LiveError>,
-    usage: HashMap<(String, String), LiveModelUsage>,
-    samples: HashMap<(String, String), LiveMultiplierSample>,
+    cost: CostSummary,
     /// 小时桶：(bucket_start, 请求数, 成功数, 客户端断开数)。
     buckets: VecDeque<(i64, i64, i64, i64)>,
 }
@@ -161,56 +136,8 @@ impl LiveStats {
                 inner.buckets.pop_front();
             }
         }
-        if let (Some(group), Some(model)) = (&record.group_id, &record.logical_model) {
-            let key = (group.clone(), model.clone());
-            let usage = inner.usage.entry(key.clone()).or_default();
-            usage.requests += 1;
-            usage.tokens += tokens;
-            if let Some(account) = &record.account_id {
-                let entry = usage.per_account.entry(account.clone()).or_default();
-                entry.0 += 1;
-                entry.1 += tokens;
-                if success && let Some(call_price) = record.effective_call_price {
-                    entry.2 += 1;
-                    entry.3 += i128::from(call_price.raw());
-                }
-            }
-            // 与读库路径的口径一致：只有成功请求的有效倍率与按次价格进样本，
-            // 失败请求不参与加权均倍率/均单次价（§6.8、§11.6）。
-            if success {
-                if let Some(multiplier) = record.effective_multiplier {
-                    inner
-                        .samples
-                        .entry(key.clone())
-                        .or_default()
-                        .by_multiplier
-                        .entry(multiplier.raw())
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
-                }
-                if let Some(call_price) = record.effective_call_price {
-                    let sample = inner.samples.entry(key).or_default();
-                    sample
-                        .by_call_price
-                        .entry(call_price.raw())
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
-                    if let Some(c) = record.cheapest_call_price {
-                        sample.cheapest_call = Some(
-                            sample
-                                .cheapest_call
-                                .map_or(c.raw(), |prev| prev.min(c.raw())),
-                        );
-                    }
-                    if let Some(d) = record.dearest_call_price {
-                        sample.dearest_call = Some(
-                            sample
-                                .dearest_call
-                                .map_or(d.raw(), |prev| prev.max(d.raw())),
-                        );
-                    }
-                }
-            }
+        if success {
+            inner.cost.record_success(record);
         }
     }
 
@@ -262,28 +189,11 @@ impl LiveStats {
         }
     }
 
-    /// 一次加锁同时取出当日用量与倍率样本，避免两次加锁并消除跨午夜不一致窗口。
-    pub fn cost_snapshot(&self, now: i64) -> LiveCostSnapshot {
+    /// 当日成功用量与价格统计，起点与数据在同一把锁下获取。
+    pub(crate) fn cost_snapshot(&self, now: i64) -> (i64, CostSummary) {
         let mut inner = crate::sync::lock(&self.inner);
         inner.roll_day(now);
-        LiveCostSnapshot {
-            usage: inner.usage.clone(),
-            samples: inner.samples.clone(),
-        }
-    }
-
-    /// 当日每个（分组, 逻辑模型）的用量，供成本页使用。
-    pub fn usage(&self, now: i64) -> HashMap<(String, String), LiveModelUsage> {
-        let mut inner = crate::sync::lock(&self.inner);
-        inner.roll_day(now);
-        inner.usage.clone()
-    }
-
-    /// 当日每个（分组, 逻辑模型）的倍率样本。
-    pub fn samples(&self, now: i64) -> HashMap<(String, String), LiveMultiplierSample> {
-        let mut inner = crate::sync::lock(&self.inner);
-        inner.roll_day(now);
-        inner.samples.clone()
+        (inner.day_start, inner.cost.clone())
     }
 
     /// 清空（恢复备份后调用：账号与模型可能整批换了）。

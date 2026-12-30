@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
+import { checkReporting } from "./reporting.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
@@ -83,6 +84,7 @@ try {
   });
   assert.equal(inference.status(), 200, "测试模型必须能通过真实网关调用");
   await page.reload();
+  await checkReporting(page, base, directory);
   for (const route of ["overview", "groups", "accounts", "targets", "requests", "cost", "settings"]) {
     await page.goto(`${base}/admin#/${route}`);
     await page.locator(".nav-item").first().waitFor();

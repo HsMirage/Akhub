@@ -7290,501 +7290,197 @@ pub async fn clear_key_faults(
 
 // ------------------------------------------------- 成本页与校准（§6.8）
 
-/// 成本统计区间（§6.7 设置页口径之外的简单约定）：
-/// `day` 当天 / `month` 本月。成本页不提供更细的自定义区间。
+/// 近 24 小时或本月（UTC）。无明细模式始终只提供当日内存数据。
 #[derive(Deserialize)]
 pub struct CostQuery {
-    pub period: Option<String>,
+    #[serde(default)]
+    period: crate::app::cost_cache::Period,
 }
 
-/// 成本页数据（§6.8）：以逻辑模型为单位组织，绝不跨模型加总。
-///
-/// 倍率是折扣不是价格：`倍率 × token` 只在同一逻辑模型内部与真实花销成正比。
-/// 全局区域只显示不失真的量——请求总数与各账号占比。
+/// 只在相同分组、模型与计费类型内比较价格，跨模型仅汇总用量。
 pub async fn cost(
     State(state): State<SharedState>,
     _: Admin,
     Query(query): Query<CostQuery>,
 ) -> AdminResult<Json<Value>> {
+    use crate::app::cost_cache::Snapshot;
     let now = crate::storage::now_unix();
-    let since = match query.period.as_deref() {
-        Some("month") => {
-            // 本月起点：以 UTC 0 点为界，粗粒度即可，成本页是诊断视图不是账单。
-            let days = OffsetDateTime::from_unix_timestamp(now)
-                .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-                .day();
-            now - (i64::from(days) - 1) * 86_400
-        }
-        // 默认按天。
-        _ => now - 86_400,
-    };
-
-    // 保留期为 0 时明细不落库，成本口径改从内存汇总取（§24.2）。
-    // 内存只覆盖当日，所以这种情况下即使请求的是"本月"也只能给当日数据，
-    // 响应里用 `retention_off` 明确标注，不让前端把当日当本月。
     let retention_off = state.settings.get().retention_days == 0;
-    let period_key = match query.period.as_deref() {
-        Some("month") => "month",
-        _ => "day",
-    };
-    let (usage, samples, call_samples) = if retention_off {
-        let live_cost = state.runtime.live.cost_snapshot(now);
-        let live_usage = live_cost.usage;
-        let live_samples = live_cost.samples;
-        let mut usage: Vec<crate::storage::store::CostUsageRow> = live_usage
-            .iter()
-            .flat_map(|((group_id, logical_model), entry)| {
-                entry.per_account.iter().map(
-                    move |(account_id, (requests, tokens, call_requests, call_cost_raw))| {
-                        crate::storage::store::CostUsageRow {
-                            group_id: group_id.clone(),
-                            logical_model: logical_model.clone(),
-                            account_id: account_id.clone(),
-                            requests: *requests,
-                            tokens: *tokens,
-                            call_requests: *call_requests,
-                            call_cost_raw: *call_cost_raw,
-                        }
-                    },
-                )
-            })
-            .collect();
-        usage.sort_by(|a, b| {
-            (&a.group_id, &a.logical_model, &a.account_id).cmp(&(
-                &b.group_id,
-                &b.logical_model,
-                &b.account_id,
-            ))
-        });
-        let mut samples: Vec<crate::storage::store::CostSampleRow> = live_samples
-            .iter()
-            .flat_map(|((group_id, logical_model), entry)| {
-                entry.by_multiplier.iter().map(move |(raw, requests)| {
-                    crate::storage::store::CostSampleRow {
-                        group_id: group_id.clone(),
-                        logical_model: logical_model.clone(),
-                        effective_multiplier: Multiplier::from_raw(*raw),
-                        requests: *requests,
-                        cheapest_available: None,
-                        dearest_available: None,
-                    }
-                })
-            })
-            .collect();
-        samples.sort_by(|a, b| {
-            (&a.group_id, &a.logical_model, a.effective_multiplier.raw()).cmp(&(
-                &b.group_id,
-                &b.logical_model,
-                b.effective_multiplier.raw(),
-            ))
-        });
-        let mut call_samples: Vec<crate::storage::store::CostCallSampleRow> = live_samples
-            .iter()
-            .flat_map(|((group_id, logical_model), entry)| {
-                let cheapest = entry.cheapest_call.map(Multiplier::from_raw);
-                let dearest = entry.dearest_call.map(Multiplier::from_raw);
-                entry.by_call_price.iter().map(move |(raw, requests)| {
-                    crate::storage::store::CostCallSampleRow {
-                        group_id: group_id.clone(),
-                        logical_model: logical_model.clone(),
-                        effective_call_price: Multiplier::from_raw(*raw),
-                        requests: *requests,
-                        cheapest_available: cheapest,
-                        dearest_available: dearest,
-                    }
-                })
-            })
-            .collect();
-        call_samples.sort_by(|a, b| {
-            (&a.group_id, &a.logical_model, a.effective_call_price.raw()).cmp(&(
-                &b.group_id,
-                &b.logical_model,
-                b.effective_call_price.raw(),
-            ))
-        });
-        (usage, samples, call_samples)
+    let Snapshot {
+        since,
+        until,
+        summary,
+    } = if retention_off {
+        let (since, data) = state.runtime.live.cost_snapshot(now);
+        Snapshot {
+            since,
+            until: now,
+            summary: Arc::new(data),
+        }
     } else {
         state
             .cost_cache
-            .get_or_load(period_key, || state.store.cost_summary(since))
+            .get_or_load(query.period, now, |since, until| {
+                state.store.cost_summary(since, until)
+            })
             .await
             .map_err(AdminError::internal)?
     };
+
     let config = state.config.current();
     let multiplier_view = state.runtime.multipliers.view();
-
-    #[derive(Clone, Copy)]
-    struct ConfiguredCallPrice {
-        enabled: bool,
-        base: Multiplier,
-        effective: Multiplier,
-        source: &'static str,
-    }
-
-    // 预索引当前配置下各 `(group_id, logical_model, account_id)` 的实时按次价格
-    //（同账号挂载多个上游别名目标时，启用中的目标优先于已停用目标，同为启用时取较低有效单价），
-    // 以及每个 `(group_id, logical_model)` 当前全部合格目标的最便宜/最贵按次单价。
-    let mut configured_call_by_target: HashMap<(String, String, String), ConfiguredCallPrice> =
-        HashMap::new();
-    let mut configured_call_bounds: HashMap<(String, String), (Multiplier, Multiplier)> =
-        HashMap::new();
-    for group in &config.groups {
-        let limit = group.group.multiplier_limit;
-        for (model_name, model_view) in &group.models {
-            for target in &model_view.targets {
-                let Some((base_price, src)) = target.base_call_price() else {
-                    continue;
-                };
-                let eff_res = multiplier_view.effective(&target.account, limit, now);
-                let eff_call = base_price.mul_ceil(eff_res.value);
-                let enabled = target.account.enabled && target.target.enabled;
-                let key = (
-                    group.group.id.clone(),
-                    model_name.clone(),
-                    target.account.id.clone(),
-                );
-                let replace = match configured_call_by_target.get(&key) {
-                    None => true,
-                    Some(prev) => {
-                        (enabled && !prev.enabled)
-                            || (enabled == prev.enabled && eff_call < prev.effective)
-                    }
-                };
-                if replace {
-                    configured_call_by_target.insert(
-                        key,
-                        ConfiguredCallPrice {
-                            enabled,
-                            base: base_price,
-                            effective: eff_call,
-                            source: src.as_str(),
-                        },
-                    );
-                }
-                if enabled
-                    && !target.account.is_backup
-                    && eff_res.status.is_usable()
-                    && eff_res.value <= limit
-                {
-                    configured_call_bounds
-                        .entry((group.group.id.clone(), model_name.clone()))
-                        .and_modify(|(min_p, max_p)| {
-                            *min_p = (*min_p).min(eff_call);
-                            *max_p = (*max_p).max(eff_call);
-                        })
-                        .or_insert((eff_call, eff_call));
-                }
-            }
-        }
-    }
-
-    // 账号名与有效倍率从全量账号表解析：零目标或未分配账号不再被误标为"（已删除账号）"。
     let all_accounts = state
         .store
         .list_accounts()
         .await
         .map_err(AdminError::internal)?;
-    let accounts: HashMap<&str, &Account> = all_accounts
-        .iter()
-        .map(|account| (account.id.as_str(), account))
-        .collect();
+    let accounts: HashMap<&str, &Account> =
+        all_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+    let account_name = |id: &str| {
+        accounts
+            .get(id)
+            .map(|a| a.name.as_str())
+            .unwrap_or("（已删除账号）")
+    };
 
-    struct AccountCostEntry {
-        name: String,
-        account_id: String,
-        requests: i64,
-        tokens: i64,
-        multiplier: Option<Multiplier>,
-        base_call_price: Option<Multiplier>,
-        effective_call_price: Option<Multiplier>,
-        call_price_source: Option<&'static str>,
-        call_requests: i64,
-        call_cost_raw: i128,
-    }
-
-    // (group, model) → per-model 视图。请求级倍率与按次价格样本分别折叠成按请求次数加权的均值。
-    #[derive(Default)]
-    struct ModelCost {
-        requests: i64,
-        tokens: i64,
-        per_account: Vec<AccountCostEntry>,
-        weighted_sum: i128,
-        weighted_count: i64,
-        cheapest: Option<Multiplier>,
-        dearest: Option<Multiplier>,
-        call_weighted_sum: i128,
-        call_weighted_count: i64,
-        cheapest_call: Option<Multiplier>,
-        dearest_call: Option<Multiplier>,
-    }
-    let mut models: std::collections::BTreeMap<(String, String), ModelCost> =
+    let mut total_requests = 0;
+    let mut total_tokens = 0;
+    let mut token_requests = 0;
+    let mut by_account: std::collections::BTreeMap<&str, (i64, i64)> =
         std::collections::BTreeMap::new();
-
-    for row in &usage {
-        let entry = models
-            .entry((row.group_id.clone(), row.logical_model.clone()))
-            .or_default();
-        entry.requests += row.requests;
-        entry.tokens += row.tokens;
-        let (name, multiplier) = match accounts.get(row.account_id.as_str()) {
-            Some(account) => {
-                let limit = config
-                    .group_by_id(&row.group_id)
-                    .map(|g| g.group.multiplier_limit)
-                    .unwrap_or(Multiplier::ONE);
-                let effective = multiplier_view.effective(account, limit, now).value;
-                (account.name.clone(), Some(effective))
+    let mut models = Vec::with_capacity(summary.models.len());
+    for ((group_id, name), model) in &summary.models {
+        total_requests += model.requests;
+        total_tokens += model.tokens;
+        token_requests += model.token_requests;
+        let group = config.group_by_id(group_id);
+        let limit = group
+            .map(|g| g.group.multiplier_limit)
+            .unwrap_or(Multiplier::ONE);
+        // 只为统计中出现过的模型索引当前参考报价；同账号优先启用项，再取较低的单价。
+        let mut quotes = HashMap::new();
+        if let Some(view) = group.and_then(|g| g.models.get(name)) {
+            for t in &view.targets {
+                if let Some((price, source)) = t.base_call_price() {
+                    let value = (!t.target.enabled, price, source.as_str());
+                    let selected = quotes.entry(t.account.id.as_str()).or_insert(value);
+                    if (value.0, value.1) < (selected.0, selected.1) {
+                        *selected = value;
+                    }
+                }
             }
-            None => ("（已删除账号）".to_string(), None),
+        }
+        let mult = &model.multiplier;
+        let call = &model.call;
+        let billing_mode = match (call.requests > 0, mult.requests > 0) {
+            (true, true) => "mixed",
+            (true, false) => "per_call",
+            (false, true) => "multiplier",
+            (false, false) => "unpriced",
         };
-        let (base_call_price, effective_call_price, call_price_source) =
-            match configured_call_by_target
-                .get(&(
-                    row.group_id.clone(),
-                    row.logical_model.clone(),
-                    row.account_id.clone(),
-                ))
-                .copied()
-            {
-                Some(cfg) => (Some(cfg.base), Some(cfg.effective), Some(cfg.source)),
-                None if row.call_requests > 0 => {
-                    let avg_raw = ((row.call_cost_raw + row.call_requests as i128 / 2)
-                        / row.call_requests as i128)
-                        .clamp(0, i64::MAX as i128) as i64;
-                    (None, Some(Multiplier::from_raw(avg_raw)), None)
-                }
-                None => (None, None, None),
-            };
-        entry.per_account.push(AccountCostEntry {
-            name,
-            account_id: row.account_id.clone(),
-            requests: row.requests,
-            tokens: row.tokens,
-            multiplier,
-            base_call_price,
-            effective_call_price,
-            call_price_source,
-            call_requests: row.call_requests,
-            call_cost_raw: row.call_cost_raw,
+        // 按次、混合以及只上报了部分 Token 的历史都按成功请求数计算账号份额。
+        let use_tokens = billing_mode == "multiplier"
+            && model.tokens > 0
+            && model.token_requests == model.requests;
+        let mut entries: Vec<_> = model.accounts.iter().collect();
+        entries.sort_by_key(|(_, r)| {
+            std::cmp::Reverse(if use_tokens { r.tokens } else { r.requests })
         });
+        let mut lines = Vec::with_capacity(entries.len());
+        for (id, usage) in entries {
+            let global = by_account.entry(id).or_default();
+            global.0 += usage.requests;
+            global.1 += usage.tokens;
+            let current = accounts
+                .get(id.as_str())
+                .filter(|a| a.group_id.as_ref() == Some(group_id))
+                .map(|a| multiplier_view.effective(a, limit, now))
+                .filter(|e| e.status.is_usable())
+                .map(|e| e.value);
+            // 当前配置只用于账号旁的参考报价，调价不会改写历史计费类型和统计区间。
+            let quote = quotes.get(id.as_str()).copied();
+            let share = if use_tokens {
+                usage.tokens as f64 / model.tokens as f64
+            } else {
+                usage.requests as f64 / model.requests as f64
+            };
+            lines.push(json!({
+                "account_id": id,
+                "name": account_name(id),
+                "requests": usage.requests,
+                "tokens": usage.tokens,
+                "token_requests": usage.token_requests,
+                "share": round4(share),
+                "effective_multiplier": current,
+                "base_call_price": quote.map(|(_, p, _)| p),
+                "effective_call_price": quote.zip(current).map(|((_, p, _), m)| p.mul_ceil(m)),
+                "call_price_source": quote.map(|(_, _, source)| source),
+                "call_requests": usage.call_requests,
+                "call_cost": (usage.call_requests > 0).then(|| format_fixed_i128(usage.call_cost_raw)),
+            }));
+        }
+        let mult_saving = mult.saving().map(round4);
+        let call_saving = call.saving().map(round4);
+        let saving = match billing_mode {
+            "multiplier" => mult_saving,
+            "per_call" => call_saving,
+            _ => None,
+        };
+        models.push(json!({
+            "group_id": group_id,
+            "logical_model": name,
+            "billing_mode": billing_mode,
+            "requests": model.requests,
+            "tokens": model.tokens,
+            "token_requests": model.token_requests,
+            "share_basis": if use_tokens { "tokens" } else { "requests" },
+            "single_target": lines.len() == 1,
+            "accounts": lines,
+            "weighted_avg_multiplier": mult.average(),
+            "cheapest_multiplier": mult.min.map(Multiplier::from_raw),
+            "dearest_multiplier": mult.max.map(Multiplier::from_raw),
+            "multiplier_requests": mult.requests,
+            "multiplier_comparable_requests": mult.comparable,
+            "multiplier_saving_vs_cheapest": mult_saving,
+            "call_requests": call.requests,
+            "call_comparable_requests": call.comparable,
+            "weighted_avg_call_price": call.average(),
+            "total_call_cost": (call.requests > 0).then(|| format_fixed_i128(call.total_raw)),
+            "cheapest_call_price": call.min.map(Multiplier::from_raw),
+            "dearest_call_price": call.max.map(Multiplier::from_raw),
+            "call_saving_vs_cheapest": call_saving,
+            "saving_vs_cheapest": saving,
+        }));
     }
-
-    for sample in &samples {
-        let entry = models
-            .entry((sample.group_id.clone(), sample.logical_model.clone()))
-            .or_default();
-        let weighted = (sample.effective_multiplier.raw() as i128) * (sample.requests as i128);
-        entry.weighted_sum += weighted;
-        entry.weighted_count += sample.requests;
-        let some = Some(sample.effective_multiplier);
-        entry.cheapest = entry.cheapest.min(some).or(some);
-        entry.dearest = entry.dearest.max(some).or(some);
-        // 反事实基准：请求发生时同模型内最便宜/最贵的**合格目标**倍率（§11.6）。
-        // 它比"实际用过的倍率里的最低档"更诚实：流量从没落到最便宜那档时，
-        // 后者会让"还能再省多少"恒为 0，把真实的优化空间吞掉（§6.8）。
-        if let Some(available) = sample.cheapest_available {
-            entry.cheapest = entry.cheapest.min(Some(available)).or(Some(available));
-        }
-        if let Some(available) = sample.dearest_available {
-            entry.dearest = entry.dearest.max(Some(available)).or(Some(available));
-        }
-    }
-
-    for sample in &call_samples {
-        let entry = models
-            .entry((sample.group_id.clone(), sample.logical_model.clone()))
-            .or_default();
-        let weighted = (sample.effective_call_price.raw() as i128) * (sample.requests as i128);
-        entry.call_weighted_sum += weighted;
-        entry.call_weighted_count += sample.requests;
-        let some = Some(sample.effective_call_price);
-        entry.cheapest_call = entry.cheapest_call.min(some).or(some);
-        entry.dearest_call = entry.dearest_call.max(some).or(some);
-        if let Some(available) = sample.cheapest_available {
-            entry.cheapest_call = entry.cheapest_call.min(Some(available)).or(Some(available));
-        }
-        if let Some(available) = sample.dearest_available {
-            entry.dearest_call = entry.dearest_call.max(Some(available)).or(Some(available));
-        }
-    }
-
-    let model_views: Vec<Value> = models
+    let use_tokens = total_tokens > 0 && token_requests == total_requests;
+    let shares: Vec<_> = by_account
         .into_iter()
-        .map(|((group_id, name), mut cost)| {
-            // 已有请求级按次反事实样本时严格使用请求发生时的候选区间（与倍率口径一致，
-            // 避免事后降价或新接入低价渠道虚增历史请求的「可再省比例」）；仅在尚无按次样本
-            //（如升级前历史记录）时用当前合格配置区间补位展示。
-            if cost.call_weighted_count == 0
-                && let Some(&(cfg_min, cfg_max)) =
-                    configured_call_bounds.get(&(group_id.clone(), name.clone()))
-            {
-                cost.cheapest_call = Some(cfg_min);
-                cost.dearest_call = Some(cfg_max);
-            }
-            let any_account_priced = cost
-                .per_account
-                .iter()
-                .any(|acc| acc.effective_call_price.is_some());
-            let all_accounts_priced = !cost.per_account.is_empty()
-                && cost
-                    .per_account
-                    .iter()
-                    .all(|acc| acc.effective_call_price.is_some());
-            let billing_mode = if (cost.call_weighted_count > 0
-                && cost.call_weighted_count >= cost.weighted_count)
-                || (cost.call_weighted_count == 0 && all_accounts_priced)
-            {
-                "per_call"
-            } else if cost.call_weighted_count > 0 || any_account_priced {
-                "mixed"
+        .map(|(id, (requests, tokens))| {
+            let share = if use_tokens {
+                tokens as f64 / total_tokens as f64
             } else {
-                "multiplier"
+                requests as f64 / total_requests as f64
             };
-
-            // 纯按次计费模型天然以请求次数为计费与占比口径；按倍率模型若有 Token 则按 Token，否则按请求数（§6.8）。
-            let tokens_available = billing_mode != "per_call" && cost.tokens > 0;
-            cost.per_account.sort_by_key(|entry| {
-                if tokens_available {
-                    -entry.tokens
-                } else {
-                    -entry.requests
-                }
-            });
-            let total = if tokens_available {
-                cost.tokens.max(1)
-            } else {
-                cost.requests.max(1)
-            };
-            // 加权均倍率：请求级样本按次数平均，四舍五入回定点域（展示用）。
-            let weighted_avg = (cost.weighted_count > 0).then(|| {
-                let scaled = (cost.weighted_sum + cost.weighted_count as i128 / 2)
-                    / cost.weighted_count as i128;
-                Multiplier::from_raw(scaled as i64)
-            });
-            let mult_saving = match (weighted_avg, cost.cheapest) {
-                (Some(avg), Some(cheapest)) if avg.raw() > 0 && avg > cheapest => {
-                    // 全用最便宜目标还能再省多少（§6.8：自我恭维的对立面）。
-                    Some(round4(1.0 - cheapest.to_f64() / avg.to_f64()))
-                }
-                _ => None,
-            };
-            let weighted_avg_call = (cost.call_weighted_count > 0).then(|| {
-                let scaled = (cost.call_weighted_sum + cost.call_weighted_count as i128 / 2)
-                    / cost.call_weighted_count as i128;
-                Multiplier::from_raw(scaled.clamp(0, i64::MAX as i128) as i64)
-            });
-            let call_saving = match (weighted_avg_call, cost.cheapest_call) {
-                (Some(avg), Some(cheapest)) if avg.raw() > 0 && avg > cheapest => {
-                    Some(round4(1.0 - cheapest.to_f64() / avg.to_f64()))
-                }
-                _ => None,
-            };
-            let primary_saving = if billing_mode == "per_call" {
-                call_saving
-            } else {
-                mult_saving
-            };
-            let total_call_cost =
-                (cost.call_weighted_count > 0).then(|| format_fixed_i128(cost.call_weighted_sum));
-            let accounts_json: Vec<Value> = cost
-                .per_account
-                .iter()
-                .map(|acc| {
-                    let basis = if tokens_available {
-                        acc.tokens as f64
-                    } else {
-                        acc.requests as f64
-                    };
-                    let call_cost =
-                        (acc.call_requests > 0).then(|| format_fixed_i128(acc.call_cost_raw));
-                    json!({
-                        "account_id": acc.account_id,
-                        "name": acc.name,
-                        "requests": acc.requests,
-                        "tokens": acc.tokens,
-                        "share": round4(basis / total as f64),
-                        "effective_multiplier": acc.multiplier,
-                        "base_call_price": acc.base_call_price,
-                        "effective_call_price": acc.effective_call_price,
-                        "call_price_source": acc.call_price_source,
-                        "call_requests": acc.call_requests,
-                        "call_cost": call_cost,
-                    })
-                })
-                .collect();
-            let mut obj = json!({
-                "group_id": group_id,
-                "logical_model": name,
-                "billing_mode": billing_mode,
-                "requests": cost.requests,
-                "tokens": cost.tokens,
-                "share_basis": if tokens_available { "tokens" } else { "requests" },
-                "accounts": accounts_json,
-                "weighted_avg_multiplier": weighted_avg,
-                "cheapest_multiplier": cost.cheapest,
-                "dearest_multiplier": cost.dearest,
-                // 只用它会更省，但没有备份——省的比例必须看得见（§6.8）。
-                "saving_vs_cheapest": primary_saving,
-                "single_target": cost.per_account.len() == 1,
-            });
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("call_requests".into(), json!(cost.call_weighted_count));
-                map.insert("weighted_avg_call_price".into(), json!(weighted_avg_call));
-                map.insert("total_call_cost".into(), json!(total_call_cost));
-                map.insert("cheapest_call_price".into(), json!(cost.cheapest_call));
-                map.insert("dearest_call_price".into(), json!(cost.dearest_call));
-                map.insert("call_saving_vs_cheapest".into(), json!(call_saving));
-                map.insert("multiplier_saving_vs_cheapest".into(), json!(mult_saving));
-            }
-            obj
-        })
-        .collect();
-
-    // 全局区域：只显示不失真的量（§6.8）。没有任何跨模型的"总成本"。
-    let total_requests: i64 = usage.iter().map(|r| r.requests).sum();
-    let total_tokens: i64 = usage.iter().map(|r| r.tokens).sum();
-    let tokens_available = total_tokens > 0;
-    let mut by_account: std::collections::BTreeMap<String, (String, i64, i64)> =
-        std::collections::BTreeMap::new();
-    for row in &usage {
-        let name = accounts
-            .get(row.account_id.as_str())
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| "（已删除账号）".to_string());
-        let entry = by_account
-            .entry(row.account_id.clone())
-            .or_insert((name, 0, 0));
-        entry.1 += row.requests;
-        entry.2 += row.tokens;
-    }
-    let account_shares: Vec<Value> = by_account
-        .into_iter()
-        .map(|(id, (name, requests, tokens))| {
             json!({
                 "account_id": id,
-                "name": name,
+                "name": account_name(id),
                 "requests": requests,
                 "tokens": tokens,
-                "share": round4(if tokens_available {
-                    tokens as f64 / total_tokens.max(1) as f64
-                } else {
-                    requests as f64 / total_requests.max(1) as f64
-                }),
+                "share": round4(share),
             })
         })
         .collect();
-
     Ok(Json(json!({
-        "period": query.period.as_deref().unwrap_or("day"),
+        "period": query.period,
         "since": since,
+        "until": until,
+        "retention_off": retention_off,
         "total_requests": total_requests,
         "total_tokens": total_tokens,
-        // 占比口径：区间内只要有任何一条记录带 Token 就按 Token，否则按请求数。
-        "share_basis": if tokens_available { "tokens" } else { "requests" },
-        // 保留期为 0 时明细不落库，这里的数字来自内存汇总，只覆盖当日（§24.2）。
-        "retention_off": retention_off,
-        "account_shares": account_shares,
-        "models": model_views,
+        "token_requests": token_requests,
+        "share_basis": if use_tokens { "tokens" } else { "requests" },
+        "account_shares": shares,
+        "models": models,
     })))
 }
 

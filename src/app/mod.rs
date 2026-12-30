@@ -1,5 +1,6 @@
 //! 进程共享状态、后台任务与优雅关闭（§19.1、§22、§25.3）。
 
+pub(crate) mod cost_cache;
 pub mod live_stats;
 pub mod recorder;
 pub mod supervisor;
@@ -482,62 +483,6 @@ impl OverviewCache {
     }
 }
 
-/// 成本页缓存内容：（账号用量行，倍率样本行，按次价格样本行）。
-pub type CostAggregates = (
-    Vec<crate::storage::store::CostUsageRow>,
-    Vec<crate::storage::store::CostSampleRow>,
-    Vec<crate::storage::store::CostCallSampleRow>,
-);
-
-/// 成本页聚合查询（含 30 天全量窗口）的短命缓存与单飞保护。
-///
-/// 30 天成本聚合在 37 万+ 记录库上需要扫描大量行；30 秒 TTL + 单飞锁可把
-/// 频繁切页/自动刷新对 SQLite 的扫描压力削减 95% 以上。
-pub struct CostCache {
-    slots:
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, CostAggregates)>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
-
-const COST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-impl Default for CostCache {
-    fn default() -> Self {
-        Self {
-            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-}
-
-impl CostCache {
-    pub async fn get_or_load<F, Fut>(&self, key: &str, load: F) -> Result<CostAggregates>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<CostAggregates>>,
-    {
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let _guard = self.refresh_lock.lock().await;
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let fresh = load().await?;
-        crate::sync::lock(&self.slots)
-            .insert(key.to_string(), (std::time::Instant::now(), fresh.clone()));
-        Ok(fresh)
-    }
-
-    fn get(&self, key: &str) -> Option<CostAggregates> {
-        let guard = crate::sync::lock(&self.slots);
-        guard
-            .get(key)
-            .filter(|(at, _)| at.elapsed() < COST_CACHE_TTL)
-            .map(|(_, value)| value.clone())
-    }
-}
-
 /// 全进程共享状态。所有字段要么不可变，要么内部可变且线程安全。
 pub struct AppState {
     pub config: ConfigService,
@@ -568,8 +513,8 @@ pub struct AppState {
     pub data_dir: std::path::PathBuf,
     /// 概览页聚合查询的短命缓存（见 OverviewCache）。
     pub overview: OverviewCache,
-    /// 成本页聚合查询的短命缓存（见 CostCache）。
-    pub cost_cache: CostCache,
+    /// 成本汇总的短时缓存，分统计周期合并并发读取。
+    pub(crate) cost_cache: cost_cache::CostCache,
 }
 
 /// 大请求体的临时目录名（§1291、§1292）。
@@ -674,7 +619,7 @@ impl AppState {
             price_sync,
             data_dir: data_dir.to_path_buf(),
             overview: OverviewCache::default(),
-            cost_cache: CostCache::default(),
+            cost_cache: cost_cache::CostCache::default(),
         });
         // 目录、别名和选择集来自同一次读写事务。整批提交前都不替换运行时快照。
         if let Err(error) = crate::discovery::reconcile_all(&state).await {
