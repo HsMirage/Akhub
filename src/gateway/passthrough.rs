@@ -426,6 +426,14 @@ struct OpaqueRecord {
     public: Option<crate::security::redact::PublicMessage>,
 }
 
+/// 由原始响应确认的目标故障。不能只凭状态码把参数错误算成服务故障。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetFault {
+    ByStatus,
+    Structural,
+    ModelOutage,
+}
+
 enum AttemptFailure {
     /// 廉价失败：上游未开始生成，可以切换（§13.1）。
     Switchable {
@@ -436,9 +444,7 @@ enum AttemptFailure {
         retry_after: Option<Duration>,
         /// 上游的错误响应体（有上限）。403 的真假凭据失效判定要看它（§12.3）。
         upstream_body: Option<Vec<u8>>,
-        /// 明确确认的结构性目标故障（如 400 缺模型 `model_not_found` / `no available channel`），
-        /// 需要走 2 次触发的 60s..3600s 长退避，而不影响其他普通 400。
-        structural: bool,
+        fault: TargetFault,
         /// 响应正文明确证明当前 API Key 失效（如 Gemini 返回 HTTP 400 `API_KEY_INVALID` /
         /// `UNAUTHENTICATED`），应直接触发账号内换 Key 与 `KeyInvalid` 健康判定。
         key_invalid: bool,
@@ -550,7 +556,7 @@ impl AttemptFailure {
             upstream_status: None,
             retry_after: None,
             upstream_body: None,
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted: false,
         }
@@ -563,7 +569,7 @@ impl AttemptFailure {
                 message,
                 retry_after,
                 upstream_body,
-                structural,
+                fault,
                 key_invalid,
                 quota_exhausted,
                 ..
@@ -573,7 +579,7 @@ impl AttemptFailure {
                 message,
                 upstream_status: Some(status),
                 retry_after,
-                structural,
+                fault,
                 key_invalid,
                 quota_exhausted,
             },
@@ -671,7 +677,7 @@ struct Walk<'a> {
     /// 定时，而 `Duration` 在解析失败时与"没有恢复时间"无法区分。
     last_retry_after: Option<Duration>,
     /// 本次尚未投递时，已跳过的路由中最早恢复试探的时刻。其他候选可能还要排队。
-    local_retry_at: Option<tokio::time::Instant>,
+    deferred_probe: Option<(tokio::time::Instant, health::ProbeDelay)>,
     /// 已经为"不归因的 400"换过几个目标（§13.7）。
     opaque_rejection_retries: u8,
     /// 本次请求已返回"无法归因的 400"的上游站点（`host:port` 归一化键）。
@@ -1154,7 +1160,7 @@ async fn forward_inner(
         last: None,
         last_public: None,
         last_retry_after: None,
-        local_retry_at: None,
+        deferred_probe: None,
         opaque_rejection_retries: 0,
         opaque_rejected_hosts: std::collections::HashSet::new(),
         content_filtered: false,
@@ -2282,34 +2288,17 @@ impl Walk<'_> {
                 && !self.forward.endpoint.is_native_only()
                 && self.forward.chain.reference.is_none()
                 && self.pinned_key_digest.is_none()
-                && let Err((retry_at, reason)) = current_admission
-                    .check_fallback_route(self.forward.endpoint, || {
-                        self.fallback_endpoints(candidate)
-                    })
+                && let Err((retry_at, reason)) = current_admission.check_fallback_route(
+                    self.forward.endpoint,
+                    self.may_delay_model_outage(candidate),
+                    || self.fallback_endpoints(candidate),
+                )
             {
                 current_admission.cancel_before_upstream();
                 if self.attempt_log.is_empty() {
-                    if self.local_retry_at.is_none() {
-                        let details = self
-                            .telemetry
-                            .filter_details
-                            .get_or_insert_with(String::new);
-                        if !details.is_empty() {
-                            details.push('；');
-                        }
-                        details.push_str(match reason {
-                            health::ProbeDelay::RejectedRoute => {
-                                "上游路由反复返回 404/405，暂缓重复试探"
-                            }
-                            health::ProbeDelay::ServiceUnavailable => {
-                                "上游 503 已指定重试时间，暂缓重复试探"
-                            }
-                        });
+                    if self.deferred_probe.is_none_or(|(at, _)| retry_at < at) {
+                        self.deferred_probe = Some((retry_at, reason));
                     }
-                    self.local_retry_at = Some(
-                        self.local_retry_at
-                            .map_or(retry_at, |prev| prev.min(retry_at)),
-                    );
                     self.last = Some((
                         ErrorCode::UpstreamExhausted,
                         "上游暂不可用，等待再次试探".into(),
@@ -3085,7 +3074,7 @@ impl Walk<'_> {
                 upstream_status,
                 retry_after,
                 upstream_body,
-                structural,
+                fault,
                 key_invalid,
                 quota_exhausted,
             }) => {
@@ -3107,9 +3096,15 @@ impl Walk<'_> {
                     code,
                     upstream_status,
                     retry_after,
-                    structural,
+                    fault,
                     self.forward.endpoint.is_native_only(),
                 );
+                // 只有允许短暂退避的请求能为后续同类请求建立等待窗口。
+                if outcome == health::Outcome::ModelOutage
+                    && (shared_key || !self.may_delay_model_outage(candidate))
+                {
+                    outcome = health::Outcome::Fault;
+                }
                 // 401 与 403 分开看（§12.3）。判据只作用于这两个状态码：402/429
                 // 根本不是"凭据不对"的信号，拿它们去查正文会把已经判定的额度耗尽
                 // 与限流降级成普通故障，而它们的 `Retry-After` 正等着被消费。
@@ -3129,7 +3124,7 @@ impl Walk<'_> {
                     && let Some(wait) = retry_after.filter(|d| !d.is_zero())
                 {
                     outcome = health::Outcome::ServiceUnavailable { retry_after: wait };
-                } else if !structural
+                } else if fault == TargetFault::ByStatus
                     && !matches!(outcome, health::Outcome::RateLimited { .. })
                     && let Some(status) = upstream_status
                     && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -3297,7 +3292,7 @@ impl Walk<'_> {
                     upstream_status: None,
                     retry_after: None,
                     upstream_body: None,
-                    structural: false,
+                    fault: TargetFault::ByStatus,
                     key_invalid: false,
                     quota_exhausted: false,
                 });
@@ -3316,7 +3311,7 @@ impl Walk<'_> {
                         upstream_status: None,
                         retry_after: None,
                         upstream_body: None,
-                        structural: false,
+                        fault: TargetFault::ByStatus,
                         key_invalid: false,
                         quota_exhausted: false,
                     });
@@ -3415,7 +3410,7 @@ impl Walk<'_> {
                                 Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
                             quota_exhausted: false,
                             key_invalid: false,
-                            structural: false,
+                            fault: TargetFault::ByStatus,
                             ..
                         },
                     ) if rejected.is_empty() && prepared.endpoint == Endpoint::Responses => {
@@ -3460,7 +3455,7 @@ impl Walk<'_> {
                                 upstream_status: Some(status),
                                 retry_after: None,
                                 upstream_body: Some(body),
-                                structural: false,
+                                fault: TargetFault::ByStatus,
                                 key_invalid: false,
                                 quota_exhausted: false,
                             });
@@ -3480,7 +3475,7 @@ impl Walk<'_> {
                             upstream_status: Some(status),
                             retry_after: None,
                             upstream_body: Some(body),
-                            structural: false,
+                            fault: TargetFault::ByStatus,
                             key_invalid: false,
                             quota_exhausted: false,
                         };
@@ -3525,6 +3520,18 @@ impl Walk<'_> {
         self.endpoint_plan(candidate, &[Endpoint::Responses])?
             .into_iter()
             .find(|choice| choice.endpoint == Endpoint::ChatCompletions && choice.is_lossless())
+    }
+
+    /// 仅处理无状态的非流式文本推理。已有状态、流式、后台任务与按次目标不借用该等待窗口。
+    fn may_delay_model_outage(&self, candidate: &routing::Candidate) -> bool {
+        // 托管任务在执行前会从正文移除 background，须以内部任务标记为准。
+        self.forward.chain.task_response.is_none()
+            && self.forward.chain.reference.is_none()
+            && self.forward.chain.pinned.is_none()
+            && self.pinned_key_digest.is_none()
+            && !self.streaming
+            && candidate.call_price.is_none()
+            && is_token_inference_request(self.forward, &candidate.target)
     }
 
     /// 原生快路径只预排首个端点。按 walk_endpoints 的拒绝规则补齐第二跳，
@@ -4455,7 +4462,7 @@ impl Walk<'_> {
         }
         if code == ErrorCode::UpstreamExhausted
             && let Some(seconds) = service_retry_after(
-                self.local_retry_at,
+                self.deferred_probe.map(|(at, _)| at),
                 self.attempt_log.last(),
                 self.last_retry_after,
             )
@@ -4576,6 +4583,17 @@ impl Walk<'_> {
             key_label: self.telemetry.key_label.clone(),
             attempts_detail: self.attempt_log.clone(),
         };
+        // 等到最终结果确定再记原因。若任一候选已实际投递，它的真实结果优先。
+        if error_code == Some(ErrorCode::UpstreamExhausted)
+            && last.is_none()
+            && let Some((_, reason)) = self.deferred_probe
+        {
+            let details = record.filter_details.get_or_insert_with(String::new);
+            if !details.is_empty() {
+                details.push('；');
+            }
+            details.push_str(reason.detail());
+        }
         record.normalize_model_fields();
         record
     }
@@ -4733,7 +4751,7 @@ struct StreamStateSeed {
 /// 将健康准入绑定到流式响应的完整生命周期。
 /// 把网关错误码与上游状态码翻译成健康状态机的事件（§12.3）。
 ///
-/// - `structural = true`：明确确认的渠道缺模型等结构性目标错误（含 400 `model_not_found`），直接走结构性熔断；
+/// - 明确的结构性故障与临时服务故障分别处理，普通 400 不会触发同路由限频；
 /// - `auxiliary_endpoint = true`：仅原生转发的辅助端点（如 `count_tokens` / `compact` / 图片）返回 404/405 时
 ///   只换候选，绝不触发目标级结构性冷却，避免拖垮同一目标的推理流量；
 /// - 推理端点穷尽全部可用端点后仍返回 404/405，才计入目标级结构性熔断。
@@ -4741,11 +4759,13 @@ fn classify_outcome(
     code: ErrorCode,
     upstream: Option<StatusCode>,
     retry_after: Option<Duration>,
-    structural: bool,
+    fault: TargetFault,
     auxiliary_endpoint: bool,
 ) -> health::Outcome {
-    if structural {
-        return health::Outcome::StructuralFault;
+    match fault {
+        TargetFault::Structural => return health::Outcome::StructuralFault,
+        TargetFault::ModelOutage => return health::Outcome::ModelOutage,
+        TargetFault::ByStatus => {}
     }
     match upstream {
         // 明确的结构化限流（如 Gemini 在 403/503 中返回 RESOURCE_EXHAUSTED）必须优先按限流冷却，
@@ -6083,7 +6103,7 @@ async fn commit_body(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: quota_exhausted.then(|| bytes.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted,
         });
@@ -6528,7 +6548,7 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after,
             upstream_body: Some(body.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted,
         });
@@ -6670,7 +6690,7 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted: false,
         });
@@ -6698,7 +6718,7 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
-            structural: true,
+            fault: TargetFault::Structural,
             key_invalid: false,
             quota_exhausted: false,
         });
@@ -6752,20 +6772,14 @@ async fn classify_upstream_error(
     }
     // 上游以 400/422 返回临时服务异常文案（如 New-API 中转站后端渠道异常时返回
     // `模型服务暂时异常，请稍后重试。`）：属于上游故障而非客户端参数错误，按
-    // `Switchable`（`structural: false`）结算为常规 `Fault`，换健康渠道重试。
+    // 瞬时服务故障结算，正常尝试其他健康渠道。
     // 必须放在 `is_session_unroutable` / `is_content_filtered` 之后以保留明确拒绝的
     // 专用处置（中性结算、清粘性、内容审核单次切换上限）；同时排除无幂等键的不可重放
     // 计费创建，避免在未确认首渠道未接单时二次下单。判定使用未截断的完整消息。
-    let named_outage = Endpoint::INFERENCE.contains(&forward.endpoint)
-        && Endpoint::INFERENCE.contains(&prepared.endpoint)
-        && prepared.media_adapter.is_none()
-        && !forward.body.get("background").is_some_and(|v| v == true)
-        && target.base_call_price().is_none()
-        && matches!(
-            target.upstream_price.billing_mode,
-            crate::multiplier::probe::PriceBillingMode::Unknown
-                | crate::multiplier::probe::PriceBillingMode::Token
-        )
+    let inference =
+        Endpoint::INFERENCE.contains(&prepared.endpoint) && prepared.media_adapter.is_none();
+    let named_outage = inference
+        && is_token_inference_request(forward, target)
         && named_model_unavailable(status, &error_payload, &target.target.upstream_model);
     if !is_non_idempotent_paid_create(forward, prepared)
         && (named_outage
@@ -6790,7 +6804,11 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: retry_after.map(Duration::from_secs),
             upstream_body: Some(bytes.to_vec()),
-            structural: false,
+            fault: if inference {
+                TargetFault::ModelOutage
+            } else {
+                TargetFault::ByStatus
+            },
             key_invalid: false,
             quota_exhausted: false,
         });
@@ -6981,7 +6999,7 @@ fn classify_pre_commit_stream_error(
         upstream_status: Some(status),
         retry_after: None,
         upstream_body: error_data.map(<[u8]>::to_vec),
-        structural: false,
+        fault: TargetFault::ByStatus,
         key_invalid: false,
         quota_exhausted,
     }
@@ -7242,6 +7260,18 @@ fn is_channel_missing_model(status: StatusCode, message: &str) -> bool {
         || lower.contains("model_not_found")
         || (lower.contains("model") && lower.contains("does not exist"))
         || message.contains("无可用渠道")
+}
+
+/// 只对可按 Token 计费的推理启用模型级临时故障处理，排除原生后台请求。
+fn is_token_inference_request(forward: &Forward, target: &TargetView) -> bool {
+    Endpoint::INFERENCE.contains(&forward.endpoint)
+        && !forward.body.get("background").is_some_and(|v| v == true)
+        && target.base_call_price().is_none()
+        && matches!(
+            target.upstream_price.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Unknown
+                | crate::multiplier::probe::PriceBillingMode::Token
+        )
 }
 
 /// 部分兼容服务把指定型号暂不可用报成了 400。只识别当前上游型号的
@@ -9239,7 +9269,7 @@ fn finish_chat_to_images_success(
 ///
 /// 特别处理：
 /// - HTTP 400 `API_KEY_INVALID` / `UNAUTHENTICATED` -> `Switchable { key_invalid: true }`，触发换 Key；
-/// - `USER_LOCATION_NOT_SUPPORTED` -> `Switchable { structural: true, key_invalid: false }`，换区不杀 Key；
+/// - `USER_LOCATION_NOT_SUPPORTED` -> `Switchable { fault: TargetFault::Structural, key_invalid: false }`，换区不杀 Key；
 /// - `RESOURCE_EXHAUSTED` / `DEADLINE_EXCEEDED` / `UNAVAILABLE` / `INTERNAL` -> 对应可切换错误码。
 fn classify_gemini_error(
     target: &Arc<TargetView>,
@@ -9289,7 +9319,7 @@ fn classify_gemini_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: true,
             quota_exhausted: false,
         });
@@ -9309,7 +9339,7 @@ fn classify_gemini_error(
             upstream_status: Some(status),
             retry_after: None,
             upstream_body: Some(bytes.to_vec()),
-            structural: true,
+            fault: TargetFault::Structural,
             key_invalid: false,
             quota_exhausted: false,
         });
@@ -9337,7 +9367,7 @@ fn classify_gemini_error(
                 upstream_status: Some(status),
                 retry_after: if quota_exhausted { None } else { retry_after },
                 upstream_body: Some(bytes.to_vec()),
-                structural: false,
+                fault: TargetFault::ByStatus,
                 key_invalid: false,
                 quota_exhausted,
             })
@@ -9352,7 +9382,7 @@ fn classify_gemini_error(
             upstream_status: Some(status),
             retry_after,
             upstream_body: Some(bytes.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted: false,
         }),
@@ -9366,7 +9396,7 @@ fn classify_gemini_error(
             upstream_status: Some(status),
             retry_after,
             upstream_body: Some(bytes.to_vec()),
-            structural: false,
+            fault: TargetFault::ByStatus,
             key_invalid: false,
             quota_exhausted: false,
         }),
@@ -10154,7 +10184,7 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::BAD_REQUEST),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::Fault
@@ -10488,7 +10518,7 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::PAYMENT_REQUIRED),
                 Some(Duration::from_secs(60)),
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::QuotaExhausted { .. }
@@ -10498,7 +10528,7 @@ mod tests {
                 ErrorCode::RateLimited,
                 Some(StatusCode::TOO_MANY_REQUESTS),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::RateLimited { .. }
@@ -10542,7 +10572,7 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::UNAUTHORIZED),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::KeyInvalid
@@ -10552,7 +10582,7 @@ mod tests {
                 ErrorCode::RateLimited,
                 Some(StatusCode::TOO_MANY_REQUESTS),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::RateLimited { .. }
@@ -10562,20 +10592,32 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::INTERNAL_SERVER_ERROR),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::Fault
         ));
         // 没能发出去的请求不该算目标的故障。
         assert!(matches!(
-            classify_outcome(ErrorCode::RateLimited, None, None, false, false),
+            classify_outcome(
+                ErrorCode::RateLimited,
+                None,
+                None,
+                TargetFault::ByStatus,
+                false
+            ),
             health::Outcome::Neutral
         ));
         // 无状态码的超时记为 Outcome::Timeout（连续 3 次短熔断，避免假死上游拖死请求）；
         // 上游自己报 504 记为普通故障。
         assert!(matches!(
-            classify_outcome(ErrorCode::UpstreamTimeout, None, None, false, false),
+            classify_outcome(
+                ErrorCode::UpstreamTimeout,
+                None,
+                None,
+                TargetFault::ByStatus,
+                false
+            ),
             health::Outcome::Timeout
         ));
         assert!(matches!(
@@ -10583,7 +10625,7 @@ mod tests {
                 ErrorCode::UpstreamTimeout,
                 Some(StatusCode::GATEWAY_TIMEOUT),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::Fault
@@ -10595,7 +10637,7 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::NOT_FOUND),
                 None,
-                false,
+                TargetFault::ByStatus,
                 false,
             ),
             health::Outcome::StructuralFault
@@ -10605,7 +10647,7 @@ mod tests {
                 ErrorCode::UnsupportedParameter,
                 Some(StatusCode::NOT_FOUND),
                 None,
-                false,
+                TargetFault::ByStatus,
                 true,
             ),
             health::Outcome::Neutral
@@ -10615,7 +10657,7 @@ mod tests {
                 ErrorCode::UpstreamExhausted,
                 Some(StatusCode::BAD_REQUEST),
                 None,
-                true,
+                TargetFault::Structural,
                 false,
             ),
             health::Outcome::StructuralFault

@@ -241,7 +241,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Records>(
             "akhub_requests",
-            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。price_filters 区分本地价格拦截原因，include_attempts 可核对真实上游状态和重试。不返回正文、原始错误或凭据。",
+            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。price_filters 区分本地价格拦截，probe_delay 标明未投递时的暂缓原因，include_attempts 可核对真实上游状态和重试。不返回正文、原始错误或凭据。",
             true,
             false,
         ),
@@ -399,6 +399,7 @@ fn request_summary(r: &crate::storage::store::RequestRecord, include_attempts: b
         "scheduled": r.attempts > 0 && r.selected_layer.is_some(),
         "all_candidates_disabled": disabled,
         "price_filters": resources::price_filters(r),
+        "probe_delay": resources::probe_delay(r),
         "effort_retries": r.effort_retries,
         "upstream_status": r.upstream_status,
         "sticky_kept": r.sticky_kept,

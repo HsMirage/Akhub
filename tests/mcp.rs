@@ -1662,3 +1662,107 @@ async fn traffic_cache_reference_and_sustained_speed_agree_with_admin_even_when_
     }
     assert_eq!(up.requests(), 1, "历史统计不得发起推理");
 }
+
+#[tokio::test]
+async fn local_probe_delays_have_fixed_categories_in_admin_and_mcp() {
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "private-candidate",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "paused",
+            "paused",
+            50,
+        ),
+    )
+    .await;
+    up.fallback(common::Behavior::Json(
+        422,
+        json!({"error":{"message":"模型服务暂时异常，请稍后重试。"}}),
+    ));
+    let send = || {
+        common::chat(
+            &lab.hub,
+            json!({"model":"paused","messages":[{"role":"user","content":"hello"}]}),
+        )
+    };
+    for _ in 0..6 {
+        assert_eq!(send().await.status(), 503);
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::time::resume();
+    for _ in 0..3 {
+        assert_eq!(send().await.status(), 503);
+    }
+    assert_eq!(up.requests(), 8);
+    lab.hub.state.recorder.flush().await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    for (note, expected) in [
+        (None, json!("model_outage")),
+        (
+            Some("private-diagnostic；上游路由反复返回 404/405，暂缓重复试探"),
+            json!("rejected_route"),
+        ),
+        (
+            Some("上游 503 已指定重试时间，暂缓重复试探"),
+            json!("service_unavailable"),
+        ),
+        (
+            Some("private-diagnostic 上游 503 已指定重试时间，暂缓重复试探"),
+            Value::Null,
+        ),
+        (
+            Some("上游路由反复返回 404/405，暂缓重复试探；private-diagnostic"),
+            Value::Null,
+        ),
+    ] {
+        if let Some(detail) = note {
+            sqlx::query("UPDATE request_records SET filter_details=? WHERE logical_model='paused'")
+                .bind(detail)
+                .execute(lab.hub.state.store.pool())
+                .await
+                .unwrap();
+        }
+        let admin: Value = lab
+            .admin(reqwest::Method::GET, "requests?logical_model=paused")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let report = lab
+            .call(
+                token,
+                "akhub_requests",
+                json!({"model":"paused","include_attempts":true}),
+            )
+            .await;
+        for group in [
+            &admin["data"],
+            &report["result"]["structuredContent"]["items"],
+        ] {
+            let rows = group.as_array().unwrap();
+            let held = rows.iter().find(|r| r["attempts"] == 0).unwrap();
+            assert_eq!(held["probe_delay"], expected);
+            assert!(held["upstream_status"].is_null());
+            assert!(rows.iter().any(|r| r["attempts"] == 1));
+            assert!(
+                rows.iter()
+                    .filter(|r| r["attempts"] == 1)
+                    .all(|r| r["probe_delay"].is_null())
+            );
+        }
+        let out = report.to_string();
+        assert!(!out.contains("private-"));
+        assert!(!out.contains("filter_details"));
+        assert!(!out.contains(&up.base_url));
+    }
+}

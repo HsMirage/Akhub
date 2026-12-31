@@ -44,6 +44,18 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 管理工具不提供任意 API 代理、创建或删除账号、读取密钥、备份下载、修改价格红线、执行命令或升级程序。服务端对授权及维护动作记录审计。修改管理员密码或导入配置备份会撤销本机原有授权，配置备份不会导出授权令牌。
 
+## 区分本地暂缓和上游失败
+
+先看 `akhub_requests` 的 `attempts` 和 `upstream_status`。当网关返回 503、错误为 `upstream_exhausted` 且本次没有投递时，`probe_delay` 可能标明最早允许再次试探的线路正在等待什么。其他情形为 `null`。有真实投递时，查看 `include_attempts=true` 的逐次结果。
+
+| 分类 | 含义 |
+| --- | --- |
+| `model_outage` | 模型服务反复报告暂不可用。第二轮或更深冷却后仍允许首次兜底。如果再次失败，最多暂缓 5 秒，且不会延长本轮冷却。仅限同一路由、单凭据、无状态的非流式前台推理，排除按次计费 |
+| `rejected_route` | 同一路由在结构性冷却期间仍返回 404 或 405。核对型号与端点映射 |
+| `service_unavailable` | 上游此前返回 503 并指定等待时间 |
+
+这些分类解释记录产生时的状态。判断当前是否恢复，请用 `akhub_routing` 和后续请求核对。客户端以本次响应中的 `Retry-After` 为准。
+
 ## 排查价格保护
 
 `akhub_requests` 的 `price_filters` 只在本地拦截、没有实际投递且存在明确价格分类时返回候选数。否则为 null。分类可以并存。不要仅凭 `multiplier_exceeded` 建议提高分组上限。

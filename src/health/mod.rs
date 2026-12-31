@@ -249,6 +249,8 @@ pub enum Outcome {
     },
     /// 连接错误、5xx 或损坏响应。孤立出现只触发本次切换。
     Fault,
+    /// 非流式推理明确报告模型服务临时故障。普通计分同 Fault，只在反复冷却时限制相同兜底。
+    ModelOutage,
     /// 单凭据推理目标明确给出的 503 重试时间，不连带同账号的其他模型。
     ServiceUnavailable {
         retry_after: Duration,
@@ -838,10 +840,34 @@ struct ProbeRoute {
     upstream: [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ProbeDelay {
     RejectedRoute,
+    ModelOutage,
     ServiceUnavailable,
+}
+
+impl ProbeDelay {
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::RejectedRoute => "上游路由反复返回 404/405，暂缓重复试探",
+            Self::ModelOutage => "模型服务反复报告暂不可用，短暂等待后再试探",
+            Self::ServiceUnavailable => "上游 503 已指定重试时间，暂缓重复试探",
+        }
+    }
+
+    /// 只投影网关在过滤详情末尾单独记录的固定分类，不返回其它说明。
+    pub(crate) fn from_details(details: &str) -> Option<Self> {
+        let last = details.rsplit('；').next()?;
+        [
+            Self::RejectedRoute,
+            Self::ModelOutage,
+            Self::ServiceUnavailable,
+        ]
+        .into_iter()
+        .find(|kind| kind.detail() == last)
+    }
 }
 
 /// 目标级状态：熔断窗口、并发额度与限流窗口。
@@ -1172,17 +1198,18 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// 结构性冷却期间仍允许首次兜底。只有兜底也被 404/405 拒绝后，
-    /// 才限制相同路由的下一次试探，且绝不延长原冷却。多 Key 的可用路由可能不同。
+    /// 冷却期间允许首次兜底。同一路由也明确拒绝后才短暂限频，不延长原冷却。
+    /// 多 Key 的可用路由可能不同。临时服务故障与明确的 404/405 使用不同间隔。
     pub(crate) fn check_fallback_route(
         &mut self,
         downstream: Endpoint,
+        allow_outage_delay: bool,
         resolve: impl FnOnce() -> [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
     ) -> Result<(), (Instant, ProbeDelay)> {
         if !self.bypassed_target_circuit || self.shared_key {
             return Ok(());
         }
-        {
+        let (delay, reason) = {
             let circuit = crate::sync::lock(&self.target.circuit);
             if circuit.generation != self.target_generation {
                 return Ok(());
@@ -1193,18 +1220,22 @@ impl Admission {
             {
                 return Err((until, ProbeDelay::ServiceUnavailable));
             }
-            if !circuit.structural {
+            if circuit.structural {
+                (ALL_COOLING_PROBE_INTERVAL, ProbeDelay::RejectedRoute)
+            } else if allow_outage_delay && circuit.outage_generation == Some(circuit.generation) {
+                (COOLDOWN_BASE, ProbeDelay::ModelOutage)
+            } else {
                 return Ok(());
             }
-        }
-        // 协议转换可能需要解析请求体。只在结构性冷却时计算，且在锁外完成。
+        };
+        // 协议转换可能需要解析请求体。只在需要比较路由时计算，且在锁外完成。
         let route = ProbeRoute {
             downstream,
             upstream: resolve(),
         };
         let circuit = crate::sync::lock(&self.target.circuit);
         let now = Instant::now();
-        if !circuit.structural || circuit.generation != self.target_generation {
+        if circuit.generation != self.target_generation {
             return Ok(());
         }
         let Some(until) = circuit.cooldown_until.filter(|&until| until > now) else {
@@ -1213,9 +1244,9 @@ impl Admission {
         if let Some((rejected, at)) = circuit.rejected_fallback
             && rejected == route
         {
-            let retry_at = (at + ALL_COOLING_PROBE_INTERVAL).min(until);
+            let retry_at = (at + delay).min(until);
             if retry_at > now {
-                return Err((retry_at, ProbeDelay::RejectedRoute));
+                return Err((retry_at, reason));
             }
         }
         self.probe_route = Some(route);
@@ -1361,8 +1392,8 @@ impl Admission {
                         key.confirm_invalid(now);
                     }
                     let mut quota = crate::sync::lock(&key.quota);
-                    quota.note_diag(error_code, upstream_status, now_unix);
                     if quota.generation == self.key_generation {
+                        quota.note_diag(error_code, upstream_status, now_unix);
                         quota.undo_half_open(self.key_half_open);
                     }
                 }
@@ -1374,8 +1405,8 @@ impl Admission {
                     Some(key) => {
                         key.release_invalid_probe(self.key_invalid_probe);
                         let mut quota = crate::sync::lock(&key.quota);
-                        quota.note_diag(error_code, upstream_status, now_unix);
                         if quota.generation == self.key_generation {
+                            quota.note_diag(error_code, upstream_status, now_unix);
                             if !self.bypassed_key_quota {
                                 quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
                             } else {
@@ -1385,8 +1416,8 @@ impl Admission {
                     }
                     None => {
                         let mut quota = crate::sync::lock(&self.account.quota);
-                        quota.note_diag(error_code, upstream_status, now_unix);
                         if quota.generation == self.account_generation {
+                            quota.note_diag(error_code, upstream_status, now_unix);
                             if !self.bypassed_account_quota {
                                 quota.trip_with_cap(now, retry_after, QUOTA_COOLDOWN_CAP);
                             } else {
@@ -1407,8 +1438,8 @@ impl Admission {
                 {
                     key.release_invalid_probe(self.key_invalid_probe);
                     let mut quota = crate::sync::lock(&key.quota);
-                    quota.note_diag(error_code, upstream_status, now_unix);
                     if quota.generation == self.key_generation {
+                        quota.note_diag(error_code, upstream_status, now_unix);
                         if !self.bypassed_key_quota {
                             match retry_after {
                                 Some(wait) => quota.trip_rate_limited(now, wait),
@@ -1423,8 +1454,8 @@ impl Admission {
                 } else {
                     self.release_key_half_open();
                     let mut circuit = crate::sync::lock(&self.target.circuit);
-                    circuit.note_diag(error_code, upstream_status, now_unix);
                     if circuit.generation == self.target_generation {
+                        circuit.note_diag(error_code, upstream_status, now_unix);
                         if self.bypassed_target_circuit {
                             circuit.undo_half_open(self.half_open);
                         } else {
@@ -1452,16 +1483,32 @@ impl Admission {
                     circuit.service_retry_until = Some(until);
                 }
             }
-            Outcome::Fault => {
+            Outcome::Fault | Outcome::ModelOutage => {
                 self.release_account_half_open();
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
-                circuit.note_diag(error_code, upstream_status, now_unix);
                 if circuit.generation == self.target_generation {
+                    circuit.note_diag(error_code, upstream_status, now_unix);
+                    let outage = outcome == Outcome::ModelOutage;
                     if self.emergency_probe || self.bypassed_target_circuit {
+                        if outage
+                            && circuit.outage_generation == Some(circuit.generation)
+                            && let Some(route) = self.probe_route
+                        {
+                            circuit.rejected_fallback = Some((route, now));
+                        }
                         circuit.undo_half_open(self.half_open);
                     } else {
                         circuit.on_fault(now);
+                        // 第一次短冷却保留即时恢复机会。半开再失败，仍给首次兜底一次机会。
+                        if outage
+                            && circuit.generation != self.target_generation
+                            && circuit.level >= 2
+                            && !circuit.structural
+                        {
+                            circuit.outage_generation = Some(circuit.generation);
+                            circuit.rejected_fallback = None;
+                        }
                     }
                 }
             }
@@ -1469,8 +1516,8 @@ impl Admission {
                 self.release_account_half_open();
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
-                circuit.note_diag(error_code, upstream_status, now_unix);
                 if circuit.generation == self.target_generation {
+                    circuit.note_diag(error_code, upstream_status, now_unix);
                     if let Some(route) = self.probe_route
                         && matches!(upstream_status, Some(404 | 405))
                         && circuit.structural
@@ -1488,8 +1535,8 @@ impl Admission {
                 self.release_account_half_open();
                 self.release_key_half_open();
                 let mut circuit = crate::sync::lock(&self.target.circuit);
-                circuit.note_diag(error_code, upstream_status, now_unix);
                 if circuit.generation == self.target_generation {
+                    circuit.note_diag(error_code, upstream_status, now_unix);
                     if self.emergency_probe || self.bypassed_target_circuit {
                         circuit.undo_half_open(self.half_open);
                     } else {
@@ -2093,7 +2140,9 @@ struct Circuit {
     level: u32,
     /// 当前是否处于结构性故障冷却（退避阶梯 60s..3600s）。
     structural: bool,
-    /// 仅保留本轮结构性冷却内最近一次被拒绝的兜底路由。
+    /// 只在本轮冷却由明确的模型服务故障触发时生效。重置或下一轮冷却会改变代号。
+    outage_generation: Option<u64>,
+    /// 仅保留本轮冷却内最近一次被拒绝的兜底路由。
     rejected_fallback: Option<(ProbeRoute, Instant)>,
     half_open_taken: bool,
     /// 当前这段冷却是不是上游 429 + `Retry-After` 造成的。
@@ -2118,6 +2167,7 @@ impl Default for Circuit {
             last_emergency_probe: None,
             level: 0,
             structural: false,
+            outage_generation: None,
             rejected_fallback: None,
             half_open_taken: false,
             rate_limited: false,
@@ -2270,6 +2320,7 @@ impl Circuit {
     }
 
     fn on_success(&mut self, now: Instant) {
+        self.outage_generation = None;
         self.rejected_fallback = None;
         self.service_retry_until = None;
         self.totals.try_consume(1, f64::INFINITY, now);
@@ -3640,8 +3691,9 @@ mod tests {
         );
         let mut fallback = registry.try_admit_fallback_probe(c, limits, 0).unwrap();
         assert_eq!(
-            fallback
-                .check_fallback_route(Endpoint::Messages, || panic!("冷却期间无需解析转换计划")),
+            fallback.check_fallback_route(Endpoint::Messages, false, || panic!(
+                "冷却期间无需解析转换计划"
+            )),
             Err((now + COOLDOWN_CAP, ProbeDelay::ServiceUnavailable))
         );
         fallback.cancel_before_upstream();
@@ -3671,15 +3723,17 @@ mod tests {
         }
         // 短暂 503 不应触发路由限频。随后第一次 405 兜底拒绝才计入。
         let mut transient = probe();
-        transient.check_fallback_route(route, native).unwrap();
+        transient
+            .check_fallback_route(route, false, native)
+            .unwrap();
         transient.settle_with_diag(Outcome::Fault, None, None, Some(503));
         let mut first = probe();
-        first.check_fallback_route(route, native).unwrap();
+        first.check_fallback_route(route, false, native).unwrap();
         first.settle_with_diag(Outcome::StructuralFault, None, None, Some(405));
 
         let mut repeated = probe();
         assert_eq!(
-            repeated.check_fallback_route(route, native),
+            repeated.check_fallback_route(route, false, native),
             Err((
                 Instant::now() + ALL_COOLING_PROBE_INTERVAL,
                 ProbeDelay::RejectedRoute
@@ -3688,20 +3742,142 @@ mod tests {
         repeated.cancel_before_upstream();
         for (entry, plan) in [(route, converted), (Endpoint::Messages, native())] {
             let mut different = probe();
-            different.check_fallback_route(entry, || plan).unwrap();
+            different
+                .check_fallback_route(entry, false, || plan)
+                .unwrap();
             different.cancel_before_upstream();
         }
         let mut shared = probe().with_shared_key(true);
         shared
-            .check_fallback_route(route, || panic!("多 Key 不应解析转换计划"))
+            .check_fallback_route(route, false, || panic!("多 Key 不应解析转换计划"))
             .unwrap();
         shared.cancel_before_upstream();
 
         tokio::time::advance(ALL_COOLING_PROBE_INTERVAL).await;
         let mut recovered = probe();
-        recovered.check_fallback_route(route, native).unwrap();
+        recovered
+            .check_fallback_route(route, false, native)
+            .unwrap();
         recovered.settle(Outcome::Success, None);
         assert_eq!(registry.check(c, limits), Ok(()));
+        assert_eq!(registry.target("tgt").inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_outage_delay_is_scoped_to_the_same_probe_and_capped_by_cooldown() {
+        let registry = Registry::new();
+        let c = caller("acc", "tgt");
+        let target = registry.target("tgt");
+        let admit = || registry.try_admit(c, Limits::default(), 0).unwrap();
+        let probe = || {
+            registry
+                .try_admit_fallback_probe(c, Limits::default(), 0)
+                .unwrap()
+        };
+        let route = Endpoint::ChatCompletions;
+        let native = || [Some(route), None];
+        for _ in 0..CONSECUTIVE_TRIP {
+            admit().settle(Outcome::ModelOutage, None);
+        }
+        let mut early = probe();
+        early
+            .check_fallback_route(route, true, || panic!("首次冷却允许直接试探"))
+            .unwrap();
+        early.settle(Outcome::ModelOutage, None);
+        tokio::time::advance(target.cooldown_remaining(Instant::now()).unwrap()).await;
+        admit().settle(Outcome::ModelOutage, None);
+        let left = target.cooldown_remaining(Instant::now()).unwrap();
+        tokio::time::advance(left - Duration::from_secs(2)).await;
+        let mut unknown = probe();
+        unknown.check_fallback_route(route, true, native).unwrap();
+        unknown.settle_with_diag(Outcome::Fault, None, Some("upstream_exhausted"), Some(400));
+        let mut first = probe();
+        first.check_fallback_route(route, true, native).unwrap();
+        first.settle_with_diag(
+            Outcome::ModelOutage,
+            None,
+            Some("upstream_exhausted"),
+            Some(400),
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        for _ in 0..2 {
+            let mut same = probe();
+            assert_eq!(
+                same.check_fallback_route(route, true, native),
+                Err((until, ProbeDelay::ModelOutage))
+            );
+            same.cancel_before_upstream();
+            tokio::time::advance(Duration::from_millis(300)).await;
+        }
+        let mut shared = probe().with_shared_key(true);
+        shared
+            .check_fallback_route(route, true, || panic!("多 Key 不限频"))
+            .unwrap();
+        shared.cancel_before_upstream();
+        let mut other = probe();
+        other
+            .check_fallback_route(route, false, || panic!("不同类型请求不共用等待窗口"))
+            .unwrap();
+        other.cancel_before_upstream();
+        for (entry, plan) in [
+            (Endpoint::Responses, native()),
+            (route, [Some(route), Some(Endpoint::Responses)]),
+        ] {
+            let mut other = probe();
+            other.check_fallback_route(entry, true, || plan).unwrap();
+            other.cancel_before_upstream();
+        }
+        assert_eq!(target.inflight(), 0);
+        tokio::time::advance(until - Instant::now()).await;
+        let trial = admit();
+        assert!(trial.is_half_open());
+        trial.settle(Outcome::Success, None);
+        assert_eq!(registry.check(c, Limits::default()), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_or_unconfirmed_failures_cannot_arm_an_outage_delay() {
+        let registry = Registry::new();
+        let c = caller("acc", "tgt");
+        let route = Endpoint::ChatCompletions;
+        let probe = || {
+            registry
+                .try_admit_fallback_probe(c, Limits::default(), 0)
+                .unwrap()
+        };
+        let trip = |kind| {
+            registry
+                .try_admit(c, Limits::default(), 0)
+                .unwrap()
+                .settle(kind, None)
+        };
+        for _ in 0..CONSECUTIVE_TRIP {
+            trip(Outcome::Fault)
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+        trip(Outcome::Fault);
+        let mut unrelated = probe();
+        unrelated
+            .check_fallback_route(route, true, || panic!("普通故障不启用模型退避"))
+            .unwrap();
+        unrelated.settle(Outcome::ModelOutage, None);
+        tokio::time::advance(Duration::from_secs(21)).await;
+        trip(Outcome::ModelOutage);
+        let mut old = probe();
+        old.check_fallback_route(route, true, || [Some(route), None])
+            .unwrap();
+        registry.clear_target_faults("tgt");
+        old.settle_with_diag(
+            Outcome::ModelOutage,
+            None,
+            Some("upstream_exhausted"),
+            Some(400),
+        );
+        let diag = registry.target("tgt").diagnostics();
+        assert_eq!(diag.last_upstream_status, None);
+        assert_eq!(diag.last_error_code, None);
+        assert_eq!(diag.last_error_at, None);
+        assert_eq!(registry.check(c, Limits::default()), Ok(()));
         assert_eq!(registry.target("tgt").inflight(), 0);
     }
 

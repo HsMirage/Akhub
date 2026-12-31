@@ -88,6 +88,14 @@ equal(routingFailure({ ...failed, attempts: 1, upstream_status: null, attempts_d
 const stopped = { ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null };
 equal(routingFailure({ ...stopped, filter_summary: "已停用×2" })?.label, "候选均已停用");
 equal(routingFailure({ ...stopped, filter_summary: "已停用×2,冷却中×1" })?.label, "未尝试上游");
+const held = { ...failed, attempts: 0, attempts_detail: [], upstream_status: null };
+equal(routingFailure({ ...held, probe_delay: "model_outage" })?.label, "模型暂不可用");
+equal(routingFailure({ ...held, probe_delay: "rejected_route" })?.label, "接口重复拒绝");
+equal(routingFailure({ ...held, probe_delay: "service_unavailable" })?.label, "等待上游恢复");
+equal(routingFailure({ ...held, probe_delay: "model_outage", attempts: 1 }), null);
+equal(routingFailure({ ...held, probe_delay: "model_outage", upstream_status: 502 })?.label, "末次上游 502");
+equal(routingFailure({ ...held, probe_delay: "model_outage", error_code: "no_eligible_target" })?.label, "未尝试上游");
+equal(routingFailure({ ...failed, probe_delay: "model_outage" })?.label, "多种上游结果");
 const rejected = routingFailure({ ...failed, upstream_status: 404, attempts_detail: [{ upstream_status: 404 }, { upstream_status: 404 }] });
 equal(rejected?.label, "上游 404");
 equal(rejected?.detail.includes("404 × 2"), true);

@@ -164,7 +164,11 @@ pub fn parse_request(body: &Value) -> Result<Request, Unsupported> {
         }
     }
     for field in INEXPRESSIBLE_FIELDS {
-        if object.get(*field).is_some_and(|v| !v.is_null()) {
+        // background=false 是普通前台调用。只忽略布尔 false，不丢弃非法类型。
+        if let Some(value) = object.get(*field)
+            && !value.is_null()
+            && !(*field == "background" && value == false)
+        {
             request.inexpressible.push(format!("Responses 的 {field}"));
         }
     }
@@ -1326,6 +1330,30 @@ mod tests {
         assert_eq!(input[1]["type"], "function_call");
         assert_eq!(input[2]["type"], "function_call_output");
         assert_eq!(emitted.body["tools"][0]["name"], "weather");
+    }
+
+    #[test]
+    fn only_a_disabled_background_option_is_lossless_for_foreground_translation() {
+        for option in [json!(false), Value::Null] {
+            let body = json!({"model":"m","input":"hello","background":option});
+            assert!(parse_request(&body).unwrap().reject_inexpressible().is_ok());
+        }
+        for option in [json!(true), json!("false"), json!(0)] {
+            let body = json!({"model":"m","input":"hello","background":option});
+            assert!(
+                parse_request(&body)
+                    .unwrap()
+                    .reject_inexpressible()
+                    .is_err()
+            );
+        }
+        let chained = json!({"model":"m","input":"hello","background":false,"previous_response_id":"managed"});
+        assert!(
+            parse_request(&chained)
+                .unwrap()
+                .reject_inexpressible()
+                .is_err()
+        );
     }
 
     #[test]
