@@ -86,7 +86,7 @@ const SETTING_FIELDS: readonly {
     label: "Responses 状态保留",
     unit: "天",
     presets: [0, 7, 30],
-    hint: "0 仅存最小映射",
+    hint: "0 不保存新正文，仅保留 24 小时原生响应映射",
   },
   {
     key: "shutdown_grace_secs",
@@ -134,6 +134,7 @@ function formatSettingValue(key: SettingsNumericField, value: number): string {
 /** 把原始数值翻译成人类可读的档位标签。 */
 function humanizeSetting(key: SettingsNumericField, value: number): string {
   if (key === "max_request_bytes") return formatBytes(value);
+  if (key === "response_state_days" && value === 0) return "不存正文";
   if (key === "retention_days" || key === "response_state_days") {
     return value === 0 ? "不保留" : `${value} 天`;
   }
@@ -311,7 +312,7 @@ export function Settings({
   const zeroImpactParts = (ret: boolean, resp: boolean) => {
     const parts: string[] = [];
     if (ret) parts.push("请求记录不再落库，仅统计当天内存数据，重启清零");
-    if (resp) parts.push("Responses 状态仅存最小映射，不再保留正文");
+    if (resp) parts.push("新响应不再保存正文，原生响应映射保留 24 小时。无法新建本地托管任务，已有记录按原到期时间清理");
     return parts;
   };
   const inlineZeroImpacts = zeroImpactParts(formZeroRetention, formZeroResponseState);
@@ -321,7 +322,7 @@ export function Settings({
       ? "关闭历史数据保留"
       : zeroRetention
         ? "关闭请求记录保留"
-        : "关闭 Responses 状态保留";
+        : "关闭 Responses 正文保存";
 
   const saveSettings = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

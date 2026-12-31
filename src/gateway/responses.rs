@@ -8,7 +8,7 @@
 //! 三种保存模式：
 //! 1. `store` 未设或为 true 且保留期 > 0：保存正文，可跨上游重建。
 //! 2. `store: false`：只保存最小定位映射，原生上游仍可续链。
-//! 3. 保留期为 0：同上，且没有跨上游重建能力——这是管理员的显式选择。
+//! 3. 保留期为 0：不存正文，最小映射保留 24 小时，只能在原生上游续链。
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::domain::Protocol;
 use crate::gateway::error::{ErrorCode, GatewayError};
-use crate::protocol::canonical::{Part, Request, Role};
+use crate::protocol::canonical::Request;
 use crate::storage::store::ResponseStateRow;
 
 /// 网关响应 ID 的前缀，与上游 ID 划清界限（§15.1）。
@@ -45,7 +45,7 @@ pub fn should_store(body: &Value, retention_days: u32) -> bool {
     if retention_days == 0 {
         return false;
     }
-    body.get("store").and_then(Value::as_bool).unwrap_or(true)
+    matches!(body.get("store"), None | Some(Value::Bool(true)))
 }
 
 /// 生成网关响应 ID。
@@ -68,14 +68,29 @@ pub async fn lookup(
     group_id: &str,
     reference: &str,
     protocol: Protocol,
-) -> Result<ResponseStateRow, GatewayError> {
-    let record = match pending_state(group_id, reference) {
+) -> Result<Arc<ResponseStateRow>, GatewayError> {
+    // 托管请求的公开 ID 与内部普通响应的 ID 不同。仍以公开 ID 返回错误。
+    let managed;
+    let state_id = if crate::gateway::background::is_managed(reference) {
+        managed = state
+            .store
+            .managed_response_id(reference, group_id)
+            .await
+            .map_err(AdminInternal)?
+            .filter(|id| id.starts_with(GATEWAY_PREFIX))
+            .ok_or_else(|| expired_error(protocol, reference))?;
+        managed.as_str()
+    } else {
+        reference
+    };
+    let record = match pending_state(group_id, state_id) {
         Some(row) => Some(row),
         None => state
             .store
-            .response_state(reference, group_id)
+            .response_state(state_id, group_id)
             .await
-            .map_err(AdminInternal)?,
+            .map_err(AdminInternal)?
+            .map(Arc::new),
     };
     let now = crate::storage::now_unix();
     match record {
@@ -106,26 +121,17 @@ pub fn rewrite_reference(body: &mut Value, upstream_id: &str) {
     }
 }
 
-/// 去掉状态链引用：保存正文之后，重建输入时引用本身就是多余的。
-pub fn strip_reference(body: &mut Value) {
-    if let Some(object) = body.as_object_mut() {
-        object.remove("previous_response_id");
-        object.remove("conversation");
-    }
-}
-
 /// 用保存的可重放正文重建一次请求的输入历史（§15.2 跨上游重建）。
 ///
 /// 保存的正文是**入口协议**的完整请求体（去掉引用）。换上游时用它解析出
 /// 中间格式，再发射到目标协议；同一协议时直接原样返回。
 pub fn rebuild_body(
-    stored: &Value,
+    mut stored: Value,
     entry_protocol: Protocol,
     target_protocol: Protocol,
     model: &str,
 ) -> Result<Value, String> {
     // 查询回放用的最终响应对象绝不是请求的一部分，重建时必须先剥掉。
-    let mut stored = stored.clone();
     strip_replay_object(&mut stored);
     let mut request: Request =
         crate::protocol::parse_request(entry_protocol, &stored).map_err(|e| e.to_string())?;
@@ -157,76 +163,114 @@ fn strip_replay_object(body: &mut Value) {
     }
 }
 
-/// 把一次响应的输入与输出项合并成可重放正文。
-///
-/// 正文保存**入口协议的原始请求体**（去掉引用、去掉 store 字段），这是唯一
-/// 无损的形状：换成保存"中间格式"会丢掉未知字段，换成保存"输出项"则丢掉
-/// 采样参数。重建时再按目标协议重新解析与发射。
-pub fn stored_body(
-    entry_body: &Value,
-    output_items: Option<&Value>,
-    final_response: Option<&Value>,
-) -> Value {
-    let mut body = entry_body.clone();
-    strip_reference(&mut body);
-    let needs_messages_append = {
-        let Some(object) = body.as_object_mut() else {
-            return body;
-        };
-        object.remove("store");
-        // 流式与否不影响历史形状，统一按非流式保存。
-        object.remove("stream");
-        object.remove("stream_options");
-        // 字符串输入先归一成标准项数组，输出项才有的放矢。
-        if let Some(Value::String(text)) = object.get("input").cloned() {
-            object.insert(
-                "input".into(),
-                json!([{
-                    "type": "message", "role": "user",
-                    "content": [{"type": "input_text", "text": text}]
-                }]),
-            );
-        }
-        if let (Some(items), Some(Value::Array(input))) = (output_items, object.get_mut("input")) {
-            input.extend(items.as_array().cloned().unwrap_or_default());
-        }
-        !object.contains_key("input") && output_items.is_some()
-    };
-    // Chat / Messages 的历史在 messages / 顶层，输出项作为助手轮次追加。
-    if needs_messages_append && let Some(items) = output_items {
-        append_output_to_messages(&mut body, items);
-    }
-    if let (Some(object), Some(response)) = (body.as_object_mut(), final_response) {
-        // 最终响应对象留一份给查询接口；续链重建前会被剥掉。
-        object.insert(REPLAY_RESPONSE_KEY.into(), response.clone());
-    }
-    body
-}
+/// 保存的是 Responses 入口的输入、输出与本轮最终对象。按引用序列化，
+/// 不先复制整棵 JSON。写到上限就停止，超大请求仅保留原生定位映射。
+#[derive(Default)]
+struct StateBuffer<const CAP: usize>(Vec<u8>);
 
-/// 把输出项追加到 Chat / Messages 形状的 messages 数组里。
-fn append_output_to_messages(body: &mut Value, output_items: &Value) {
-    let Some(items) = output_items.as_array() else {
-        return;
-    };
-    for item in items {
-        let Some(message) = item.as_object() else {
-            continue;
-        };
-        // 上游响应项统一转成助手轮次：Responses 项已经是 message 形状。
-        let role = message
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("assistant");
-        let content = message.get("content").cloned().unwrap_or(Value::Null);
-        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            messages.push(json!({"role": role, "content": content}));
+impl<const CAP: usize> std::io::Write for StateBuffer<CAP> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > CAP - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
         }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-/// 上游 Responses 响应里的输出项，供保存可重放正文用。
-pub fn output_items_of(body: &Value) -> Option<Value> {
-    body.get("output").cloned()
+/// 托管任务的结果独立保存。明文不能超过读取上限，密封后不能超过列的写入上限。
+pub(super) fn seal_task_output(
+    cipher: &crate::security::Cipher,
+    output: &Value,
+) -> Result<Vec<u8>, &'static str> {
+    let mut buffer =
+        StateBuffer::<{ crate::storage::store::MAX_RESPONSE_STATE_BODY * 2 }>::default();
+    serde_json::to_writer(&mut buffer, output).map_err(|_| "output_too_large")?;
+    let bytes = seal_response_body(cipher, &buffer.0).map_err(|_| "output_seal_failed")?;
+    if bytes.len() > crate::storage::store::MAX_RESPONSE_STATE_BODY {
+        return Err("output_too_large");
+    }
+    Ok(bytes)
+}
+
+/// 将本轮输出直接接在输入序列后，保留工具调用和并行结果的原始次序。
+struct History<'a>(&'a [Value], &'a [Value]);
+
+impl serde::Serialize for History<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().chain(self.1))
+    }
+}
+
+/// 字符串字节总量是 JSON 序列化大小的下界。对长上下文和大图片先读长度，
+/// 已经超限时跳过转义扫描。精确上限仍由 StateBuffer 对实际写入字节执行。
+fn fits_string_budget(value: &Value, remaining: &mut usize) -> bool {
+    match value {
+        Value::String(text) => match remaining.checked_sub(text.len()) {
+            Some(left) => {
+                *remaining = left;
+                true
+            }
+            None => false,
+        },
+        Value::Array(a) => a.iter().all(|v| fits_string_budget(v, remaining)),
+        Value::Object(o) => o.values().all(|v| fits_string_budget(v, remaining)),
+        _ => true,
+    }
+}
+
+fn stored_body(entry: &Value, response: &Value) -> Option<Vec<u8>> {
+    use serde::ser::{SerializeMap, Serializer};
+
+    let object = entry.as_object()?;
+    let mut remaining = crate::storage::store::MAX_RESPONSE_STATE_BODY;
+    if object
+        .get("input")
+        .is_some_and(|v| !fits_string_budget(v, &mut remaining))
+        || !fits_string_budget(response, &mut remaining)
+    {
+        return None;
+    }
+    let normalized;
+    let inputs = match object.get("input") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::String(_)) => {
+            normalized = current_input_items(entry);
+            normalized.as_slice()
+        }
+        None => &[],
+        _ => return None,
+    };
+    let output = response
+        .get("output")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut buffer = StateBuffer::<{ crate::storage::store::MAX_RESPONSE_STATE_BODY }>::default();
+    let mut serializer = serde_json::Serializer::new(&mut buffer);
+    let mut map = serializer.serialize_map(None).ok()?;
+    for (key, value) in object {
+        if !matches!(
+            key.as_str(),
+            "previous_response_id"
+                | "conversation"
+                | "store"
+                | "stream"
+                | "stream_options"
+                | "input"
+                | REPLAY_RESPONSE_KEY
+        ) {
+            map.serialize_entry(key, value).ok()?;
+        }
+    }
+    map.serialize_entry("input", &History(inputs, output))
+        .ok()?;
+    map.serialize_entry(REPLAY_RESPONSE_KEY, response).ok()?;
+    map.end().ok()?;
+    Some(buffer.0)
 }
 
 /// 一个内部错误的包装，统一转 500。
@@ -260,21 +304,19 @@ async fn native_target(
         return None;
     }
     let upstream_id = record.upstream_id.clone()?;
-    let account_id = record.account_id.clone()?;
-    let account = state
-        .store
-        .list_accounts()
-        .await
-        .ok()?
-        .into_iter()
-        .find(|account| account.id == account_id)?;
+    let account_id = record.account_id.as_deref()?;
+    let account = state.store.account(account_id).await.ok()??;
+    if !account.enabled || account.group_id.as_deref() != Some(record.group_id.as_str()) {
+        return None;
+    }
     // 上游资源按凭据隔离：必须回到创建它的那把 Key（§15.1）。
     let key_id = record.key_id.as_deref()?;
     let api_key = state
         .runtime
         .credentials
         .current()
-        .by_id(&account.id, key_id)?
+        .by_id(account_id, key_id)
+        .filter(|key| key.enabled)?
         .secret
         .to_string();
     Some(NativeTarget {
@@ -485,10 +527,10 @@ pub async fn retrieve(
     }
     // 没有原生映射（跨协议或 store:false）：用保存的历史重建一个**诚实的**
     // 对象——只承诺我们真的保存了的东西。新版记录里带的是上游最终响应对象。
-    let Some(sealed) = record.sealed_body else {
+    let Some(sealed) = record.sealed_body.as_deref() else {
         return expired_error(protocol, &id).into_response();
     };
-    let plaintext = match open_response_body(&state.cipher, &sealed) {
+    let plaintext = match open_response_body(&state.cipher, sealed) {
         Ok(plaintext) => plaintext,
         Err(error) => {
             tracing::error!(%error, "Responses 状态解密或解压失败");
@@ -505,7 +547,10 @@ pub async fn retrieve(
                 .into_response();
         }
     };
-    axum::Json(replay_response(&body, &id)).into_response()
+    match replay_response(body, &id) {
+        Some(response) => axum::Json(response).into_response(),
+        None => expired_error(protocol, &id).into_response(),
+    }
 }
 
 /// `GET /v1/responses/{id}/input_items`：输入项列表（§15）。
@@ -552,13 +597,14 @@ pub async fn destroy(
     let Some(group) = authenticate(&state, &headers) else {
         return auth_error(protocol);
     };
-    // 托管任务：先中断在跑的执行，再删记录（§29.1）。
+    // 托管任务按分组删除记录，并停止仍在运行的任务。
     if crate::gateway::background::is_managed(&id) {
-        let deleted = crate::gateway::background::destroy(&state, &group, &id).await;
-        return if deleted {
-            axum::Json(json!({"id": id, "object": "response", "deleted": true})).into_response()
-        } else {
-            expired_error(protocol, &id).into_response()
+        return match crate::gateway::background::destroy(&state, &group, &id).await {
+            Ok(true) => {
+                axum::Json(json!({"id": id, "object": "response", "deleted": true})).into_response()
+            }
+            Ok(false) => expired_error(protocol, &id).into_response(),
+            Err(error) => GatewayError::from(AdminInternal(error)).into_response(),
         };
     }
     let record = match lookup(&state, &group, &id, protocol).await {
@@ -651,29 +697,13 @@ fn auth_error(protocol: Protocol) -> Response {
         .into_response()
 }
 
-/// 把保存的状态回放成响应对象。
-///
-/// 首选我们真的保存过的最终响应对象（`__akhub_response`）：输出项、usage 与
-/// 状态都来自上游，不是拼出来的。只有早期记录或没有最终对象时，才退回
-/// "历史 + 网关补齐状态"的重建，并且明确不编造输出与 usage。
-fn replay_response(saved: &Value, gateway_id: &str) -> Value {
-    if let Some(mut response) = saved.get(REPLAY_RESPONSE_KEY).cloned() {
-        if let Some(object) = response.as_object_mut() {
-            object.insert("id".into(), json!(gateway_id));
-            object.entry("object").or_insert_with(|| json!("response"));
-            object.entry("status").or_insert_with(|| json!("completed"));
-        }
-        return response;
-    }
-    let model = saved.get("model").cloned().unwrap_or(json!(Value::Null));
-    json!({
-        "id": gateway_id,
-        "object": "response",
-        "model": model,
-        "status": "completed",
-        "input": saved.get("input").or_else(|| saved.get("messages")).cloned().unwrap_or(Value::Null),
-        "output": [],
-    })
+/// 只回放真实的响应对象，不能拿请求历史伪造成功结果。
+fn replay_response(mut saved: Value, gateway_id: &str) -> Option<Value> {
+    let mut response = saved.get_mut(REPLAY_RESPONSE_KEY)?.take();
+    let object = response.as_object_mut()?;
+    object.insert("id".into(), json!(gateway_id));
+    object.entry("object").or_insert_with(|| json!("response"));
+    Some(response)
 }
 
 /// 非 Responses 入口共用的动态路由元信息（查询串、Gemini URL 路径参数、资源归属钉住等）。
@@ -715,7 +745,7 @@ pub struct ChainPlan {
     pub pinned: Option<PinnedRef>,
     /// 可重放的合并请求体：非原生续链的候选（原账号失败或换账号）用它。
     /// 这是"无损切换需要保存可重放状态"的落点（§15.2）。
-    pub merged: Option<Value>,
+    pub merged: Option<Arc<Value>>,
     /// 动态端点路由元信息（Gemini 路径参数、查询串、资源钉住、无模型入口）。
     pub meta: ForwardRouteMeta,
 }
@@ -724,8 +754,8 @@ pub struct ChainPlan {
 pub struct PinnedRef {
     pub account_id: String,
     pub upstream_id: String,
-    /// 创建这条响应的那把 Key。上游的响应 ID 按凭据隔离，续链要回到它（§15.1）。
-    pub key_digest: Option<String>,
+    /// 创建这条响应的凭据。只有实际投递所选凭据也匹配时才可使用上游 ID。
+    pub key_digest: String,
 }
 
 impl ChainPlan {
@@ -743,7 +773,7 @@ impl ChainPlan {
     /// 资格过滤与转换所依据的请求体：有可重放合并体时用它——引用不在里面，
     /// 跨协议目标因此保持合格；否则用客户端的原始请求体。
     pub fn body_for_translation<'a>(&'a self, original: &'a Value) -> &'a Value {
-        self.merged.as_ref().unwrap_or(original)
+        self.merged.as_deref().unwrap_or(original)
     }
 }
 
@@ -763,17 +793,19 @@ pub async fn resolve_request(
     let record = lookup(state, &plan.group_id, &reference, downstream).await?;
     plan.reference = Some(reference.clone());
 
-    // 原生续链候选：原账号 + 上游 ID。
-    if let (Some(account), Some(upstream)) = (&record.account_id, &record.upstream_id) {
-        let pool = state.runtime.credentials.current();
+    // 只有原凭据仍在且启用才保留原生续链选项。删除、停用或轮换后，
+    // 有完整历史才能重建，否则在投递前返回状态过期。
+    if let (Some(account), Some(upstream), Some(id)) = (
+        &record.account_id,
+        &record.upstream_id,
+        record.key_id.as_deref(),
+    ) && let Some(key) = state.runtime.credentials.current().by_id(account, id)
+        && key.enabled
+    {
         plan.pinned = Some(PinnedRef {
             account_id: account.clone(),
             upstream_id: upstream.clone(),
-            key_digest: record
-                .key_id
-                .as_deref()
-                .and_then(|key_id| pool.by_id(account, key_id))
-                .map(|key| key.credential_digest.clone()),
+            key_digest: key.credential_digest.clone(),
         });
     }
 
@@ -782,9 +814,20 @@ pub async fn resolve_request(
         let saved = open_response_body(&state.cipher, sealed)
             .ok()
             .and_then(|plaintext| serde_json::from_slice::<Value>(&plaintext).ok());
-        if let Some(saved) = saved {
+        // 原生后台任务可能还在排队，部分供应商的终止帧也不带输出项。
+        // 有最终对象供查询不等于可以在其他站点重建完整历史。
+        if let Some(saved) = saved
+            && let Some(response) = saved.get(REPLAY_RESPONSE_KEY)
+            && response
+                .get("output")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            && response
+                .get("status")
+                .is_none_or(|status| status == "completed")
+        {
             let rebuilt = rebuild_body(
-                &saved,
+                saved,
                 record
                     .protocol
                     .as_deref()
@@ -795,7 +838,7 @@ pub async fn resolve_request(
             )
             .ok();
             if let Some(rebuilt) = rebuilt {
-                plan.merged = Some(merge_history(body.clone(), rebuilt));
+                plan.merged = Some(Arc::new(merge_history(body, rebuilt)));
             }
         }
     }
@@ -806,53 +849,33 @@ pub async fn resolve_request(
     Ok(())
 }
 
-/// 把重建出的历史与本次请求合并。
-///
-/// 重建体提供全部历史；本次请求只贡献"最后一条用户输入"与本次参数。
-/// 这样客户端的多轮调用只发增量，Akhub 负责拼全。
-fn merge_history(current: Value, rebuilt: Value) -> Value {
-    let current_inputs = current_input_items(&current);
-    let mut merged = rebuilt;
-    if let Some(object) = merged.as_object_mut()
-        && !current_inputs.is_empty()
-    {
-        match object.get_mut("input") {
-            Some(Value::Array(items)) => items.extend(current_inputs.clone()),
-            // 重建体里是字符串输入：先转成标准消息项，再接本次输入。
-            Some(Value::String(text)) if !text.is_empty() => {
-                let history = json!({
-                    "type": "message", "role": "user",
-                    "content": [{"type": "input_text", "text": text.clone()}]
-                });
-                let mut items = vec![history];
-                items.extend(current_inputs);
-                object.insert("input".into(), json!(items));
-            }
-            _ => {
-                object.insert("input".into(), json!(current_inputs));
+/// 续链仅继承历史输入项与采样参数。指令、工具、元数据、是否存储等
+/// 按本次请求传递，避免换站后带上过期的指令或丢掉本轮的 store:false。
+fn merge_history(current: &Value, mut rebuilt: Value) -> Value {
+    let mut inputs = match rebuilt.get_mut("input").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(text)) => current_input_items(&json!({"input":text})),
+        _ => Vec::new(),
+    };
+    inputs.extend(current_input_items(current));
+    if let (Some(fields), Some(merged)) = (current.as_object(), rebuilt.as_object_mut()) {
+        merged.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "model" | "temperature" | "top_p" | "max_output_tokens"
+            )
+        });
+        for (key, value) in fields {
+            if !matches!(
+                key.as_str(),
+                "input" | "conversation" | "previous_response_id" | REPLAY_RESPONSE_KEY
+            ) {
+                merged.insert(key.clone(), value.clone());
             }
         }
+        merged.insert("input".into(), Value::Array(inputs));
     }
-    // 本次请求的参数覆盖历史里的旧值：模型名已由调度改写，max_tokens 等以
-    // 本次为准。
-    if let (Some(current_object), Some(merged_object)) =
-        (current.as_object(), merged.as_object_mut())
-    {
-        for field in [
-            "max_output_tokens",
-            "temperature",
-            "top_p",
-            "instructions",
-            "stream",
-            "tools",
-            "tool_choice",
-        ] {
-            if let Some(value) = current_object.get(field) {
-                merged_object.insert(field.to_string(), value.clone());
-            }
-        }
-    }
-    merged
+    rebuilt
 }
 
 /// 当前 Responses 请求的输入项必须整体追加，不能只保留最后一个 user 项；
@@ -887,48 +910,40 @@ pub struct PendingState {
 /// 两条都是省内存的硬约束（2026-11-13 OOM 的直接来源）：
 ///
 /// 1. **流式骨架（`MemoryOnly`）不加密。** 它从不落库、从不被回放，只是
-///    客户端拿到 ID 到流结束之间的一层占位；正文会在结算那次 `Persist`
+///    客户端拿到 ID 到流结束之间的一层占位。正文会在结算那次 `FinishStream`
 ///    写入。加密它等于每个几十 MB 的请求在流式期间白算一份密文并驻留。
 /// 2. 其余情况按 `store` 字段与保留期决定，且**正文上限在加密前判**：
 ///    超限的密文随后会被 `upsert_response_state` 丢掉，先加密只是多一次
 ///    全文拷贝。
 fn sealable_body(entry_body: &Value, retention_days: u32, durability: Durability) -> bool {
-    should_store(entry_body, retention_days) && durability == Durability::Persist
+    should_store(entry_body, retention_days) && durability != Durability::MemoryOnly
 }
 
 /// 把一次成功完成的 Responses 请求写入状态链（§15.2）。
-#[allow(clippy::too_many_arguments)]
 pub fn record_state(
     state: &crate::app::SharedState,
     chain: &ChainPlan,
     pending: PendingState,
     entry_body: &Value,
-    entry_protocol: Protocol,
-    output_items: Option<&Value>,
     final_response: Option<&Value>,
     retention_days: u32,
     durability: Durability,
 ) {
-    // 流式骨架（MemoryOnly）只是流结束前的占位：它从不落库、从不被回放，
-    // 正文会被结算那次 Persist 写入覆盖。所以这里**不加密正文**——否则每个
-    // 几十 MB 的请求都要在流式期间多算一份密文并驻留，纯属浪费。
-    //
-    // 现场（2026-11-13）：45 MB 请求体让单请求峰值 RSS 涨 7 倍，8 并发把
-    // 3 GiB 上限顶爆，进程被内核连杀 14 次，正在输出的流全部中断
-    // （下游看到的就是 New API 的 scanner_error / unexpected EOF）。
-    // 上限必须在加密前判：加密只是把正文搬到另一个 Vec，超限的密文随后仍会
-    // 被 upsert 丢掉——先加密再丢弃，峰值白白多一份全文拷贝。
-    let sealed_body = sealable_body(entry_body, retention_days, durability).then(|| {
-        let body = stored_body(entry_body, output_items, final_response);
-        let plaintext = body.to_string();
-        if plaintext.len() <= crate::storage::store::MAX_RESPONSE_STATE_BODY {
-            seal_response_body(&state.cipher, plaintext.as_bytes()).ok()
-        } else {
-            None
-        }
-    });
+    // 骨架、store:false、保留期为 0 均不生成正文。前一轮只有原生定位时，
+    // 当前增量不能冒充完整历史。保留定位，让后续请求仍可交给原账号。
+    let retention_days = retention_days.min(state.settings.get().response_state_days);
+    let has_history = chain.reference.is_none() || chain.merged.is_some();
+    let sealed_body = if has_history && sealable_body(entry_body, retention_days, durability) {
+        final_response
+            .and_then(|response| stored_body(chain.body_for_translation(entry_body), response))
+            .and_then(|raw| seal_response_body(&state.cipher, &raw).ok())
+            .filter(|bytes| bytes.len() <= crate::storage::store::MAX_RESPONSE_STATE_BODY)
+    } else {
+        None
+    };
     let now = crate::storage::now_unix();
-    let expires_at = now + i64::from(retention_days) * 86_400;
+    // 0 天只关闭正文。最小映射保留 24 小时，供原生查询、续链、取消和删除使用。
+    let expires_at = now + i64::from(retention_days.max(1)) * 86_400;
     let record = Arc::new(ResponseStateRow {
         gateway_id: pending.gateway_id,
         group_id: chain.group_id.clone(),
@@ -938,13 +953,21 @@ pub fn record_state(
         key_id: pending.key_id,
         endpoint: pending.endpoint,
         upstream_id: pending.upstream_id,
-        sealed_body: sealed_body.flatten(),
-        protocol: Some(entry_protocol.as_str().to_string()),
+        sealed_body,
+        protocol: Some(Protocol::OpenAiResponses.as_str().to_string()),
         created_at: now,
         expires_at,
     });
     let slot = (record.group_id.clone(), record.gateway_id.clone());
-    crate::sync::lock(&PENDING).insert(slot.clone(), Arc::clone(&record));
+    {
+        let mut pending = crate::sync::lock(&PENDING);
+        // 流结束只能补全仍在的骨架。若客户端已删除响应，不重新创建历史。
+        // 检查与替换持同一把锁，序列化与加密均在锁外完成。
+        if durability == Durability::FinishStream && !pending.contains_key(&slot) {
+            return;
+        }
+        pending.insert(slot.clone(), Arc::clone(&record));
+    }
     if durability == Durability::MemoryOnly {
         return;
     }
@@ -1324,8 +1347,10 @@ pub fn open_response_body(
 pub enum Durability {
     /// 只放内存：流式响应的骨架。流结束时由结算改写成完整记录或删除。
     MemoryOnly,
-    /// 内存立即可见，后台落库。
+    /// 非流式请求直接登记完整记录。
     Persist,
+    /// 正常完成的流式请求只能替换仍存在的骨架。
+    FinishStream,
 }
 
 type PendingTable =
@@ -1345,29 +1370,15 @@ fn is_pending(slot: &(String, String), record: &Arc<ResponseStateRow>) -> bool {
         .is_some_and(|current| Arc::ptr_eq(current, record))
 }
 
-fn pending_state(group_id: &str, gateway_id: &str) -> Option<ResponseStateRow> {
+fn pending_state(group_id: &str, gateway_id: &str) -> Option<Arc<ResponseStateRow>> {
     crate::sync::lock(&PENDING)
         .get(&(group_id.to_string(), gateway_id.to_string()))
-        .map(|row| ResponseStateRow::clone(row))
+        .cloned()
 }
 
 /// 从内存表里撤掉一条记录；落库中的写入会在完成后补删。
 pub fn forget_pending(group_id: &str, gateway_id: &str) {
     crate::sync::lock(&PENDING).remove(&(group_id.to_string(), gateway_id.to_string()));
-}
-
-/// 供测试与转发路径使用的辅助：中间格式请求里的最后一条用户消息文本。
-pub fn last_user_text(request: &Request) -> Option<&str> {
-    request
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == Role::User)
-        .and_then(|message| message.parts.first())
-        .and_then(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
 }
 
 #[cfg(test)]
@@ -1391,7 +1402,9 @@ mod tests {
             !sealable_body(&body, 30, Durability::MemoryOnly),
             "流式骨架加密正文等于每个大请求白算一份密文，必须在结算时再算"
         );
-        // Persist 才按 store 字段与保留期决定。
+        // 两种完整记录都要按 store 字段与保留期决定。
+        assert!(sealable_body(&body, 30, Durability::FinishStream));
+        assert!(!sealable_body(&body, 0, Durability::FinishStream));
         assert!(sealable_body(&body, 30, Durability::Persist));
         assert!(!sealable_body(&body, 0, Durability::Persist));
         assert!(!sealable_body(
@@ -1436,6 +1449,35 @@ mod tests {
     }
 
     #[test]
+    fn state_limit_is_enforced_in_bytes_after_escaping() {
+        use std::io::Write;
+        let mut small = StateBuffer::<4>::default();
+        small.write_all(b"1234").unwrap();
+        assert!(small.write_all(b"x").is_err());
+        assert_eq!(small.0, b"1234");
+        let mut escaped = StateBuffer::<3>::default();
+        assert!(serde_json::to_writer(&mut escaped, "\n").is_err());
+        let mut remaining = 6;
+        assert!(fits_string_budget(&json!([{"a":"中文"}]), &mut remaining));
+        assert_eq!(remaining, 0);
+        assert!(!fits_string_budget(&json!("a"), &mut remaining));
+        let big = "a".repeat(crate::storage::store::MAX_RESPONSE_STATE_BODY / 2 + 1);
+        assert!(stored_body(&json!({"input":[{"text":big},{"text":big}]}), &json!({})).is_none());
+    }
+
+    #[test]
+    fn replay_uses_only_the_final_object_and_never_user_supplied_state() {
+        let input = json!({"model":"m","input":"abc", "__akhub_response":{"data":"wrong"}});
+        let response = json!({"status":"completed","output":[{"type":"message"}]});
+        let saved: Value =
+            serde_json::from_slice(&stored_body(&input, &response).unwrap()).unwrap();
+        let result = replay_response(saved, "resp_akh_test").unwrap();
+        assert_eq!(result["output"], response["output"]);
+        assert!(result.get("data").is_none());
+        assert!(replay_response(json!({"input":["question"]}), "resp_akh_test").is_none());
+    }
+
+    #[test]
     fn stored_body_strips_references_and_streaming() {
         let body = json!({
             "model": "m",
@@ -1445,7 +1487,8 @@ mod tests {
             "store": true,
             "temperature": 0.7,
         });
-        let stored = stored_body(&body, None, None);
+        let stored: Value =
+            serde_json::from_slice(&stored_body(&body, &json!({})).unwrap()).unwrap();
         assert!(stored.get("previous_response_id").is_none());
         assert!(stored.get("store").is_none());
         assert!(stored.get("stream").is_none());
@@ -1463,7 +1506,9 @@ mod tests {
             {"type": "message", "role": "assistant",
              "content": [{"type": "output_text", "text": "你好"}]}
         ]);
-        let stored = stored_body(&body, Some(&output), None);
+        let stored: Value =
+            serde_json::from_slice(&stored_body(&body, &json!({"output":output})).unwrap())
+                .unwrap();
         let input = stored["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["role"], "assistant");
@@ -1478,7 +1523,7 @@ mod tests {
             "temperature": 0.5,
         });
         let rebuilt = rebuild_body(
-            &saved,
+            saved,
             Protocol::OpenAiResponses,
             Protocol::OpenAiResponses,
             "m2",
@@ -1499,7 +1544,7 @@ mod tests {
             ],
         });
         let rebuilt = rebuild_body(
-            &saved,
+            saved,
             Protocol::OpenAiResponses,
             Protocol::AnthropicMessages,
             "m2",
@@ -1531,7 +1576,7 @@ mod tests {
             "max_output_tokens": 1024,
             "temperature": 0.5,
         });
-        let merged = merge_history(current, rebuilt);
+        let merged = merge_history(&current, rebuilt);
         let input = merged["input"].as_array().unwrap();
         assert_eq!(input.len(), 3, "旧问题 + 旧答案 + 新问题");
         assert_eq!(merged["max_output_tokens"], 256, "本次参数覆盖历史");
@@ -1543,7 +1588,7 @@ mod tests {
     fn merge_history_handles_string_input() {
         let current = json!({"model": "m", "input": "新问题"});
         let rebuilt = json!({"model": "m", "input": "旧问题"});
-        let merged = merge_history(current, rebuilt);
+        let merged = merge_history(&current, rebuilt);
         let input = merged["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["content"][0]["text"], "旧问题");
@@ -1558,7 +1603,7 @@ mod tests {
                        "attachments": []}],
         });
         let rebuilt = json!({"model": "m", "input": []});
-        let merged = merge_history(current, rebuilt);
+        let merged = merge_history(&current, rebuilt);
         let input = merged["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"][0]["text"], "带图");

@@ -307,6 +307,10 @@ React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单�
 
 未知的顶层字段会原样带给原生协议的上游，只有跨协议时才明确拒绝。
 
+使用 `previous_response_id` 续聊时，网关优先将请求交给原账号。转到其他线路需要完整可重放的历史。设置 `store: false`、关闭正文保留、历史不完整或状态超过 8 MiB 上限时，原生续聊仍取决于原上游是否保留该响应，不能在其他线路补出缺失的内容。
+
+托管任务完成后，可将其公开的 `bg_akh_*` ID 用作 `previous_response_id` 继续对话。删除托管任务也会清理对应的内部响应。网关托管的后台任务需要本地保存结果。禁止保存时，网关在投递前拒绝本地托管请求，可改用同步调用。支持原生后台的账号仍遵循上游自身的后台任务与数据保留规则。
+
 模型目录按鉴权头返回对应格式。`Authorization` 使用 OpenAI 格式，`x-api-key` 使用 Anthropic 格式。
 
 </details>
@@ -325,7 +329,7 @@ React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单�
 | `AKHUB_SHUTDOWN_GRACE_SECS` | `180` | 关闭时给在途请求的完成时间 |
 | `AKHUB_MULTIPLIER_REFRESH_SECS` | `300` | 自动倍率刷新间隔，各账号叠加 0–25% 抖动 |
 | `AKHUB_RETENTION_DAYS` | `30` | 请求元数据保留天数，0 表示不新增历史明细 |
-| `AKHUB_RESPONSE_STATE_DAYS` | `30` | Responses 可重放状态的保留天数 |
+| `AKHUB_RESPONSE_STATE_DAYS` | `30` | Responses 正文保留天数。设为 0 不再保存新正文，只保留 24 小时原生响应定位映射 |
 | `AKHUB_MODEL_SYNC_SECS` | `1800` | 模型自动同步间隔，各账号叠加 ±10% 抖动 |
 | `AKHUB_UPDATE_DISABLED` | 无 | 设为 `1` 关闭版本检查 |
 | `AKHUB_UPDATE_API` | GitHub API | 自建镜像或离线环境可指向另一个 Release 接口 |

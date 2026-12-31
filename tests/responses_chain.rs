@@ -592,3 +592,315 @@ async fn saved_state(
     }
     None
 }
+
+/// 第三轮才需要重建时，前两轮各自的输入和输出都必须保留，且按顺序只出现一次。
+#[tokio::test]
+async fn switching_on_the_third_turn_replays_both_turns_and_current_options() {
+    let (hub, a, b) = spawn_two_targets().await;
+    let first = first_turn(
+        &hub,
+        turn_body(
+            "第一问".into(),
+            Some(json!({
+                "instructions":"旧指令", "metadata":{"tag":"old"}, "temperature":0.1,
+            })),
+        ),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let second = first_turn(
+        &hub,
+        turn_body(
+            "第二问".into(),
+            Some(json!({
+                "previous_response_id":first["id"],"instructions":"只用于第二轮",
+            })),
+        ),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(a.requests(), 2);
+    a.fallback(common::Behavior::Status(500, None));
+    let third = first_turn(
+        &hub,
+        turn_body(
+            "第三问".into(),
+            Some(json!({
+                "previous_response_id":second["id"], "store":false,"temperature":0.7,
+                "metadata":{"tag":"new"},"include":["message.output_text.logprobs"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(third.status(), 200);
+    let result = third.json::<Value>().await.unwrap();
+    let sent = b.seen.lock().unwrap().last().unwrap().body.clone();
+    let input = sent["input"].as_array().unwrap();
+    let turns: Vec<_> = input
+        .iter()
+        .map(|item| item["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(turns, ["第一问", "你好", "第二问", "你好", "第三问"]);
+    assert_eq!(sent["store"], false);
+    assert_eq!(sent["metadata"]["tag"], "new");
+    assert_eq!(sent["include"], json!(["message.output_text.logprobs"]));
+    assert_eq!(sent["temperature"], 0.7);
+    for key in [
+        "previous_response_id",
+        "conversation",
+        "instructions",
+        "__akhub_response",
+    ] {
+        assert!(sent.get(key).is_none(), "{key} 不该被携带到新一轮");
+    }
+    let row = saved_state(&hub, result["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert!(row.sealed_body.is_none());
+}
+
+#[tokio::test]
+async fn a_native_only_ancestor_cannot_turn_into_a_partial_replay() {
+    let (hub, a, b) = spawn_two_targets().await;
+    let first = first_turn(&hub, turn_body("首问".into(), Some(json!({"store":false}))))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let second = first_turn(
+        &hub,
+        turn_body(
+            "第二问".into(),
+            Some(json!({"previous_response_id":first["id"]})),
+        ),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(a.requests(), 2);
+    a.fallback(common::Behavior::Status(500, None));
+    let third = first_turn(
+        &hub,
+        turn_body(
+            "第三问".into(),
+            Some(json!({"previous_response_id":second["id"]})),
+        ),
+    )
+    .await;
+    assert_eq!(third.status(), 404);
+    assert_eq!(
+        third.json::<Value>().await.unwrap()["error"]["code"],
+        "response_state_expired"
+    );
+    assert_eq!(
+        b.requests(),
+        0,
+        "没有第一轮历史时不能发出一条看似完整的新对话"
+    );
+}
+
+#[tokio::test]
+async fn zero_body_retention_keeps_a_bounded_native_mapping() {
+    let hub = spawn_akhub_with(
+        Settings {
+            response_state_days: 0,
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "native",
+            &up.base_url,
+            Protocol::OpenAiResponses,
+            MODEL,
+            "up",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let first = first_turn(
+        &hub,
+        turn_body("question".into(), Some(json!({"store":true}))),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let id = first["id"].as_str().unwrap();
+    let row = saved_state(&hub, id).await.unwrap();
+    assert!(row.sealed_body.is_none());
+    assert_eq!(row.expires_at - row.created_at, 86_400);
+    let next = first_turn(
+        &hub,
+        turn_body("continued".into(), Some(json!({"previous_response_id":id}))),
+    )
+    .await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(
+        up.seen.lock().unwrap().last().unwrap().body["previous_response_id"],
+        "resp_1"
+    );
+}
+
+/// 两个工具结果作为第二轮输入，第二轮流式完结后第三轮改走另一站。
+#[tokio::test]
+async fn a_streamed_continuation_preserves_parallel_tool_calls_and_results() {
+    let (hub, a, b) = spawn_two_targets().await;
+    let calls = json!([
+      {"type":"function_call","call_id":"call_a","name":"alpha","arguments":"{}"},
+      {"type":"function_call","call_id":"call_b","name":"beta","arguments":"{}"}
+    ]);
+    let outputs = json!([
+      {"type":"function_call_output","call_id":"call_a","output":"alpha-result"},
+      {"type":"function_call_output","call_id":"call_b","output":"beta-result"}
+    ]);
+    let answer = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]});
+    let completed = json!({"type":"response.completed","response":{"id":"resp_tools2","status":"completed","output":[answer],"usage":{"output_tokens":1}}});
+    a.script([
+        common::Behavior::Json(200,json!({"object":"response","id":"resp_tools1","status":"completed","output":calls})),
+        common::Behavior::RawSse(vec![
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tools2\"}}\n\n".into(),
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n".into(),
+            format!("event: response.completed\ndata: {completed}\n\n"),
+        ]),
+        common::Behavior::Status(500,None),
+    ]);
+    let first = first_turn(&hub, turn_body("开始".into(), None))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let stream = first_turn(
+        &hub,
+        turn_body(
+            outputs.clone(),
+            Some(json!({"stream":true,"previous_response_id":first["id"]})),
+        ),
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+    let id = stream
+        .lines()
+        .find_map(|line| {
+            let frame: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+            frame["response"]["id"].as_str().map(str::to_owned)
+        })
+        .unwrap();
+    assert!(id.starts_with("resp_akh_"));
+    let third = first_turn(
+        &hub,
+        turn_body("继续".into(), Some(json!({"previous_response_id":id}))),
+    )
+    .await;
+    assert_eq!(third.status(), 200);
+    let sent = b.seen.lock().unwrap().last().unwrap().body.clone();
+    let items = sent["input"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0]["content"][0]["text"], "开始");
+    assert_eq!(&items[1..3], calls.as_array().unwrap().as_slice());
+    assert_eq!(&items[3..5], outputs.as_array().unwrap().as_slice());
+    assert_eq!(items[5], answer);
+    assert_eq!(items[6]["content"][0]["text"], "继续");
+    assert!(sent.get("stream").is_none());
+    assert!(sent.get("previous_response_id").is_none());
+}
+
+#[tokio::test]
+async fn a_queued_native_response_does_not_supply_a_finished_history() {
+    let (hub, a, b) = spawn_two_targets().await;
+    a.script([
+        common::Behavior::Json(
+            200,
+            json!({"object":"response","id":"resp_queued","status":"queued","output":[]}),
+        ),
+        common::Behavior::Status(500, None),
+    ]);
+    let first = first_turn(
+        &hub,
+        turn_body("start".into(), Some(json!({"background":true}))),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(first["status"], "queued");
+    let second = first_turn(
+        &hub,
+        turn_body(
+            "continue".into(),
+            Some(json!({"previous_response_id":first["id"]})),
+        ),
+    )
+    .await;
+    assert_eq!(second.status(), 404);
+    assert_eq!(b.requests(), 0);
+}
+
+#[tokio::test]
+async fn deleting_a_stream_while_open_prevents_restoring_it_at_completion() {
+    let (hub, up, _) = spawn_two_targets().await;
+    up.script([common::Behavior::StreamThenHang]);
+    let mut response = first_turn(
+        &hub,
+        turn_body("start".into(), Some(json!({"stream":true}))),
+    )
+    .await;
+    let id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut prefix = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            prefix.extend_from_slice(&chunk);
+            if let Some(id) = String::from_utf8_lossy(&prefix).lines().find_map(|line| {
+                let event: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+                event["response"]["id"].as_str().map(str::to_owned)
+            }) {
+                return id;
+            }
+        }
+        panic!("未收到公开的网关 ID")
+    })
+    .await
+    .unwrap();
+    assert!(id.starts_with("resp_akh_"));
+    let url = format!("{}/v1/responses/{id}", hub.base_url);
+    let deleted = client()
+        .delete(&url)
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    up.release();
+    let tail = response.text().await.unwrap();
+    assert!(tail.contains("response.completed"));
+    hub.state.response_writer.flush().await;
+    assert!(
+        hub.state
+            .store
+            .response_state(&id, &hub.group_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client()
+            .get(url)
+            .bearer_auth(&hub.key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}

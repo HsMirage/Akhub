@@ -165,7 +165,6 @@ pub struct ResponsesCompletion {
     /// 宽限期早提交时 `response.created` 尚未到达，后续由 `responses_ready` 延迟捕获的上游响应 ID。
     pub delayed_upstream_id: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     pub entry_body: std::sync::Arc<Value>,
-    pub entry_protocol: Protocol,
     pub retention_days: u32,
 }
 
@@ -1229,21 +1228,18 @@ fn settle_one(
     // 时才删除：宁可由后续引用报过期，也不能保存残缺历史（§15.2）。
     let finished = match ending {
         Ending::Failed(_) => None,
-        Ending::Completed | Ending::Aborted => accounting.finished_response().cloned(),
+        Ending::Completed | Ending::Aborted => accounting.finished_response(),
     };
     match finished {
         Some(finished) => {
-            let output_items = finished.get("output").cloned();
             responses::record_state(
                 &completion.state,
                 &completion.chain,
                 completion.pending,
                 &completion.entry_body,
-                completion.entry_protocol,
-                output_items.as_ref(),
-                Some(&finished),
+                Some(finished),
                 completion.retention_days,
-                responses::Durability::Persist,
+                responses::Durability::FinishStream,
             );
         }
         // 流失败、或者断开时连最终对象都没等到：删除骨架状态，后续引用会得到

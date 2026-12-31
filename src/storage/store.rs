@@ -284,69 +284,80 @@ impl Store {
 
     // ------------------------------------------------------- 托管后台任务
 
-    /// 写入或更新一条托管后台任务（计划 §29.1）。
-    pub async fn upsert_background_task(&self, task: &BackgroundTaskRow) -> Result<()> {
-        let oversized = task
-            .sealed_output
-            .as_ref()
-            .is_some_and(|body| body.len() > MAX_RESPONSE_STATE_BODY);
-        let (status, error_code, sealed_output) = if oversized {
-            tracing::warn!(
-                id = %task.id,
-                bytes = task.sealed_output.as_ref().map_or(0, Vec::len),
-                limit = MAX_RESPONSE_STATE_BODY,
-                "托管后台任务输出超过存储上限，标记任务失败以避免返回空完成态"
-            );
-            let next_status = if task.status == "completed" {
-                "failed"
-            } else {
-                task.status.as_str()
-            };
-            let next_error = task
-                .error_code
-                .as_deref()
-                .unwrap_or("output_too_large")
-                .to_string();
-            (next_status, Some(next_error), None)
-        } else {
-            (
-                task.status.as_str(),
-                task.error_code.clone(),
-                task.sealed_output.as_ref(),
-            )
-        };
+    /// 创建与推进分开。已删除的任务永远不能被迟到的执行结果重新插入。
+    pub async fn insert_background_task(&self, task: &BackgroundTaskRow) -> Result<()> {
+        anyhow::ensure!(task.sealed_output.is_none(), "新建任务不能携带已保存的结果");
         sqlx::query(
             "INSERT INTO background_tasks (id, group_id, logical_model, account_id, target_id,
-                status, upstream_id, created_at, heartbeat_at, finished_at, error_code,
-                sealed_output, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                status = excluded.status,
-                upstream_id = COALESCE(excluded.upstream_id, background_tasks.upstream_id),
-                heartbeat_at = excluded.heartbeat_at,
-                finished_at = excluded.finished_at,
-                error_code = excluded.error_code,
-                sealed_output = CASE
-                    WHEN excluded.status = 'failed' AND excluded.error_code = 'output_too_large' THEN NULL
-                    ELSE COALESCE(excluded.sealed_output, background_tasks.sealed_output)
-                END",
+                status, upstream_id, created_at, heartbeat_at, finished_at, error_code, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.id)
         .bind(&task.group_id)
         .bind(&task.logical_model)
         .bind(&task.account_id)
         .bind(&task.target_id)
-        .bind(status)
+        .bind(&task.status)
         .bind(&task.upstream_id)
         .bind(task.created_at)
         .bind(task.heartbeat_at)
         .bind(task.finished_at)
-        .bind(&error_code)
-        .bind(sealed_output)
+        .bind(&task.error_code)
         .bind(task.expires_at)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn start_background_task(&self, id: &str, group_id: &str) -> Result<bool> {
+        let now = super::now_unix();
+        let updated = sqlx::query(
+            "UPDATE background_tasks SET status = 'running', heartbeat_at = ?
+             WHERE id = ? AND group_id = ? AND status = 'queued' AND expires_at >= ?",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(group_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    /// 完成、失败和取消只允许一次终态写入。返回 true 表示由本次调用完成。
+    pub(crate) async fn finish_background_task(
+        &self,
+        id: &str,
+        group_id: &str,
+        status: &str,
+        upstream_id: Option<&str>,
+        sealed_output: Option<&[u8]>,
+        error_code: Option<&str>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            sealed_output.is_none_or(|v| v.len() <= MAX_RESPONSE_STATE_BODY),
+            "托管任务输出超过上限"
+        );
+        let now = super::now_unix();
+        let updated = sqlx::query(
+            "UPDATE background_tasks
+                SET status = ?, heartbeat_at = ?, finished_at = ?, error_code = ?,
+                    upstream_id = COALESCE(?, upstream_id), sealed_output = ?
+              WHERE id = ? AND group_id = ? AND status IN ('queued','running')
+                AND finished_at IS NULL AND expires_at >= ?",
+        )
+        .bind(status)
+        .bind(now)
+        .bind(now)
+        .bind(error_code)
+        .bind(upstream_id)
+        .bind(sealed_output)
+        .bind(id)
+        .bind(group_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     /// 读取一条托管后台任务；分组不匹配时视为不存在（§26.8 的跨组隔离）。
@@ -355,23 +366,14 @@ impl Store {
         id: &str,
         group_id: &str,
     ) -> Result<Option<BackgroundTaskRow>> {
-        let row = sqlx::query("SELECT * FROM background_tasks WHERE id = ? AND group_id = ?")
-            .bind(id)
-            .bind(group_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(|row| background_task_row(&row)).transpose()
-    }
-
-    /// 按 ID 读取一条托管后台任务，不限制分组。
-    ///
-    /// **只给任务执行器内部使用**：执行器已经知道这条任务的归属，而面向客户端的
-    /// 查询必须走带 `group_id` 的版本（§26.8 的跨组隔离）。
-    pub async fn background_task_all_groups(&self, id: &str) -> Result<Option<BackgroundTaskRow>> {
-        let row = sqlx::query("SELECT * FROM background_tasks WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT * FROM background_tasks WHERE id = ? AND group_id = ? AND expires_at >= ?",
+        )
+        .bind(id)
+        .bind(group_id)
+        .bind(super::now_unix())
+        .fetch_optional(&self.reader)
+        .await?;
         row.map(|row| background_task_row(&row)).transpose()
     }
 
@@ -395,15 +397,55 @@ impl Store {
         Ok(affected)
     }
 
-    /// 删除一条托管任务（客户端 DELETE 用；分组不匹配时视为不存在）。
-    pub async fn delete_background_task(&self, id: &str, group_id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM background_tasks WHERE id = ? AND group_id = ?")
-            .bind(id)
-            .bind(group_id)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(affected > 0)
+    /// 根据公开的托管 ID 解析同组已完成任务的内部响应，不读取整份结果。
+    pub(crate) async fn managed_response_id(
+        &self,
+        id: &str,
+        group_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT upstream_id FROM background_tasks WHERE id=? AND group_id=?
+               AND status='completed' AND upstream_id IS NOT NULL AND expires_at >= ?",
+        )
+        .bind(id)
+        .bind(group_id)
+        .bind(super::now_unix())
+        .fetch_optional(&self.reader)
+        .await?)
+    }
+
+    /// 托管记录与内部响应在同一事务中删除。释放写锁前撤下待落盘副本，
+    /// 避免并发的批量写入在删除完成后又把响应写回。
+    pub(crate) async fn delete_background_task(
+        &self,
+        id: &str,
+        group_id: &str,
+        forget_pending: impl FnOnce(&str, &str),
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let removed: Option<Option<String>> = sqlx::query_scalar(
+            "DELETE FROM background_tasks WHERE id = ? AND group_id = ? AND expires_at >= ?
+              RETURNING upstream_id",
+        )
+        .bind(id)
+        .bind(group_id)
+        .bind(super::now_unix())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(link) = removed else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        if let Some(response_id) = link {
+            sqlx::query("DELETE FROM response_states WHERE group_id = ? AND gateway_id = ?")
+                .bind(group_id)
+                .bind(&response_id)
+                .execute(&mut *tx)
+                .await?;
+            forget_pending(group_id, &response_id);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// 删除过期的托管后台任务。

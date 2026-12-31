@@ -113,6 +113,86 @@ async fn an_enabled_group_returns_a_managed_task_that_finishes_with_output() {
         Some(id.as_str()),
         "对外只暴露网关 ID"
     );
+    // 客户端只看得到托管任务 ID，后续调用无需猜测内部生成的响应 ID。
+    let next = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model":"gpt-5","input":"继续回答","previous_response_id":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.status(), 200);
+    let sent = upstream.seen.lock().unwrap().last().unwrap().body.clone();
+    assert!(sent["messages"].as_array().is_some_and(|m| m.len() >= 3));
+    assert!(sent.to_string().contains("继续回答"));
+    assert!(sent.get("previous_response_id").is_none());
+    let row = akhub
+        .state
+        .store
+        .background_task(&id, &akhub.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let internal = row.upstream_id.unwrap();
+    // 在测试库中让关联状态清理失败，托管记录也必须回滚，客户端可重试。
+    akhub.state.response_writer.flush().await;
+    let pool = akhub.state.store.pool();
+    sqlx::query("CREATE TRIGGER reject_delete BEFORE DELETE ON response_states BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        .execute(pool).await.unwrap();
+    let rejected = client()
+        .delete(format!("{}/v1/responses/{id}", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 500);
+    assert!(
+        akhub
+            .state
+            .store
+            .background_task(&id, &akhub.group_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        akhub
+            .state
+            .store
+            .response_state(&internal, &akhub.group_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("DROP TRIGGER reject_delete")
+        .execute(pool)
+        .await
+        .unwrap();
+    let deleted = client()
+        .delete(format!("{}/v1/responses/{id}", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    akhub.state.response_writer.flush().await;
+    assert!(
+        akhub
+            .state
+            .store
+            .response_state(&internal, &akhub.group_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let expired = client()
+        .post(format!("{}/v1/responses", akhub.base_url))
+        .bearer_auth(&akhub.key)
+        .json(&json!({"model":"gpt-5","input":"expired","previous_response_id":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 404);
 }
 
 /// 取消一个还在跑的任务：必须真的中断执行，并如实报告是否打断了连接。
@@ -428,4 +508,46 @@ async fn a_hung_upstream_ends_the_task_with_a_timeout_failure() {
         code.contains("超过") || code.contains("超时"),
         "错误里要说明是超时：{latest}"
     );
+}
+
+#[tokio::test]
+async fn managed_jobs_require_permission_to_store_a_result_before_dispatch() {
+    for days in [0, 30] {
+        let hub = spawn_akhub_with(
+            akhub::app::Settings {
+                response_state_days: days,
+                ..Default::default()
+            },
+            |g| g.allow_managed_background = true,
+        )
+        .await;
+        let up = FakeUpstream::spawn().await;
+        wire_target(
+            &hub,
+            TargetSpec::new(
+                "chat",
+                &up.base_url,
+                Protocol::OpenAiChat,
+                "gpt-5",
+                "glm-4.6",
+                50,
+            )
+            .pinned(),
+        )
+        .await;
+        let response = client()
+            .post(format!("{}/v1/responses", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"gpt-5","input":"test","background":true,"store":days==0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "unsupported_parameter"
+        );
+        assert_eq!(up.requests(), 0);
+        assert_eq!(hub.state.runtime.activity().managed_tasks, 0);
+    }
 }

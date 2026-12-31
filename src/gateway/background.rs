@@ -249,8 +249,7 @@ pub fn public_object(task: &BackgroundTaskRow, gateway_url_id: &str) -> serde_js
 
 /// 托管任务的执行器：拿到一个已登记的任务后跑到底。
 ///
-/// 这里只负责把"执行"拆成可测试的形状——真正发上游请求、把输出写回
-/// `sealed_output`，以及结束时的状态落库都由 `run_task` 完成。
+/// 入口和测试共用这一套状态推进、超时和结果保存逻辑。
 pub struct TaskRunner {
     pub state: Arc<crate::app::AppState>,
 }
@@ -274,257 +273,130 @@ impl TaskRunner {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(Option<String>, serde_json::Value)>>,
     {
-        // 进入 running 并写下第一次心跳。
-        self.heartbeat(task_id, status::RUNNING, None).await?;
-
-        match fetch_output().await {
-            Ok((upstream_id, output)) => {
-                let sealed = self.state.cipher.seal(output.to_string().as_bytes()).ok();
-                self.finish_task(
-                    task_id,
-                    group_id,
-                    status::COMPLETED,
-                    upstream_id,
-                    sealed,
-                    None,
-                )
-                .await?;
-                Ok(())
-            }
+        if !self
+            .state
+            .store
+            .start_background_task(task_id, group_id)
+            .await?
+        {
+            return Ok(());
+        }
+        let timeout = self.state.settings.get().request_timeout;
+        let result = tokio::time::timeout(timeout, fetch_output())
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "托管任务超过 {} 秒未完成",
+                    timeout.as_secs()
+                ))
+            });
+        let (upstream_id, output) = match result {
+            Ok(value) => value,
             Err(error) => {
-                let code = format!("{error:#}");
-                self.finish_task(
-                    task_id,
-                    group_id,
-                    status::FAILED,
-                    None,
-                    None,
-                    Some(truncate(&code, 200)),
-                )
-                .await?;
-                Err(error)
-            }
-        }
-    }
-
-    /// 真正执行一次托管请求（计划 §29.1）。
-    ///
-    /// 复用已有的转发路径：去掉 `background`、强制非流式，然后走
-    /// `passthrough::forward`。这样调度、限额、熔断、倍率与跨协议转换全都沿用
-    /// 同一套逻辑，托管任务不需要第二份实现。
-    ///
-    /// 上游返回后把响应整体存进 `sealed_output`；被取消时这个 future 会被
-    /// `abort()` 打断，正在进行的上游请求随之断开（"真取消"）。
-    pub async fn execute(&self, request: ManagedRequest) {
-        let task_id = request.task_id.clone();
-        let group_id = request.group.group.id.clone();
-        let state = Arc::clone(&request.state);
-
-        // 立刻进 running 并写下心跳：否则查询会一直显示 queued，看不出任务到底
-        // 有没有开始跑——这正是"重启不骗人"要避免的那类假状态。
-        if let Err(error) = self.heartbeat(&task_id, status::RUNNING, None).await {
-            tracing::warn!(%error, task = %task_id, "托管任务进入 running 失败");
-        }
-
-        // 托管任务要改写正文（去掉 background/stream），必须先脱离共享。
-        // 这份剥离后的正文就是接下来实际发出去的那一份，不能再拿原请求的。
-        let mut body = (*request.body).clone();
-        if let Some(object) = body.as_object_mut() {
-            // 内部调用必须是一次普通的非流式请求：托管任务自己管生命周期。
-            object.remove("background");
-            object.remove("stream");
-            object.remove("stream_options");
-        }
-
-        // 托管任务必须有自己的超时：上游挂起时不能让任务永远停在 running，
-        // 客户端至少能通过查询看到明确的失败（计划 §29.1）。
-        let task_timeout = state.settings.get().request_timeout;
-        let outcome = tokio::time::timeout(task_timeout, async {
-            // 用不走托管分流的入口：类型上切断 `forward → 托管 → spawn` 的
-            // Send 推断环，同时避免任务内部再进一次分流。
-            let response = crate::gateway::passthrough::forward_no_managed(
-                crate::gateway::passthrough::Forward {
-                    state: std::sync::Arc::clone(&state),
-                    group: std::sync::Arc::clone(&request.group),
-                    endpoint: crate::upstream::Endpoint::Responses,
-                    request_id: request.request_id.clone(),
-                    downstream_headers: request.downstream_headers.clone(),
-                    body: std::sync::Arc::new(body),
-                    raw: request.raw.clone(),
-                    logical_model: request.logical_model.clone(),
-                    request_bytes: request.request_bytes,
-                    started_at: request.started_at,
-                    started_unix: request.started_unix,
-                    // 托管任务沿用原请求进入时的版本：它就是"哪个配置生出了这个任务"。
-                    config_version: request.config_version,
-                    chain: request.chain.clone(),
-                },
-            )
-            .await;
-            let status = response.status();
-            let payload = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
-                .await
-                .map_err(|error| anyhow::anyhow!("读取托管响应失败：{error}"))?;
-            let value: serde_json::Value = serde_json::from_slice(&payload)
-                .map_err(|error| anyhow::anyhow!("托管响应不是合法 JSON：{error}"))?;
-            if !status.is_success() {
-                let message = value
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("上游拒绝了这次托管请求");
-                anyhow::bail!("{message}");
-            }
-            let upstream_id = value
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            Ok((upstream_id, value))
-        })
-        .await;
-
-        // 超时与执行失败走同一条失败路径，错误码区分开。
-        let outcome = match outcome {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "托管任务超过 {} 秒未完成（上游没有在期限内返回）",
-                task_timeout.as_secs()
-            )),
-        };
-
-        match outcome {
-            Ok((upstream_id, output)) => {
-                // 序列化、解压上限校验与 Gzip+AEAD 密封移入阻塞工作池，避免阻塞 Tokio 工作线程；
-                // 同时确保写入上限与 `open_response_body` 读取解压上限完全一致：
-                // 只有 `lookup` 能完整解回的正文才允许提交为 `completed`，超限时明确落为 `failed`。
-                let cipher = state.cipher.clone();
-                let max_plain = crate::storage::store::MAX_RESPONSE_STATE_BODY * 2;
-                let max_sealed = crate::storage::store::MAX_RESPONSE_STATE_BODY;
-                let sealed = tokio::task::spawn_blocking(move || {
-                    let raw = output.to_string();
-                    if raw.len() > max_plain {
-                        return Err("output_too_large");
-                    }
-                    let sealed =
-                        crate::gateway::responses::seal_response_body(&cipher, raw.as_bytes())
-                            .map_err(|_| "output_seal_failed")?;
-                    if sealed.len() > max_sealed {
-                        return Err("output_too_large");
-                    }
-                    Ok(sealed)
-                })
-                .await
-                .unwrap_or(Err("output_seal_failed"));
-                match sealed {
-                    Ok(bytes) => {
-                        let _ = self
-                            .commit(&task_id, status::COMPLETED, upstream_id, Some(bytes), None)
-                            .await;
-                    }
-                    Err(code) => {
-                        tracing::warn!(
-                            task = %task_id,
-                            error_code = code,
-                            "托管后台任务输出无法完整保存，标记失败"
-                        );
-                        let _ = self
-                            .commit(
-                                &task_id,
-                                status::FAILED,
-                                upstream_id,
-                                None,
-                                Some(code.to_string()),
-                            )
-                            .await;
-                    }
-                }
-            }
-            Err(error) => {
-                let code = format!("{error:#}");
-                tracing::warn!(task = %task_id, %error, "托管后台任务失败");
-                let _ = self
-                    .commit(
-                        &task_id,
+                let reason = truncate(&format!("{error:#}"), 200);
+                self.state
+                    .store
+                    .finish_background_task(
+                        task_id,
+                        group_id,
                         status::FAILED,
                         None,
                         None,
-                        Some(truncate(&code, 200)),
+                        Some(&reason),
                     )
-                    .await;
+                    .await?;
+                return Err(error);
             }
-        }
-        let _ = group_id;
-    }
-
-    /// 写终态（按 ID 跨组读取后覆盖；只给任务执行器内部使用）。
-    async fn commit(
-        &self,
-        id: &str,
-        status_value: &str,
-        upstream_id: Option<String>,
-        sealed_output: Option<Vec<u8>>,
-        error_code: Option<String>,
-    ) -> anyhow::Result<()> {
-        let Some(mut task) = self.state.store.background_task_all_groups(id).await? else {
-            return Ok(());
         };
-        let now = crate::storage::now_unix();
-        task.status = status_value.to_string();
-        task.heartbeat_at = now;
-        task.finished_at = Some(now);
-        task.error_code = error_code;
-        if upstream_id.is_some() {
-            task.upstream_id = upstream_id;
-        }
-        if sealed_output.is_some() {
-            task.sealed_output = sealed_output;
-        }
-        self.state.store.upsert_background_task(&task).await?;
+
+        // 序列化、压缩与密封都不占用异步线程。读写共用体积限制。
+        let cipher = self.state.cipher.clone();
+        let sealed = tokio::task::spawn_blocking(move || {
+            crate::gateway::responses::seal_task_output(&cipher, &output)
+        })
+        .await
+        .unwrap_or(Err("output_seal_failed"));
+        // 等待上游或压缩期间，管理员可能已明确关闭正文保存。
+        let sealed = if self.state.settings.get().response_state_days == 0 {
+            Err("storage_disabled")
+        } else {
+            sealed
+        };
+        let (end, bytes, error) = match &sealed {
+            Ok(bytes) => (status::COMPLETED, Some(bytes.as_slice()), None),
+            Err(code) => (status::FAILED, None, Some(*code)),
+        };
+        self.state
+            .store
+            .finish_background_task(task_id, group_id, end, upstream_id.as_deref(), bytes, error)
+            .await?;
         Ok(())
     }
 
-    /// 更新任务状态与心跳。
-    pub async fn heartbeat(
-        &self,
-        id: &str,
-        status: &str,
-        error_code: Option<String>,
-    ) -> anyhow::Result<()> {
-        let Some(mut task) = self.state.store.background_task_all_groups(id).await? else {
-            anyhow::bail!("托管任务不存在：{id}");
-        };
-        task.status = status.to_string();
-        task.heartbeat_at = crate::storage::now_unix();
-        task.error_code = error_code;
-        self.state.store.upsert_background_task(&task).await?;
-        Ok(())
-    }
-
-    async fn finish_task(
-        &self,
-        id: &str,
-        _group_id: &str,
-        status: &str,
-        upstream_id: Option<String>,
-        sealed_output: Option<Vec<u8>>,
-        error_code: Option<String>,
-    ) -> anyhow::Result<()> {
-        let Some(mut task) = self.state.store.background_task_all_groups(id).await? else {
-            return Ok(());
-        };
-        let now = crate::storage::now_unix();
-        task.status = status.to_string();
-        task.heartbeat_at = now;
-        task.finished_at = Some(now);
-        task.error_code = error_code;
-        if upstream_id.is_some() {
-            task.upstream_id = upstream_id;
+    /// 将后台调用交给与同步请求相同的路由、限额和结算逻辑。
+    pub async fn execute(&self, request: ManagedRequest) {
+        let task_id = request.task_id.clone();
+        let group_id = request.group.group.id.clone();
+        let result = self
+            .run(&task_id, &group_id, || async move {
+                let mut chain = request.chain;
+                let mut body = Arc::unwrap_or_clone(request.body);
+                let remove_async_flags = |v: &mut serde_json::Value| {
+                    if let Some(object) = v.as_object_mut() {
+                        object.remove("background");
+                        object.remove("stream");
+                        object.remove("stream_options");
+                    }
+                };
+                remove_async_flags(&mut body);
+                if let Some(merged) = chain.merged.as_mut() {
+                    remove_async_flags(Arc::make_mut(merged));
+                }
+                // 用不走托管分流的入口：类型上切断 `forward → 托管 → spawn` 的
+                // Send 推断环，同时避免任务内部再进一次分流。
+                let response = crate::gateway::passthrough::forward_no_managed(
+                    crate::gateway::passthrough::Forward {
+                        state: request.state,
+                        group: request.group,
+                        endpoint: crate::upstream::Endpoint::Responses,
+                        request_id: request.request_id,
+                        downstream_headers: request.downstream_headers,
+                        body: std::sync::Arc::new(body),
+                        raw: request.raw,
+                        logical_model: request.logical_model,
+                        request_bytes: request.request_bytes,
+                        started_at: request.started_at,
+                        started_unix: request.started_unix,
+                        // 托管任务沿用原请求进入时的版本：它就是"哪个配置生出了这个任务"。
+                        config_version: request.config_version,
+                        chain,
+                    },
+                )
+                .await;
+                let status = response.status();
+                let payload = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("读取托管响应失败：{error}"))?;
+                let value: serde_json::Value = serde_json::from_slice(&payload)
+                    .map_err(|error| anyhow::anyhow!("托管响应不是合法 JSON：{error}"))?;
+                if !status.is_success() {
+                    let message = value
+                        .get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("上游拒绝了这次托管请求");
+                    anyhow::bail!("{message}");
+                }
+                let upstream_id = value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                Ok((upstream_id, value))
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(task=%task_id, %error, "托管后台任务失败");
         }
-        if sealed_output.is_some() {
-            task.sealed_output = sealed_output;
-        }
-        self.state.store.upsert_background_task(&task).await?;
-        Ok(())
     }
 }
 
@@ -566,41 +438,36 @@ pub async fn lookup(
     Some(object)
 }
 
-/// 取消一条托管任务（计划 §29.1）。
-///
-/// **真取消**：先中断在跑的任务（从而断开上游连接），再把状态写进库。返回
-/// `(object, aborted)`，`aborted` 表示是否确实打断了一个正在执行的连接；
-/// 任务本来就已结束时为 `false`，调用方可以在响应里说明这一点。
+/// 先按分组及当前状态确认取消。已经结束的任务保留原结果。
 pub async fn cancel(
     state: &crate::app::SharedState,
     group_id: &str,
     id: &str,
 ) -> Option<(serde_json::Value, bool)> {
+    let changed = state
+        .store
+        .finish_background_task(id, group_id, status::CANCELLED, None, None, None)
+        .await
+        .ok()?;
+    let aborted = changed && state.runtime.background.cancel(id).await;
     let task = state.store.background_task(id, group_id).await.ok()??;
-    // 已经到终态的任务不再取消，避免把 completed 改写成 cancelled。
-    if task.finished_at.is_some() {
-        return Some((public_object(&task, id), false));
-    }
-    let aborted = state.runtime.background.cancel(id).await;
-    let mut updated = task.clone();
-    updated.status = status::CANCELLED.to_string();
-    updated.finished_at = Some(crate::storage::now_unix());
-    updated.heartbeat_at = updated.finished_at.unwrap_or_else(crate::storage::now_unix);
-    if let Err(error) = state.store.upsert_background_task(&updated).await {
-        tracing::warn!(%error, task = %id, "写入取消状态失败");
-    }
-    Some((public_object(&updated, id), aborted))
+    Some((public_object(&task, id), aborted))
 }
 
-/// 删除一条托管任务（客户端 DELETE /v1/responses/{id}）。
-pub async fn destroy(state: &crate::app::SharedState, group_id: &str, id: &str) -> bool {
-    // 先取消在跑的任务，避免删掉记录后上游还在跑。
-    state.runtime.background.cancel(id).await;
-    state
+/// 仅当所属分组的记录删除成功，才中断执行者。并发到达的结果无法重新创建记录。
+pub async fn destroy(
+    state: &crate::app::SharedState,
+    group_id: &str,
+    id: &str,
+) -> anyhow::Result<bool> {
+    let deleted = state
         .store
-        .delete_background_task(id, group_id)
-        .await
-        .unwrap_or(false)
+        .delete_background_task(id, group_id, crate::gateway::responses::forget_pending)
+        .await?;
+    if deleted {
+        state.runtime.background.cancel(id).await;
+    }
+    Ok(deleted)
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -660,6 +527,20 @@ pub async fn maybe_start_managed(
         return None;
     }
 
+    // 托管任务必须在网关保存结果才能供客户端稍后查询。
+    // 只在确定需要本地托管后校验，原生后台仍由对应上游处理。
+    let retention_days = forward.state.settings.get().response_state_days;
+    if !crate::gateway::responses::should_store(&forward.body, retention_days) {
+        return Some(axum::response::IntoResponse::into_response(
+            crate::gateway::error::GatewayError::new(
+                crate::gateway::error::ErrorCode::UnsupportedParameter,
+                "本地托管后台任务需要保存结果，当前不允许保存。请使用同步请求或支持原生后台的线路",
+            )
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        ));
+    }
+
     let Some(slot) = forward.state.runtime.background.try_reserve() else {
         return Some(axum::response::IntoResponse::into_response(
             crate::gateway::error::GatewayError::new(
@@ -686,9 +567,9 @@ pub async fn maybe_start_managed(
         finished_at: None,
         error_code: None,
         sealed_output: None,
-        expires_at: now + i64::from(forward.state.settings.get().response_state_days) * 86_400,
+        expires_at: now + i64::from(retention_days) * 86_400,
     };
-    if let Err(error) = forward.state.store.upsert_background_task(&task).await {
+    if let Err(error) = forward.state.store.insert_background_task(&task).await {
         tracing::warn!(%error, "登记托管后台任务失败，退回同步转发");
         return None;
     }

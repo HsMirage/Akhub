@@ -21,7 +21,7 @@ async fn insert_task(state: &akhub::app::SharedState, id: &str, status: &str, he
     let now = akhub::storage::now_unix();
     state
         .store
-        .upsert_background_task(&BackgroundTaskRow {
+        .insert_background_task(&BackgroundTaskRow {
             id: id.to_string(),
             group_id: "grp_test".into(),
             logical_model: "m1".into(),
@@ -60,7 +60,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
     insert_task(
         &akhub.state,
         &id,
-        background::status::RUNNING,
+        background::status::QUEUED,
         akhub::storage::now_unix(),
     )
     .await;
@@ -309,4 +309,115 @@ async fn startup_recovery_interrupts_even_a_freshly_created_task() {
         "启动时必须连宽限期内的遗留任务一起中断，否则客户端永远看到 queued"
     );
     assert_eq!(task.error_code.as_deref(), Some("gateway_restart"));
+}
+
+#[tokio::test]
+async fn cancelled_and_deleted_jobs_cannot_be_restored_by_late_results() {
+    for delete in [false, true] {
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        let id = background::new_id();
+        insert_task(
+            &hub.state,
+            &id,
+            background::status::QUEUED,
+            akhub::storage::now_unix(),
+        )
+        .await;
+        let runner = background::TaskRunner::new(hub.state.clone());
+        runner
+            .run(&id, "grp_test", || async {
+                if delete {
+                    assert!(
+                        background::destroy(&hub.state, "grp_test", &id)
+                            .await
+                            .unwrap()
+                    );
+                } else {
+                    let result = background::cancel(&hub.state, "grp_test", &id)
+                        .await
+                        .unwrap();
+                    assert_eq!(result.0["status"], "cancelled");
+                }
+                Ok((None, json!({"output":["late"]})))
+            })
+            .await
+            .unwrap();
+        let row = hub
+            .state
+            .store
+            .background_task(&id, "grp_test")
+            .await
+            .unwrap();
+        if delete {
+            assert!(row.is_none())
+        } else {
+            let row = row.unwrap();
+            assert_eq!(row.status, background::status::CANCELLED);
+            assert!(row.sealed_output.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_owning_group_can_end_managed_work() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let id = background::new_id();
+    insert_task(
+        &hub.state,
+        &id,
+        background::status::RUNNING,
+        akhub::storage::now_unix(),
+    )
+    .await;
+    let handle = tokio::spawn(std::future::pending());
+    hub.state.runtime.background.register(&id, handle).await;
+    assert!(!background::destroy(&hub.state, "other", &id).await.unwrap());
+    assert_eq!(hub.state.runtime.background.len().await, 1);
+    assert!(
+        background::destroy(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+    );
+    assert!(hub.state.runtime.background.is_empty().await);
+}
+
+#[tokio::test]
+async fn expired_jobs_are_unavailable_even_before_the_next_cleanup() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let id = background::new_id();
+    insert_task(
+        &hub.state,
+        &id,
+        background::status::QUEUED,
+        akhub::storage::now_unix(),
+    )
+    .await;
+    sqlx::query("UPDATE background_tasks SET expires_at=0 WHERE id=?")
+        .bind(&id)
+        .execute(hub.state.store.pool())
+        .await
+        .unwrap();
+    assert!(
+        background::lookup(&hub.state, "grp_test", &id)
+            .await
+            .is_none()
+    );
+    assert!(
+        background::cancel(&hub.state, "grp_test", &id)
+            .await
+            .is_none()
+    );
+    assert!(
+        !background::destroy(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        hub.state
+            .store
+            .prune_background_tasks(akhub::storage::now_unix(), 50)
+            .await
+            .unwrap(),
+        1
+    );
 }

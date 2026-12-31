@@ -2070,3 +2070,107 @@ async fn all_disabled_keys_are_excluded_from_the_admin_share_and_preview() {
     assert_eq!(projection["total"], 0);
     assert_eq!(upstream.requests(), 0);
 }
+
+async fn send_response(hub: &Akhub, body: Value) -> reqwest::Response {
+    common::client()
+        .post(format!("{}/v1/responses", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn responses_rebuild_instead_of_forwarding_a_reference_after_a_key_switch() {
+    let hub = spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    let a = wire_target(
+        &hub,
+        TargetSpec::new(
+            "native",
+            &up.base_url,
+            Protocol::OpenAiResponses,
+            MODEL,
+            MODEL,
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let first = send_response(&hub, json!({"model":MODEL,"input":"first"}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    add_key(&hub, &a.account_id, "alternate", "alt-test-key").await;
+    up.fallback(per_key(&[(&a.api_key, Behavior::Status(401, None))]));
+    let second = send_response(
+        &hub,
+        json!({"model":MODEL,"input":"second","previous_response_id":first["id"]}),
+    )
+    .await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(up.requests_with_key("alt-test-key"), 1);
+    let body = up.seen.lock().unwrap().last().unwrap().body.clone();
+    assert!(body.get("previous_response_id").is_none());
+    assert_eq!(body["input"][0]["content"][0]["text"], "first");
+    assert_eq!(body["input"][2]["content"][0]["text"], "second");
+}
+
+#[tokio::test]
+async fn changing_a_key_cannot_transfer_an_unstored_response_to_its_replacement() {
+    let hub = spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    let a = wire_target(
+        &hub,
+        TargetSpec::new(
+            "native",
+            &up.base_url,
+            Protocol::OpenAiResponses,
+            MODEL,
+            MODEL,
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let first = send_response(&hub, json!({"model":MODEL,"input":"first","store":false}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(first["id"].is_string());
+    let url = format!("{}/admin/api/accounts/{}", hub.base_url, a.account_id);
+    let session = format!(
+        "akhub_session={}",
+        hub.state.sessions.create("test").unwrap()
+    );
+    for key in [&*a.api_key, "replacement-test-key"] {
+        common::client()
+            .patch(&url)
+            .header("cookie", &session)
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", hub.state.config.version())
+            .json(&json!({"keys":[{"id":a.key_id,"api_key":key}]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let current = hub
+            .state
+            .store
+            .list_account_key_rows(&a.account_id)
+            .await
+            .unwrap();
+        assert_eq!(current[0].id == a.key_id, key == a.api_key);
+    }
+    let next = send_response(
+        &hub,
+        json!({"model":MODEL,"input":"second","previous_response_id":first["id"]}),
+    )
+    .await;
+    assert_eq!(next.status(), 404);
+    assert_eq!(up.requests(), 1);
+}
