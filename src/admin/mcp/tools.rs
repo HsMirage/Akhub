@@ -235,7 +235,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<TrafficQuery>(
             "akhub_traffic",
-            "按模型对照首选、无绑定首选、复用、成功、读缓存比例、首字延迟及输出速度。requests 包含所有原始记录，dispatched 和分流指标排除本地查询、资源直连和任务轮询。capped 表示仅取最近两万条。",
+            "按模型统计。summary 为参与调度且最终成功的汇总，含缓存读取占比、持续输出中位数 median_stream_tps、完整耗时中位数与 P95、各项样本数。mean_output_tps 含首字等待。cache_price 按当前下游基础售价估算上报的缓存读取相对普通输入的美元价差。写入量和价格可核对时另给 estimated_net_savings_usd，正数少付，负数多付。未计分档和个人折扣，不是账单。复用和未命中绑定的缓存分列。首投与最终成功分开。requests 包含原始记录，dispatched 排除未调度的查询与直连。capped 表示仅取最近两万条。",
             true,
             false,
         ),
@@ -625,8 +625,14 @@ impl Handler {
             .ok_or_else(|| AdminError::bad_request("请指定 model_id 或 model"))?;
         let mut data =
             resources::traffic_for_model(&self.state, &group, name, args.minutes).await?;
-        let total = data.accounts.len();
-        data.accounts = data.accounts.into_iter().skip(offset).take(limit).collect();
+        let total = data.traffic.accounts.len();
+        data.traffic.accounts = data
+            .traffic
+            .accounts
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
         let mut out = json!(data);
         out["total"] = json!(total);
         out["offset"] = json!(offset);

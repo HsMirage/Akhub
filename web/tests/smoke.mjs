@@ -190,6 +190,24 @@ try {
   await groupEdit.locator(".routing-comparison").waitFor();
   assert((await groupEdit.locator(".routing-comparison").innerText()).includes("100.0%"));
   await groupEdit.getByText(/近 1 小时实际调度/).waitFor();
+  const history = groupEdit.getByRole("region", { name: "历史缓存与输出" });
+  await history.getByText("持续输出中位", { exact: true }).waitFor();
+  await history.getByText(/暂不估算缓存读价差/).waitFor();
+  assert.match(await history.locator(".traffic-readings").innerText(), /0 次上报/);
+  await history.locator("summary").click();
+  await history.locator(".traffic-table").waitFor();
+  const range = groupEdit.getByLabel("统计范围", { exact: true });
+  for (const hours of [6, 24, 1]) {
+    const pending = page.waitForResponse((r) => {
+      const url = new URL(r.url());
+      return url.pathname.endsWith("/traffic") && url.searchParams.get("minutes") === String(hours * 60);
+    });
+    await range.selectOption(String(hours * 60));
+    assert((await pending).ok());
+    await groupEdit.getByText(new RegExp(`近 ${hours} 小时实际调度`)).waitFor();
+    await history.locator(".traffic-table").waitFor();
+  }
+  await history.locator("summary").click();
   await groupEdit.locator(".routing-comparison").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&

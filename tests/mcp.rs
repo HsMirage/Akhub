@@ -1562,3 +1562,103 @@ async fn activity_includes_header_wait_and_streaming_without_counting_admin_or_m
         );
     }
 }
+
+#[tokio::test]
+async fn traffic_cache_reference_and_sustained_speed_agree_with_admin_even_when_paged() {
+    use akhub::downstream::{Config, parse_sub2api_downstream_plaza};
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "account",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "sample",
+            "sample",
+            50,
+        ),
+    )
+    .await;
+    let key = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = key["token"].as_str().unwrap();
+    let input = json!({"model":"sample","messages":[{"role":"user","content":"hello"}]});
+    assert_eq!(common::chat(&lab.hub, input).await.status(), 200);
+    lab.hub.state.recorder.flush().await;
+    let pool = lab.hub.state.store.pool();
+    sqlx::query("UPDATE request_records SET streaming=1,first_token_ms=3000,duration_ms=5000,input_tokens=100000,
+        cache_read_tokens=80000,cache_write_tokens=500,output_tokens=160,output_tps=32 WHERE logical_model='sample'")
+        .execute(pool).await.unwrap();
+    sqlx::query("UPDATE request_attempts SET duration_ms=5000 WHERE outcome='ok'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let cfg = Config {
+        enabled: true,
+        base_url: "https://down.example.com".into(),
+        ..Config::default()
+    };
+    let group = lab.hub.state.config.current().groups[0].group.name.clone();
+    let body=serde_json::to_vec(&json!({"data":{"groups":[{"id":21,"name":group,"platform":"composite","rate_multiplier":0.5,
+        "models":[{"id":"sample","pricing":{"billing_mode":"token","input_price":8e-6,"cache_read_price":4e-7,"cache_write_price":1e-5,"output_price":4e-5}}]
+    }]}})).unwrap();
+    lab.hub.state.runtime.downstream.replace_success(
+        &cfg,
+        parse_sub2api_downstream_plaza(&body).unwrap(),
+        akhub::storage::now_unix(),
+    );
+    let admin: Value = lab
+        .admin(
+            reqwest::Method::GET,
+            &format!(
+                "groups/{}/traffic?model=sample&minutes=360",
+                lab.hub.group_id
+            ),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let args = json!({"model":"sample","minutes":360,"limit":1,"offset":1});
+    let rpc = lab.call(token, "akhub_traffic", args.clone()).await;
+    let data = &rpc["result"]["structuredContent"];
+    assert_eq!(data["total"], 1, "{data}");
+    assert_eq!(data["accounts"], json!([]));
+    assert_eq!(data["summary"], admin["summary"]);
+    assert_eq!(
+        data["until"].as_i64().unwrap() - data["since"].as_i64().unwrap(),
+        21600
+    );
+    assert_eq!(data["summary"]["cache_read_tokens"], 80000);
+    assert_eq!(data["summary"]["cache_hit"], 0.8);
+    assert_eq!(data["summary"]["median_stream_tps"], 80.0);
+    assert_eq!(data["summary"]["mean_output_tps"], 32.0);
+    assert_eq!(admin["accounts"][0]["median_duration_ms"], 5000);
+    assert_eq!(data["summary"]["p95_duration_ms"], 5000);
+    for report in [&admin, data] {
+        let value = report["cache_price"]["estimated_read_savings_usd"]
+            .as_f64()
+            .unwrap();
+        assert!((value - 0.304).abs() < 1e-9);
+        assert_eq!(report["summary"]["cache_write_tokens"], 500);
+        let net = report["cache_price"]["estimated_net_savings_usd"]
+            .as_f64()
+            .unwrap();
+        assert!((net - 0.3035).abs() < 1e-9);
+    }
+    for stmt in [
+        "UPDATE request_records SET effective_call_price=1000",
+        "UPDATE request_records SET effective_call_price=NULL,cache_read_tokens=NULL",
+    ] {
+        sqlx::query(stmt).execute(pool).await.unwrap();
+        let result = lab.call(token, "akhub_traffic", args.clone()).await;
+        let data = &result["result"]["structuredContent"];
+        assert!(data["cache_price"].is_null());
+        assert_eq!(data["summary"]["final_success"], 1);
+    }
+    assert_eq!(up.requests(), 1, "历史统计不得发起推理");
+}

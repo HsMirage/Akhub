@@ -91,11 +91,22 @@ const REFERENCE_MIN_SUCCESS_RATE: f64 = 0.70;
 /// 当参照系同时存在免费（倍率 0）与付费目标时，付费目标相对免费目标的折扣系数。
 const PAID_VS_FREE_FACTOR: f64 = 0.85;
 /// 单次观测输出速度的物理上限（token/s），挡住上游虚报巨额 output_tokens 的离群值。
-const MAX_OBSERVABLE_TPS: f64 = 500.0;
+pub(crate) const MAX_OBSERVABLE_TPS: f64 = 500.0;
 /// 流式扣除首字延迟计算解码吞吐的最小生成窗口与最小输出 Token 数：
 /// 避免缓冲型上游尾部几百毫秒集中吐块产生 400+ tps 脉冲，短窗退回端到端速度。
 const MIN_DECODE_WINDOW: Duration = Duration::from_millis(1_000);
 const MIN_DECODE_TOKENS: u64 = 32;
+
+/// 评分和流量报告共用持续输出的有效口径。样本太短时报告留空，
+/// 调度评分仍可用端到端时长估算。
+pub(crate) fn decode_window(
+    tokens: u64,
+    total: Duration,
+    first: Option<Duration>,
+) -> Option<Duration> {
+    let span = total.checked_sub(first?)?;
+    (tokens >= MIN_DECODE_TOKENS && span >= MIN_DECODE_WINDOW).then_some(span)
+}
 /// 健康参照系候选数 ≥ 2 时的抗离群倍数封顶（相对次优值），防止单个脉冲压垮对手。
 const OUTLIER_TPS_RATIO: f64 = 3.0;
 const OUTLIER_TTFT_RATIO: f64 = 4.0;
@@ -351,17 +362,8 @@ impl Stats {
         if let Some(tokens) = sample.output_tokens
             && sample.total > Duration::ZERO
         {
-            let decode_duration = match sample.first_token {
-                Some(ft) if tokens >= MIN_DECODE_TOKENS && sample.total > ft => {
-                    let span = sample.total - ft;
-                    if span >= MIN_DECODE_WINDOW {
-                        span
-                    } else {
-                        sample.total
-                    }
-                }
-                _ => sample.total,
-            };
+            let decode_duration =
+                decode_window(tokens, sample.total, sample.first_token).unwrap_or(sample.total);
             let tps = (tokens as f64 / decode_duration.as_secs_f64()).min(MAX_OBSERVABLE_TPS);
             self.output_tps = ewma_or_seed_with(self.output_tps, tps, alpha_perf);
         }
