@@ -1045,6 +1045,17 @@ async fn spawn_image_mock(
 
 #[tokio::test]
 async fn non_idempotent_image_create_transient_400_does_not_failover() {
+    assert_no_image_replay(
+        "模型服务暂时异常，请稍后重试。 (request id: 202612280603361234567890123456789012345)",
+    )
+    .await;
+    assert_no_image_replay(&format!(
+        "当前模型 {MODEL} 暂不可用，请检查模型名称或切换其他模型。"
+    ))
+    .await;
+}
+
+async fn assert_no_image_replay(message: &str) {
     use std::sync::atomic::Ordering;
     let akhub = spawn_akhub().await;
     let (url_a, hits_a) = spawn_image_mock(
@@ -1052,7 +1063,7 @@ async fn non_idempotent_image_create_transient_400_does_not_failover() {
         json!({
             "error": {
                 "type": "invalid_request_error",
-                "message": "模型服务暂时异常，请稍后重试。 (request id: 202612280603361234567890123456789012345)"
+                "message": message
             }
         }),
     )
@@ -1098,4 +1109,121 @@ async fn non_idempotent_image_create_transient_400_does_not_failover() {
     );
     assert_eq!(hits_a.load(Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+}
+
+const UNAVAILABLE: &str = "当前模型 demo-alias 暂不可用，请检查模型名称或切换其他模型。";
+
+async fn model_unavailable_lab() -> (common::Akhub, FakeUpstream, FakeUpstream, common::Wired) {
+    let hub = spawn_akhub().await;
+    let a = FakeUpstream::spawn().await;
+    let b = FakeUpstream::spawn().await;
+    let primary = wire_target(
+        &hub,
+        TargetSpec::new(
+            "primary",
+            &a.base_url,
+            Protocol::OpenAiChat,
+            MODEL,
+            "demo-alias",
+            90,
+        ),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "alternate",
+            &b.base_url,
+            Protocol::OpenAiChat,
+            MODEL,
+            "demo-alias",
+            50,
+        ),
+    )
+    .await;
+    (hub, a, b, primary)
+}
+
+async fn named_model_chat(hub: &common::Akhub) -> reqwest::Response {
+    common::chat(
+        hub,
+        json!({"model":MODEL,"messages":[{"role":"user","content":"hello"}]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn named_unavailability_uses_the_actual_model_and_records_a_target_fault() {
+    let (hub, a, b, primary) = model_unavailable_lab().await;
+    a.fallback(Behavior::Json(400,json!({"error":{"type":"invalid_request_error","message":format!("{UNAVAILABLE} (request id: 012345678901234567890123456789012345678)")}})));
+    let reply = named_model_chat(&hub).await;
+    assert_eq!(reply.status(), 200);
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    hub.state.recorder.flush().await;
+    let row = &hub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(row.attempts_detail.len(), 2);
+    assert_eq!(row.attempts_detail[0].upstream_status, Some(400));
+    assert_eq!(
+        row.attempts_detail[0].error_code.as_deref(),
+        Some("upstream_exhausted")
+    );
+    assert_eq!(row.attempts_detail[1].outcome, "ok");
+    assert_eq!(
+        hub.state
+            .runtime
+            .health
+            .target(&primary.target_id)
+            .diagnostics()
+            .consecutive_failures,
+        1
+    );
+}
+
+#[tokio::test]
+async fn named_unavailability_on_every_candidate_does_not_return_a_parameter_error() {
+    let (hub, a, b, _) = model_unavailable_lab().await;
+    let failure = Behavior::Json(400, json!({"error":{"message":UNAVAILABLE}}));
+    a.fallback(failure.clone());
+    b.fallback(failure);
+    let reply = named_model_chat(&hub).await;
+    assert_eq!(reply.status(), 503);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["error"]["code"],
+        "upstream_exhausted"
+    );
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+}
+
+#[tokio::test]
+async fn named_unavailability_cannot_turn_mixed_or_metered_errors_into_retries() {
+    for payload in [
+        json!({"error":{"message":UNAVAILABLE.replace("demo-alias",MODEL)}}),
+        json!({"error":{"message":format!("参数无效。{UNAVAILABLE}")}}),
+        json!({"error":{"message":format!("{UNAVAILABLE} (request id: abc) invalid temperature")}}),
+        json!({"error":{"message":format!("{UNAVAILABLE}{}工具参数有误"," ".repeat(410))}}),
+        json!({"error":{"message":UNAVAILABLE,"param":"messages"}}),
+        json!({"error":{"message":UNAVAILABLE},"usage":{"prompt_tokens":100,"completion_tokens":10}}),
+    ] {
+        let (hub, a, b, _) = model_unavailable_lab().await;
+        a.fallback(Behavior::Json(400, payload));
+        let response = named_model_chat(&hub).await;
+        assert_eq!(response.status(), 400);
+        assert_eq!((a.requests(), b.requests()), (1, 0));
+    }
+}
+
+#[tokio::test]
+async fn named_unavailability_does_not_retry_per_call_models() {
+    let (hub, a, b, primary) = model_unavailable_lab().await;
+    let updated=sqlx::query("UPDATE account_models SET manual_call_price=1000 WHERE account_id=? AND upstream_model='demo-alias'")
+        .bind(&primary.account_id).execute(hub.state.store.pool()).await.unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    hub.state.reload_config().await.unwrap();
+    a.fallback(Behavior::Json(
+        400,
+        json!({"error":{"message":UNAVAILABLE}}),
+    ));
+    let response = named_model_chat(&hub).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!((a.requests(), b.requests()), (1, 0));
 }

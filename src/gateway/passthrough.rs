@@ -6541,7 +6541,8 @@ async fn classify_upstream_error(
     {
         return Err(failure);
     }
-    let full_message = upstream_error_message_full(&bytes);
+    let error_payload = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let full_message = redacted_error_message(&error_payload);
     let message = full_message
         .as_deref()
         .map(|text| text.chars().take(400).collect::<String>())
@@ -6563,7 +6564,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::PayloadTooLarge {
             status,
             message,
@@ -6599,7 +6600,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::EffortRejected {
             rejected: effort,
             status,
@@ -6629,7 +6630,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::EffortExhausted {
             status,
             message,
@@ -6710,7 +6711,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::SessionUnroutable {
             status,
             message,
@@ -6734,7 +6735,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::ContentFiltered {
             status,
             message,
@@ -6747,8 +6748,20 @@ async fn classify_upstream_error(
     // 必须放在 `is_session_unroutable` / `is_content_filtered` 之后以保留明确拒绝的
     // 专用处置（中性结算、清粘性、内容审核单次切换上限）；同时排除无幂等键的不可重放
     // 计费创建，避免在未确认首渠道未接单时二次下单。判定使用未截断的完整消息。
+    let named_outage = Endpoint::INFERENCE.contains(&forward.endpoint)
+        && Endpoint::INFERENCE.contains(&prepared.endpoint)
+        && prepared.media_adapter.is_none()
+        && !forward.body.get("background").is_some_and(|v| v == true)
+        && target.base_call_price().is_none()
+        && matches!(
+            target.upstream_price.billing_mode,
+            crate::multiplier::probe::PriceBillingMode::Unknown
+                | crate::multiplier::probe::PriceBillingMode::Token
+        )
+        && named_model_unavailable(status, &error_payload, &target.target.upstream_model);
     if !is_non_idempotent_paid_create(forward, prepared)
-        && is_transient_service_error(status, full_message.as_deref().unwrap_or(&message))
+        && (named_outage
+            || is_transient_service_error(status, full_message.as_deref().unwrap_or(&message)))
     {
         tracing::warn!(
             request_id = forward.request_id,
@@ -6798,7 +6811,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
             status,
             upstream_status: status,
@@ -6827,7 +6840,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
             status,
             upstream_status: status,
@@ -6874,7 +6887,7 @@ async fn classify_upstream_error(
             &target.account.base_url,
             api_key,
         )
-        .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
             status,
             upstream_status: status,
@@ -6891,7 +6904,7 @@ async fn classify_upstream_error(
                 &target.account.base_url,
                 api_key,
             )
-            .payload(&serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)),
+            .payload(&error_payload),
         )
         .with_protocol(forward.endpoint.protocol())
         .with_request_id(forward.request_id.as_str());
@@ -6970,11 +6983,14 @@ fn classify_pre_commit_stream_error(
 ///
 /// 兼容 Gemini 数组包裹错误体以及 Responses 嵌套的 `/response/error/message`。
 pub(crate) fn upstream_error_message_full(bytes: &[u8]) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    redacted_error_message(&serde_json::from_slice(bytes).ok()?)
+}
+
+fn redacted_error_message(parsed: &serde_json::Value) -> Option<String> {
     let root = parsed
         .as_array()
         .and_then(|arr| arr.first())
-        .unwrap_or(&parsed);
+        .unwrap_or(parsed);
     let message = root
         .pointer("/error/message")
         .or_else(|| root.pointer("/response/error/message"))
@@ -7218,6 +7234,56 @@ fn is_channel_missing_model(status: StatusCode, message: &str) -> bool {
         || lower.contains("model_not_found")
         || (lower.contains("model") && lower.contains("does not exist"))
         || message.contains("无可用渠道")
+}
+
+/// 部分兼容服务把指定型号暂不可用报成了 400。只识别当前上游型号的
+/// 完整拒绝语句和可选请求编号。单独出现「检查模型名称」仍属客户端错误。
+fn named_model_unavailable(status: StatusCode, payload: &serde_json::Value, model: &str) -> bool {
+    use serde_json::Value;
+    if status != StatusCode::BAD_REQUEST || model.is_empty() {
+        return false;
+    }
+    let Some(error) = payload.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    if ["usage", "id", "choices", "output", "response"]
+        .iter()
+        .any(|k| payload.get(*k).is_some_and(|v| !v.is_null()))
+        || error.get("usage").is_some_and(|v| !v.is_null())
+        || error.get("param").is_some_and(|v| !v.is_null() && v != "")
+        || matches!(
+            error.get("code").and_then(Value::as_str),
+            Some(
+                "unsupported_parameter"
+                    | "invalid_parameter"
+                    | "invalid_value"
+                    | "content_filter"
+                    | "content_policy_violation"
+            )
+        )
+    {
+        return false;
+    }
+    let Some(tail) = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix("当前模型 "))
+        .and_then(|s| s.strip_prefix(model))
+        .and_then(|s| s.strip_prefix(" 暂不可用，请检查模型名称或切换其他模型。"))
+    else {
+        return false;
+    };
+    tail.is_empty()
+        || tail
+            .strip_prefix(" (request id: ")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
 }
 
 /// 判断上游以 HTTP 400/422 返回的报错是否属于明确的上游临时服务故障。
@@ -9984,6 +10050,49 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "unknown parameter: foo"
         ));
+    }
+
+    #[test]
+    fn named_unavailability_is_exact_and_checked_before_request_id_redaction() {
+        let text = "当前模型 service/demo-1 暂不可用，请检查模型名称或切换其他模型。";
+        for suffix in [
+            "",
+            " (request id: sample_1-A)",
+            " (request id: 1234567890123456789012345678901234567)",
+        ] {
+            let payload =
+                serde_json::json!({"error":{"message":format!("{text}{suffix}"),"param":null}});
+            assert!(named_model_unavailable(
+                StatusCode::BAD_REQUEST,
+                &payload,
+                "service/demo-1"
+            ));
+            assert!(!named_model_unavailable(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &payload,
+                "service/demo-1"
+            ));
+            assert!(!named_model_unavailable(
+                StatusCode::BAD_REQUEST,
+                &payload,
+                "service/demo"
+            ));
+        }
+        for invalid in [
+            serde_json::json!({"error":{"message":format!("{text} (request id: )")}}),
+            serde_json::json!({"error":{"message":format!("{text} (request id: abc) additional error")}}),
+            serde_json::json!({"error":{"message":"当前模型暂不可用，请检查模型名称或切换其他模型。"}}),
+            serde_json::json!({"error":{"message":text,"code":"invalid_value"}}),
+            serde_json::json!({"error":{"message":text},"id":"accepted"}),
+            serde_json::json!({"error":{"message":text},"usage":{"input_tokens":99}}),
+            serde_json::json!({"error":{"message":text},"choices":[]}),
+        ] {
+            assert!(!named_model_unavailable(
+                StatusCode::BAD_REQUEST,
+                &invalid,
+                "service/demo-1"
+            ));
+        }
     }
 
     #[test]
