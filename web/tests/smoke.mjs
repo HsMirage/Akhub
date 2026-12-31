@@ -222,11 +222,24 @@ try {
     } });
   };
   await page.route(trafficUrl, noSuccess);
+  // 6 小时窗口没有请求，整个变化过程中都不能给 6 小时标题配上原先的成功样本。
+  const historySwitch = await groupEdit.locator(".routing-preview").evaluateHandle((preview) => {
+    let mixed = false;
+    const observer = new MutationObserver(() => {
+      if (preview.textContent.includes("近 6 小时实际调度") && preview.querySelector(".traffic-history")) {
+        mixed = true;
+      }
+    });
+    observer.observe(preview, { subtree: true, childList: true, characterData: true });
+    return () => { observer.disconnect(); return mixed; };
+  });
   for (const [value, text] of [["360", "没有请求记录"], ["1440", "8 条记录，未参与调度"], ["60", "8 次调度均未记录成功结果"]]) {
     await range.selectOption(value);
     await groupEdit.getByRole("status").filter({ hasText: text }).waitFor();
     assert.equal(await history.count(), 0, "没有成功样本时不应保留上个时间范围的缓存和速度");
   }
+  assert.equal(await historySwitch.evaluate(stop => stop()), false, "切换统计范围时不能混用旧结果");
+  await historySwitch.dispose();
   await page.unroute(trafficUrl, noSuccess);
   await range.selectOption("360");
   await history.waitFor();
