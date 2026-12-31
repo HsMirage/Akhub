@@ -103,6 +103,27 @@ export async function checkCatalogSync({ page, context, base, directory, groupId
   assert.equal(await draft.count(), 0);
   assert.equal(writes, 0, "显式放弃草稿不可在卸载时自动补交");
   page.off("request", count);
+
+  // 保存尚未完成时关闭窗口，失败提示和待保存改动必须仍可见。
+  await otherDialog.getByRole("button", { name: "编辑模型 review-model" }).click();
+  await otherDialog.getByLabel("下游模型名", { exact: true }).fill("save-failed-name");
+  await otherDialog.locator(".model-edit-actions").getByRole("button", { name: "确定" }).click();
+  let fail;
+  const saving = new Promise((resolve) => { fail = resolve; });
+  await page.route(applyPath, async (route) => {
+    await saving;
+    await route.fulfill({ status: 500, json: { error: "模拟模型保存失败" } });
+  });
+  const started = page.waitForRequest(applyPath);
+  await otherDialog.getByRole("button", { name: "保存", exact: true }).click();
+  await started;
   await page.keyboard.press("Escape");
+  fail();
+  await page.getByText(/模拟模型保存失败/).waitFor();
+  await page.unroute(applyPath);
+  await otherDialog.getByText("1 项未保存").waitFor();
+  assert(await otherDialog.getByText("save-failed-name", { exact: true }).first().isVisible());
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "放弃修改", exact: true }).click();
   await otherDialog.waitFor({ state: "hidden" });
 }

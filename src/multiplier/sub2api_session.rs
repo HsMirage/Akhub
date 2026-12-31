@@ -451,7 +451,19 @@ async fn find_matching_sub2api_site(
     Ok(None)
 }
 
-/// 为指定**已规范化**的 Sub2API 站点键解析一个当前可用的 Bearer 令牌。
+/// 目录拉取前只解析实际面板地址，沿用会话的精确匹配、主域与别名规则。
+/// 不解密令牌，不执行网络请求，也不触发会话续期。
+pub(crate) async fn matching_plaza_site(
+    state: &SharedState,
+    raw_url: &str,
+) -> Result<Option<String>> {
+    let key = normalize_sub2api_site(raw_url);
+    Ok(find_matching_sub2api_site(state, &key)
+        .await?
+        .map(|r| r.base_url))
+}
+
+/// 为已选定的 Sub2API 站点解析 Bearer 令牌。只读该站点，不能在等待或续期中改投其他面板。
 ///
 /// - 未配置该站点凭据时返回 `Ok(None)`；
 /// - `failed_token` 非空表示该令牌刚遭遇 401，要求绕过同一缓存令牌执行续期；
@@ -462,7 +474,7 @@ async fn resolve_plaza_bearer(
     allow_private: bool,
     failed_token: Option<&str>,
 ) -> Result<Option<ResolvedBearer>> {
-    let Some(record) = find_matching_sub2api_site(state, site_key).await? else {
+    let Some(record) = find_exact_sub2api_site(state, site_key).await? else {
         return Ok(None);
     };
     let rt_plain = state
@@ -724,13 +736,19 @@ pub(crate) async fn resolve_site_session_bearer(
 /// 从已结算账单流水反推各模型四维基础单价。
 ///
 /// 返回 `Ok(None)` 表示站点未配置会话凭据，调用方应走原有的公开/API Key 探测路径。
-pub async fn fetch_plaza_with_site_session(
+pub(crate) async fn fetch_plaza_with_site_session(
     state: &SharedState,
     raw_base_url: &str,
     hint: &Sub2ApiPlazaHint<'_>,
     allow_private: bool,
+    permit: &super::refresh::ProbePermit,
 ) -> Result<Option<PricingCatalog>> {
-    let site_key = normalize_sub2api_site(raw_base_url);
+    let Some(site_key) = matching_plaza_site(state, raw_base_url).await? else {
+        return Ok(None);
+    };
+    if !permit.covers(&site_key) {
+        bail!("排队期间站点关联已改变，取消本次面板请求");
+    }
     let Some(first) = resolve_plaza_bearer(state, &site_key, allow_private, None).await? else {
         return Ok(None);
     };
@@ -1128,6 +1146,38 @@ mod tests {
                 .get_pending("https://sub2api.example.com/Proxy")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn panel_added_after_catalog_lock_is_not_contacted_without_a_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::app::AppState::bootstrap(dir.path(), crate::app::Settings::default())
+            .await
+            .unwrap();
+        let origin = "http://127.0.0.1:32001";
+        let gate = crate::multiplier::refresh::ProbeGate::new(1);
+        let permit = gate.acquire(origin).await;
+        let sealed = state.cipher.seal(b"uak_local_test_fixture").unwrap();
+        let mut tx = state.store.begin_config().await.unwrap();
+        tx.upsert_sub2api_site(
+            "http://127.0.0.1:32002",
+            &sealed,
+            None,
+            None,
+            Some(&[origin.to_owned()]),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let result = fetch_plaza_with_site_session(
+            &state,
+            origin,
+            &Sub2ApiPlazaHint::default(),
+            true,
+            &permit,
+        )
+        .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("取消本次面板请求")));
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ use crate::domain::{
     Protocol,
 };
 use crate::multiplier::probe::{self, PricingCatalog};
+use crate::multiplier::refresh::{ProbeGate, ProbePermit};
 use crate::storage::ConfigTx;
 use crate::storage::now_unix;
 use crate::storage::store::{AccountKeyRow, AccountModelRow, ids};
@@ -208,13 +209,28 @@ pub(crate) enum CatalogError {
     NoKey,
 }
 
+/// 取许可前解析实际面板。别名在排队期间可能变动，使用会话前还会复查。
+pub(crate) async fn catalog_permit(
+    state: &SharedState,
+    account: &Account,
+    gate: &ProbeGate,
+) -> Result<ProbePermit> {
+    let panel = if account.multiplier_mode == MultiplierMode::NewApi {
+        None
+    } else {
+        crate::multiplier::sub2api_session::matching_plaza_site(state, account.management_url())
+            .await?
+    };
+    Ok(gate.acquire_catalog(account, panel.as_deref()).await)
+}
+
 /// 用账号 Key 池拉上游模型目录并自动补全按次价格（§4.2.1）：第一把启用的 Key，401/403 换下一把。
 ///
 /// 只有"这把 Key 不被接受"才换：超时与 5xx 是站点的问题，换 Key 只会把同一个
 /// 故障重放一遍。
 async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result<FetchedCatalog> {
     // 后台、批量同步和单账号拉取共用站点排队。进入配置写事务前释放。
-    let _permit = state.model_sync_gate.acquire_catalog(account).await;
+    let permit = catalog_permit(state, account, &state.model_sync_gate).await?;
     let (mut catalog, working_key, source_keys) = fetch_upstream_catalog_raw(
         state,
         account,
@@ -227,7 +243,7 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
         return Err(CatalogError::Empty.into());
     }
     let site_pricing =
-        enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key)).await;
+        enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key), &permit).await;
     let authoritative_pricing = catalog.has_pricing_metadata || site_pricing.is_some();
     Ok(FetchedCatalog {
         source_keys,
@@ -279,6 +295,7 @@ async fn enrich_catalog_call_prices(
     account: &Account,
     catalog: &mut UpstreamModelCatalog,
     working_key: Option<&str>,
+    permit: &ProbePermit,
 ) -> Option<PricingCatalog> {
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
@@ -348,7 +365,8 @@ async fn enrich_catalog_call_prices(
             {
                 let model_ids: Vec<String> = catalog.entries.iter().map(|e| e.id.clone()).collect();
                 if let Ok(plaza) =
-                    fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids).await
+                    fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids, permit)
+                        .await
                     && !plaza.is_empty()
                     && (!catalog.has_pricing_metadata
                         || plaza.per_call_count() > 0
@@ -897,7 +915,7 @@ pub async fn refresh_call_prices(
     account: &Account,
     revision: Revision,
 ) -> Result<CallPriceSyncReport> {
-    let permit = state.model_sync_gate.acquire_catalog(account).await;
+    let permit = catalog_permit(state, account, &state.model_sync_gate).await?;
     refresh_call_prices_with_permit(state, account, revision, permit).await
 }
 
@@ -907,12 +925,10 @@ pub(crate) async fn refresh_call_prices_with_permit(
     state: &SharedState,
     account: &Account,
     revision: Revision,
-    permit: crate::multiplier::refresh::ProbePermit,
+    permit: ProbePermit,
 ) -> Result<CallPriceSyncReport> {
-    let (resolution, source) = {
-        let _permit = permit;
-        fetch_call_price_resolution(state, account).await?
-    };
+    let (resolution, source) = fetch_call_price_resolution(state, account, &permit).await?;
+    drop(permit);
     apply_call_price_resolution(state, account, revision, resolution, source).await
 }
 
@@ -1160,6 +1176,7 @@ async fn apply_call_price_resolution(
 async fn fetch_call_price_resolution(
     state: &SharedState,
     account: &Account,
+    permit: &ProbePermit,
 ) -> Result<(PricingResolution, &'static str)> {
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
@@ -1262,6 +1279,7 @@ async fn fetch_call_price_resolution(
                 account,
                 first_key.as_deref(),
                 &account_models,
+                permit,
             )
             .await
             {
@@ -1392,6 +1410,7 @@ async fn fetch_call_price_resolution(
                 account,
                 first_key.as_deref(),
                 &account_models,
+                permit,
             )
             .await
             {
@@ -1530,6 +1549,7 @@ async fn fetch_sub2api_plaza_with_hints(
     account: &Account,
     api_key: Option<&str>,
     account_models: &[String],
+    permit: &ProbePermit,
 ) -> Result<PricingCatalog> {
     let mut rate_hint = if account.multiplier_mode == MultiplierMode::Sub2Api {
         state
@@ -1584,6 +1604,7 @@ async fn fetch_sub2api_plaza_with_hints(
         account.management_url(),
         &hint,
         account.allow_private_network,
+        permit,
     )
     .await
     {

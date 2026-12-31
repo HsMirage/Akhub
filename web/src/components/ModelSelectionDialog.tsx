@@ -340,7 +340,10 @@ export function ModelSelectionDialog({
       } catch (cause) {
         // 失败一律把改动放回草稿：用户刚点的是「保存」，界面不能在这个时候
         // 把他做的选择悄悄抹掉——那正是旧版本最糟的一种表现。
-        if (!active.current) return false;
+        if (!active.current) {
+          toast.error(`「${account.name}」的模型修改未保存，请重新打开该账号核对。`);
+          return false;
+        }
         for (const change of changes) {
           pending.current.set(change.upstream_model, {
             ...(pending.current.get(change.upstream_model) ?? {}),
@@ -391,7 +394,7 @@ export function ModelSelectionDialog({
         setSaving(false);
       }
     },
-    [accountId, load, toast],
+    [accountId, account.name, load, toast],
   );
   commitDraftRef.current = commitDraft;
 
@@ -1049,6 +1052,10 @@ export function ModelSelectionDialog({
       <Modal
         open
         onClose={() => {
+          if (saving) {
+            toast.error("模型修改正在保存，请在保存完成后关闭。");
+            return;
+          }
           // Modal 已经完成放弃确认。禁止卸载清理再次提交已放弃的修改。
           pending.current.clear();
           onClose();

@@ -345,7 +345,14 @@ pub(crate) struct ProbeGate {
 
 pub(crate) struct ProbePermit {
     _global: tokio::sync::OwnedSemaphorePermit,
-    _sites: Vec<tokio::sync::OwnedSemaphorePermit>,
+    sites: Vec<(String, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+impl ProbePermit {
+    pub(crate) fn covers(&self, url: &str) -> bool {
+        let key = site_key(url);
+        self.sites.iter().any(|(held, _)| *held == key)
+    }
 }
 
 impl ProbeGate {
@@ -369,15 +376,25 @@ impl ProbeGate {
         self.acquire_sites(vec![site_key(base_url)]).await
     }
 
-    /// 模型与价格同步可能同时访问 API 与独立的管理站点。统一加锁顺序，
-    /// 同一来源只取一次许可，两站互为管理地址时也不会循环等待。
-    pub(crate) async fn acquire_catalog(&self, account: &Account) -> ProbePermit {
-        let mut keys = vec![site_key(&account.base_url)];
-        if let Some(url) = &account.management_url {
-            keys.push(site_key(url));
-            keys.sort_unstable();
-            keys.dedup();
+    /// API、管理地址、公开价格主域和会话别名解析出的面板可能各不相同。
+    /// 先收齐并排序，避免同站点重入或站点互相引用造成循环等待。
+    pub(crate) async fn acquire_catalog(
+        &self,
+        account: &Account,
+        panel: Option<&str>,
+    ) -> ProbePermit {
+        let mut keys = vec![
+            site_key(&account.base_url),
+            site_key(account.management_url()),
+        ];
+        if let Some(origin) = probe::derive_apex_origin(account.management_url()) {
+            keys.push(site_key(&origin));
         }
+        if let Some(url) = panel {
+            keys.push(site_key(url));
+        }
+        keys.sort_unstable();
+        keys.dedup();
         self.acquire_sites(keys).await
     }
 
@@ -393,15 +410,15 @@ impl ProbeGate {
                 }
                 Arc::clone(
                     sites
-                        .entry(key)
+                        .entry(key.clone())
                         .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
                 )
             };
-            permits.push(
-                site.acquire_owned()
-                    .await
-                    .expect("站点探测信号量不会被关闭"),
-            );
+            let permit = site
+                .acquire_owned()
+                .await
+                .expect("站点探测信号量不会被关闭");
+            permits.push((key, permit));
         }
         let global = Arc::clone(&self.global)
             .acquire_owned()
@@ -409,7 +426,7 @@ impl ProbeGate {
             .expect("全局探测信号量不会被关闭");
         ProbePermit {
             _global: global,
-            _sites: permits,
+            sites: permits,
         }
     }
 }
@@ -1126,13 +1143,23 @@ mod tests {
         let hold = gate.acquire(b).await;
         // 先拿 A、等 B 时取消，必须把已经取得的 A 站许可一并归还。
         assert!(
-            timeout(deadline, on_demand.acquire_catalog(&a))
+            timeout(deadline, on_demand.acquire_catalog(&a, None))
                 .await
                 .is_err()
         );
         drop(timeout(deadline, gate.acquire(&a.base_url)).await.unwrap());
         drop(hold);
-        let both = gate.acquire_catalog(&a).await;
+        let both = gate
+            .acquire_catalog(&a, Some("https://panel.example.net/access"))
+            .await;
+        assert!(both.covers("https://PANEL.EXAMPLE.NET:443/api"));
+        assert!(both.covers("https://example.com/api/v1/model-plaza"));
+        assert!(!both.covers("https://panel.example.net:444/"));
+        assert!(
+            timeout(deadline, on_demand.acquire("https://panel.example.net"))
+                .await
+                .is_err()
+        );
         assert!(timeout(deadline, on_demand.acquire(b)).await.is_err());
         assert!(
             timeout(deadline, on_demand.acquire(&a.base_url))
@@ -1147,7 +1174,11 @@ mod tests {
         drop(both);
         // 仅路径、大小写和默认端口不同，不能自己等待自己。
         a.management_url = Some("https://A.EXAMPLE.com:443/".into());
-        drop(timeout(deadline, gate.acquire_catalog(&a)).await.unwrap());
+        drop(
+            timeout(deadline, gate.acquire_catalog(&a, None))
+                .await
+                .unwrap(),
+        );
     }
 
     #[tokio::test]

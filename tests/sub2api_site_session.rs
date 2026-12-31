@@ -1535,3 +1535,76 @@ async fn sub2api_site_auto_triggers_sync_and_bulk_sync_refreshes_manual_and_down
     up_server.abort();
     down_server.abort();
 }
+
+#[tokio::test]
+async fn catalog_sync_serializes_two_alias_origins_sharing_a_static_panel() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    let (hub, client) = spawn_admin().await;
+    let a = spawn_protected_sub2api(ProtectedSub2ApiState::new("a", 0.1)).await;
+    let b = spawn_protected_sub2api(ProtectedSub2ApiState::new("b", 0.1)).await;
+    let id_a = create_sub2api_account(&client, &hub, &hub.group_id, "first", &a).await;
+    let id_b = create_sub2api_account(&client, &hub, &hub.group_id, "second", &b).await;
+    let state = ProtectedSub2ApiState::new("unused", 0.07);
+    let personal = "uak_fixture_catalog_alias_key";
+    state.inner.lock().await.static_personal_key = Some(personal.to_string());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let router = Router::new().route(
+        "/api/v1/model-plaza",
+        get({
+            let entered = entered.clone();
+            let release = release.clone();
+            let state = state.clone();
+            move |headers: HeaderMap| {
+                let state = state.clone();
+                let release = release.clone();
+                let entered = entered.clone();
+                async move {
+                    let result = handle_plaza(State(state.clone()), headers).await;
+                    assert_eq!(result.0, StatusCode::OK);
+                    entered.notify_one();
+                    if state.plaza_calls.load(Ordering::SeqCst) == 1 {
+                        release.notified().await;
+                    }
+                    result
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let panel = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let save = admin_post(
+        &client,
+        format!("{}/admin/api/sub2api-sites", hub.base_url),
+        json!({"base_url":panel,"refresh_token":personal,"alias_urls":[a,b]}),
+    )
+    .await;
+    assert_eq!(save.status(), 200);
+    let fetch = |id: &str| {
+        let url = format!("{}/admin/api/accounts/{id}/models/refresh", hub.base_url);
+        let client = client.clone();
+        tokio::spawn(async move { admin_post(&client, url, json!({})).await })
+    };
+    let first = fetch(&id_a);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let second = fetch(&id_b);
+    let overlap = tokio::time::timeout(Duration::from_millis(300), entered.notified())
+        .await
+        .is_ok();
+    release.notify_one();
+    for task in [first, second] {
+        let response = tokio::time::timeout(Duration::from_secs(6), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert!(!overlap, "两个推理地址映射到同一个面板时也必须串行请求");
+    assert_eq!(state.plaza_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}

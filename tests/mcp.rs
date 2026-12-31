@@ -1302,10 +1302,25 @@ async fn automatic_catalog_failure_is_visible_without_removing_models_or_exposin
         lab.admin(reqwest::Method::GET, &format!("accounts/{id}"))
             .send()
     };
+    let directory = || {
+        lab.admin(reqwest::Method::GET, &format!("accounts/{id}/models"))
+            .send()
+    };
     up.set_models(Some(json!({"data":[{"id":"keep-this-model"}]})));
     assert_eq!(sync().await.unwrap().status(), 200);
     let before: Value = account_view().await.unwrap().json().await.unwrap();
     assert!(before["model_synced_at"].is_number());
+    let catalog: Vec<Value> = directory()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["upstream_model"], "keep-this-model");
+    assert_eq!(catalog[0]["selected"], true);
     up.set_models(Some(json!({"data":[]})));
     lab.hub.state.model_sync.force(id);
     akhub::app::tasks::spawn(&lab.hub.state);
@@ -1326,6 +1341,15 @@ async fn automatic_catalog_failure_is_visible_without_removing_models_or_exposin
     assert!(failure["retry_at"].as_i64().unwrap() > failure["failed_at"].as_i64().unwrap());
     assert_eq!(current["model_synced_at"], before["model_synced_at"]);
     assert_eq!(current["multiplier_status"], "known");
+    let retained: Vec<Value> = directory()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retained, catalog, "失败后账号的完整目录及选择状态必须不变");
     let seen = lab.call(token, "akhub_accounts", json!({})).await;
     assert!(!seen.to_string().contains("catalog-fixture-secret"));
     assert!(!seen.to_string().contains(&up.base_url));
