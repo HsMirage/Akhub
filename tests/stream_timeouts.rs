@@ -733,6 +733,106 @@ async fn native_messages_does_not_send_a_second_result_after_a_real_stop() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+async fn native_stop_tail(protocol: Protocol, error: bool, marker: bool, hang: bool) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let chat = protocol == Protocol::OpenAiChat;
+    let mut frames = if chat {
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n".into(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n".into(),
+        ]
+    } else {
+        let mut frames = anthropic_frames(Some(12));
+        frames.pop();
+        frames
+    };
+    if error {
+        frames.push(frame(
+            "error",
+            json!({"type":"error","error":{"type":"api_error","message":"late error"}}),
+        ));
+    }
+    let end = if chat {
+        "data: [DONE]\n\n".to_string()
+    } else {
+        frame("message_stop", json!({"type":"message_stop"}))
+    };
+    if marker {
+        frames.push(end.clone());
+    } else if !hang && !error {
+        // 结束前最后一段 JSON 可能连换行也没有，不能让封尾粘在同一行。
+        let last = frames.last_mut().unwrap();
+        last.truncate(last.trim_end().len());
+    }
+    let url = scripted(Script {
+        frames,
+        delay: Duration::ZERO,
+        hang,
+        hits: hits.clone(),
+    })
+    .await;
+    let hub = spawn_akhub_with(
+        Settings {
+            stream_idle_timeout: Duration::from_millis(250),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&hub, &url, protocol).await;
+    let mut payload = body(protocol, true);
+    if chat {
+        payload["stream_options"] = json!({"include_usage":true});
+    }
+    let reply = request(&hub, protocol, payload).await;
+    assert_eq!(reply.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+        .await
+        .unwrap()
+        .unwrap();
+    let reason = if chat { "finish_reason" } else { "stop_reason" };
+    assert!(text.ends_with(&format!("\n\n{end}")), "{text}");
+    assert_eq!(text.matches(&end).count(), 1, "{text}");
+    assert_eq!(text.matches(reason).count(), 1, "{text}");
+    assert_eq!(
+        text.matches(r#""usage":"#).count(),
+        if chat { 1 } else { 2 },
+        "{text}"
+    );
+    let error_tag = if chat { r#""error":"# } else { "event: error" };
+    assert_eq!(
+        text.matches(error_tag).count(),
+        usize::from(error),
+        "{text}"
+    );
+    let row = record(&hub).await;
+    assert_eq!(row.error_code.is_some(), error, "{text}");
+    assert_eq!(
+        (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+        (Some(120), Some(20), Some(12))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn native_stop_before_a_missing_marker_preserves_the_answer() {
+    for protocol in [Protocol::AnthropicMessages, Protocol::OpenAiChat] {
+        for (marker, hang) in [(false, true), (false, false), (true, true), (true, false)] {
+            native_stop_tail(protocol, false, marker, hang).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_stop_before_an_error_only_adds_the_missing_marker() {
+    for protocol in [Protocol::OpenAiChat, Protocol::AnthropicMessages] {
+        for marker in [false, true] {
+            native_stop_tail(protocol, true, marker, false).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn pre_stream_and_non_stream_waits_still_have_a_total_deadline() {
     for streaming in [true, false] {

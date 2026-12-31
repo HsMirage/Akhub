@@ -1072,6 +1072,10 @@ pub struct StreamAccounting {
     /// 三个协议的终止信号形状不同，但语义一致：Chat 的 `finish_reason`、
     /// Anthropic 的 `stop_reason`、Responses 的 `response.completed`。
     stop_signalled: bool,
+    /// Chat 的 [DONE] 和 Messages 的 message_stop 才真正关闭流。
+    end_marker: bool,
+    /// 只认出错前已经随停止原因或独立尾帧交付的完整用量。
+    final_message_usage: bool,
     /// Messages 已有开场时，异常用量也只能更新，不能重新开始一条消息。
     message_started: bool,
     /// 流中是否已经观察到至少一帧实质内容（用于兜底识别伪 200 空完结流）。
@@ -1241,6 +1245,8 @@ impl StreamAccounting {
             total_tokens: None,
             finished: None,
             stop_signalled: false,
+            end_marker: false,
+            final_message_usage: false,
             message_started: false,
             saw_semantic_content: false,
             saw_policy_refusal: false,
@@ -1346,6 +1352,14 @@ impl StreamAccounting {
         self.stop_signalled
     }
 
+    pub(super) fn has_end_marker(&self) -> bool {
+        self.end_marker
+    }
+
+    pub(super) fn has_final_message_usage(&self) -> bool {
+        self.final_message_usage
+    }
+
     pub(super) fn message_started(&self) -> bool {
         self.message_started
     }
@@ -1378,7 +1392,14 @@ impl StreamAccounting {
     }
 
     fn observe(&mut self, frame: &crate::protocol::sse::Frame) {
-        if frame.is_done_marker() || frame.data.is_empty() {
+        if frame.is_done_marker() {
+            // 只有带停止原因的 Chat 才会转发 [DONE]。其他情况先交付中断错误。
+            if self.protocol == Protocol::OpenAiChat && self.stop_signalled {
+                self.end_marker = true;
+            }
+            return;
+        }
+        if frame.data.is_empty() {
             return;
         }
         let raw = frame.data.as_bytes();
@@ -1404,8 +1425,9 @@ impl StreamAccounting {
             || has(raw, b"promptFeedback")
             || has(raw, b"stop_reason")
             || (self.protocol == Protocol::AnthropicMessages
-                && !self.message_started
-                && has(raw, b"message_start"))
+                && event.is_none()
+                && (has(raw, b"message_stop")
+                    || (!self.message_started && has(raw, b"message_start"))))
             || has(raw, b"response.completed")
             || has(raw, b"response.incomplete")
             || has(raw, b"response.failed")
@@ -1475,6 +1497,9 @@ impl StreamAccounting {
         // 写完，但若同帧自带 usage 仍应吸收，避免结算退回估算。
         if !failed && answers_stop_signal(self.protocol, kind, &value) {
             self.stop_signalled = true;
+            if self.protocol == Protocol::AnthropicMessages && kind == Some("message_stop") {
+                self.end_marker = true;
+            }
         }
         match self.protocol {
             Protocol::OpenAiChat => self.absorb_usage(&value),
@@ -1518,6 +1543,18 @@ impl StreamAccounting {
                     self.absorb_gemini_usage_metadata(meta);
                 }
             }
+        }
+        // 同一块里可能先出现错误再出现用量。后者仍需在错误前补发。
+        if self.stop_signalled
+            && self.error.is_none()
+            && matches!(
+                self.protocol,
+                Protocol::OpenAiChat | Protocol::AnthropicMessages
+            )
+            && self.usage.input.is_some_and(|n| n > 0)
+            && self.usage.output.is_some()
+        {
+            self.final_message_usage = true;
         }
     }
 

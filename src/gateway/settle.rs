@@ -538,15 +538,15 @@ async fn pump_upstream(pump: UpstreamPump) {
                     {
                         mid_oversized_frame = false;
                         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
-                        if pending_error.is_some() {
-                            pending_after_error.push(raw_frame);
-                            continue;
-                        }
                         let parsed =
                             crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
                         if terminal_hides_failure(protocol, &guard.accounting, &parsed) {
                             // 不能让客户端在读取真实错误之前就停止解析。
                             break 'pump;
+                        }
+                        if pending_error.is_some() {
+                            pending_after_error.push(raw_frame);
+                            continue;
                         }
                         if pending_resource.is_some()
                             && let Some(resource_id) =
@@ -618,13 +618,14 @@ async fn pump_upstream(pump: UpstreamPump) {
                         .await;
                     }
                 }
-                // Responses 的终态已经带齐输入输出时，本批数据全部交付后即可结束。
+                // 收到真正的封尾和完整用量时，本批数据全部交付后即可结束。
                 // 不等上游关连接。尚缺用量、正在补错误或仍有半帧时继续读。
-                if protocol == Protocol::OpenAiResponses
-                    && !saw_error_frame
+                if !saw_error_frame
                     && !mid_oversized_frame
                     && frame_buf.is_empty()
-                    && guard.accounting.has_final_response_usage()
+                    && (guard.accounting.has_final_response_usage()
+                        || (guard.accounting.has_end_marker()
+                            && guard.accounting.has_final_message_usage()))
                 {
                     break 'pump;
                 }
@@ -637,11 +638,19 @@ async fn pump_upstream(pump: UpstreamPump) {
     // 末帧没有空行时，也要先得到完整的用量与结束状态，再决定是否下发。
     guard.accounting.finish();
     if !frame_buf.is_empty() {
+        // 末帧也要独立成帧，避免补发的标记拼到上一行的 JSON 后面。
+        if !frame_buf.ends_with(b"\n") {
+            frame_buf.push(b'\n');
+        }
+        frame_buf.push(b'\n');
         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
+        let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+        let hidden = terminal_hides_failure(protocol, &guard.accounting, &parsed);
         if pending_error.is_some() {
-            pending_after_error.push(raw_frame);
+            if !hidden {
+                pending_after_error.push(raw_frame);
+            }
         } else {
-            let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
             if pending_resource.is_some()
                 && let Some(resource_id) =
                     crate::gateway::stream::extract_gemini_interaction_id(&parsed)
@@ -665,7 +674,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     usage_injected = true;
                 }
             }
-            if gone_at.is_none() && !terminal_hides_failure(protocol, &guard.accounting, &parsed) {
+            if gone_at.is_none() && !hidden {
                 push(
                     &sender,
                     UpstreamChunk::Data(raw_frame),
@@ -940,6 +949,9 @@ impl SettlementGuard {
     /// 先累计用量。所以这帧不能带 finish_reason / message_stop / response.completed
     /// 之类的终止信号（否则下游提前收尾、看不到后面的错误），只带用量本身。
     fn usage_only_frame(&mut self) -> Option<axum::body::Bytes> {
+        if self.accounting.has_final_message_usage() {
+            return None;
+        }
         let prior = self.accounting.usage_breakdown();
         self.recover_chat_finish_usage();
         let settlement = self.settlement.as_ref()?;
@@ -957,7 +969,7 @@ impl SettlementGuard {
         crate::protocol::usage_only_frame(settlement.protocol, usage, responses_id.clone())
     }
 
-    /// 结算并返回异常结束时要补发给下游的计费帧（正常结束返回空）。
+    /// 结算并返回缺失的封尾标记或异常结束时的用量和错误。
     ///
     /// 异常时下游可能按缺失用量估算。补帧沿用合并缓存与普通输入的计费口径。
     /// 已提交的消息不能在传输中断后再补一个正常的结束原因。
@@ -1007,13 +1019,13 @@ impl SettlementGuard {
             other => other,
         };
         let mut frames = Vec::new();
+        let protocol = settlement.protocol;
+        let image = settlement
+            .billing
+            .as_ref()
+            .is_some_and(|ctx| ctx.endpoint.is_image());
         if let Ending::Failed(reason) = ending {
             use crate::gateway::error::ErrorCode;
-            let protocol = settlement.protocol;
-            let image = settlement
-                .billing
-                .as_ref()
-                .is_some_and(|ctx| ctx.endpoint.is_image());
             // 上游显式错误已经在转发时结算过用量。对超时、提前 EOF 与传输中断，
             // 让客户端先拿到唯一的结算用量，再得到明确的错误，最后只补协议封尾。
             if !error_sent && (!empty_completion || protocol == Protocol::OpenAiResponses) {
@@ -1040,9 +1052,22 @@ impl SettlementGuard {
                     Some(&settlement.record.request_id),
                 ));
             }
-            if !image && !self.accounting.answer_completed() {
-                frames.extend(crate::protocol::failure_trailer(protocol));
-            }
+        }
+        // 同属 OpenAiChat 协议的图片、音视频等接口没有对话封尾。
+        if !matches!(ending, Ending::Aborted)
+            && !self.accounting.has_end_marker()
+            && settlement.billing.as_ref().is_some_and(|ctx| {
+                matches!(
+                    ctx.endpoint,
+                    crate::upstream::Endpoint::ChatCompletions
+                        | crate::upstream::Endpoint::Messages
+                )
+            })
+        {
+            frames.extend(crate::protocol::stream_trailer(
+                protocol,
+                self.accounting.answer_completed(),
+            ));
         }
         let input_estimate = self.billing.as_ref().map(|(_, estimate)| *estimate);
         settle_one(settlement, ending, &self.accounting, input_estimate);

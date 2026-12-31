@@ -1045,8 +1045,8 @@ fn message_stop() -> (String, Value) {
     ("message_stop".into(), json!({"type":"message_stop"}))
 }
 
-/// 仅关闭已失败的消息，不生成正常结束原因或第二份结算用量。
-pub(crate) fn close_failed_message() -> axum::body::Bytes {
+/// 只关闭消息，不生成结束原因或第二份结算用量。
+pub(crate) fn message_stop_frame() -> axum::body::Bytes {
     let (event, data) = message_stop();
     super::sse::format_frame(Some(&event), &data.to_string())
 }

@@ -508,13 +508,16 @@ fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
     Value::Object(meta)
 }
 
-/// 错误后只补协议所需的封尾。用量已经在错误前单独交付，不能再累计一次。
-pub(crate) fn failure_trailer(protocol: Protocol) -> Vec<axum::body::Bytes> {
+/// 只补尚未交付的封尾标记。停止原因和用量不得重复。
+pub(crate) fn stream_trailer(protocol: Protocol, stopped: bool) -> Vec<axum::body::Bytes> {
     match protocol {
-        Protocol::AnthropicMessages => vec![anthropic::close_failed_message()],
+        Protocol::AnthropicMessages => vec![anthropic::message_stop_frame()],
         Protocol::OpenAiChat => {
             // Chat 下游的计费约定要求错误后仍收到 finish_reason 和 [DONE]。
             let mut emitter = StreamEmitter::new(protocol, false, None);
+            if stopped {
+                return emitter.done();
+            }
             let mut frames = emitter.push(&Event::Finish {
                 stop: canonical::StopReason::EndTurn,
                 stop_sequence: None,
@@ -1559,7 +1562,7 @@ mod tests {
             reasoning: None,
         };
         let mut chat = vec![usage_only_frame(Protocol::OpenAiChat, usage, None).unwrap()];
-        chat.extend(failure_trailer(Protocol::OpenAiChat));
+        chat.extend(stream_trailer(Protocol::OpenAiChat, false));
         let chat_text: String = chat
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1683,7 +1686,7 @@ mod tests {
             Protocol::AnthropicMessages,
             Protocol::Gemini,
         ] {
-            let tail = failure_trailer(protocol);
+            let tail = stream_trailer(protocol, false);
             let text: String = tail.iter().map(|b| String::from_utf8_lossy(b)).collect();
             assert!(!text.contains("usage") && !text.contains("end_turn"));
             match protocol {
