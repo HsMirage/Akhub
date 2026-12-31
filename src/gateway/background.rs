@@ -473,23 +473,20 @@ pub async fn lookup(
     // 完成的任务把保存的输出解回来；解密失败时不编造内容。
     if let Some(sealed) = task.sealed_output.as_ref() {
         if let Ok(plaintext) = crate::gateway::responses::open_response_body(&state.cipher, sealed)
-            && let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&plaintext)
+            && let Ok(serde_json::Value::Object(saved)) = serde_json::from_slice(&plaintext)
+            && let Some(fields) = object.as_object_mut()
         {
-            if let Some(saved_object) = saved.as_object()
-                && let Some(object_map) = object.as_object_mut()
+            // 托管执行结束不代表回答没有被截断。保留上游的终态与截断原因，
+            // 公开 ID、后台标记和任务自身的取消/失败状态仍由网关负责。
+            if task.status == status::COMPLETED
+                && saved.get("status").is_some_and(|s| s == "incomplete")
             {
-                for (key, value) in saved_object {
-                    // ID 与状态永远以网关的为准，其余字段用上游的真实响应。
-                    if key == "id" || key == "status" {
-                        continue;
-                    }
-                    object_map.insert(key.clone(), value.clone());
+                fields.insert("status".into(), serde_json::json!("incomplete"));
+            }
+            for (key, value) in saved {
+                if !matches!(key.as_str(), "id" | "status" | "background") {
+                    fields.insert(key, value);
                 }
-                object_map.insert("id".into(), serde_json::json!(id));
-                object_map.insert(
-                    "status".into(),
-                    serde_json::json!(public_status(&task.status)),
-                );
             }
             return Some(object);
         }

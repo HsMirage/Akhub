@@ -750,3 +750,42 @@ async fn registration_failure_does_not_fall_through_to_a_paid_synchronous_call()
     assert_eq!(up.requests(), 0);
     assert_eq!(hub.state.runtime.activity().managed_tasks, 0);
 }
+
+#[tokio::test]
+async fn finished_job_keeps_the_truncated_response_status_and_can_continue() {
+    let (hub, up, _) = managed_setup(true).await;
+    up.script([common::Behavior::Json(200,json!({
+        "id":"chatcmpl-truncated","object":"chat.completion","model":"glm-4.6",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"前半句"},"finish_reason":"length"}],
+        "usage":{"prompt_tokens":8,"completion_tokens":3}
+    }))]);
+    let id = submit_and_wait(&hub).await;
+    let result = client()
+        .get(format!("{}/v1/responses/{id}", hub.base_url))
+        .bearer_auth(&hub.key)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["id"], id);
+    assert_eq!(result["background"], true);
+    assert_eq!(result["status"], "incomplete");
+    assert_eq!(result["incomplete_details"]["reason"], "max_output_tokens");
+    let next = client()
+        .post(format!("{}/v1/responses", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"input":"继续","model":"gpt-5","previous_response_id":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.status(), 200);
+    let sent = up.seen.lock().unwrap().last().unwrap().body.clone();
+    assert!(sent["messages"].as_array().is_some_and(|m| m.len() == 3));
+    assert!(
+        sent["messages"][1]["content"]
+            .to_string()
+            .contains("前半句")
+    );
+}

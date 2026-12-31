@@ -1023,3 +1023,177 @@ async fn deleting_a_stream_while_open_prevents_restoring_it_at_completion() {
         404
     );
 }
+
+#[tokio::test]
+async fn a_truncated_chat_answer_can_continue_through_responses() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let chat = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "chat",
+            &chat.base_url,
+            Protocol::OpenAiChat,
+            MODEL,
+            "up",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    chat.script([common::Behavior::Json(200,json!({
+        "object":"chat.completion","id":"chatcmpl-length","model":"up",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"先说到这里"},"finish_reason":"length"}],
+        "usage":{"prompt_tokens":8,"completion_tokens":5}
+    }))]);
+    let first = first_turn(&hub, turn_body("从头讲".into(), None))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "incomplete");
+    assert_eq!(first["incomplete_details"]["reason"], "max_output_tokens");
+    let second = first_turn(
+        &hub,
+        turn_body(
+            "继续".into(),
+            Some(json!({"previous_response_id":first["id"]})),
+        ),
+    )
+    .await;
+    assert_eq!(second.status(), 200);
+    let sent = chat.seen.lock().unwrap().last().unwrap().body.clone();
+    let messages = sent["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (msg, (role, text)) in messages.iter().zip([
+        ("user", "从头讲"),
+        ("assistant", "先说到这里"),
+        ("user", "继续"),
+    ]) {
+        assert_eq!(msg["role"], role);
+        assert!(msg["content"].to_string().contains(text));
+    }
+    assert!(sent.get("previous_response_id").is_none());
+}
+
+fn limited_response() -> Value {
+    json!({"object":"response","id":"resp_limit","status":"incomplete",
+        "incomplete_details":{"reason":"max_output_tokens"},
+        "output":[{"type":"message","role":"assistant","status":"incomplete",
+                   "content":[{"type":"output_text","text":"已保存片段"}]}]})
+}
+
+#[tokio::test]
+async fn an_output_limited_native_answer_can_continue_on_another_account() {
+    let (hub, a, b) = spawn_two_targets().await;
+    a.script([
+        common::Behavior::Json(200, limited_response()),
+        common::Behavior::Status(500, None),
+    ]);
+    let first = first_turn(&hub, turn_body("原问题".into(), None))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "incomplete");
+    let id = first["id"].as_str().unwrap();
+    let _ = saved_state(&hub, id).await.unwrap();
+    let next = first_turn(
+        &hub,
+        turn_body("继续".into(), Some(json!({"previous_response_id":id}))),
+    )
+    .await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(a.requests(), 2);
+    assert_eq!(b.requests(), 1);
+    let sent = b.seen.lock().unwrap().last().unwrap().body.clone();
+    let items = sent["input"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["content"][0]["text"], "原问题");
+    assert_eq!(items[1], first["output"][0]);
+    assert_eq!(items[2]["content"][0]["text"], "继续");
+    assert!(sent.get("previous_response_id").is_none());
+}
+
+#[tokio::test]
+async fn an_unfinished_tool_call_never_becomes_replayable_history() {
+    for status in ["completed", "incomplete"] {
+        let (hub, a, b) = spawn_two_targets().await;
+        let mut partial = limited_response();
+        if status == "completed" {
+            partial["status"] = json!("completed");
+            partial
+                .as_object_mut()
+                .unwrap()
+                .remove("incomplete_details");
+            partial["output"][0]["status"] = json!("completed");
+        }
+        partial["output"].as_array_mut().unwrap().push(json!({
+            "type":"function_call","name":"search","call_id":"call_1",
+            "status":"completed","arguments":"{\"term\":"
+        }));
+        a.script([
+            common::Behavior::Json(200, partial),
+            common::Behavior::Status(500, None),
+        ]);
+        let first = first_turn(&hub, turn_body("查一下".into(), None))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(first["id"].is_string());
+        let next = first_turn(
+            &hub,
+            turn_body(
+                "继续".into(),
+                Some(json!({"previous_response_id":first["id"]})),
+            ),
+        )
+        .await;
+        assert_eq!(next.status(), 404);
+        assert_eq!(
+            next.json::<Value>().await.unwrap()["error"]["code"],
+            "response_state_expired"
+        );
+        assert_eq!(b.requests(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_limited_stream_preserves_the_exact_text_for_the_next_site() {
+    let (hub, a, b) = spawn_two_targets().await;
+    let terminal = json!({"type":"response.incomplete","response":limited_response()});
+    a.script([common::Behavior::RawSse(vec![
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_limit\"}}\n\n".into(),
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"已保存片段\"}\n\n".into(),
+        format!("event: response.incomplete\ndata: {terminal}\n\n"),
+    ]),common::Behavior::Status(500,None)]);
+    let text = first_turn(
+        &hub,
+        turn_body("原问题".into(), Some(json!({"stream":true}))),
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+    let id = text
+        .lines()
+        .find_map(|line| {
+            let frame: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+            frame["response"]["id"].as_str().map(str::to_owned)
+        })
+        .unwrap();
+    assert!(id.starts_with("resp_akh_"));
+    assert!(text.contains("response.incomplete"));
+    let next = first_turn(
+        &hub,
+        turn_body("继续".into(), Some(json!({"previous_response_id":id}))),
+    )
+    .await;
+    assert_eq!(next.status(), 200);
+    let seen = b.seen.lock().unwrap();
+    let input = seen[0].body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[1]["content"][0]["text"], "已保存片段");
+    assert!(seen[0].body.get("previous_response_id").is_none());
+}

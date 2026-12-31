@@ -780,6 +780,96 @@ impl ChainPlan {
     }
 }
 
+/// 只在上轮已落到明确终态、输出项可独立重放时跨账号续聊。
+/// 达到输出上限的文字仍是已经交付的历史，但不能把半个工具调用当作完整指令。
+fn replayable_output(response: &Value) -> bool {
+    let Some(items) = response.get("output").and_then(Value::as_array) else {
+        return false;
+    };
+    if items.is_empty() || response.get("error").is_some_and(|err| !err.is_null()) {
+        return false;
+    }
+    let limited = response.get("status").is_some_and(|v| v == "incomplete");
+    if limited {
+        if response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            != Some("max_output_tokens")
+        {
+            return false;
+        }
+    } else if response.get("status").is_some_and(|v| v != "completed")
+        || response
+            .get("incomplete_details")
+            .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+
+    let mut has_text = false;
+    for item in items {
+        let kind = item.get("type").and_then(Value::as_str);
+        let is_message = kind == Some("message");
+        if !item.is_object()
+            || item.get("status").is_some_and(|state| {
+                state != "completed" && !(limited && is_message && state == "incomplete")
+            })
+        {
+            return false;
+        }
+        if limited {
+            // 已完成的推理项可随文字一起保留，单独的推理项不足以恢复回答。
+            if kind == Some("reasoning") {
+                continue;
+            }
+            if !is_message || !is_saved_text(item) {
+                return false;
+            }
+            has_text = true;
+        } else if kind == Some("function_call") && !complete_function_call(item) {
+            return false;
+        }
+    }
+    !limited || has_text
+}
+
+fn is_saved_text(item: &Value) -> bool {
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    match item.get("content") {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Array(parts)) => {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("output_text" | "text")
+                    ) && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+        }
+        _ => false,
+    }
+}
+
+fn complete_function_call(item: &Value) -> bool {
+    ["call_id", "name"].into_iter().all(|key| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    }) && item
+        .get("arguments")
+        .and_then(Value::as_str)
+        .is_some_and(|args| {
+            // 仅校验完整 JSON 对象，不再构建一份参数树。
+            serde_json::from_str::<&serde_json::value::RawValue>(args)
+                .is_ok_and(|raw| raw.get().starts_with('{'))
+        })
+}
+
 /// 在请求入口处理状态链引用（§15.2）。
 ///
 /// 命中记录时同时准备好两条路：原账号的原生续链与跨上游的可重放正文。
@@ -821,13 +911,7 @@ pub async fn resolve_request(
         // 有最终对象供查询不等于可以在其他站点重建完整历史。
         if let Some(saved) = saved
             && let Some(response) = saved.get(REPLAY_RESPONSE_KEY)
-            && response
-                .get("output")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            && response
-                .get("status")
-                .is_none_or(|status| status == "completed")
+            && replayable_output(response)
         {
             let rebuilt = rebuild_body(
                 saved,
@@ -1397,6 +1481,65 @@ pub fn forget_pending(group_id: &str, gateway_id: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_text_at_the_output_limit_can_replay_an_incomplete_response() {
+        let message = json!({"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"partial"}]});
+        let mut response = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[message]});
+        assert!(replayable_output(&response));
+        for status in ["queued", "in_progress", "failed", "cancelled", "other"] {
+            let stopped = json!({"status":status,"output":[{"type":"message","role":"assistant","content":"partial"}]});
+            assert!(!replayable_output(&stopped), "{status}");
+        }
+        for reason in ["content_filter", "timeout", "unknown"] {
+            response["incomplete_details"]["reason"] = json!(reason);
+            assert!(!replayable_output(&response));
+        }
+        response["incomplete_details"]["reason"] = json!("max_output_tokens");
+        response["output"] = json!([{"type":"reasoning","status":"completed"},message]);
+        assert!(replayable_output(&response));
+        for item in [
+            json!({"type":"reasoning"}),
+            json!({"type":"message","role":"assistant","content":[]}),
+            json!({"type":"message","role":"assistant","content":[{"type":"refusal"}]}),
+            json!({"type":"message","status":"in_progress","role":"assistant","content":"partial"}),
+            json!({"type":"function_call","status":"incomplete","call_id":"a","name":"b","arguments":"{}"}),
+        ] {
+            response["output"] = json!([item]);
+            assert!(!replayable_output(&response));
+        }
+    }
+
+    #[test]
+    fn a_completed_tool_call_requires_an_id_name_and_valid_arguments() {
+        let mut call = json!({"type":"function_call","name":"weather","call_id":"call_a","arguments":"  {\"city\":\"Beijing\"} "});
+        assert!(replayable_output(
+            &json!({"status":"completed","output":[call]})
+        ));
+        for args in [
+            json!("{"),
+            json!(""),
+            json!("null"),
+            json!("[]"),
+            json!("{} trailing"),
+            Value::Null,
+        ] {
+            call["arguments"] = args;
+            assert!(!replayable_output(
+                &json!({"status":"completed","output":[call]})
+            ));
+        }
+        call["arguments"] = json!("{}");
+        for field in ["call_id", "name", "status"] {
+            let mut bad = call.clone();
+            bad[field] = if field == "status" {
+                json!("in_progress")
+            } else {
+                json!("")
+            };
+            assert!(!replayable_output(&json!({"output":[bad]})));
+        }
+    }
 
     #[test]
     fn store_defaults_to_true_and_false_means_false() {
