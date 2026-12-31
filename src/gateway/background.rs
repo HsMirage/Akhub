@@ -3,9 +3,8 @@
 //! 第一期的口径是"只代理原生后台，上游不支持就明确拒绝"。这里补上第二期的
 //! 自托管路径，并且明确修掉参考实现（LiteLLM `polling_via_cache`）的三处缺陷：
 //!
-//! 1. **取消是真的**：任务句柄登记在内存表里，取消时先 `abort()` 上游连接
-//!    （流式路径 drop 掉 `reqwest::Response` 就会断开），再把状态写成
-//!    `cancelled`；不像参考实现那样只改一个状态字段、上游继续跑。
+//! 1. **取消是真的**：按分组和现有状态写入 `cancelled`，写入成功后通过
+//!    已登记的句柄中止上游连接。取消失败不会意外中断任务。
 //! 2. **重启不骗人**：状态与执行者都在 SQLite。启动时扫描 `queued`/`running`
 //!    的遗留任务，统一标记 `interrupted` 并写明原因；客户端拿到的是明确失败，
 //!    绝不会看到永远的 `in_progress`。
@@ -15,10 +14,10 @@
 //! 明确打开、且目标上游确实不支持原生后台时，才会走这里。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use crate::gateway::error::ErrorCode;
 
 use crate::storage::store::{BackgroundFinish, BackgroundTaskRow, ResponseStateRow};
 
@@ -52,17 +51,7 @@ pub fn is_managed(id: &str) -> bool {
 /// 这正是为什么重启时必须把遗留任务标成 `interrupted`——没有任何东西能恢复
 /// 一个已经不在进程里的连接。
 pub struct RunningTasks {
-    handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// 已经结束过的任务 ID。
-    ///
-    /// 调用方是 `spawn` 之后才登记，而快速失败的任务可能在登记之前就跑完并调用
-    /// 了 `finish`。只靠 `handle.is_finished()` 判断仍有竞态（检查通过、拿到锁
-    /// 之前任务结束），如实记录"这个 id 结束过"才没有窗口。
-    ///
-    /// 只保留很短一段时间：登记发生在 `spawn` 之后几微秒内，条目超过
-    /// `FINISHED_RETENTION` 就说明对应的登记已经发生过（或者根本不会来），可以
-    /// 丢掉，免得这张集合自己变成第二个泄漏点。
-    finished: Mutex<HashMap<String, std::time::Instant>>,
+    handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     /// 同时运行的托管任务名额。超出即 `queue_full`，不无界堆积（§28）。
     slots: Arc<tokio::sync::Semaphore>,
 }
@@ -73,15 +62,11 @@ pub const MAX_RUNNING_MANAGED_TASKS: usize = 64;
 impl Default for RunningTasks {
     fn default() -> Self {
         Self {
-            handles: Mutex::default(),
-            finished: Mutex::default(),
+            handles: Arc::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_MANAGED_TASKS)),
         }
     }
 }
-
-/// 已完成 ID 的保留时长。登记就在 `spawn` 之后几微秒，一分钟绰绰有余。
-const FINISHED_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl RunningTasks {
     pub fn new() -> Self {
@@ -98,71 +83,48 @@ impl RunningTasks {
         Arc::clone(&self.slots).try_acquire_owned().ok()
     }
 
-    /// 登记一个正在执行的任务。
-    ///
-    /// `handle.is_finished()` 时**不登记**：调用方是 `spawn` 之后才登记，而快速
-    /// 失败的任务（无可用目标、参数错）可能在登记之前就跑完并调用了 `finish`——
-    /// 那时表里还没有它，`finish` 什么也删不掉，紧接着 `register` 把这条已经
-    /// 结束的 handle 插进去，之后再没有任何路径删它：表无界增长，客户端对这个 id
-    /// 调 cancel 还会拿到「已中断上游连接」，实际上根本没有上游连接。
-    pub async fn register(&self, id: &str, handle: tokio::task::JoinHandle<()>) {
-        {
-            let mut finished = self.finished.lock().await;
-            finished.retain(|_, at| at.elapsed() < FINISHED_RETENTION);
-            // 这个 id 已经在登记之前跑完了：`finish` 当时删不到东西，这里也不能
-            // 把已经结束的 handle 插进去——那会变成一条永远删不掉的泄漏。
-            if finished.remove(id).is_some() {
-                return;
+    /// 创建和登记共用一把短锁，中间没有等待点。即使任务立即结束，
+    /// 也要等登记完成才能移除自己的句柄。锁内不执行上游请求。
+    pub fn spawn(&self, id: &str, task: impl Future<Output = ()> + Send + 'static) {
+        let mut running = self.handles.lock().expect("后台任务表锁");
+        // 正常结束与取消都会移除登记，另回收异常退出后残留的句柄。
+        running.retain(|_, handle| !handle.is_finished());
+        let registry = Arc::clone(&self.handles);
+        let key = id.to_owned();
+        let worker = tokio::spawn(async move {
+            task.await;
+            let mut running = registry.lock().expect("后台任务表锁");
+            if running
+                .get(&key)
+                .is_some_and(|h| h.id() == tokio::task::id())
+            {
+                running.remove(&key);
             }
-        }
-        let mut handles = self.handles.lock().await;
-        // 拿着 handles 锁再查一次：`finish` 只有在删不到东西时才记 finished，
-        // 而那时它已经释放了这把锁，所以两者不会同时"没看到对方"。
-        if handle.is_finished() {
-            return;
-        }
-        // 同一 ID 重复登记时先把旧任务中止，避免两个执行者同时推进一条任务。
-        if let Some(previous) = handles.insert(id.to_string(), handle) {
+        });
+        if let Some(previous) = running.insert(id.to_owned(), worker.abort_handle()) {
             previous.abort();
         }
     }
 
-    /// 任务自然结束时移除登记。
-    ///
-    /// 删不到时把 id 记进 `finished`：那说明 `spawn` 之后、`register` 之前任务
-    /// 就跑完了，那一次登记必须看到这个标记并放弃插入。
-    pub async fn finish(&self, id: &str) {
-        let removed = self.handles.lock().await.remove(id).is_some();
-        if !removed {
-            let mut finished = self.finished.lock().await;
-            finished.retain(|_, at| at.elapsed() < FINISHED_RETENTION);
-            finished.insert(id.to_string(), std::time::Instant::now());
+    /// 中止还在执行的任务，释放其上游连接。
+    pub fn cancel(&self, id: &str) -> bool {
+        let handle = self.handles.lock().expect("后台任务表锁").remove(id);
+        if let Some(handle) = handle
+            && !handle.is_finished()
+        {
+            handle.abort();
+            return true;
         }
+        false
     }
 
-    /// **真正取消**：中止任务，从而 drop 掉上游响应、断开连接。
-    ///
-    /// 返回是否确实有一个在跑的任务被中止。任务已经结束或从未登记时返回
-    /// `false`，调用方据此区分"取消了一个在跑的"与"只是改了个状态"。
-    pub async fn cancel(&self, id: &str) -> bool {
-        let handle = self.handles.lock().await.remove(id);
-        match handle {
-            Some(handle) => {
-                handle.abort();
-                true
-            }
-            None => false,
-        }
+    /// 当前已登记的句柄数，活动任务数另以名额为准。
+    pub fn len(&self) -> usize {
+        self.handles.lock().expect("后台任务表锁").len()
     }
 
-    /// 当前已登记的任务句柄数。任务在登记前就可能占用运行名额。
-    pub async fn len(&self) -> usize {
-        self.handles.lock().await.len()
-    }
-
-    /// 是否没有在跑的任务。
-    pub async fn is_empty(&self) -> bool {
-        self.len().await == 0
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -235,14 +197,27 @@ pub fn public_object(task: &BackgroundTaskRow, gateway_url_id: &str) -> serde_js
     });
     if let Some(map) = object.as_object_mut() {
         if let Some(code) = task.error_code.as_deref() {
-            let message = match code {
-                "task_start_failed" => "托管任务未能启动，请求尚未发送到上游。",
-                "task_result_failed" | "output_too_large" | "output_seal_failed" => {
-                    "上游调用已结束，但结果未能保存。请先核对用量，避免重复提交。"
+            let (code, message) = match code {
+                "upstream_timeout" => {
+                    (code, "托管请求处理超时。请先核对任务和用量，避免重复提交。")
                 }
-                "storage_disabled" => "正文保存已关闭，无法保存托管结果。请先检查任务和用量。",
-                "gateway_restart" => "服务重启中断了托管任务。请先检查任务和用量。",
-                _ => "托管任务未能完成，请提供任务编号供管理员核查。",
+                "task_start_failed" => (code, "托管任务未能启动，请求尚未发送到上游。"),
+                "task_result_failed" | "output_too_large" | "output_seal_failed" => (
+                    code,
+                    "上游调用已结束，但结果未能保存。请先核对用量，避免重复提交。",
+                ),
+                "storage_disabled" => (
+                    code,
+                    "正文保存已关闭，无法保存托管结果。请先检查任务和用量。",
+                ),
+                "gateway_restart" => (code, "服务重启中断了托管任务。请先检查任务和用量。"),
+                _ => {
+                    let code = ErrorCode::ALL
+                        .iter()
+                        .find(|entry| entry.as_str() == code)
+                        .map_or("task_execution_failed", |entry| entry.as_str());
+                    (code, "托管任务未能完成，请提供任务编号供管理员核查。")
+                }
             };
             map.insert(
                 "error".into(),
@@ -252,7 +227,7 @@ pub fn public_object(task: &BackgroundTaskRow, gateway_url_id: &str) -> serde_js
         if task.status == status::CANCELLED {
             map.insert(
                 "cancellation_note".into(),
-                serde_json::json!("已中断上游连接；取消前上游可能已经产生费用"),
+                serde_json::json!("任务已取消，取消前上游可能已经产生费用。"),
             );
         }
     }
@@ -271,7 +246,7 @@ impl TaskRunner {
         Self { state }
     }
 
-    /// 把任务推进到终态并落库；被取消时 `JoinHandle::abort` 会打断这个 future。
+    /// 把任务推进到终态并落库；被取消时 `AbortHandle::abort` 会打断这个 future。
     ///
     /// `fetch_output` 由调用方注入，返回未落盘的内部响应状态与
     /// 输出 JSON。结果只在任务仍有效时提交。
@@ -283,7 +258,7 @@ impl TaskRunner {
     ) -> anyhow::Result<()>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<(ResponseStateRow, serde_json::Value)>>,
+        Fut: Future<Output = Result<(ResponseStateRow, serde_json::Value), ErrorCode>>,
     {
         match self
             .state
@@ -310,18 +285,13 @@ impl TaskRunner {
         let timeout = self.state.settings.get().request_timeout;
         let result = tokio::time::timeout(timeout, fetch_output())
             .await
-            .unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "托管任务超过 {} 秒未完成",
-                    timeout.as_secs()
-                ))
-            });
+            .unwrap_or(Err(ErrorCode::UpstreamTimeout));
         let (mut response, output) = match result {
             Ok(value) => value,
-            Err(error) => {
-                let reason = truncate(&format!("{error:#}"), 200);
-                self.mark_failed(task_id, group_id, &reason).await?;
-                return Err(error);
+            Err(code) => {
+                self.mark_failed(task_id, group_id, code.as_str()).await?;
+                tracing::warn!(task=%task_id,code=code.as_str(),"托管调用未完成");
+                return Ok(());
             }
         };
         let cipher = self.state.cipher.clone();
@@ -432,25 +402,28 @@ impl TaskRunner {
                 let status = response.status();
                 let payload = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
                     .await
-                    .map_err(|error| anyhow::anyhow!("读取托管响应失败：{error}"))?;
+                    .map_err(|_| ErrorCode::UpstreamProtocolError)?;
                 let value: serde_json::Value = serde_json::from_slice(&payload)
-                    .map_err(|error| anyhow::anyhow!("托管响应不是合法 JSON：{error}"))?;
+                    .map_err(|_| ErrorCode::UpstreamProtocolError)?;
                 if !status.is_success() {
-                    let message = value
-                        .get("error")
-                        .and_then(|error| error.get("message"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("上游拒绝了这次托管请求");
-                    anyhow::bail!("{message}");
+                    // 不把上游错误消息存进错误码或直接返回给轮询客户端。
+                    let code = value
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_str);
+                    return Err(ErrorCode::ALL
+                        .iter()
+                        .copied()
+                        .find(|e| Some(e.as_str()) == code)
+                        .unwrap_or(ErrorCode::UpstreamProtocolError));
                 }
                 let record = Arc::unwrap_or_clone(task_response)
                     .into_inner()
-                    .ok_or_else(|| anyhow::anyhow!("托管响应未生成状态"))?;
-                anyhow::ensure!(
-                    value.get("id").and_then(serde_json::Value::as_str)
-                        == Some(record.gateway_id.as_str()),
-                    "托管响应 ID 不一致"
-                );
+                    .ok_or(ErrorCode::InternalError)?;
+                if value.get("id").and_then(serde_json::Value::as_str)
+                    != Some(record.gateway_id.as_str())
+                {
+                    return Err(ErrorCode::InternalError);
+                }
                 Ok((record, value))
             })
             .await;
@@ -467,32 +440,31 @@ pub async fn lookup(
     state: &crate::app::SharedState,
     group_id: &str,
     id: &str,
-) -> Option<serde_json::Value> {
-    let task = state.store.background_task(id, group_id).await.ok()??;
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let Some(task) = state.store.background_task(id, group_id).await? else {
+        return Ok(None);
+    };
     let mut object = public_object(&task, id);
-    // 完成的任务把保存的输出解回来；解密失败时不编造内容。
-    if let Some(sealed) = task.sealed_output.as_ref() {
-        if let Ok(plaintext) = crate::gateway::responses::open_response_body(&state.cipher, sealed)
-            && let Ok(serde_json::Value::Object(saved)) = serde_json::from_slice(&plaintext)
-            && let Some(fields) = object.as_object_mut()
-        {
-            // 托管执行结束不代表回答没有被截断。保留上游的终态与截断原因，
-            // 公开 ID、后台标记和任务自身的取消/失败状态仍由网关负责。
-            if task.status == status::COMPLETED
-                && saved.get("status").is_some_and(|s| s == "incomplete")
-            {
-                fields.insert("status".into(), serde_json::json!("incomplete"));
-            }
-            for (key, value) in saved {
-                if !matches!(key.as_str(), "id" | "status" | "background") {
-                    fields.insert(key, value);
-                }
-            }
-            return Some(object);
+    if task.status == status::COMPLETED {
+        // 结果损坏时由接口返回服务错误。不能拿空答案冒充成功，也不能误报任务过期。
+        let sealed = task
+            .sealed_output
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("托管任务缺少结果"))?;
+        let plaintext = crate::gateway::responses::open_response_body(&state.cipher, sealed)?;
+        let saved: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&plaintext)?;
+        // 托管执行结束不代表回答没有被截断。保留上游的终态与截断原因，
+        // 公开 ID、后台标记和任务自身的取消/失败状态仍由网关负责。
+        if saved.get("status").is_some_and(|s| s == "incomplete") {
+            object["status"] = serde_json::json!("incomplete");
         }
-        tracing::warn!(task = %id, "托管任务输出解密失败，返回状态而非内容");
+        for (key, value) in saved {
+            if !matches!(key.as_str(), "id" | "status" | "background") {
+                object[key] = value;
+            }
+        }
     }
-    Some(object)
+    Ok(Some(object))
 }
 
 /// 先按分组及当前状态确认取消。已经结束的任务保留原结果。
@@ -500,15 +472,16 @@ pub async fn cancel(
     state: &crate::app::SharedState,
     group_id: &str,
     id: &str,
-) -> Option<(serde_json::Value, bool)> {
+) -> anyhow::Result<Option<(serde_json::Value, bool)>> {
     let changed = state
         .store
         .finish_background_task(id, group_id, BackgroundFinish::Cancelled)
-        .await
-        .ok()?;
-    let aborted = changed && state.runtime.background.cancel(id).await;
-    let task = state.store.background_task(id, group_id).await.ok()??;
-    Some((public_object(&task, id), aborted))
+        .await?;
+    let aborted = changed && state.runtime.background.cancel(id);
+    // 取消晚到时返回查询所见的原有结果，包括输出被截断的终态。
+    Ok(lookup(state, group_id, id)
+        .await?
+        .map(|object| (object, aborted)))
 }
 
 /// 仅当所属分组的记录删除成功，才中断执行者。并发到达的结果无法重新创建记录。
@@ -519,13 +492,9 @@ pub async fn destroy(
 ) -> anyhow::Result<bool> {
     let deleted = state.store.delete_background_task(id, group_id).await?;
     if deleted {
-        state.runtime.background.cancel(id).await;
+        state.runtime.background.cancel(id);
     }
     Ok(deleted)
-}
-
-fn truncate(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
 }
 
 // ------------------------------------------------------------------ 接入转发路径
@@ -651,20 +620,15 @@ pub async fn maybe_start_managed(
         chain: forward.chain.clone(),
     };
 
-    let runner_state = Arc::clone(&forward.state);
-    let runner = TaskRunner::new(Arc::clone(&runner_state));
-    let spawned_task_id = task_id.clone();
-    let job_state = Arc::clone(&runner_state);
-    let handle = tokio::spawn(async move {
-        let _slot = slot;
-        runner.execute(request).await;
-        job_state.runtime.background.finish(&spawned_task_id).await;
-    });
-    runner_state
-        .runtime
-        .background
-        .register(&task_id, handle)
-        .await;
+    let runner = TaskRunner::new(Arc::clone(&forward.state));
+    let runtime = &forward.state.runtime;
+    runtime.background.spawn(
+        &task_id,
+        runtime.settlements.track_future(async move {
+            let _slot = slot;
+            runner.execute(request).await;
+        }),
+    );
 
     let object = public_object(&task, &task_id);
     Some(axum::response::IntoResponse::into_response(axum::Json(

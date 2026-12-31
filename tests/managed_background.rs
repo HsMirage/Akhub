@@ -87,7 +87,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
     let started = Arc::new(tokio::sync::Notify::new());
     let started_inner = Arc::clone(&started);
     let task_id = id.clone();
-    let handle = tokio::spawn(async move {
+    akhub.state.runtime.background.spawn(&id, async move {
         let _ = runner
             .run(&task_id, "grp_test", || async move {
                 started_inner.notify_one();
@@ -98,13 +98,12 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
     });
 
     started.notified().await;
-    akhub.state.runtime.background.register(&id, handle).await;
-    assert_eq!(akhub.state.runtime.background.len().await, 1);
+    assert_eq!(akhub.state.runtime.background.len(), 1);
 
-    let aborted = akhub.state.runtime.background.cancel(&id).await;
+    let aborted = akhub.state.runtime.background.cancel(&id);
     assert!(aborted, "取消必须命中正在执行的任务");
     assert_eq!(
-        akhub.state.runtime.background.len().await,
+        akhub.state.runtime.background.len(),
         0,
         "取消后要移除登记，不能留下僵尸句柄"
     );
@@ -114,7 +113,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
 #[tokio::test]
 async fn cancelling_an_unknown_task_reports_false() {
     let akhub = spawn_akhub_with(Settings::default(), |_| {}).await;
-    assert!(!akhub.state.runtime.background.cancel("bg_akh_不存在").await);
+    assert!(!akhub.state.runtime.background.cancel("bg_akh_不存在"));
 }
 
 /// **重启不骗人**：心跳停滞的 queued/running 任务被标记为 interrupted。
@@ -358,6 +357,7 @@ async fn cancelled_and_deleted_jobs_cannot_be_restored_by_late_results() {
                 } else {
                     let result = background::cancel(&hub.state, "grp_test", &id)
                         .await
+                        .unwrap()
                         .unwrap();
                     assert_eq!(result.0["status"], "cancelled");
                 }
@@ -400,16 +400,18 @@ async fn only_the_owning_group_can_end_managed_work() {
         akhub::storage::now_unix(),
     )
     .await;
-    let handle = tokio::spawn(std::future::pending());
-    hub.state.runtime.background.register(&id, handle).await;
+    hub.state
+        .runtime
+        .background
+        .spawn(&id, std::future::pending());
     assert!(!background::destroy(&hub.state, "other", &id).await.unwrap());
-    assert_eq!(hub.state.runtime.background.len().await, 1);
+    assert_eq!(hub.state.runtime.background.len(), 1);
     assert!(
         background::destroy(&hub.state, "grp_test", &id)
             .await
             .unwrap()
     );
-    assert!(hub.state.runtime.background.is_empty().await);
+    assert!(hub.state.runtime.background.is_empty());
 }
 
 #[tokio::test]
@@ -431,11 +433,13 @@ async fn expired_jobs_are_unavailable_even_before_the_next_cleanup() {
     assert!(
         background::lookup(&hub.state, "grp_test", &id)
             .await
+            .unwrap()
             .is_none()
     );
     assert!(
         background::cancel(&hub.state, "grp_test", &id)
             .await
+            .unwrap()
             .is_none()
     );
     assert!(
@@ -451,4 +455,58 @@ async fn expired_jobs_are_unavailable_even_before_the_next_cleanup() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_finishes_cannot_leave_cancellable_handles_or_remove_a_replacement() {
+    let jobs = background::RunningTasks::new();
+    let (done, mut finished) = tokio::sync::mpsc::channel(64);
+    for n in 0..64 {
+        let sender = done.clone();
+        jobs.spawn(&format!("job-{n}"), async move {
+            sender.send(()).await.unwrap();
+        });
+    }
+    drop(done);
+    while finished.recv().await.is_some() {}
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !jobs.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for n in 0..64 {
+        assert!(!jobs.cancel(&format!("job-{n}")));
+    }
+    for _ in 0..64 {
+        jobs.spawn("new", async {});
+    }
+    jobs.spawn("new", std::future::pending());
+    tokio::task::yield_now().await;
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs.cancel("new"));
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn unknown_error_text_is_not_a_public_task_code() {
+    let task = BackgroundTaskRow {
+        id: "bg_akh_test".into(),
+        group_id: "lab".into(),
+        logical_model: "m1".into(),
+        account_id: None,
+        target_id: None,
+        status: background::status::FAILED.into(),
+        upstream_id: None,
+        created_at: 1,
+        heartbeat_at: 1,
+        finished_at: Some(1),
+        error_code: Some("unexpected fixture error".into()),
+        sealed_output: None,
+        expires_at: 2,
+    };
+    let result = background::public_object(&task, &task.id);
+    assert_eq!(result["error"]["code"], "task_execution_failed");
+    assert!(!result.to_string().contains("fixture"));
 }

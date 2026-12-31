@@ -315,6 +315,8 @@ pub struct Runtime {
     in_flight: InFlightRequestsCounter,
     /// 正在执行的托管后台任务（计划 §29.1）：保存句柄才能做到"真取消"。
     pub background: crate::gateway::background::RunningTasks,
+    /// 已脱离 HTTP 连接的托管请求和流式结算，关闭时共用原有的宽限期。
+    pub(crate) settlements: tokio_util::task::TaskTracker,
     /// 保留期为 0 时的内存实时汇总（§3、§24.2）。与请求记录器共享同一个实例。
     pub live: Arc<live_stats::LiveStats>,
     /// 版本检查与自更新的缓存/互斥状态（后台顶部的版本号点开时用）。
@@ -347,6 +349,7 @@ impl Default for Runtime {
             shutdown: tokio::sync::watch::channel(false).0,
             in_flight: InFlightRequestsCounter::new(),
             background: crate::gateway::background::RunningTasks::new(),
+            settlements: tokio_util::task::TaskTracker::new(),
             live: Arc::new(live_stats::LiveStats::new()),
             update: crate::update::Registry::default(),
         }

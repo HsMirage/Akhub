@@ -500,8 +500,9 @@ pub async fn retrieve(
     // 托管任务（`bg_akh_*`）走自己的表：不问上游，也不看响应状态链（§29.1）。
     if crate::gateway::background::is_managed(&id) {
         return match crate::gateway::background::lookup(&state, &group, &id).await {
-            Some(object) => axum::Json(object).into_response(),
-            None => expired_error(protocol, &id).into_response(),
+            Ok(Some(object)) => axum::Json(object).into_response(),
+            Ok(None) => expired_error(protocol, &id).into_response(),
+            Err(error) => GatewayError::from(AdminInternal(error)).into_response(),
         };
     }
     let record = match lookup(&state, &group, &id, protocol).await {
@@ -644,11 +645,12 @@ pub async fn cancel(
     let Some(group) = authenticate(&state, &headers) else {
         return auth_error(protocol);
     };
-    // 托管任务：真的中断在跑的任务（断开上游连接），再把状态写进库（§29.1）。
+    // 先确认同组任务仍可取消并写入终态，再中断执行中的连接（§29.1）。
     if crate::gateway::background::is_managed(&id) {
         return match crate::gateway::background::cancel(&state, &group, &id).await {
-            None => expired_error(protocol, &id).into_response(),
-            Some((mut object, aborted)) => {
+            Err(error) => GatewayError::from(AdminInternal(error)).into_response(),
+            Ok(None) => expired_error(protocol, &id).into_response(),
+            Ok(Some((mut object, aborted))) => {
                 if let Some(map) = object.as_object_mut() {
                     map.insert(
                         "upstream_connection_aborted".into(),
@@ -657,7 +659,7 @@ pub async fn cancel(
                     if !aborted {
                         map.insert(
                             "note".into(),
-                            serde_json::json!("任务当时已结束，没有正在执行的上游连接需要中断"),
+                            serde_json::json!("未找到仍需中断的上游连接，任务状态以本次返回为准"),
                         );
                     }
                 }

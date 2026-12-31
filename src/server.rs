@@ -280,8 +280,16 @@ pub async fn serve_with_shutdown(
         tokio::time::sleep(grace).await;
     };
 
+    let drain = async {
+        serving.await.context("HTTP 服务异常退出")?;
+        // 等最后一个 HTTP 处理器完成登记，才不会在任务尚未启动时误判为空。
+        // 断开后的用量与已接单的托管结果也要先结算，再刷写记录和快照。
+        state.runtime.settlements.close();
+        state.runtime.settlements.wait().await;
+        Ok(())
+    };
     let result = tokio::select! {
-        result = serving => result.context("HTTP 服务异常退出"),
+        result = drain => result,
         _ = hard_stop => {
             // 宽限期到点：`main` 随本函数返回，运行时析构会中止剩余任务。
             // systemd 的 `TimeoutStopSec` 与容器的 `stop_grace_period` 是更外层
