@@ -1015,6 +1015,142 @@ mod tests {
         }
     }
 
+    fn interleaved_chat_events() -> Vec<canonical::Event> {
+        let mut chat = openai_chat::StreamParser::new();
+        let mut events = Vec::new();
+        for delta in [
+            json!({"role":"assistant","reasoning_content":"note"}),
+            json!({"content":"answer"}),
+            json!({"tool_calls":[
+                {"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"a\":"}},
+                {"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"b\":"}}
+            ]}),
+            json!({"tool_calls":[
+                {"index":1,"function":{"arguments":"2"}},
+                {"index":0,"function":{"arguments":"1"}}
+            ]}),
+            json!({"tool_calls":[
+                {"index":0,"function":{"arguments":"}"}},
+                {"index":1,"function":{"arguments":"}"}}
+            ]}),
+        ] {
+            events.extend(
+                chat.push(&json!({"id":"first","model":"demo","choices":[{"delta":delta}]})),
+            );
+        }
+        events.extend(chat.push(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})));
+        events.extend(chat.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":4}}})));
+        events.extend(chat.finish());
+        events
+    }
+
+    #[test]
+    fn parallel_arguments_arrive_before_the_matching_item_ends() {
+        let mut open = std::collections::BTreeSet::new();
+        let mut seen = Vec::new();
+        for ev in interleaved_chat_events() {
+            match ev {
+                canonical::Event::ItemStart { index, .. } => assert!(open.insert(index)),
+                canonical::Event::ToolArgsDelta { index, .. } => {
+                    assert!(open.contains(&index), "关闭后的参数不应继续投递");
+                    seen.push(index);
+                }
+                canonical::Event::ItemEnd { index } => assert!(open.remove(&index)),
+                _ => {}
+            }
+        }
+        assert!(open.is_empty());
+        assert_eq!(seen, [2, 3, 3, 2, 2, 3]);
+    }
+
+    #[test]
+    fn responses_stream_ids_link_every_delta_to_the_final_item() {
+        let mut emitter = openai_responses::StreamEmitter::new(Some("resp_gateway".into()));
+        let frames: Vec<_> = interleaved_chat_events()
+            .iter()
+            .flat_map(|event| emitter.push(event))
+            .collect();
+        let result = &frames.last().unwrap().1["response"];
+        assert_eq!(result["usage"]["input_tokens_details"]["cached_tokens"], 4);
+        let mut open = std::collections::BTreeSet::new();
+        for (sequence, (name, data)) in frames.iter().enumerate() {
+            assert_eq!(data["sequence_number"], sequence);
+            let Some(index) = data["output_index"].as_u64() else {
+                continue;
+            };
+            let id = &result["output"][index as usize]["id"];
+            assert!(id.as_str().is_some_and(|s| !s.is_empty()));
+            match name.as_str() {
+                "response.output_item.added" => {
+                    assert!(open.insert(index));
+                    assert_eq!(&data["item"]["id"], id);
+                }
+                "response.output_item.done" => {
+                    assert!(open.remove(&index));
+                    assert_eq!(data["item"], result["output"][index as usize]);
+                }
+                _ => {
+                    assert!(open.contains(&index));
+                    assert_eq!(&data["item_id"], id, "{name}");
+                }
+            }
+        }
+        assert!(open.is_empty());
+        let output = &result["output"];
+        assert_eq!(output[0]["summary"][0]["text"], "note");
+        assert_eq!(output[1]["content"][0]["text"], "answer");
+        assert_eq!(output[2]["call_id"], "call_a");
+        assert_eq!(output[2]["arguments"], r#"{"a":1}"#);
+        assert_eq!(output[3]["call_id"], "call_b");
+        assert_eq!(output[3]["arguments"], r#"{"b":2}"#);
+        let kinds: Vec<_> = frames
+            .iter()
+            .filter(|(s, _)| s.starts_with("response.reasoning_"))
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done"
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_keep_parallel_call_fragments_within_one_block_per_tool() {
+        let mut emitter = anthropic::StreamEmitter::new();
+        let mut active = None;
+        let mut args = [String::new(), String::new()];
+        for event in interleaved_chat_events() {
+            for (name, data) in emitter.push(&event) {
+                let index = data["index"].as_u64();
+                match name.as_str() {
+                    "content_block_start" => {
+                        assert!(active.is_none());
+                        active = index;
+                    }
+                    "content_block_delta" => {
+                        assert_eq!(active, index);
+                        if let Some(s) = data["delta"]["partial_json"].as_str() {
+                            args[index.unwrap() as usize - 2].push_str(s);
+                        }
+                    }
+                    "content_block_stop" => assert_eq!(active.take(), index),
+                    "message_delta" => {
+                        assert!(active.is_none());
+                        assert_eq!(data["delta"]["stop_reason"], "tool_use");
+                        assert_eq!(data["usage"]["cache_read_input_tokens"], 4);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(args, [r#"{"a":1}"#, r#"{"b":2}"#]);
+    }
+
     #[test]
     fn chat_final_usage_reaches_messages_once_after_the_finish_reason() {
         let head = concat!(

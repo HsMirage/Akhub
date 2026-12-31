@@ -7,6 +7,8 @@
 //!
 //! 三处都必须在这里吸收掉，中间格式才不会被某一个协议的形状污染。
 
+use std::collections::VecDeque;
+
 use serde_json::{Map, Value, json};
 
 use crate::domain::Protocol;
@@ -819,8 +821,17 @@ fn field(value: Option<&Value>, name: &str) -> String {
 pub struct StreamEmitter {
     started: bool,
     open_block: Option<usize>,
+    pending: VecDeque<PendingBlock>,
     model: String,
     usage: Usage,
+}
+
+#[derive(Debug)]
+struct PendingBlock {
+    index: usize,
+    kind: ItemKind,
+    text: String,
+    ended: bool,
 }
 
 impl StreamEmitter {
@@ -828,8 +839,88 @@ impl StreamEmitter {
         Self::default()
     }
 
-    /// 把一个中间事件翻译成零到多帧 `(event, data)`。
+    /// Messages 必须逐块结束。第一项照常实时下发，后来并行到达的项按自己的编号
+    /// 合并增量，轮到该项时立即交付已收到的内容，不把每个小片段都留在内存里。
     pub fn push(&mut self, event: &Event) -> Vec<(String, Value)> {
+        match event {
+            Event::ItemStart { index, kind } if self.open_block.is_some() => {
+                self.pending.push_back(PendingBlock {
+                    index: *index,
+                    kind: kind.clone(),
+                    text: String::new(),
+                    ended: false,
+                });
+                Vec::new()
+            }
+            Event::ToolArgsDelta {
+                index,
+                fragment: text,
+            }
+            | Event::TextDelta { index, text }
+            | Event::ThinkingDelta { index, text }
+                if self.open_block != Some(*index) =>
+            {
+                if let Some(block) = self
+                    .pending
+                    .iter_mut()
+                    .find(|b| b.index == *index && !b.ended)
+                {
+                    block.text.push_str(text);
+                }
+                Vec::new()
+            }
+            Event::ItemEnd { index } if self.open_block != Some(*index) => {
+                if let Some(block) = self.pending.iter_mut().find(|b| b.index == *index) {
+                    block.ended = true;
+                }
+                Vec::new()
+            }
+            Event::ItemEnd { .. } => {
+                let mut frames = self.close_open_block();
+                frames.extend(self.release_pending(false));
+                frames
+            }
+            Event::Finish { .. } => {
+                let mut frames = self.release_pending(true);
+                frames.extend(self.emit(event));
+                frames
+            }
+            _ => self.emit(event),
+        }
+    }
+
+    fn release_pending(&mut self, finish: bool) -> Vec<(String, Value)> {
+        let mut frames = Vec::new();
+        while (finish || self.open_block.is_none())
+            && let Some(block) = self.pending.pop_front()
+        {
+            let PendingBlock {
+                index,
+                kind,
+                text,
+                ended,
+            } = block;
+            let has_content = !text.is_empty();
+            let delta = match kind {
+                ItemKind::Thinking => Event::ThinkingDelta { index, text },
+                ItemKind::ToolCall { .. } => Event::ToolArgsDelta {
+                    index,
+                    fragment: text,
+                },
+                _ => Event::TextDelta { index, text },
+            };
+            frames.extend(self.emit(&Event::ItemStart { index, kind }));
+            if has_content {
+                frames.extend(self.emit(&delta));
+            }
+            if ended {
+                frames.extend(self.close_open_block());
+            }
+        }
+        frames
+    }
+
+    fn emit(&mut self, event: &Event) -> Vec<(String, Value)> {
         match event {
             Event::Start { id, model } => {
                 self.started = true;
@@ -894,13 +985,7 @@ impl StreamEmitter {
                     "delta": {"type": "input_json_delta", "partial_json": fragment},
                 }),
             )],
-            Event::ItemEnd { index } => {
-                self.open_block = None;
-                vec![(
-                    "content_block_stop".into(),
-                    json!({"type": "content_block_stop", "index": index}),
-                )]
-            }
+            Event::ItemEnd { .. } => self.close_open_block(),
             // usage 先记下来，等 Finish 时随 message_delta 一起发。
             Event::Usage(usage) => {
                 self.usage.merge(*usage);

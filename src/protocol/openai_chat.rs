@@ -827,13 +827,12 @@ pub(crate) fn emit_usage(usage: &Usage) -> Value {
 /// Chat 的流式解析需要状态：`index` 是 `tool_calls` 数组下标，而中间格式的
 /// `index` 是内容项序号，两者不同；同一个工具调用的名字只在第一帧出现。
 ///
-/// Chat 把思考、正文与工具调用混在同一串 delta 里，中间格式却要求它们是各自
-/// 独立的内容项。所以同一时刻只有一个"当前项"：种类一变（思考 → 正文、
-/// 工具 → 正文……）就先关掉当前项、再开新项，正文绝不会落在思考或工具的序号上。
+/// 思考和正文切换时结束前一段。多个工具的参数可以交错到达，各自保持打开，
+/// 直到上游给出停止原因或流结束，再按首次出现的次序关闭。
 #[derive(Debug, Default)]
 pub struct StreamParser {
     started: bool,
-    /// 当前打开的内容项：种类与序号。
+    /// 当前打开的思考或正文段。
     current: Option<(Segment, usize)>,
     /// tool_calls 下标 → 中间格式的内容项序号。
     tools: Vec<(u64, usize)>,
@@ -843,12 +842,11 @@ pub struct StreamParser {
     usage: Usage,
 }
 
-/// 流式内容项的种类。工具调用带着它的 tool_calls 下标。
+/// 互斥的文本段。工具调用按自己的下标独立累计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Segment {
     Thinking,
     Text,
-    Tool(u64),
 }
 
 impl StreamParser {
@@ -988,6 +986,7 @@ impl StreamParser {
     }
 
     fn push_tool_call(&mut self, call: &Value, events: &mut Vec<Event>) {
+        self.close_current(events);
         let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
         let function = call.get("function");
         let index = match self.tools.iter().find(|(s, _)| *s == slot) {
@@ -1006,7 +1005,9 @@ impl StreamParser {
                         .unwrap_or_default()
                         .to_string(),
                 };
-                let index = self.open(Segment::Tool(slot), kind, events);
+                let index = self.next_index;
+                self.next_index += 1;
+                events.push(Event::ItemStart { index, kind });
                 self.tools.push((slot, index));
                 index
             }
@@ -1031,7 +1032,11 @@ impl StreamParser {
 
     fn close_all(&mut self, events: &mut Vec<Event>) {
         self.close_current(events);
-        self.tools.clear();
+        events.extend(
+            self.tools
+                .drain(..)
+                .map(|(_, index)| Event::ItemEnd { index }),
+        );
     }
 }
 
