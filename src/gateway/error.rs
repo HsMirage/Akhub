@@ -675,6 +675,19 @@ pub(crate) fn classify_stream_error(
         return ErrorCode::UpstreamConnectionAborted;
     }
 
+    // 有些上游在排队时已发送流式响应头，随后才报告并发已满。
+    // 明确的并发错误沿用限流处理，不从任意“请重试”或截断的展示文本推断。
+    if codes.iter().any(|code| code == "gateway_concurrency_limit")
+        || reasons.clone().all(|reason| {
+            reason.eq_ignore_ascii_case("Concurrency limit exceeded for user, please retry later")
+                || reason.eq_ignore_ascii_case(
+                    "Concurrency limit exceeded for account, please retry later",
+                )
+        })
+    {
+        return ErrorCode::RateLimited;
+    }
+
     // 完整字段之间有矛盾时不按单条提示推断，保留未知错误分类。
     if reasons.clone().all(requires_client_context_rebuild) {
         return ErrorCode::SessionUnroutable;
@@ -1686,6 +1699,34 @@ mod tests {
             assert_eq!(expected.status(), StatusCode::BAD_GATEWAY);
             assert!(expected.is_retryable());
             assert!(!expected.public_message("sensitive").contains("sensitive"));
+        }
+    }
+
+    #[test]
+    fn concurrent_stream_capacity_is_not_a_protocol_error() {
+        let busy = "Concurrency limit exceeded for user, please retry later";
+        let exact = json!({"response":{"error":{"message":busy}}});
+        assert_eq!(
+            classify_stream_error(Some(&exact), "short"),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!({"error":{"code":"gateway_concurrency_limit"}})),
+                ""
+            ),
+            ErrorCode::RateLimited
+        );
+        for body in [
+            json!({"error":{"message":format!("Example: {busy}")}}),
+            json!({"error":{"message":format!("{busy}{}Invalid argument"," ".repeat(220))}}),
+            json!({"error":{"message":busy},"message":"Unknown request"}),
+            json!({"error":{"message":busy,"code":"upstream_protocol_error"}}),
+        ] {
+            assert_eq!(
+                classify_stream_error(Some(&body), busy),
+                ErrorCode::UpstreamProtocolError
+            );
         }
     }
 
