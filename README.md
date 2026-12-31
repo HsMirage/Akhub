@@ -270,7 +270,7 @@ Akhub 聚焦于 **API 协议转发、实时调度与实时价格止损**；上�
 
 同组只读工具 `akhub_traffic` 与管理接口 `GET /admin/api/groups/{id}/traffic` 使用相同口径。响应的 `summary` 统计整个窗口内符合条件的结果，`accounts` 按最终成功账号列出体验指标，同时单列首次投递次数。最多读取最近两万条。MCP 的账号分页不截断汇总。按次计费、价格过期或缺少有效读量时，`cache_price` 为空。
 
-- `median_stream_tps` 为首段有效内容到结束的速度中位数，单位为 Token/秒。只统计生成至少 32 Token、持续至少 1 秒的流，排除每秒超过 500 Token 的异常样本。输出量可能包含推理。原始 `mean_output_tps` 按完整请求时间计算，包含等待首字。
+- `median_stream_tps` 为最后一次成功投递中首段有效内容到结束的速度中位数，单位为 Token/秒。网关排队、切换账号和重试接口的时间只计入完整耗时。末次明细不匹配或不全时不估算持续速度。只统计生成至少 32 Token、持续至少 1 秒的流，排除每秒超过 500 Token 的异常样本。输出量可能包含推理。原始 `mean_output_tps` 按完整请求时间计算，包含等待首字。
 - `median_duration_ms` 和 `p95_duration_ms` 为整段耗时的中位数和第 95 百分位。通过 `cache_samples`、`stream_speed_samples` 和 `duration_samples` 核对覆盖量。不同账号的请求长度可能不同，避免仅凭一个指标切换。
 - `cache_price.estimated_read_savings_usd` 是按当下基础售价重计的缓存读取价差。`cache_price.estimated_net_savings_usd` 另计写入的价差。两者都使用当前下游售价，缺失时请保留未知状态。这些数字不是平台采购成本或历史账单。
 

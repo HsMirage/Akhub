@@ -2609,10 +2609,7 @@ impl Walk<'_> {
                             first_token: success.first_token,
                             // 心跳路径下由响应体记时（§13.4 修订）；其余路径为空。
                             first_content: success.first_content.clone(),
-                            // 首字节：排队的 20 秒也会体现在评分里，而不是只记
-                            // 上游吐第一个事件用掉的那 1 毫秒（§9.3）。
-                            // 一个字节都没送出去时留空，让记录如实显示"流中断"
-                            // 而不是"0 毫秒就出字了"。
+                            // 首字与末次投递的计时起点一致。没有实际内容时留空。
                             first_byte: success.first_byte.or(success.first_token),
                             record,
                             admission: Some(admission),
@@ -3346,6 +3343,7 @@ impl Walk<'_> {
                     &prepared,
                     self.streaming,
                     timeout,
+                    step_started,
                 )
                 .await
                 {
@@ -4702,12 +4700,8 @@ struct Success {
     response: Response,
     /// 首个**语义**事件的距离，用于评分（§9.3）。
     first_token: Option<Duration>,
-    /// 客户端收到第一个字节前实际等掉的整段时间（§6.6、§24.1）。
-    ///
-    /// `first_token` 只覆盖"响应头之后到首个语义事件"，对一次高并发下排了
-    /// 20 秒队、然后首个事件立刻到达的请求，它会记成 1 毫秒。评分要的是用户
-    /// 体感，因此性能样本改用这一项；记录里两项都保留，诊断时能分清"上游慢"
-    /// 与"网关排队慢"。
+    /// 从本次上游发送到首段的等待，包含响应头耗时。
+    /// 网关队列和先前候选的耗时保留在整条请求的记录中。
     first_byte: Option<Duration>,
     /// 心跳路径下"首个语义事件"的时钟（§13.4 修订）。
     ///
@@ -4825,6 +4819,13 @@ pub(crate) fn unavailable_code(reason: health::Unavailable) -> ErrorCode {
     }
 }
 
+/// 单次投递的计时与响应头状态，超时后也能由调用方读取。
+#[derive(Default)]
+struct AttemptProgress {
+    sent_at: Option<Instant>,
+    status: Option<StatusCode>,
+}
+
 /// 向单个目标的一个端点发起一次尝试。
 ///
 /// `credential` 是本次调用选定的那把 Key（§4.2.1 的不变量 A）：整个请求处理
@@ -4837,14 +4838,15 @@ async fn attempt(
     prepared: &Prepared,
     streaming: bool,
     timeout: Duration,
+    step_started: &mut Instant,
 ) -> Result<Success, AttemptFailure> {
     let guard_paid = is_non_idempotent_paid_create(forward, prepared);
     // 记录上游已返回的 HTTP 状态码（如 202 Accepted 后进入 `complete_job` 轮询），
     // 确保外层 `attempt` 先到期取消轮询时，请求记录仍保留真实的 202 而不是 None。
-    let observed_status = std::sync::atomic::AtomicU16::new(0);
+    let mut progress = AttemptProgress::default();
     // 只限制提交前的等待。不能把总超时绑在 reqwest 的响应体上：
     // 长思考即使一直有数据，也会在十分钟整被它掐断。
-    tokio::time::timeout(
+    let result = tokio::time::timeout(
         timeout,
         attempt_inner(
             forward,
@@ -4853,16 +4855,21 @@ async fn attempt(
             prepared,
             streaming,
             timeout,
-            &observed_status,
+            &mut progress,
         ),
     )
-    .await
-    .unwrap_or_else(|_| {
+    .await;
+    // 只有成功交给流式结算的末次投递需要和首字时钟对齐。
+    // 请求与目标的总计时不变，排队、准备和此前的重发都不占用生成时间。
+    if let Ok(Ok(success)) = &result
+        && success.streamed
+        && let Some(sent_at) = progress.sent_at
+    {
+        *step_started = sent_at;
+    }
+    result.unwrap_or_else(|_| {
         if guard_paid {
-            let saved = observed_status.load(std::sync::atomic::Ordering::Relaxed);
-            let upstream_status = (saved != 0)
-                .then(|| StatusCode::from_u16(saved).ok())
-                .flatten();
+            let upstream_status = progress.status;
             Err(AttemptFailure::AcceptedJob {
                 error: GatewayError::new(
                     ErrorCode::UpstreamTimeout,
@@ -4888,7 +4895,7 @@ async fn attempt_inner(
     prepared: &Prepared,
     streaming: bool,
     timeout: Duration,
-    observed_status: &std::sync::atomic::AtomicU16,
+    progress: &mut AttemptProgress,
 ) -> Result<Success, AttemptFailure> {
     let account = &target.account;
     let spec = prepared.endpoint.spec();
@@ -5051,6 +5058,7 @@ async fn attempt_inner(
     // 再憋很久才吐第一个事件"是常见故障，此时首字延迟接近 0，只有把这段等待
     // 一并计入，评分才看得见这次卡顿（§6.6、§9.3）。
     let sent_at = Instant::now();
+    progress.sent_at = Some(sent_at);
     let request = forward
         .state
         .upstream
@@ -5117,7 +5125,7 @@ async fn attempt_inner(
     };
 
     let status = response.status();
-    observed_status.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+    progress.status = Some(status);
     if !status.is_success() {
         // 只为本次请求尝试其他端点，保留原始响应供失败诊断。
         if endpoints::may_try_other_endpoint(account, prepared.endpoint, status.as_u16()) {

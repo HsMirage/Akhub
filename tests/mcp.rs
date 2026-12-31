@@ -1589,6 +1589,10 @@ async fn traffic_cache_reference_and_sustained_speed_agree_with_admin_even_when_
     sqlx::query("UPDATE request_records SET streaming=1,first_token_ms=3000,duration_ms=5000,input_tokens=100000,
         cache_read_tokens=80000,cache_write_tokens=500,output_tokens=160,output_tps=32 WHERE logical_model='sample'")
         .execute(pool).await.unwrap();
+    sqlx::query("UPDATE request_attempts SET duration_ms=5000 WHERE outcome='ok'")
+        .execute(pool)
+        .await
+        .unwrap();
     let cfg = Config {
         enabled: true,
         base_url: "https://down.example.com".into(),

@@ -71,8 +71,8 @@ function History({ traffic, accounts }: {
           ))}</tbody>
         </table>
         <p className="traffic-sub">按最终成功账号统计，含复用和重试成功。缓存读取量除以对应总输入量，未上报不算零。命中后改选的请求只算入总体。</p>
-        <p className="traffic-sub">持续输出为首段内容后每秒输出的 Token 中位数。只看输出至少 32 Token 且持续至少 1 秒的流，剔除每秒超过 500 Token 的异常值。可能包含推理量。</p>
-        <p className="traffic-sub">完成时间包含等待首字，P95 表示约 95% 的请求在该时间内完成。平均首字 {elapsed(s.mean_first_token_ms === null ? null : Math.round(s.mean_first_token_ms))}。请求长度和复用情况不同，不能直接按单列给账号排名。</p>
+        <p className="traffic-sub">持续输出只看最后一次成功投递，从首字算到结束。至少输出 32 Token 且持续 1 秒，剔除每秒超过 500 Token 的异常值。可能包含推理量。</p>
+        <p className="traffic-sub">完成时间包括排队、重试和首字等待。P95 表示约 95% 的请求在该时间内完成。末次投递平均首字 {elapsed(s.mean_first_token_ms === null ? null : Math.round(s.mean_first_token_ms))}。请求长度和复用情况不同，不能直接按单列给账号排名。</p>
       </details>
     </section>
   );

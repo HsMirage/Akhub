@@ -94,7 +94,7 @@ pub struct StreamSettlement {
     /// 走心跳的尝试里 `first_byte` 量到的是第一个注释帧，不能当首字延迟。
     /// 响应体看到真正的语义内容时把时刻写进来，结算优先用它。
     pub first_content: Option<crate::gateway::stream::FirstContentClock>,
-    /// 客户端体感的首字节时间：排队 + 上游响应头 + 首个语义块（§6.6、§9.3）。
+    /// 从末次投递发出到收到上游响应头和首个语义块的时间（§6.6、§9.3）。
     ///
     /// 一个字节都没送出去（客户端在首个事件前就断开）时为空——那种情况下
     /// "首字延迟 0 毫秒"是一句谎话，而记录页正是靠这一项解释流为什么没有用量。
@@ -197,12 +197,9 @@ impl Ending {
     }
 }
 
-/// 这次请求"用户真正等到内容"用了多久（§6.6、§9.3）。
+/// 从最后一次向上游发送请求到首个有效内容的时间（§6.6、§9.3）。
 ///
-/// 两条口径：
-///
-/// - **普通路径**：用 `first_byte`（排队 + 上游响应头 + 首个语义块），
-///   它能如实反映"排了 20 秒队"这类等待，而 `first_token` 只有 1 毫秒。
+/// - **普通路径**使用 `first_byte`，包含等待响应头的时间。
 /// - **心跳路径**：`first_byte` 量到的是第一个注释帧——那是网关自己发的，
 ///   不是上游的内容。此时优先用响应体记下的首个**语义**事件时刻；
 ///   那个时刻还没出现（客户端在真内容之前就断了）时留空，
@@ -1122,9 +1119,14 @@ fn settle_one(
             &score::Sample {
                 kind,
                 success: kind != score::SampleKind::Rated || ending == Ending::Completed,
-                // 样本用首字节而不是首字：评分要反映用户实际等了多久（§9.3）。
-                // 走心跳的尝试例外——那里的首字节是第一个注释帧，用真实首字。
-                first_token: observed,
+                // 目标总时长包含同目标的端点回退和档位重试。把这些时间
+                // 归到该目标的首字等待，避免在计算生成速度时再次计入。
+                first_token: observed.map(|wait| {
+                    settlement
+                        .step_started
+                        .saturating_duration_since(settlement.target_started)
+                        .saturating_add(wait)
+                }),
                 // 现在才是真正的"流结束时间"，不是首段提交时间。
                 total: attempt_elapsed,
                 output_tokens: accounting.output_tokens(),
@@ -1140,9 +1142,8 @@ fn settle_one(
     let mut record = settlement.record;
     let total_elapsed = finished.saturating_duration_since(settlement.request_started);
     record.duration_ms = total_elapsed.as_millis() as i64;
-    // 流式的用量与首字延迟只有在这里才拿得到（§6.6、§6.8）。
-    // 记录里写**首字节**：一次排了 20 秒队、首个事件随即到达的请求，
-    // 首字延迟是 1 毫秒，只有这一项能如实反映那次等待（§24.1）。
+    // 记录保留末次投递的首字口径。计算持续速度时要配同一次投递的时长，
+    // 不能从含排队和先前失败的完整请求耗时直接相减。
     //
     // 一个字节都没发出去时留空：不把"没等到"写成 0 毫秒（§6.6 的口径
     // 与用量一致——不知道就是不知道，绝不编造）。
@@ -1332,7 +1333,7 @@ impl RawSettlementGuard {
         if let Some(settlement) = self.settlement.as_mut()
             && settlement.first_byte.is_none()
         {
-            settlement.first_byte = Some(settlement.request_started.elapsed());
+            settlement.first_byte = Some(settlement.step_started.elapsed());
         }
     }
 

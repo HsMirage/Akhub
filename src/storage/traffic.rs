@@ -162,7 +162,16 @@ impl Store {
         let mut stream = sqlx::query(
             "SELECT r.attempts, r.selected_layer, r.sticky_hit, r.sticky_kept, r.sticky_freshness, r.account_id,
                     a.account_id AS first_id, r.http_status, r.error_code, r.first_token_ms,
-                    r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens, r.duration_ms, r.effective_call_price
+                    r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens,
+                    r.duration_ms, r.effective_call_price,
+                    CASE WHEN r.streaming AND r.first_token_ms IS NOT NULL THEN (
+                        SELECT CASE WHEN last.outcome='ok' AND last.error_code IS NULL
+                                AND last.account_id=r.account_id AND last.target_id IS r.target_id
+                                AND last.duration_ms BETWEEN 0 AND r.duration_ms
+                            THEN last.duration_ms END
+                        FROM request_attempts last WHERE last.request_id=r.request_id
+                        ORDER BY last.seq DESC LIMIT 1
+                    ) END AS final_attempt_ms
              FROM request_records r
              LEFT JOIN request_attempts a ON r.request_id=a.request_id AND a.seq=1
              WHERE r.group_id=? AND r.logical_model=? AND r.started_at BETWEEN ? AND ?
@@ -250,7 +259,11 @@ impl Store {
                 .try_get::<Option<i64>, _>("first_token_ms")?
                 .filter(|v| streaming && (0..=duration).contains(v));
             let output = row.try_get::<Option<i64>, _>("output_tokens")?;
-            let stream_speed = stream_tps_milli(first_ms, duration, output);
+            // 目标数不等于明细序号。末步必须同属最终账号与目标，缺失时
+            // 保留完整耗时，但不把前置排队、失败或端点回退算入持续速度。
+            let stream_speed = row
+                .try_get::<Option<i64>, _>("final_attempt_ms")?
+                .and_then(|ms| stream_tps_milli(first_ms, ms, output));
             let tps = row
                 .try_get::<Option<f64>, _>("output_tps")?
                 .filter(|v| v.is_finite() && *v > 0.0);
@@ -336,6 +349,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sustained_speed_uses_the_last_successful_delivery_not_the_wait_or_retry() {
+        let store = Store::new(crate::storage::open_in_memory().await.unwrap());
+        let mut r = record("slow-retry");
+        r.group_id = Some("g".into());
+        r.account_id = Some("final".into());
+        r.target_id = Some("ready".into());
+        r.attempts = 2;
+        r.selected_layer = Some(1);
+        r.streaming = true;
+        r.queued_ms = 8000;
+        r.duration_ms = 23000;
+        r.first_token_ms = Some(1000);
+        r.output_tokens = Some(200);
+        r.output_tps = Some(200. / 23.);
+        r.attempts_detail = vec![
+            AttemptRecord {
+                seq: 1,
+                account_id: Some("failed".into()),
+                target_id: Some("bad".into()),
+                upstream_model: None,
+                endpoint: Some("responses".into()),
+                started_at: 1008,
+                duration_ms: 12000,
+                outcome: "failed".into(),
+                error_code: Some("upstream_exhausted".into()),
+                upstream_status: Some(503),
+                effort: None,
+                counts_against_budget: true,
+                key_id: None,
+                key_label: None,
+            },
+            AttemptRecord {
+                seq: 2,
+                account_id: r.account_id.clone(),
+                target_id: r.target_id.clone(),
+                upstream_model: None,
+                endpoint: Some("responses".into()),
+                started_at: 1020,
+                duration_ms: 3000,
+                outcome: "ok".into(),
+                error_code: None,
+                upstream_status: Some(200),
+                effort: None,
+                counts_against_budget: true,
+                key_id: None,
+                key_label: None,
+            },
+        ];
+        store.insert_request_records(&[r]).await.unwrap();
+        let result = store
+            .model_traffic("g", "glm-4.6", 950, 1050)
+            .await
+            .unwrap();
+        assert_eq!(result.summary.median_duration_ms, Some(23000));
+        assert_eq!(result.summary.mean_first_token_ms, Some(1000.));
+        assert_eq!(result.summary.median_stream_tps, Some(100.));
+        assert_eq!(result.summary.stream_speed_samples, 1);
+        let last = result
+            .accounts
+            .iter()
+            .find(|a| a.account_id == "final")
+            .unwrap();
+        assert_eq!(last.experience.median_stream_tps, Some(100.));
+        // 一次目标内的端点回退也会有两步。不能用目标数当作最后的序号。
+        sqlx::query("UPDATE request_records SET attempts=1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .model_traffic("g", "glm-4.6", 950, 1050)
+                .await
+                .unwrap()
+                .summary
+                .median_stream_tps,
+            Some(100.)
+        );
+        for statement in [
+            "UPDATE request_attempts SET duration_ms=1999 WHERE seq=2",
+            "UPDATE request_attempts SET duration_ms=24000 WHERE seq=2",
+            "UPDATE request_attempts SET duration_ms=3000,account_id='wrong' WHERE seq=2",
+            "UPDATE request_attempts SET account_id='final',target_id='other' WHERE seq=2",
+            "UPDATE request_attempts SET target_id='ready',outcome='failed' WHERE seq=2",
+            "DELETE FROM request_attempts WHERE seq=2",
+            "DELETE FROM request_attempts",
+        ] {
+            sqlx::query(statement).execute(store.pool()).await.unwrap();
+            let report = store
+                .model_traffic("g", "glm-4.6", 950, 1050)
+                .await
+                .unwrap();
+            assert_eq!(report.summary.stream_speed_samples, 0, "{statement}");
+            assert!(report.summary.median_stream_tps.is_none());
+            assert_eq!(report.summary.median_duration_ms, Some(23000));
+        }
+    }
+
+    #[tokio::test]
     async fn traffic_weights_cache_by_tokens_and_reports_speed_separately_from_waiting() {
         let store = Store::new(crate::storage::open_in_memory().await.unwrap());
         let make = |id: &str| {
@@ -388,6 +499,9 @@ mod tests {
             .insert_request_records(&[hot, cold, missing, bad, moved, cut, media])
             .await
             .unwrap();
+        sqlx::query("INSERT INTO request_attempts(request_id,seq,account_id,target_id,started_at,duration_ms,outcome,counts_against_budget)
+            SELECT request_id,1,account_id,target_id,started_at,duration_ms,'ok',0 FROM request_records WHERE error_code IS NULL")
+            .execute(store.pool()).await.unwrap();
         let report = store
             .model_traffic("g", "glm-4.6", 990, 1050)
             .await
