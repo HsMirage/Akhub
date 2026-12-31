@@ -21,7 +21,33 @@ pub(crate) struct Traffic {
     pub reselected: u64,
     pub unbound_first: u64,
     pub capped: bool,
+    pub summary: Experience,
+    pub reused_cache_hit: Option<f64>,
+    pub reused_cache_samples: u64,
+    pub unbound_cache_hit: Option<f64>,
+    pub unbound_cache_samples: u64,
+    pub per_call_success: u64,
     pub accounts: Vec<AccountTraffic>,
+}
+
+/// 成功结果的归属与首投账号分开。所有时间指标都用毫秒。
+#[derive(Default, Serialize)]
+pub(crate) struct Experience {
+    pub final_success: u64,
+    pub cache_hit: Option<f64>,
+    pub cache_samples: u64,
+    pub cache_read_tokens: Option<u64>,
+    /// 仅在同一批有效读样本全部明确报告写入量时提供合计。
+    pub cache_write_tokens: Option<u64>,
+    pub cache_write_samples: u64,
+    pub median_stream_tps: Option<f64>,
+    pub stream_speed_samples: usize,
+    pub median_duration_ms: Option<i64>,
+    pub p95_duration_ms: Option<i64>,
+    pub duration_samples: usize,
+    pub mean_first_token_ms: Option<f64>,
+    /// 端到端速度，包含等首字的时间。
+    pub mean_output_tps: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -29,23 +55,93 @@ pub(crate) struct AccountTraffic {
     pub account_id: String,
     pub first: u64,
     pub unbound_first: u64,
-    pub final_success: u64,
-    pub cache_hit: Option<f64>,
-    pub mean_first_token_ms: Option<f64>,
-    pub mean_output_tps: Option<f64>,
+    #[serde(flatten)]
+    pub experience: Experience,
 }
 
 #[derive(Default)]
-struct Totals {
+struct AccountTotals {
     first: u64,
     unbound: u64,
+    results: Measurements,
+}
+
+#[derive(Default)]
+struct CacheTotals {
+    samples: u64,
+    input: u128,
+    read: u128,
+    write: u128,
+    write_samples: u64,
+}
+
+impl CacheTotals {
+    fn add(&mut self, input: i64, read: i64, write: Option<i64>) {
+        if let Some(w) = write {
+            self.write += w as u128;
+            self.write_samples += 1;
+        }
+        self.input += input as u128;
+        self.read += read as u128;
+        self.samples += 1;
+    }
+    fn share(&self) -> Option<f64> {
+        (self.input > 0).then(|| self.read as f64 / self.input as f64)
+    }
+}
+
+#[derive(Default)]
+struct Measurements {
     success: u64,
-    cache_read: u128,
-    cache_input: u128,
+    cache: CacheTotals,
+    speeds: Vec<i64>,
+    durations: Vec<i64>,
     first_ms: i128,
     first_samples: u64,
     tps: f64,
     speed_samples: u64,
+}
+
+impl Measurements {
+    fn summary(mut self) -> Experience {
+        use super::store::percentile;
+        self.durations.sort_unstable();
+        self.speeds.sort_unstable();
+        let cache = self.cache;
+        Experience {
+            final_success: self.success,
+            cache_hit: cache.share(),
+            cache_samples: cache.samples,
+            // 前端按整数读取，超出安全表示范围时不估价。
+            cache_read_tokens: (cache.samples > 0 && cache.read < (1u128 << 53))
+                .then_some(cache.read as u64),
+            cache_write_tokens: (cache.samples > 0
+                && cache.samples == cache.write_samples
+                && cache.write < (1u128 << 53))
+                .then_some(cache.write as u64),
+            cache_write_samples: cache.write_samples,
+            median_stream_tps: percentile(&self.speeds, 0.5).map(|v| v as f64 / 1000.0),
+            stream_speed_samples: self.speeds.len(),
+            median_duration_ms: percentile(&self.durations, 0.5),
+            p95_duration_ms: percentile(&self.durations, 0.95),
+            duration_samples: self.durations.len(),
+            mean_first_token_ms: (self.first_samples > 0)
+                .then(|| self.first_ms as f64 / self.first_samples as f64),
+            mean_output_tps: (self.speed_samples > 0).then(|| self.tps / self.speed_samples as f64),
+        }
+    }
+}
+
+/// 只统计首字之后有足够输出的流。极短流或异常时间无可靠的持续速度。
+fn stream_tps_milli(first: Option<i64>, duration: i64, output: Option<i64>) -> Option<i64> {
+    use crate::routing::score::{MAX_OBSERVABLE_TPS, decode_window};
+    use std::time::Duration;
+    let tokens = u64::try_from(output?).ok()?;
+    let first = Duration::from_millis(u64::try_from(first?).ok()?);
+    let total = Duration::from_millis(u64::try_from(duration).ok()?);
+    let span = decode_window(tokens, total, Some(first))?;
+    let tps = tokens as f64 / span.as_secs_f64();
+    (tps <= MAX_OBSERVABLE_TPS).then_some((tps * 1000.0).round() as i64)
 }
 
 impl Store {
@@ -59,7 +155,7 @@ impl Store {
         let mut stream = sqlx::query(
             "SELECT r.attempts, r.selected_layer, r.sticky_hit, r.sticky_kept, r.sticky_freshness, r.account_id,
                     a.account_id AS first_id, r.http_status, r.error_code, r.first_token_ms,
-                    r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens
+                    r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens, r.duration_ms, r.effective_call_price
              FROM request_records r
              LEFT JOIN request_attempts a ON r.request_id=a.request_id AND a.seq=1
              WHERE r.group_id=? AND r.logical_model=? AND r.started_at BETWEEN ? AND ?
@@ -81,9 +177,18 @@ impl Store {
             reselected: 0,
             unbound_first: 0,
             capped: false,
+            summary: Experience::default(),
+            reused_cache_hit: None,
+            reused_cache_samples: 0,
+            unbound_cache_hit: None,
+            unbound_cache_samples: 0,
+            per_call_success: 0,
             accounts: Vec::new(),
         };
-        let mut totals = BTreeMap::<String, Totals>::new();
+        let mut totals = BTreeMap::<String, AccountTotals>::new();
+        let mut summary = Measurements::default();
+        let mut unbound_cache = CacheTotals::default();
+        let mut reused_cache = CacheTotals::default();
         while let Some(row) = stream.try_next().await? {
             if report.requests >= MAX_RECORDS as u64 {
                 report.capped = true;
@@ -97,6 +202,8 @@ impl Store {
                 continue;
             }
             report.dispatched += 1;
+            let hit = row.try_get::<bool, _>("sticky_hit")?;
+            let kept = row.try_get::<Option<bool>, _>("sticky_kept")? == Some(true);
             let account: Option<String> = row.try_get("account_id")?;
             let first: Option<String> = row.try_get("first_id")?;
             // 只有单次投递才可以在缺少明细时从最终账号确定首次账号。
@@ -106,7 +213,7 @@ impl Store {
             {
                 let t = totals.entry(id.clone()).or_default();
                 t.first += 1;
-                if !row.try_get::<bool, _>("sticky_hit")? {
+                if !hit {
                     t.unbound += 1;
                     report.unbound_first += 1;
                     if row.try_get::<Option<f64>, _>("sticky_freshness")?.is_some() {
@@ -114,7 +221,7 @@ impl Store {
                     }
                 }
             }
-            if row.try_get::<Option<bool>, _>("sticky_kept")? == Some(true) {
+            if kept {
                 report.reused += 1
             }
             let status: i64 = row.try_get("http_status")?;
@@ -124,42 +231,70 @@ impl Store {
                 continue;
             }
             let Some(id) = account else { continue };
-            let t = totals.entry(id).or_default();
-            t.success += 1;
-            if let (Some(read), Some(input)) = (
-                row.try_get::<Option<i64>, _>("cache_read_tokens")?,
-                row.try_get::<Option<i64>, _>("input_tokens")?,
-            ) && input > 0
-                && (0..=input).contains(&read)
+            if row
+                .try_get::<Option<i64>, _>("effective_call_price")?
+                .is_some()
             {
-                t.cache_input += input as u128;
-                t.cache_read += read as u128;
+                report.per_call_success += 1;
             }
-            if row.try_get::<bool, _>("streaming")?
-                && let Some(ms) = row.try_get::<Option<i64>, _>("first_token_ms")?
-                && ms >= 0
-            {
-                t.first_ms += i128::from(ms);
-                t.first_samples += 1;
+            let streaming = row.try_get::<bool, _>("streaming")?;
+            let duration = row.try_get::<i64, _>("duration_ms")?;
+            let first_ms = row
+                .try_get::<Option<i64>, _>("first_token_ms")?
+                .filter(|v| streaming && (0..=duration).contains(v));
+            let output = row.try_get::<Option<i64>, _>("output_tokens")?;
+            let stream_speed = stream_tps_milli(first_ms, duration, output);
+            let tps = row
+                .try_get::<Option<f64>, _>("output_tps")?
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let write = row.try_get::<Option<i64>, _>("cache_write_tokens")?;
+            let cache = row
+                .try_get::<Option<i64>, _>("input_tokens")?
+                .zip(row.try_get::<Option<i64>, _>("cache_read_tokens")?)
+                .filter(|&(input, read)| {
+                    input > 0
+                        && (0..=input).contains(&read)
+                        && write.is_none_or(|w| (0..=input - read).contains(&w))
+                });
+            if let Some((input, read)) = cache {
+                if kept {
+                    reused_cache.add(input, read, write);
+                } else if !hit {
+                    unbound_cache.add(input, read, write);
+                }
             }
-            if let Some(tps) = row.try_get::<Option<f64>, _>("output_tps")?
-                && tps.is_finite()
-                && tps > 0.0
-            {
-                t.tps += tps;
-                t.speed_samples += 1;
+            for t in [&mut summary, &mut totals.entry(id).or_default().results] {
+                t.success += 1;
+                if let Some((input, read)) = cache {
+                    t.cache.add(input, read, write);
+                }
+                if let Some(ms) = first_ms {
+                    t.first_ms += i128::from(ms);
+                    t.first_samples += 1;
+                }
+                if let Some(v) = tps {
+                    t.tps += v;
+                    t.speed_samples += 1;
+                }
+                if let Some(v) = stream_speed {
+                    t.speeds.push(v);
+                }
+                if duration >= 0 {
+                    t.durations.push(duration);
+                }
             }
         }
+        report.summary = summary.summary();
+        report.reused_cache_hit = reused_cache.share();
+        report.reused_cache_samples = reused_cache.samples;
+        report.unbound_cache_hit = unbound_cache.share();
+        report.unbound_cache_samples = unbound_cache.samples;
         for (account_id, t) in totals {
-            let ratio = |sum: f64, n: f64| if n > 0.0 { Some(sum / n) } else { None };
             report.accounts.push(AccountTraffic {
                 account_id,
                 first: t.first,
                 unbound_first: t.unbound,
-                final_success: t.success,
-                cache_hit: ratio(t.cache_read as f64, t.cache_input as f64),
-                mean_first_token_ms: ratio(t.first_ms as f64, t.first_samples as f64),
-                mean_output_tps: ratio(t.tps, t.speed_samples as f64),
+                experience: t.results.summary(),
             })
         }
         report
@@ -174,6 +309,123 @@ mod tests {
     use super::*;
     use crate::app::recorder::tests::record;
     use crate::storage::store::AttemptRecord;
+
+    #[test]
+    fn sustained_speed_requires_a_real_generation_window() {
+        assert_eq!(stream_tps_milli(Some(1800), 2800, Some(32)), Some(32000));
+        assert_eq!(stream_tps_milli(Some(500), 2500, Some(200)), Some(100000));
+        for (first, duration, tokens) in [
+            (None, 2000, Some(200)),
+            (Some(1001), 2000, Some(64)),
+            (Some(4000), 2000, Some(128)),
+            (Some(-1), 2000, Some(200)),
+            (Some(200), -1, Some(256)),
+            (Some(40), 2000, None),
+            (Some(100), 2100, Some(31)),
+            (Some(100), 2100, Some(1001)),
+        ] {
+            assert_eq!(stream_tps_milli(first, duration, tokens), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_weights_cache_by_tokens_and_reports_speed_separately_from_waiting() {
+        let store = Store::new(crate::storage::open_in_memory().await.unwrap());
+        let make = |id: &str| {
+            let mut r = record(id);
+            r.group_id = Some("g".into());
+            r.account_id = Some("a".into());
+            r.selected_layer = Some(1);
+            r.streaming = true;
+            r.first_token_ms = Some(5000);
+            r.duration_ms = 7000;
+            r.output_tokens = Some(200);
+            r.output_tps = Some(200. / 7.);
+            r.input_tokens = Some(100);
+            r.cache_read_tokens = Some(0);
+            r
+        };
+        let mut hot = make("hot");
+        hot.input_tokens = Some(900);
+        hot.cache_write_tokens = Some(50);
+        hot.cache_read_tokens = Some(800);
+        hot.sticky_hit = true;
+        hot.sticky_kept = Some(true);
+        hot.first_token_ms = Some(3000);
+        hot.duration_ms = 7000;
+        let mut missing = make("missing");
+        missing.cache_read_tokens = None;
+        missing.streaming = false;
+        missing.duration_ms = 15000;
+        let mut bad = make("invalid");
+        bad.cache_read_tokens = Some(95);
+        bad.cache_write_tokens = Some(6);
+        bad.first_token_ms = None;
+        let mut moved = make("rerouted");
+        moved.sticky_hit = true;
+        moved.sticky_kept = Some(false);
+        moved.output_tokens = Some(10);
+        moved.cache_read_tokens = Some(80);
+        moved.duration_ms = 9300;
+        let mut cut = make("aborted");
+        cut.error_code = Some("client_gone".into());
+        cut.duration_ms = 90000;
+        let mut media = make("call");
+        media.effective_call_price = Some(crate::domain::Multiplier::ONE);
+        media.cache_read_tokens = None;
+        media.duration_ms = 50;
+        media.first_token_ms = None;
+        let mut cold = make("cold");
+        cold.account_id = Some("b".into());
+        store
+            .insert_request_records(&[hot, cold, missing, bad, moved, cut, media])
+            .await
+            .unwrap();
+        let report = store
+            .model_traffic("g", "glm-4.6", 990, 1050)
+            .await
+            .unwrap();
+        let x = &report.summary;
+        assert_eq!(report.per_call_success, 1);
+        assert_eq!(
+            (x.final_success, x.cache_samples, x.cache_read_tokens),
+            (6, 3, Some(880))
+        );
+        assert_eq!(x.cache_hit, Some(0.8));
+        assert_eq!(x.cache_write_samples, 1);
+        assert!(x.cache_write_tokens.is_none(), "缺失写入量不能当成零");
+        assert_eq!(report.reused_cache_samples, 1);
+        assert_eq!(report.reused_cache_hit, Some(800. / 900.));
+        assert_eq!(report.unbound_cache_samples, 1);
+        assert_eq!(report.unbound_cache_hit, Some(0.));
+        assert_eq!(
+            (x.median_duration_ms, x.p95_duration_ms),
+            (Some(7000), Some(15000))
+        );
+        assert_eq!(x.stream_speed_samples, 2);
+        let a = &report
+            .accounts
+            .iter()
+            .find(|z| z.account_id == "a")
+            .unwrap()
+            .experience;
+        assert_eq!(a.median_stream_tps, Some(50.));
+        assert_eq!(a.stream_speed_samples, 1);
+        let b = &report
+            .accounts
+            .iter()
+            .find(|z| z.account_id == "b")
+            .unwrap()
+            .experience;
+        assert_eq!(b.cache_hit, Some(0.));
+        assert_eq!(b.cache_read_tokens, Some(0));
+        assert_eq!(b.median_stream_tps, Some(100.));
+        assert_eq!(b.mean_output_tps, Some(200. / 7.));
+        let none = store.model_traffic("g", "other", 990, 1050).await.unwrap();
+        assert!(none.summary.cache_read_tokens.is_none());
+        assert!(none.summary.median_duration_ms.is_none());
+        assert!(none.summary.median_stream_tps.is_none());
+    }
 
     #[tokio::test]
     async fn traffic_keeps_first_choices_separate_from_retries_and_bound_sessions() {
@@ -203,6 +455,7 @@ mod tests {
             r.selected_layer = Some(0);
             r.streaming = true;
             r.first_token_ms = Some(10);
+            r.duration_ms = 100;
             r.output_tps = Some(20.0);
             r.input_tokens = Some(100);
             r.cache_read_tokens = Some(80);
@@ -256,21 +509,29 @@ mod tests {
             .find(|a| a.account_id == "first")
             .unwrap();
         assert_eq!(
-            (initial.first, initial.unbound_first, initial.final_success),
+            (
+                initial.first,
+                initial.unbound_first,
+                initial.experience.final_success
+            ),
             (1, 1, 0)
         );
-        assert!(initial.cache_hit.is_none());
+        assert!(initial.experience.cache_hit.is_none());
         let last = result
             .accounts
             .iter()
             .find(|a| a.account_id == "final")
             .unwrap();
         assert_eq!(
-            (last.first, last.unbound_first, last.final_success),
+            (
+                last.first,
+                last.unbound_first,
+                last.experience.final_success
+            ),
             (2, 1, 2)
         );
-        assert_eq!(last.cache_hit, Some(0.8));
-        assert_eq!(last.mean_first_token_ms, Some(15.0));
-        assert_eq!(last.mean_output_tps, Some(30.0));
+        assert_eq!(last.experience.cache_hit, Some(0.8));
+        assert_eq!(last.experience.mean_first_token_ms, Some(15.0));
+        assert_eq!(last.experience.mean_output_tps, Some(30.0));
     }
 }

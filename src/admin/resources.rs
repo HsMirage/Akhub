@@ -5900,12 +5900,19 @@ pub async fn group_traffic(
     Ok(Json(json!(data)))
 }
 
+#[derive(Serialize)]
+pub(super) struct ModelTraffic {
+    #[serde(flatten)]
+    pub traffic: crate::storage::traffic::Traffic,
+    pub cache_price: Option<crate::downstream::CachePriceComparison>,
+}
+
 pub(super) async fn traffic_for_model(
     state: &SharedState,
     id: &str,
     model: &str,
     minutes: Option<u16>,
-) -> AdminResult<crate::storage::traffic::Traffic> {
+) -> AdminResult<ModelTraffic> {
     if state.settings.get().retention_days == 0 {
         return Err(AdminError::bad_request("未保存请求记录，无法统计历史首选"));
     }
@@ -5914,16 +5921,33 @@ pub(super) async fn traffic_for_model(
         return Err(AdminError::bad_request("minutes 必须为 1 到 1440"));
     }
     let cfg = state.config.current();
-    let m = cfg
+    let g = cfg
         .group_by_id(id)
-        .and_then(|g| g.find_model(model))
+        .ok_or_else(|| AdminError::not_found("分组不存在"))?;
+    let m = g
+        .find_model(model)
         .ok_or_else(|| AdminError::not_found("分组内不存在该模型"))?;
     let now = crate::storage::now_unix();
-    state
+    let traffic = state
         .store
         .model_traffic(id, &m.model.name, now - i64::from(duration) * 60, now)
         .await
-        .map_err(AdminError::internal)
+        .map_err(AdminError::internal)?;
+    let cache_price = if traffic.per_call_success == 0 {
+        state.runtime.downstream.view().cache_price(
+            &g.group,
+            &m.model.name,
+            traffic.summary.cache_read_tokens,
+            traffic.summary.cache_write_tokens,
+            crate::storage::now_unix(),
+        )
+    } else {
+        None
+    };
+    Ok(ModelTraffic {
+        traffic,
+        cache_price,
+    })
 }
 
 #[derive(Deserialize)]

@@ -1124,6 +1124,22 @@ export interface CostModel {
   multiplier_saving_vs_cheapest?: number | null;
 }
 
+export interface TrafficExperience {
+  final_success: number;
+  cache_hit: number | null;
+  cache_samples: number;
+  cache_read_tokens: number | null;
+  cache_write_samples: number;
+  cache_write_tokens: number | null;
+  median_stream_tps: number | null;
+  stream_speed_samples: number;
+  median_duration_ms: number | null;
+  p95_duration_ms: number | null;
+  duration_samples: number;
+  mean_first_token_ms: number | null;
+  mean_output_tps: number | null;
+}
+
 export interface ModelTraffic {
   since: number;
   until: number;
@@ -1133,15 +1149,26 @@ export interface ModelTraffic {
   reselected: number;
   unbound_first: number;
   capped: boolean;
-  accounts: {
+  summary: TrafficExperience;
+  reused_cache_hit: number | null;
+  reused_cache_samples: number;
+  unbound_cache_hit: number | null;
+  unbound_cache_samples: number;
+  per_call_success: number;
+  cache_price: {
+    refreshed_at: number;
+    as_of: number;
+    input_usd_per_million: string;
+    read_usd_per_million: string;
+    estimated_read_savings_usd: number;
+    write_usd_per_million: string | null;
+    estimated_net_savings_usd: number | null;
+  } | null;
+  accounts: (TrafficExperience & {
     account_id: string;
     first: number;
     unbound_first: number;
-    final_success: number;
-    cache_hit: number | null;
-    mean_first_token_ms: number | null;
-    mean_output_tps: number | null;
-  }[];
+  })[];
 }
 
 export interface RoutingProjection {

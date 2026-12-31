@@ -58,6 +58,16 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 | `cache_read_price`、`cache_write_price` | 读缓存或写缓存的折后成本高于下游售价 |
 | `downstream_check` | 下游核价未通过，未记录更细的分类。请在后台查看候选过滤说明 |
 
+## 比较缓存、费用与输出
+
+先用 `akhub_traffic` 传入同一个分组、`model_id` 和 `minutes`。比较时使用同样的时间范围。若 `capped=true`，缩短窗口再查。账号分页只影响 `accounts`，整体汇总不会跟着分页缩小。
+
+- `summary` 与每个账号都按最终成功记录统计。首投可能在另一个账号。核对 `cache_samples`、`stream_speed_samples` 和 `duration_samples` 之后再判断差异。没有上报用量的请求不算零命中。
+- `cache_hit` 是缓存读取量除以同一批上报的总输入量。`reused_cache_hit` 与 `unbound_cache_hit` 分别统计沿用原绑定、未命中绑定的成功请求。命中后改选只计入总体。两类请求的长度和内容可能不同。
+- `median_stream_tps` 衡量首字后持续输出的每秒 Token 数中位数。样本需至少输出 32 Token、持续至少 1 秒，排除超过每秒 500 Token 的异常速度。输出可能含推理量。`mean_output_tps` 是含首字等待的端到端速度均值。一起看 `median_duration_ms`、`p95_duration_ms` 了解整段耗时。
+- `cache_price` 以同步时刻 `refreshed_at` 的下游报价，按 `as_of` 时刻适用的基础售价折算。单价单位为每百万 Token 的美元。`estimated_read_savings_usd` 只对照读取。若这批读样本也有完整写入量，且发生写入时有对应单价，`estimated_net_savings_usd` 给出读写净差额。相对等量普通输入，正数表示少付，负数表示多付。缺字段、未确认价格或不满足条件时请保留未知状态。
+- 此处不计个人折扣、长上下文分档和额外费用。缓存价差不能作为历史账单，也不能当作切换预设后的节省金额。上游采购倍率请单独阅读 `akhub_cost`。调整之前先用 `akhub_preview_preset` 比较可选账号的首投变化。
+
 ## 查看模型目录同步异常
 
 `akhub_accounts` 返回 `auto_sync`、`model_synced_at` 和 `model_sync_failure`。最近成功拉取目录的时间可能早于一次新的失败。只查看这三个字段即可判断当前目录维护情况，无需重新发起推理。

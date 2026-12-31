@@ -666,6 +666,19 @@ pub struct DownstreamSellSummary {
     pub cache_write_per_mtok: Option<Multiplier>,
 }
 
+/// 只读参考。按当前下游基础售价计算已上报的缓存读取相对普通输入的价差。
+/// 读写同时可核对时另给净价差。未计上下文档位和用户折扣。
+#[derive(Debug, Serialize)]
+pub(crate) struct CachePriceComparison {
+    pub refreshed_at: i64,
+    pub as_of: i64,
+    pub input_usd_per_million: Multiplier,
+    pub read_usd_per_million: Multiplier,
+    pub estimated_read_savings_usd: f64,
+    pub write_usd_per_million: Option<Multiplier>,
+    pub estimated_net_savings_usd: Option<f64>,
+}
+
 /// 热路径只读视图。
 #[derive(Clone)]
 pub struct View {
@@ -889,6 +902,55 @@ impl View {
         now_unix: i64,
     ) -> Option<DownstreamSellSummary> {
         self.sell_quote_inner(group, logical_model_name, upstream_model, now_unix, false)
+    }
+
+    pub(crate) fn cache_price(
+        &self,
+        group: &Group,
+        model: &str,
+        read_tokens: Option<u64>,
+        write_tokens: Option<u64>,
+        as_of: i64,
+    ) -> Option<CachePriceComparison> {
+        let snapshot = self.snapshot();
+        let refreshed_at = snapshot.refreshed_at?;
+        if !snapshot.enabled
+            || snapshot.is_stale(as_of)
+            || snapshot.last_error.is_some()
+            || refreshed_at > as_of
+        {
+            return None;
+        }
+        let count = read_tokens?;
+        let item = snapshot.match_group(group)?.find_model(model)?;
+        // 多个账号的汇总只适用于这个逻辑模型的确切售价，不能借用另一别名的价格。
+        if item.name != model || item.quote.billing_mode != PriceBillingMode::Token {
+            return None;
+        }
+        let quote = self.display_sell_quote(group, model, model, as_of)?;
+        let input = quote.input_per_mtok?;
+        let read = quote.cache_read_per_mtok?;
+        let saving = |price: Multiplier, tokens: u64| {
+            // 单价均非负，先按定点数求差，再折算成本次上报量。
+            Multiplier::from_raw(input.raw() - price.raw()).to_f64() * tokens as f64 / 1_000_000.0
+        };
+        let read_savings = saving(read, count);
+        let net = match write_tokens {
+            None => None,
+            Some(0) => Some(read_savings),
+            Some(w) => quote
+                .cache_write_per_mtok
+                .map(|price| read_savings + saving(price, w)),
+        };
+        Some(CachePriceComparison {
+            refreshed_at,
+            as_of,
+            input_usd_per_million: input,
+            read_usd_per_million: read,
+            estimated_read_savings_usd: read_savings,
+            write_usd_per_million: quote.cache_write_per_mtok,
+            estimated_net_savings_usd: net,
+        })
     }
 
     fn sell_quote_inner(
@@ -4411,6 +4473,92 @@ mod tests {
             .expect("非严格模式下核心报价不完整时，已知超价维度仍必须拦截");
         assert_eq!(decision.kind, BlockKind::PriceExceeded);
         assert!(decision.reason.contains("输入价"), "{}", decision.reason);
+    }
+
+    #[test]
+    fn cache_read_reference_needs_an_exact_fresh_downstream_token_price() {
+        let now = 1797724800;
+        let group = test_group("one", "1");
+        let cfg = Config {
+            enabled: true,
+            base_url: "https://down.example.com".into(),
+            max_stale_secs: 120,
+            ..Config::default()
+        };
+        let body=serde_json::to_vec(&json!({"data":{"groups":[{
+            "id":901,"name":"one","platform":"composite","rate_multiplier":0.5,"models":[
+                {"id":"Demo","pricing":{"billing_mode":"token","input_price":8e-6,"output_price":4e-5,"cache_read_price":4e-7}},
+                {"id":"NoRead","pricing":{"billing_mode":"token","input_price":2e-6,"output_price":5e-6}},
+                {"id":"Call","pricing":{"billing_mode":"per_request","per_request_price":0.1}},
+                {"id":"Costly","pricing":{"billing_mode":"token","input_price":2e-6,"cache_read_price":4e-6,"output_price":1e-5}}
+             ]}]}})).unwrap();
+        let reg = Registry::new();
+        reg.replace_success(&cfg, parse_sub2api_downstream_plaza(&body).unwrap(), now);
+        let view = reg.view();
+        let estimate = view
+            .cache_price(&group, "Demo", Some(200000), None, now + 1)
+            .unwrap();
+        assert_eq!(estimate.refreshed_at, now);
+        assert_eq!(estimate.input_usd_per_million, m("4"));
+        assert_eq!(estimate.read_usd_per_million, m("0.2"));
+        assert!((estimate.estimated_read_savings_usd - 0.76).abs() < 1e-12);
+        assert!(estimate.estimated_net_savings_usd.is_none());
+        assert!(
+            view.cache_price(&group, "Demo", Some(200000), Some(50), now)
+                .unwrap()
+                .estimated_net_savings_usd
+                .is_none()
+        );
+        assert_eq!(
+            view.cache_price(&group, "Demo", Some(200000), Some(0), now)
+                .unwrap()
+                .estimated_net_savings_usd,
+            Some(estimate.estimated_read_savings_usd)
+        );
+        assert!(
+            view.cache_price(&group, "Costly", Some(500000), None, now)
+                .unwrap()
+                .estimated_read_savings_usd
+                < 0.0
+        );
+        assert_eq!(
+            view.cache_price(&group, "Demo", Some(0), None, now)
+                .unwrap()
+                .estimated_read_savings_usd,
+            0.0
+        );
+        assert!(view.cache_price(&group, "Demo", None, None, now).is_none());
+        for name in ["demo", "NoRead", "Call", "Other"] {
+            assert!(
+                view.cache_price(&group, name, Some(100), None, now)
+                    .is_none(),
+                "{name}"
+            );
+        }
+        for t in [now - 1, now + 121] {
+            assert!(
+                view.cache_price(&group, "Demo", Some(100), None, t)
+                    .is_none()
+            );
+        }
+        assert!(
+            view.cache_price(&test_group("two", "1"), "Demo", Some(100), None, now)
+                .is_none()
+        );
+        let disabled = Config {
+            enabled: false,
+            ..cfg
+        };
+        reg.replace_success(
+            &disabled,
+            parse_sub2api_downstream_plaza(&body).unwrap(),
+            now,
+        );
+        assert!(
+            reg.view()
+                .cache_price(&group, "Demo", Some(100), None, now)
+                .is_none()
+        );
     }
 
     #[test]

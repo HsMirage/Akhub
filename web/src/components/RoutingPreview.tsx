@@ -1,10 +1,82 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
+import { formatDuration, formatTime } from "../lib/format";
 import type { Data } from "../lib/store";
 import type { Group, ModelTraffic, RoutingProjection, SchedulingWeights } from "../lib/types";
 import { Badge, Button, Field } from "./ui";
 
 const percent = (share: number) => (share * 100).toFixed(1) + "%";
+
+const measured = (value: number | null) => value === null ? "—" : percent(value);
+const speed = (value: number | null) => value === null ? "—" : value.toFixed(1);
+const elapsed = (value: number | null) => value === null ? "—" : formatDuration(value);
+function priceGap(value: number) {
+  if (value === 0) return "价差为 0 美元";
+  const amount = Math.abs(value);
+  const amountText = amount < 0.0001 ? "不到 0.0001" : `约 ${amount.toFixed(4)}`;
+  return `比普通输入${value > 0 ? "少" : "多"}${amountText} 美元`;
+}
+
+function History({ traffic, accounts }: {
+  traffic: ModelTraffic | null;
+  accounts: ReadonlyMap<string, string>;
+}) {
+  const [accountsOpen, setAccountsOpen] = useState(false);
+  if (!traffic) return null;
+  const { summary: s, cache_price: price } = traffic;
+  if (!s.final_success) {
+    return <p className="settings-note">这段时间内没有可比较的成功调度。可扩大时间范围。{traffic.capped && "仅统计最近两万条。"}</p>;
+  }
+  const rows = traffic.accounts.filter((a) => a.final_success > 0)
+    .sort((a, b) => b.final_success - a.final_success);
+  return (
+    <section className="traffic-history" aria-label="历史缓存与输出">
+      <div className="traffic-heading">
+        <strong>缓存与输出</strong>
+        <span>{s.final_success.toLocaleString()} 次成功{traffic.capped && " · 仅最近两万条"}</span>
+      </div>
+      <dl className="traffic-readings">
+        <div><dt>缓存读占比</dt><dd>{measured(s.cache_hit)}</dd><small>{s.cache_samples} 次上报</small></div>
+        <div><dt>持续输出中位</dt><dd>{speed(s.median_stream_tps)}</dd><small>{s.stream_speed_samples} 次 · Token/s</small></div>
+        <div><dt>完成耗时中位</dt><dd>{elapsed(s.median_duration_ms)}</dd><small>P95 {elapsed(s.p95_duration_ms)}</small></div>
+      </dl>
+      <p className="traffic-sub traffic-reuse"><span>沿用绑定 {measured(traffic.reused_cache_hit)}（{traffic.reused_cache_samples} 次）</span> <span>未命中绑定 {measured(traffic.unbound_cache_hit)}（{traffic.unbound_cache_samples} 次）</span></p>
+      {price ? (
+        <div className="traffic-price">
+          <strong>按当前售价，{price.estimated_net_savings_usd === null
+            ? `缓存读取${priceGap(price.estimated_read_savings_usd)}`
+            : `缓存读写合计${priceGap(price.estimated_net_savings_usd)}`}</strong>
+          <span>已读取 {s.cache_read_tokens?.toLocaleString()} Token。每百万普通输入 ${price.input_usd_per_million}，缓存读取 ${price.read_usd_per_million}。</span>
+          {price.estimated_net_savings_usd === null
+            ? <span>写入用量或单价不全，仅估算读取价差。</span>
+            : !!s.cache_write_tokens && <span>读取{priceGap(price.estimated_read_savings_usd)}。另有写入 {s.cache_write_tokens.toLocaleString()} Token，每百万 ${price.write_usd_per_million}。</span>}
+          <span>报价同步于 {formatTime(price.refreshed_at)}，按 {formatTime(price.as_of)} 基础售价重计。未计长上下文分档和用户折扣，实际费用以账单为准。</span>
+        </div>
+      ) : (
+        <p className="traffic-sub">{!s.cache_samples ? "没有有效的缓存读用量。" : traffic.per_call_success ? "包含按次计费的请求。" : "缺少可核对的同名模型售价或用量。"}暂不估算缓存读价差。</p>
+      )}
+      <details className="traffic-accounts" open={accountsOpen}
+        onToggle={(e) => setAccountsOpen(e.currentTarget.open)}>
+        <summary>查看最终成功账号与统计口径</summary>
+        <table className="traffic-table">
+          <thead><tr><th>账号</th><th>成功</th><th>缓存读</th><th>持续输出</th><th>完成</th></tr></thead>
+          <tbody>{rows.map((a) => (
+            <tr key={a.account_id}>
+              <th scope="row">{accounts.get(a.account_id) ?? a.account_id}</th>
+              <td data-label="成功">{a.final_success}</td>
+              <td data-label="缓存读">{measured(a.cache_hit)}<small>{a.cache_samples} 次</small></td>
+              <td data-label="持续输出">{speed(a.median_stream_tps)}<small>{a.stream_speed_samples} 次</small></td>
+              <td data-label="完成">{elapsed(a.median_duration_ms)}<small>{a.duration_samples} 次</small></td>
+            </tr>
+          ))}</tbody>
+        </table>
+        <p className="traffic-sub">按最终成功账号统计，含复用和重试成功。缓存读取量除以对应总输入量，未上报不算零。命中后改选的请求只算入总体。</p>
+        <p className="traffic-sub">持续输出为首段内容后每秒输出的 Token 中位数。只看输出至少 32 Token 且持续至少 1 秒的流，剔除每秒超过 500 Token 的异常值。可能包含推理量。</p>
+        <p className="traffic-sub">完成时间包含等待首字，P95 表示约 95% 的请求在该时间内完成。平均首字 {elapsed(s.mean_first_token_ms === null ? null : Math.round(s.mean_first_token_ms))}。请求长度和复用情况不同，不能直接按单列给账号排名。</p>
+      </details>
+    </section>
+  );
+}
 
 export function RoutingPreview({ group, data, weights }: {
   group: Group;
@@ -12,6 +84,7 @@ export function RoutingPreview({ group, data, weights }: {
   weights: SchedulingWeights | null;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [minutes, setMinutes] = useState(60);
   const [choice, setChoice] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [traffic, setTraffic] = useState<ModelTraffic | null>(null);
@@ -33,13 +106,13 @@ export function RoutingPreview({ group, data, weights }: {
     if (!expanded || !model || !enabled) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void api.modelTraffic(group.id, model, signal).then((x) => {
+    void api.modelTraffic(group.id, model, minutes, signal).then((x) => {
       if (!signal.aborted) setTraffic(x);
     }).catch(() => {
       if (!signal.aborted) setTrafficError("暂时读不到历史流量，可重新计算。");
     });
     return () => controller.abort();
-  }, [group.id, model, expanded, enabled, refresh]);
+  }, [group.id, model, minutes, expanded, enabled, refresh]);
 
   useEffect(() => {
     setResult(null);
@@ -59,18 +132,31 @@ export function RoutingPreview({ group, data, weights }: {
 
   return (
     <details className="routing-preview" onToggle={(e) => {
+      if (e.target !== e.currentTarget) return;
       setExpanded(e.currentTarget.open);
       if (e.currentTarget.open) e.currentTarget.closest(".form-section")?.scrollIntoView({ block: "start" });
     }}>
       <summary>预览账号分流</summary>
-      <p className="settings-note">只比较权重变化。使用当前价格、优先级和健康数据，估计不复用会话时的首选比例。不会发送推理请求或保存设置。</p>
+      <p className="settings-note">先看实际缓存和输出，再比较新请求可能选中的账号。切换预设只改变预计比例，不会改写历史、发出推理请求或保存配置。</p>
       {!model ? <p>该分组暂无已启用模型。</p> : (
         <>
-          <Field label="预览模型">{(id) => (
-            <select className="select" id={id} value={model} onChange={(e) => setChoice(e.target.value)}>
-              {models.map((m) => <option key={m.id} value={m.name}>{m.name}{m.listed ? "" : " · 未上架"}</option>)}
-            </select>
-          )}</Field>
+          <div className="traffic-filters">
+            <Field label="预览模型">{(id) => (
+              <select className="select" id={id} value={model} onChange={(e) => setChoice(e.target.value)}>
+                {models.map((m) => <option key={m.id} value={m.name}>{m.name}{m.listed ? "" : " · 未上架"}</option>)}
+              </select>
+            )}</Field>
+            {enabled && <Field label="统计范围">{(id) => (
+              <select className="select" id={id} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))}>
+                {[1, 6, 24].map((h) => <option key={h} value={h * 60}>近 {h} 小时</option>)}
+              </select>
+            )}</Field>}
+          </div>
+          <History key={model} traffic={traffic} accounts={accounts} />
+          {trafficError && <div className="row" role="alert">
+            <span>{trafficError}</span>
+            <Button size="sm" onClick={() => setRefresh((v) => v + 1)}>重读历史</Button>
+          </div>}
           <div aria-live="polite">
             {!weights ? "请先将五项权重调整为合计 100。" : error ? (
               <div className="row">
@@ -93,7 +179,7 @@ export function RoutingPreview({ group, data, weights }: {
                   <p className="settings-note"><Badge tone="warn">共用上游</Badge> 这些账号使用同一站点。如果站点故障，切换账号也可能失败。</p>
                 )}
                 <table className="routing-comparison">
-                  <thead><tr><th>账号</th><th>近 1h</th><th>当前预计</th><th>调整后</th><th>变化</th></tr></thead>
+                  <thead><tr><th>账号</th><th>近 {minutes / 60}h</th><th>当前预计</th><th>调整后</th><th>变化</th></tr></thead>
                   <tbody>
                     {result.items.map((item) => {
                       const diff = (item.proposed - item.current) * 100;
@@ -109,8 +195,8 @@ export function RoutingPreview({ group, data, weights }: {
                   </tbody>
                 </table>
                 <p className="settings-note">
-                  {traffic ? `近 1 小时实际调度 ${traffic.dispatched} 次，沿用绑定 ${traffic.reused} 次。首选占比只算 ${traffic.unbound_first} 次未命中绑定的首次投递，其中 ${traffic.reselected} 次为重新选路。历史值含当时可用的其他层。${traffic.capped ? "仅统计最近两万条。" : ""}`
-                    : !enabled ? "未保存请求记录，无法比较历史首选。" : trafficError || "正在读取首选记录…"}
+                  {traffic ? `近 ${minutes / 60} 小时实际调度 ${traffic.dispatched} 次，沿用绑定 ${traffic.reused} 次。首选占比只算 ${traffic.unbound_first} 次未命中绑定的首次投递，其中 ${traffic.reselected} 次为重新选路。历史值含当时可用的其他层。`
+                    : !enabled ? "未保存请求记录，无法比较历史首选。" : trafficError ? "实际首选份额暂不可用。" : "正在读取首选记录…"}
                 </p>
                 <p className="settings-note">{result.total === 1 ? "只有一个可选账号，单独调整权重不会改变分配。" : "变化单位为百分点。仅显示当前首选层，其他优先级和备用账号按需接管。"}{result.total > result.items.length && " 列出调整后占比最高的 50 个账号。"}</p>
               </>
