@@ -650,6 +650,8 @@ struct Walk<'a> {
     forward: &'a Forward,
     /// 本次请求解析出的按次/视频分辨率档位提示（供复核与结算复用）。
     pricing_hint: crate::downstream::RequestPricingHint,
+    /// 最后一次通过投递终检的分组和汇率。收到上游响应时不能重新读取实时配置。
+    dispatch_pricing: crate::downstream::View,
     /// 三个协议的转换缓存。同协议目标不碰它（§14.1）。
     translation: &'a Translation<'a>,
     telemetry: Telemetry,
@@ -1139,6 +1141,7 @@ async fn forward_inner(
     let mut walk = Walk {
         forward: &forward,
         pricing_hint: pricing_hint.clone(),
+        dispatch_pricing: downstream.clone(),
         translation: &translation,
         telemetry: Telemetry::default(),
         streaming,
@@ -4329,7 +4332,7 @@ impl Walk<'_> {
 
     /// 真正发出请求前的倍率与下游售价门控终检（§11.5、§13.1）。
     fn recheck_multiplier(
-        &self,
+        &mut self,
         candidate: &routing::Candidate,
     ) -> Result<Multiplier, (ErrorCode, String)> {
         let now = crate::storage::now_unix();
@@ -4385,6 +4388,7 @@ impl Walk<'_> {
         ) {
             return Err((ErrorCode::MultiplierExceeded, decision.reason));
         }
+        self.dispatch_pricing = downstream;
         Ok(effective.value)
     }
 
@@ -4549,7 +4553,7 @@ impl Walk<'_> {
                 .map(|c| {
                     Box::new(crate::earnings::CostQuote::capture(
                         &forward.group.group,
-                        forward.state.runtime.downstream.view().snapshot(),
+                        self.dispatch_pricing.snapshot(),
                         c,
                         &self.pricing_hint,
                         &forward.body,

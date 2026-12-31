@@ -617,3 +617,75 @@ async fn earnings_counts_images_and_video_seconds_at_the_chosen_tier() {
         [None, Some(18_000), Some(375_000_000), Some(1_250_000_000)]
     );
 }
+
+#[tokio::test]
+async fn earnings_keeps_dispatch_group_and_fx_while_waiting_for_upstream() {
+    let hub = spawn_akhub_with(Settings::default(), |g| {
+        g.name = "日报".into();
+        g.enforce_downstream_price = false;
+    })
+    .await;
+    let up = FakeUpstream::spawn().await;
+    let target = wire_target(
+        &hub,
+        TargetSpec::new(
+            "quote",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "demo",
+            10,
+        ),
+    )
+    .await;
+    save_quote(
+        &hub,
+        &target.account_id,
+        "demo",
+        ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            currency: Some("CNY".into()),
+            input_per_mtok: Some(Multiplier::parse("7.2").unwrap()),
+            output_per_mtok: Some(Multiplier::parse("28.8").unwrap()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let publish = |id: i64, fx: &str| {
+        let cfg = downstream::Config {
+            enabled: true,
+            cny_per_usd: Multiplier::parse(fx).unwrap(),
+            ..Default::default()
+        };
+        let body = json!({"groups":[{"name":"日报","id":id}]});
+        let groups =
+            downstream::parse_sub2api_downstream_plaza(body.to_string().as_bytes()).unwrap();
+        hub.state
+            .runtime
+            .downstream
+            .replace_success(&cfg, groups, akhub::storage::now_unix());
+    };
+    let send = || {
+        common::chat(
+            &hub,
+            json!({"model":"demo","messages":[{"role":"user","content":"test"}]}),
+        )
+    };
+    publish(7, "7.2");
+    up.script([common::Behavior::Hang]);
+    let first = tokio::spawn(send());
+    up.wait_for_requests(1).await;
+    // 终检已通过，上游尚未返回。后续刷新只应影响下一笔账。
+    publish(8, "3.6");
+    up.release();
+    assert_eq!(first.await.unwrap().status(), 200);
+    assert_eq!(send().await.status(), 200);
+    hub.state.recorder.flush().await;
+    let costs: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT downstream_group_id, cost_nanos FROM request_costs ORDER BY downstream_group_id",
+    )
+    .fetch_all(hub.state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(costs, [(7, 18_000), (8, 36_000)]);
+}
