@@ -904,3 +904,56 @@ async fn deleting_a_stream_while_open_prevents_restoring_it_at_completion() {
         404
     );
 }
+
+#[tokio::test]
+async fn an_explicit_request_to_rebuild_client_context_is_terminal_and_searchable() {
+    let (hub, a, b) = spawn_two_targets().await;
+    a.script([common::Behavior::Json(400,json!({"error":{
+        "message":"Upstream could not validate the saved context. Please rebuild the conversation context in the client.",
+        "type":"invalid_request_error"
+    }}))]);
+    let response = first_turn(&hub, turn_body("question".into(), None)).await;
+    assert_eq!(response.status(), 400);
+    let value = response.json::<Value>().await.unwrap();
+    assert_eq!(value["error"]["code"], "session_unroutable");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("新会话")
+    );
+    assert_eq!(a.requests(), 1);
+    assert_eq!(b.requests(), 0);
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(1, 0).await.unwrap();
+    assert_eq!(rows[0].error_code.as_deref(), Some("session_unroutable"));
+    assert_eq!(rows[0].upstream_status, Some(400));
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(rows[0].attempts_detail.len(), 1);
+    assert_eq!(rows[0].attempts_detail[0].outcome, "session_unroutable");
+    assert_eq!(
+        rows[0].attempts_detail[0].error_code.as_deref(),
+        Some("session_unroutable")
+    );
+}
+
+#[tokio::test]
+async fn a_field_validation_error_is_not_a_session_failure() {
+    let (hub, a, b) = spawn_two_targets().await;
+    a.script([common::Behavior::Json(
+        400,
+        json!({"error":{
+            "message":"Upstream could not validate the input. Field temperature is invalid.",
+            "param":"temperature",
+            "type":"invalid_request_error"
+        }}),
+    )]);
+    let response = first_turn(&hub, turn_body("test".into(), None)).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "unsupported_parameter"
+    );
+    assert_eq!(a.requests(), 1);
+    assert_eq!(b.requests(), 0);
+}
