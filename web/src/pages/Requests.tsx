@@ -862,7 +862,11 @@ export function Requests({
                       className={`request-row${record.degraded !== null ? " row-degraded" : ""}`}
                       tabIndex={0}
                       aria-expanded={expanded}
-                      onClick={() => {
+                      onClick={(event) => {
+                        // 行内按钮、链接和渲染到 body 的浮层各自处理点击。
+                        const target = event.target;
+                        if (!(target instanceof Element) || !event.currentTarget.contains(target) ||
+                            target.closest("button, a, input, select, textarea, [role='button']")) return;
                         // 用户正在选中文本（例如复制请求 ID）时不要触发展开。
                         if (window.getSelection()?.toString()) return;
                         toggleExpanded(record.request_id);
