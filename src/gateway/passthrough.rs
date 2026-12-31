@@ -1579,7 +1579,7 @@ async fn forward_inner(
                 budget,
                 &sticky_key,
                 true,
-                pin.key_digest.as_deref(),
+                Some(&pin.key_digest),
                 None,
             )
             .await
@@ -2578,7 +2578,6 @@ impl Walk<'_> {
                             },
                             delayed_upstream_id: seed.delayed_upstream_id,
                             entry_body: std::sync::Arc::clone(&self.forward.body),
-                            entry_protocol: self.forward.endpoint.protocol(),
                             retention_days: self.forward.state.settings.get().response_state_days,
                         });
                     // 只有 Chat Completions 的 usage 是「客户端可选」的：网关照例向上游索取
@@ -3270,6 +3269,7 @@ impl Walk<'_> {
         credential: Option<&Arc<crate::credential::Credential>>,
         step_started: &mut Instant,
     ) -> Result<Success, AttemptFailure> {
+        let key_digest = credential.map(|key| key.credential_digest.as_str());
         let mut plan = candidate.endpoints.clone();
         let mut rejected = Vec::new();
         let mut last_rejection = None;
@@ -3305,22 +3305,26 @@ impl Walk<'_> {
                     quota_exhausted: false,
                 });
             }
-            let mut prepared =
-                match tokio::time::timeout(prep_budget, self.prepare(candidate, &choice)).await {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        return Err(AttemptFailure::Switchable {
-                            code: ErrorCode::UpstreamTimeout,
-                            message: "准备请求及拉取参考素材超时".into(),
-                            upstream_status: None,
-                            retry_after: None,
-                            upstream_body: None,
-                            structural: false,
-                            key_invalid: false,
-                            quota_exhausted: false,
-                        });
-                    }
-                };
+            let mut prepared = match tokio::time::timeout(
+                prep_budget,
+                self.prepare(candidate, &choice, key_digest, None),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(AttemptFailure::Switchable {
+                        code: ErrorCode::UpstreamTimeout,
+                        message: "准备请求及拉取参考素材超时".into(),
+                        upstream_status: None,
+                        retry_after: None,
+                        upstream_body: None,
+                        structural: false,
+                        key_invalid: false,
+                        quota_exhausted: false,
+                    });
+                }
+            };
             let mut effort_retries = MAX_EFFORT_RETRIES;
             // 本轮已经发出去过的形状。只比「和上一次不同」挡不住 A→B→A 的往复
             // （2026-10-15 现场：high → xhigh → max → xhigh，第三次重发回到一个
@@ -3371,7 +3375,7 @@ impl Walk<'_> {
                         // 错误抛出去：上游的 400 才是客户端这次请求真正遇到的
                         // 问题，准备阶段的失败只是"没能替它换一档重试"。
                         let Ok(next) = self
-                            .prepare_with_reject(candidate, &choice, Some(rejected))
+                            .prepare(candidate, &choice, key_digest, Some(rejected))
                             .await
                         else {
                             return Err(exhausted);
@@ -3568,23 +3572,17 @@ impl Walk<'_> {
     /// 原生续链（回到原账号的原生 Responses 端点）把引用改写成上游 ID；
     /// 其余候选走可重放的合并体。既续不了链又没有合并体，说明这次引用
     /// 无法被该候选满足——换下一个（§15.2）。
-    async fn prepare(
-        &self,
-        candidate: &routing::Candidate,
-        choice: &Choice,
-    ) -> Result<Prepared, AttemptFailure> {
-        self.prepare_with_reject(candidate, choice, None).await
-    }
-
+    ///
     /// 准备一次尝试；`just_rejected` 是刚刚被上游拒掉的档位（如果有）。
     ///
     /// 档位换算需要知道**客户端要的是哪一档**，而那一档只有发射时才从请求体里
     /// 读得出来，所以这里把"账号上这个模型能接受什么"包成一个解析器交给
     /// [`align_thinking`]，由它在拿到客户端意图之后再定这次该发哪一档（§14.6）。
-    async fn prepare_with_reject(
+    async fn prepare(
         &self,
         candidate: &routing::Candidate,
         choice: &Choice,
+        key_digest: Option<&str>,
         just_rejected: Option<Effort>,
     ) -> Result<Prepared, AttemptFailure> {
         let evidence = &self.forward.state.runtime.evidence;
@@ -3597,13 +3595,15 @@ impl Walk<'_> {
         }
         // 快照按值带进发射：它 `Copy` 且与锁无关，闭包因此能安全跨 `await`。
         let facts = evidence.effort_facts(account_id, upstream_model, now);
-        self.prepare_inner(candidate, choice, Some(facts)).await
+        self.prepare_inner(candidate, choice, key_digest, Some(facts))
+            .await
     }
 
     async fn prepare_inner(
         &self,
         candidate: &routing::Candidate,
         choice: &Choice,
+        key_digest: Option<&str>,
         facts: Option<EffortFacts>,
     ) -> Result<Prepared, AttemptFailure> {
         let target_protocol = choice.endpoint.protocol();
@@ -3950,6 +3950,7 @@ impl Walk<'_> {
 
         let native_continuation = matches!(&chain.pinned, Some(pinned)
             if pinned.account_id == candidate.target.account.id
+                && key_digest == Some(pinned.key_digest.as_str())
                 && downstream == target_protocol);
         let mut degraded: Vec<String> = Vec::new();
         let expired = || {
@@ -6293,19 +6294,13 @@ fn record_response_state(
                 .map(str::to_string)
         })
         .flatten();
-    let output_items = responses::output_items_of(upstream_body);
-    // 保存正文用入口请求体的形状：跨协议进入时按入口协议解析重建。
-    let entry_body = std::sync::Arc::clone(&forward.body);
-    let entry_protocol = forward.endpoint.protocol();
-    let state = forward.state.clone();
-    let chain = forward.chain.clone();
     let gateway = gateway_id.to_string();
     let account_id = target.account.id.clone();
     let target_id = target.target.id.clone();
     let endpoint = prepared.endpoint.as_str().to_string();
     responses::record_state(
-        &state,
-        &chain,
+        &forward.state,
+        &forward.chain,
         responses::PendingState {
             gateway_id: gateway,
             upstream_id,
@@ -6314,11 +6309,9 @@ fn record_response_state(
             key_id: credential.map(|key| key.id.clone()),
             endpoint: Some(endpoint),
         },
-        &entry_body,
-        entry_protocol,
-        output_items.as_ref(),
+        &forward.body,
         final_response,
-        state.settings.get().response_state_days,
+        forward.state.settings.get().response_state_days,
         durability,
     );
 }

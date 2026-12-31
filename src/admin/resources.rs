@@ -1293,25 +1293,35 @@ fn resolve_keys(
             .map(str::trim)
             .filter(|key| !key.is_empty());
 
-        let (id, sealed_key, credential_digest) = match (plaintext, input.id.as_deref()) {
-            (Some(key), id) => (
-                id.map(str::to_string)
-                    .unwrap_or_else(crate::storage::store::ids::account_key),
-                seal(state, key)?,
-                crate::security::credential_digest(key),
-            ),
-            (None, Some(id)) => {
-                let existing = current.iter().find(|row| row.id == id).ok_or_else(|| {
-                    AdminError::bad_request("要保留的 Key 已经不在这个账号上了，请刷新后重试")
-                })?;
+        let existing = input
+            .id
+            .as_deref()
+            .map(|id| {
+                current.iter().find(|row| row.id == id).ok_or_else(|| {
+                    AdminError::bad_request("要修改的 Key 已经不在这个账号上了，请刷新后重试")
+                })
+            })
+            .transpose()?;
+        let (id, sealed_key, credential_digest) = match (plaintext, existing) {
+            (Some(key), old) => {
+                // 原生响应定位与创建它的凭据绑定。真正轮换时分配新 ID，
+                // 不让原生查询或续聊把旧引用交给新凭据。重填相同内容保留原 ID。
+                let id = old
+                    .filter(|row| {
+                        state
+                            .cipher
+                            .open(&row.sealed_key)
+                            .is_ok_and(|previous| previous.as_slice() == key.as_bytes())
+                    })
+                    .map(|row| row.id.clone())
+                    .unwrap_or_else(crate::storage::store::ids::account_key);
                 (
-                    id.to_string(),
-                    existing.sealed_key.clone(),
-                    // 摘要按明文现算（见 `CredentialPool::load`），这里留空即可：
-                    // 落库的那一列只是给人看的副本。
-                    String::new(),
+                    id,
+                    seal(state, key)?,
+                    crate::security::credential_digest(key),
                 )
             }
+            (None, Some(row)) => (row.id.clone(), row.sealed_key.clone(), String::new()),
             (None, None) => {
                 return Err(AdminError::bad_request("新增的 Key 必须填写 API Key"));
             }

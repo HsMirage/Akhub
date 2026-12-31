@@ -806,3 +806,147 @@ fn deployment_docs_only_reference_files_that_exist() {
 
     assert!(checked >= 8, "应当核对到若干仓库内文件引用，实际 {checked}");
 }
+
+/// 入口已经返回，或客户端已走。正在收尾的上游调用不会再被 HTTP 服务计数。
+async fn pending_delivery(
+    managed: bool,
+    grace: Duration,
+) -> (common::Akhub, common::FakeUpstream, Option<String>) {
+    let hub = spawn_akhub_with(
+        Settings {
+            shutdown_grace: grace,
+            ..Settings::default()
+        },
+        |g| g.allow_managed_background = managed,
+    )
+    .await;
+    let up = common::FakeUpstream::spawn().await;
+    up.fallback(if managed {
+        common::Behavior::Hang
+    } else {
+        common::Behavior::StreamUsageAfterRelease
+    });
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "A",
+            &up.base_url,
+            akhub::domain::Protocol::OpenAiChat,
+            "m1",
+            "up",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let id = if managed {
+        let created: serde_json::Value = client()
+            .post(format!("{}/v1/responses", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"m1","input":"test","background":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap();
+        assert!(akhub::gateway::background::is_managed(id));
+        Some(id.to_string())
+    } else {
+        let mut stream = client().post(format!("{}/v1/chat/completions",hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"m1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"test"}]}))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert!(stream.chunk().await.unwrap().is_some());
+        drop(stream);
+        None
+    };
+    up.wait_for_requests(1).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hub.state.runtime.activity().in_flight != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (hub, up, id)
+}
+
+async fn drain_after_http(hub: &common::Akhub) {
+    // 用同一 Runtime 触发关闭，监听端口交给系统分配，无须占用固定端口。
+    akhub::server::serve_with_shutdown(hub.state.clone(), "127.0.0.1:0".parse().unwrap(), async {})
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_managed_job_before_flushing_records() {
+    let (hub, up, id) = pending_delivery(true, Duration::from_secs(8)).await;
+    let mut draining = std::pin::pin!(drain_after_http(&hub));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut draining)
+            .await
+            .is_err()
+    );
+    assert!(hub.state.runtime.is_shutting_down());
+    up.release();
+    tokio::time::timeout(Duration::from_secs(4), draining)
+        .await
+        .unwrap();
+    let task = hub
+        .state
+        .store
+        .background_task(&id.unwrap(), &hub.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, "completed");
+    assert!(task.sealed_output.is_some());
+    assert_eq!(up.requests(), 1);
+    assert_eq!(hub.state.runtime.activity().managed_tasks, 0);
+    assert_eq!(
+        hub.state
+            .store
+            .list_request_records(5, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_usage_arriving_after_client_disconnect() {
+    let (hub, up, _) = pending_delivery(false, Duration::from_secs(8)).await;
+    let mut draining = std::pin::pin!(drain_after_http(&hub));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut draining)
+            .await
+            .is_err()
+    );
+    assert!(hub.state.runtime.is_shutting_down());
+    up.release();
+    tokio::time::timeout(Duration::from_secs(4), draining)
+        .await
+        .unwrap();
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].error_code.as_deref(), Some("client_gone"));
+    assert!(rows[0].input_tokens.unwrap_or(0) > 0 && rows[0].output_tokens.unwrap_or(0) > 0);
+    assert_eq!(up.requests(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_forever_for_a_stuck_job() {
+    let (hub, up, _) = pending_delivery(true, Duration::from_millis(250)).await;
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), drain_after_http(&hub))
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert_eq!(up.requests(), 1);
+    up.release();
+}

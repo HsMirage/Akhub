@@ -127,6 +127,19 @@ try {
     await page.screenshot({ path: join(directory, `${route}.png`), fullPage: true, animations: "disabled" });
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
+  // 选择 0 天时说明保留的定位信息与托管限制。取消后不得修改配置。
+  const runtimeForm = page.locator("#settings-form");
+  const responseDays = runtimeForm.getByLabel("Responses 状态保留", { exact: true });
+  const previousDays = await responseDays.inputValue();
+  await runtimeForm.getByRole("button", { name: "不存正文", exact: true }).click();
+  assert.equal(await responseDays.inputValue(), "0");
+  await page.locator('button[form="settings-form"]').click();
+  const retentionNotice = page.getByRole("dialog", { name: "关闭 Responses 正文保存" });
+  await retentionNotice.getByText(/保留 24 小时.*无法新建本地托管任务.*原到期时间/).waitFor();
+  await retentionNotice.getByRole("button", { name: "取消" }).click();
+  await page.getByRole("button", { name: "重置更改" }).click();
+  assert.equal(await responseDays.inputValue(), previousDays);
+  assert.equal((await (await context.request.get(`${base}/admin/api/settings`)).json()).response_state_days, Number(previousDays));
   await checkMcp(page, base, directory);
   await post(`/accounts/${account.id}`, { enabled: false }, "PATCH");
   await page.goto(`${base}/admin#/groups`);

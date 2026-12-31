@@ -165,7 +165,6 @@ pub struct ResponsesCompletion {
     /// 宽限期早提交时 `response.created` 尚未到达，后续由 `responses_ready` 延迟捕获的上游响应 ID。
     pub delayed_upstream_id: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     pub entry_body: std::sync::Arc<Value>,
-    pub entry_protocol: Protocol,
     pub retention_days: u32,
 }
 
@@ -259,6 +258,7 @@ pub fn settle_stream(
         );
         (ctx.responses_id.clone(), input_estimate)
     });
+    let settlements = settlement.state.runtime.settlements.clone();
     let guard = SettlementGuard {
         settlement: Some(settlement),
         accounting: StreamAccounting::for_endpoint(protocol, is_media_or_gemini),
@@ -276,7 +276,7 @@ pub fn settle_stream(
     // 下游是否已经走了。响应体被丢弃时由 Drop 置位，pump 用它区分「客户端断开」
     // 与「上游正常写完」——两者都可能读到完整 usage，但记录页要给不同的结论。
     let client_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    tokio::spawn(pump_upstream(UpstreamPump {
+    settlements.spawn(pump_upstream(UpstreamPump {
         guard,
         upstream: Box::pin(body.into_data_stream()),
         sender,
@@ -1229,21 +1229,18 @@ fn settle_one(
     // 时才删除：宁可由后续引用报过期，也不能保存残缺历史（§15.2）。
     let finished = match ending {
         Ending::Failed(_) => None,
-        Ending::Completed | Ending::Aborted => accounting.finished_response().cloned(),
+        Ending::Completed | Ending::Aborted => accounting.finished_response(),
     };
     match finished {
         Some(finished) => {
-            let output_items = finished.get("output").cloned();
             responses::record_state(
                 &completion.state,
                 &completion.chain,
                 completion.pending,
                 &completion.entry_body,
-                completion.entry_protocol,
-                output_items.as_ref(),
-                Some(&finished),
+                Some(finished),
                 completion.retention_days,
-                responses::Durability::Persist,
+                responses::Durability::FinishStream,
             );
         }
         // 流失败、或者断开时连最终对象都没等到：删除骨架状态，后续引用会得到

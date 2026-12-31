@@ -17,11 +17,29 @@ use common::spawn_akhub_with;
 use serde_json::json;
 
 /// 造一条任务记录（模拟"上次进程留下的"）。
+fn task_response(id: &str) -> akhub::storage::store::ResponseStateRow {
+    let now = akhub::storage::now_unix();
+    akhub::storage::store::ResponseStateRow {
+        gateway_id: id.to_owned(),
+        group_id: "grp_test".to_string(),
+        logical_model: "m1".to_string(),
+        account_id: None,
+        target_id: None,
+        key_id: None,
+        endpoint: None,
+        upstream_id: None,
+        sealed_body: None,
+        protocol: None,
+        created_at: now,
+        expires_at: now + 86400,
+    }
+}
+
 async fn insert_task(state: &akhub::app::SharedState, id: &str, status: &str, heartbeat_at: i64) {
     let now = akhub::storage::now_unix();
     state
         .store
-        .upsert_background_task(&BackgroundTaskRow {
+        .insert_background_task(&BackgroundTaskRow {
             id: id.to_string(),
             group_id: "grp_test".into(),
             logical_model: "m1".into(),
@@ -60,7 +78,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
     insert_task(
         &akhub.state,
         &id,
-        background::status::RUNNING,
+        background::status::QUEUED,
         akhub::storage::now_unix(),
     )
     .await;
@@ -69,24 +87,23 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
     let started = Arc::new(tokio::sync::Notify::new());
     let started_inner = Arc::clone(&started);
     let task_id = id.clone();
-    let handle = tokio::spawn(async move {
+    akhub.state.runtime.background.spawn(&id, async move {
         let _ = runner
             .run(&task_id, "grp_test", || async move {
                 started_inner.notify_one();
                 // 一个"永不上报结果"的上游调用：只有被真正打断才会结束。
-                std::future::pending::<anyhow::Result<(Option<String>, serde_json::Value)>>().await
+                std::future::pending().await
             })
             .await;
     });
 
     started.notified().await;
-    akhub.state.runtime.background.register(&id, handle).await;
-    assert_eq!(akhub.state.runtime.background.len().await, 1);
+    assert_eq!(akhub.state.runtime.background.len(), 1);
 
-    let aborted = akhub.state.runtime.background.cancel(&id).await;
+    let aborted = akhub.state.runtime.background.cancel(&id);
     assert!(aborted, "取消必须命中正在执行的任务");
     assert_eq!(
-        akhub.state.runtime.background.len().await,
+        akhub.state.runtime.background.len(),
         0,
         "取消后要移除登记，不能留下僵尸句柄"
     );
@@ -96,7 +113,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
 #[tokio::test]
 async fn cancelling_an_unknown_task_reports_false() {
     let akhub = spawn_akhub_with(Settings::default(), |_| {}).await;
-    assert!(!akhub.state.runtime.background.cancel("bg_akh_不存在").await);
+    assert!(!akhub.state.runtime.background.cancel("bg_akh_不存在"));
 }
 
 /// **重启不骗人**：心跳停滞的 queued/running 任务被标记为 interrupted。
@@ -244,10 +261,7 @@ async fn a_completed_task_stores_its_output_encrypted() {
     let task_id = id.clone();
     runner
         .run(&task_id, "grp_test", || async move {
-            Ok((
-                Some("resp_upstream_1".to_string()),
-                json!({"output": ["hello"]}),
-            ))
+            Ok((task_response("resp_akh_test"), json!({"output": ["hello"]})))
         })
         .await
         .unwrap();
@@ -260,7 +274,15 @@ async fn a_completed_task_stores_its_output_encrypted() {
         .unwrap()
         .expect("任务还在");
     assert_eq!(task.status, background::status::COMPLETED);
-    assert_eq!(task.upstream_id.as_deref(), Some("resp_upstream_1"));
+    assert_eq!(task.upstream_id.as_deref(), Some("resp_akh_test"));
+    let inner = akhub
+        .state
+        .store
+        .response_state("resp_akh_test", "grp_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inner.expires_at, task.expires_at);
     let sealed = task.sealed_output.expect("输出要保存");
     assert!(
         !String::from_utf8_lossy(&sealed).contains("hello"),
@@ -309,4 +331,182 @@ async fn startup_recovery_interrupts_even_a_freshly_created_task() {
         "启动时必须连宽限期内的遗留任务一起中断，否则客户端永远看到 queued"
     );
     assert_eq!(task.error_code.as_deref(), Some("gateway_restart"));
+}
+
+#[tokio::test]
+async fn cancelled_and_deleted_jobs_cannot_be_restored_by_late_results() {
+    for delete in [false, true] {
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        let id = background::new_id();
+        insert_task(
+            &hub.state,
+            &id,
+            background::status::QUEUED,
+            akhub::storage::now_unix(),
+        )
+        .await;
+        let runner = background::TaskRunner::new(hub.state.clone());
+        runner
+            .run(&id, "grp_test", || async {
+                if delete {
+                    assert!(
+                        background::destroy(&hub.state, "grp_test", &id)
+                            .await
+                            .unwrap()
+                    );
+                } else {
+                    let result = background::cancel(&hub.state, "grp_test", &id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(result.0["status"], "cancelled");
+                }
+                Ok((task_response("resp_akh_late"), json!({"output":["late"]})))
+            })
+            .await
+            .unwrap();
+        let row = hub
+            .state
+            .store
+            .background_task(&id, "grp_test")
+            .await
+            .unwrap();
+        assert!(
+            hub.state
+                .store
+                .response_state("resp_akh_late", "grp_test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if delete {
+            assert!(row.is_none())
+        } else {
+            let row = row.unwrap();
+            assert_eq!(row.status, background::status::CANCELLED);
+            assert!(row.sealed_output.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_owning_group_can_end_managed_work() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let id = background::new_id();
+    insert_task(
+        &hub.state,
+        &id,
+        background::status::RUNNING,
+        akhub::storage::now_unix(),
+    )
+    .await;
+    hub.state
+        .runtime
+        .background
+        .spawn(&id, std::future::pending());
+    assert!(!background::destroy(&hub.state, "other", &id).await.unwrap());
+    assert_eq!(hub.state.runtime.background.len(), 1);
+    assert!(
+        background::destroy(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+    );
+    assert!(hub.state.runtime.background.is_empty());
+}
+
+#[tokio::test]
+async fn expired_jobs_are_unavailable_even_before_the_next_cleanup() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let id = background::new_id();
+    insert_task(
+        &hub.state,
+        &id,
+        background::status::QUEUED,
+        akhub::storage::now_unix(),
+    )
+    .await;
+    sqlx::query("UPDATE background_tasks SET expires_at=0 WHERE id=?")
+        .bind(&id)
+        .execute(hub.state.store.pool())
+        .await
+        .unwrap();
+    assert!(
+        background::lookup(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        background::cancel(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !background::destroy(&hub.state, "grp_test", &id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        hub.state
+            .store
+            .prune_background_tasks(akhub::storage::now_unix(), 50)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_finishes_cannot_leave_cancellable_handles_or_remove_a_replacement() {
+    let jobs = background::RunningTasks::new();
+    let (done, mut finished) = tokio::sync::mpsc::channel(64);
+    for n in 0..64 {
+        let sender = done.clone();
+        jobs.spawn(&format!("job-{n}"), async move {
+            sender.send(()).await.unwrap();
+        });
+    }
+    drop(done);
+    while finished.recv().await.is_some() {}
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !jobs.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for n in 0..64 {
+        assert!(!jobs.cancel(&format!("job-{n}")));
+    }
+    for _ in 0..64 {
+        jobs.spawn("new", async {});
+    }
+    jobs.spawn("new", std::future::pending());
+    tokio::task::yield_now().await;
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs.cancel("new"));
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn unknown_error_text_is_not_a_public_task_code() {
+    let task = BackgroundTaskRow {
+        id: "bg_akh_test".into(),
+        group_id: "lab".into(),
+        logical_model: "m1".into(),
+        account_id: None,
+        target_id: None,
+        status: background::status::FAILED.into(),
+        upstream_id: None,
+        created_at: 1,
+        heartbeat_at: 1,
+        finished_at: Some(1),
+        error_code: Some("unexpected fixture error".into()),
+        sealed_output: None,
+        expires_at: 2,
+    };
+    let result = background::public_object(&task, &task.id);
+    assert_eq!(result["error"]["code"], "task_execution_failed");
+    assert!(!result.to_string().contains("fixture"));
 }
