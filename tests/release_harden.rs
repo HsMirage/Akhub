@@ -600,6 +600,26 @@ fn installer_resolves_to_platform_names_that_actually_exist() {
 ///
 /// 2026-10-01 起的口径：macOS / Windows 只以桌面应用发布（裸二进制仍会编出来，
 /// 但那是桌面端的 sidecar，不上 Release），Windows 的 .msi 也不再打。
+#[test]
+fn release_waits_for_the_image_built_by_this_run() {
+    let workflow = std::fs::read_to_string(".github/workflows/release.yml").unwrap();
+    let (before_image, image) = workflow.split_once("\n  docker:\n").unwrap();
+    let (build, publish) = image.split_once("\n  docker-manifest:\n").unwrap();
+    let (_, release) = before_image.split_once("\n  release:\n").unwrap();
+
+    assert!(release.contains("needs: [verify, linux, binaries, desktop, docker-manifest]"));
+    assert!(build.contains("latest=false"));
+    assert!(build.contains("suffix=-${{ matrix.arch }}"));
+    assert!(!build.contains("value=latest"));
+    assert!(!build.contains("pattern={{major}}.{{minor}}"));
+    assert!(build.contains("digest: ${{ steps.image.outputs.digest }}"));
+    assert!(publish.contains("${{ needs.docker.outputs.digest }}"));
+    assert!(publish.contains("imagetools inspect --raw"));
+    assert!(!publish.contains(r#""${tag}-amd64""#));
+    assert!(publish.contains("value=latest"));
+    assert!(publish.contains("pattern={{major}}.{{minor}}"));
+}
+
 /// 2026-11-21 起 linux-aarch64 停发：清单只剩 Linux x86_64 服务端、Windows 桌面
 /// 安装器与校验和三项。这条用例把发布清单钉死，多一个少一个都要红。
 #[test]

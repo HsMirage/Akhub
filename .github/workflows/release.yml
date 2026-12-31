@@ -256,20 +256,14 @@ jobs:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
-          VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
-          TAG="${RELEASE_TAG:-v$VERSION}"
-          BINARY="target/${{ matrix.target }}/release/akhub"
-          if [[ "${{ matrix.target }}" == *windows* ]]; then BINARY="$BINARY.exe"; fi
-          AKHUB_TAG="$TAG" ./scripts/package.sh \
-            "${{ matrix.target }}" "${{ matrix.name }}" "$BINARY"
+          AKHUB_TAG="$RELEASE_TAG" ./scripts/package.sh \
+            "${{ matrix.target }}" "${{ matrix.name }}" "target/${{ matrix.target }}/release/akhub.exe"
           ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: akhub-${{ matrix.name }}
-          path: |
-            dist/*.tar.gz
-            dist/*.exe
+          path: dist/akhub-${{ needs.verify.outputs.tag }}-${{ matrix.name }}.exe
           retention-days: 7
           if-no-files-found: error
 
@@ -327,9 +321,12 @@ jobs:
       # utilities-rust 的三元组命名只在这一个脚本里定义：CI 与本地共用同一份实现。
       - name: 准备 sidecar
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
-          src="$(ls sidecar-dist/*.exe | head -n1)"
+          src="sidecar-dist/akhub-$RELEASE_TAG-${{ matrix.name }}.exe"
+          test -f "$src"
           echo "sidecar 来源：$src"
           ./desktop/prepare-sidecar.sh "${{ matrix.target }}" "$src"
           ls -l desktop/binaries
@@ -369,7 +366,8 @@ jobs:
   release:
     name: 生成 Release
     # 桌面产物与 Linux 二进制进同一个 Release：checksums.txt 得把它们一起算上。
-    needs: [verify, linux, binaries, desktop]
+    # 安装脚本会直接拉取该版本的镜像。镜像未验证时不公布安装包。
+    needs: [verify, linux, binaries, desktop, docker-manifest]
     if: needs.verify.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -510,13 +508,14 @@ jobs:
   # ---------------------------------------------------------------- 容器镜像
   # 只发 amd64（2026-11-21 起不再编 arm64）。
   #
-  # 单架构阶段先推 <tag>-<arch>；不带后缀的 tag 由后面的 manifest 步骤指向它，
-  # 这样下游 compose 里的 image: <tag> 走的始终是 manifest。
+  # 构建只推带版本与架构的中间标签，正式标签统一从本次构建的摘要生成。
   docker:
     name: 镜像 linux/${{ matrix.arch }}
     needs: [verify, web]
     if: needs.verify.outputs.is_release == 'true'
     runs-on: ${{ matrix.runner }}
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -580,14 +579,13 @@ jobs:
         with:
           images: ${{ steps.repos.outputs.list }}
           flavor: |
-            latest=auto
+            latest=false
             suffix=-${{ matrix.arch }}
           tags: |
             type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
-            type=raw,value=latest,enable=${{ needs.verify.outputs.is_release == 'true' }}
 
       - name: 构建并推送单架构镜像
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -650,25 +648,28 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.repos.outputs.list }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
-            type=raw,value=latest,enable=${{ needs.verify.outputs.is_release == 'true' }}
+            type=raw,value=latest
 
-      - name: 合成多架构 manifest
+      - name: 合成并复核正式镜像清单
+        env:
+          IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$IMAGE_TAGS" =~ [^[:space:]] ]]
           while IFS= read -r tag; do
             [[ -z "$tag" ]] && continue
-            echo "==> $tag"
-            docker buildx imagetools create -t "$tag" "${tag}-amd64"
-          done <<< "${{ steps.meta.outputs.tags }}"
-
-      - name: 复核最终 manifest
-        run: |
-          set -euo pipefail
-          while IFS= read -r tag; do
-            [[ -z "$tag" ]] && continue
+            docker buildx imagetools create -t "$tag" "${tag%:*}@$IMAGE_DIGEST"
             echo "===== $tag"
             docker buildx imagetools inspect "$tag"
-          done <<< "${{ steps.meta.outputs.tags }}"
+            docker buildx imagetools inspect --raw "$tag" |
+              jq -se --arg digest "$IMAGE_DIGEST" '
+                length == 1 and (.[0].manifests | length == 1) and
+                (.[0].manifests[0] | .digest == $digest and
+                  .platform.os == "linux" and .platform.architecture == "amd64")'
+          done <<< "$IMAGE_TAGS"
