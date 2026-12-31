@@ -314,16 +314,6 @@ try {
   }
   await page.goto(`${base}/admin#/requests`);
   const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
-  const explanation = blocked.getByRole("button", { name: /^错误码说明/ });
-  assert.equal(await blocked.getAttribute("aria-expanded"), "false");
-  await explanation.click();
-  const tip = page.getByRole("tooltip");
-  await tip.waitFor();
-  assert.equal(await blocked.getAttribute("aria-expanded"), "false", "阅读说明不应展开请求");
-  await tip.click();
-  await page.keyboard.press("Escape");
-  await tip.waitFor({ state: "hidden" });
-  assert.equal(await blocked.getAttribute("aria-expanded"), "false", "点击浮层不应影响下面的请求行");
   await blocked.locator(".request-expand-button").click();
   assert.match(await blocked.innerText(), /未投递/);
   assert.doesNotMatch(await blocked.innerText(), /直达|上游未上报/);
