@@ -1530,6 +1530,8 @@ impl StreamAccounting {
         if crate::protocol::reports_cache_read(usage) {
             self.usage.cache_read = crate::protocol::cache_read_tokens(usage);
         }
+        self.usage.cache_read =
+            crate::protocol::checked_cache_read(self.usage.input, self.usage.cache_read);
         if let Some(reasoning) = crate::protocol::reasoning_tokens(usage) {
             self.usage.reasoning = Some(reasoning);
         }
@@ -2105,6 +2107,11 @@ mod tests {
                 None,
             ),
             (serde_json::json!({"completion_tokens":20}), Some(8)),
+            (serde_json::json!({"prompt_tokens":4}), None),
+            (
+                serde_json::json!({"prompt_tokens_details":{"cached_tokens":10}}),
+                None,
+            ),
             (
                 serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8}),
                 Some(0),

@@ -70,20 +70,21 @@ pub fn cache_read_tokens(usage: &Value) -> Option<u64> {
         .iter()
         .find_map(|parent| usage.get(*parent)?.get("cached_tokens")?.as_u64())
     {
-        if let Some(input) = usage
+        let input = usage
             .get("prompt_tokens")
             .or_else(|| usage.get("input_tokens"))
-            .and_then(Value::as_u64)
-            && read > input
-        {
-            return None;
-        }
-        return Some(read);
+            .and_then(Value::as_u64);
+        return checked_cache_read(input, Some(read));
     }
     let hit = usage.get("prompt_cache_hit_tokens")?.as_u64()?;
     let miss = usage.get("prompt_cache_miss_tokens")?.as_u64()?;
     let total = usage.get("prompt_tokens")?.as_u64()?;
     (hit.checked_add(miss)? == total).then_some(hit)
+}
+
+/// 总输入与缓存读量可能分帧到达。每次合并后都要按当前总输入复核。
+pub(crate) fn checked_cache_read(input: Option<u64>, read: Option<u64>) -> Option<u64> {
+    read.filter(|&count| input.is_none_or(|total| count <= total))
 }
 
 /// 缺字段表示这帧没有更新缓存读量，显式给出的错误计数则必须撤销此前的读量。

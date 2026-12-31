@@ -885,6 +885,8 @@ impl StreamParser {
             if usage.cache_read.is_none() && super::reports_cache_read(raw) {
                 self.usage.cache_read = None;
             }
+            self.usage.cache_read =
+                super::checked_cache_read(self.usage.input, self.usage.cache_read);
         }
         let choice = data
             .get("choices")
@@ -1379,6 +1381,29 @@ mod tests {
                 Event::Done
             ]
         ));
+    }
+
+    #[test]
+    fn chat_split_counts_never_report_more_cached_tokens_than_the_final_input() {
+        for (first, second) in [
+            (
+                json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":6}}),
+                json!({"prompt_tokens":4}),
+            ),
+            (
+                json!({"prompt_tokens":4}),
+                json!({"prompt_tokens_details":{"cached_tokens":6}}),
+            ),
+        ] {
+            let mut parser = StreamParser::new();
+            parser.push(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":first}));
+            parser.push(&json!({"choices":[],"usage":second}));
+            let revised = parser.finish_usage().unwrap();
+            assert_eq!((revised.input, revised.cache_read), (Some(4), None));
+            parser
+                .push(&json!({"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":3}}}));
+            assert_eq!(parser.finish_usage().unwrap().cache_read, Some(3));
+        }
     }
 
     #[test]
