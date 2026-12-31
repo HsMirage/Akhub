@@ -62,21 +62,20 @@ pub const CACHE_TOKEN_PARENTS: &[&str] = &["prompt_tokens_details", "input_token
 pub const REASONING_TOKEN_PARENTS: &[&str] =
     &["completion_tokens_details", "output_tokens_details"];
 
-/// 从一份 `usage` 对象里读出缓存读 Token，两种 OpenAI 形状都认（§11.6）。
-///
-/// 这是**唯一**一处定义：流式结算（`gateway::stream`）与非流式解析
-/// （`protocol::*::parse_usage`）都走它，避免两处字段名各自演化后分叉。
-///
-/// 历史上只有 Chat 的形状被认，于是整个 Responses 协议族的缓存读在请求记录里
-/// 恒为空：现场 2264 条 Responses 请求只有 50 条有缓存读（2.2%），而同期 Chat
-/// 的上报率是 61.9%。
+/// 流式结算、非流式解析和协议转换共享同一份缓存读取数。
+/// 优先采用标准明细。DeepSeek 还会在 usage 内给出命中、未命中两个计数，
+/// 两者之和必须等于该次 prompt_tokens。缺失或矛盾时不补零，不从差值反推。
 pub fn cache_read_tokens(usage: &Value) -> Option<u64> {
-    CACHE_TOKEN_PARENTS.iter().find_map(|parent| {
-        usage
-            .get(*parent)
-            .and_then(|details| details.get("cached_tokens"))
-            .and_then(Value::as_u64)
-    })
+    if let Some(read) = CACHE_TOKEN_PARENTS
+        .iter()
+        .find_map(|parent| usage.get(*parent)?.get("cached_tokens")?.as_u64())
+    {
+        return Some(read);
+    }
+    let hit = usage.get("prompt_cache_hit_tokens")?.as_u64()?;
+    let miss = usage.get("prompt_cache_miss_tokens")?.as_u64()?;
+    let total = usage.get("prompt_tokens")?.as_u64()?;
+    (hit.checked_add(miss)? == total).then_some(hit)
 }
 
 /// 从一份 `usage` 对象里读出思考 Token，两种 OpenAI 形状都认（§11.6）。
@@ -690,6 +689,45 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn verified_prompt_cache_counter_survives_response_conversion_without_double_counting() {
+        let usage = json!({"prompt_tokens":4096,"prompt_cache_hit_tokens":3072,"prompt_cache_miss_tokens":1024,"completion_tokens":96});
+        let body = json!({"id":"chatcmpl-demo","model":"demo","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":usage});
+        let parsed = parse_response(Protocol::OpenAiChat, &body).unwrap();
+        assert_eq!(parsed.usage.input, Some(4096));
+        assert_eq!(parsed.usage.cache_read, Some(3072));
+        let converted = emit_response(Protocol::OpenAiResponses, &parsed).unwrap();
+        assert_eq!(converted["usage"]["input_tokens"], 4096);
+        assert_eq!(
+            converted["usage"]["input_tokens_details"]["cached_tokens"],
+            3072
+        );
+        let mut both = usage;
+        both["prompt_tokens_details"] = json!({"cached_tokens":3072});
+        assert_eq!(cache_read_tokens(&both), Some(3072));
+        // 已有标准明细时，显式零命中也有意义。不能再叠加另一份数值。
+        both["prompt_tokens_details"]["cached_tokens"] = json!(0);
+        assert_eq!(cache_read_tokens(&both), Some(0));
+    }
+
+    #[test]
+    fn verified_prompt_cache_counter_requires_consistent_unsigned_totals() {
+        let valid =
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8});
+        assert_eq!(cache_read_tokens(&valid), Some(0));
+        for bad in [
+            json!({"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":6}),
+            json!({"prompt_tokens":8,"prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":3}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":9,"prompt_cache_miss_tokens":-1}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":"6","prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":0,"prompt_cache_hit_tokens":u64::MAX,"prompt_cache_miss_tokens":1}),
+        ] {
+            assert_eq!(cache_read_tokens(&bad), None);
+        }
+    }
 
     const ALL: [Protocol; 3] = [
         Protocol::OpenAiChat,

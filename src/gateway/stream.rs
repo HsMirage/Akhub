@@ -1189,7 +1189,9 @@ pub fn usage_breakdown(body: &serde_json::Value) -> UsageBreakdown {
 pub fn cache_hit_rate(usage: UsageBreakdown) -> Option<f64> {
     let read = usage.cache_read?;
     let input = usage.input?;
-    (input > 0).then(|| (read as f64 / input as f64).clamp(0.0, 1.0))
+    // 不把异常读写量截成满命中。写入未知时只检查读取上限。
+    let counted = read.checked_add(usage.cache_write.unwrap_or(0))?;
+    (input > 0 && counted <= input).then(|| read as f64 / input as f64)
 }
 
 /// 异常结束（EOF / 客户端断开）时下发给下游计费的用量。
@@ -1509,9 +1511,7 @@ impl StreamAccounting {
         {
             self.usage.output = Some(output);
         }
-        // 缓存与思考在 OpenAI 侧藏在 details 子对象里（§11.6）。Chat 与
-        // Responses 用的父字段名不同，两种都要认，否则流式记录里会整片丢失
-        // （见 protocol::cache_read_tokens 的说明）。
+        // 使用与非流式解析相同的缓存和思考用量规则。
         if let Some(cached) = crate::protocol::cache_read_tokens(usage) {
             self.usage.cache_read = Some(cached);
         }
@@ -2069,6 +2069,38 @@ mod tests {
         assert_eq!(cache_hit_rate(chat), Some(0.64), "640/1000");
     }
 
+    #[test]
+    fn verified_prompt_cache_counter_matches_stream_and_nonstream_usage() {
+        let value = serde_json::json!({"choices":[],"usage":{"prompt_tokens":4096,"prompt_cache_hit_tokens":3072,"prompt_cache_miss_tokens":1024,"completion_tokens":96}});
+        let usage = usage_breakdown(&value);
+        assert_eq!(usage.input, Some(4096));
+        assert_eq!(usage.cache_read, Some(3072));
+        assert_eq!(cache_hit_rate(usage), Some(0.75));
+        let mut stream = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut stream,
+            &[&format!("data: {value}\n\ndata: [DONE]\n\n")],
+        );
+        assert_eq!(stream.usage_breakdown(), usage);
+    }
+
+    #[test]
+    fn verified_prompt_cache_counters_outside_input_never_score_as_full_hits() {
+        let rate = |input, read, write| {
+            cache_hit_rate(UsageBreakdown {
+                input: Some(input),
+                cache_read: Some(read),
+                cache_write: Some(write),
+                ..Default::default()
+            })
+        };
+        assert_eq!(rate(4096, 4097, 0), None);
+        assert_eq!(rate(4096, 4096, 1), None);
+        assert_eq!(rate(u64::MAX, u64::MAX, 1), None);
+        assert_eq!(rate(4096, 4096, 0), Some(1.0));
+        assert_eq!(rate(4096, 0, 4096), Some(0.0));
+    }
+
     /// 缓存命中率的**分母口径必须与分子一致**（§9.4 第五维）。
     ///
     /// 三个协议对 `input` 的定义本来就不一样：
@@ -2077,8 +2109,7 @@ mod tests {
     ///   `absorb_anthropic_usage` 会把它加回来。
     ///
     /// 所以非流式的 `usage_breakdown` 也必须加，否则非流式 Anthropic 的
-    /// 命中率会是 `cache_read / 不含缓存的输入`——分母偏小，命中率被 clamp
-    /// 到 1.0，一个只命中三成的账号看起来像全命中。
+    /// 命中率分母偏小，可能高估缓存效果，甚至导致有效样本被错误排除。
     #[test]
     fn anthropic_cache_hit_uses_the_same_denominator_on_both_paths() {
         // 真实 Anthropic 形状：输入 100（不含缓存），缓存读 300、写 600。
