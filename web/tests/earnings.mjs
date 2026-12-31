@@ -24,7 +24,7 @@ export async function checkEarnings(page, base, directory) {
       ] });
     }
     const json = {
-      date, generated_at: stamp, retention_days: 30, sales_error: null,
+      date, generated_at: stamp, retention_days: 30, sales_error: null, directory_unavailable: false,
       groups: [
         group(11, "DeepSeek 主力", 3200, firstModelSales + 50), group(12, "通用对话", 800, 150),
         group(13, "创意生图", 120, 80), group(14, "视频生成", 21, 70),
@@ -33,7 +33,7 @@ export async function checkEarnings(page, base, directory) {
       costs: [
         cost(11, "旧分组名", "deepseek-pro", 2200, 160),
         cost(11, "旧分组名", "deepseek-flash", 1000, 40),
-        cost(null, "通用对话", "chat", 800, 124, 800, 1),
+        cost(12, "通用对话", "chat", 800, 124, 800, 1),
         cost(13, "创意生图", "image", 120, 88),
         cost(14, "视频生成", "video", 21, 55, 20),
         cost(15, "轻量推理", "lite", 136, 24),

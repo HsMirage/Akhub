@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use crate::config::TargetView;
 use crate::domain::{Group, Multiplier};
-use crate::downstream::{RequestPricingHint, Snapshot, convert_cost_to_usd};
+use crate::downstream::{
+    RequestPricingHint, Snapshot, convert_cost_to_usd, effective_upstream_billing_mode,
+};
 use crate::gateway::media::parse_i64_or_string;
 use crate::multiplier::probe::PriceBillingMode;
 use crate::routing::Candidate;
@@ -13,7 +15,9 @@ use crate::storage::store::RequestRecord;
 
 #[derive(Debug, Clone)]
 pub struct CostQuote {
+    /// 明确绑定的 ID 可直接归账。按名称推断的 ID 仅用于防止名称被其他分组复用。
     pub(crate) group_id: Option<i64>,
+    pub(crate) observed_group_id: Option<i64>,
     pub(crate) group_name: String,
     pub(crate) ambiguous_name: bool,
     pub(crate) requested_alias: Option<String>,
@@ -42,9 +46,10 @@ impl CostQuote {
         let downstream = snapshot.match_group(group).filter(|_| !ambiguous_name);
         Self {
             ambiguous_name,
-            group_id: group
-                .downstream_group_id
-                .or_else(|| downstream.map(|g| g.id).filter(|id| *id > 0)),
+            group_id: group.downstream_group_id,
+            observed_group_id: downstream
+                .map(|g| g.id)
+                .filter(|id| *id > 0 && group.downstream_group_id.is_none()),
             group_name: downstream
                 .map(|g| g.name.as_str())
                 .unwrap_or_else(|| group_name(group))
@@ -112,25 +117,30 @@ impl Price {
         let quote = &target.upstream_price;
         // 与价格门控和成本视图相同，按次、按张、按秒均为 1:1 记账单位。
         // 只有 Token 报价才做币种换算。
-        if target.base_call_price().is_none()
-            && !quote.has_any_call_price()
-            && !quote.has_any_video_price()
+        let mode = effective_upstream_billing_mode(target);
+        if mode == PriceBillingMode::Token
+            || (mode == PriceBillingMode::Unknown
+                && target.base_call_price().is_none()
+                && !quote.has_any_call_price()
+                && !quote.has_any_video_price())
         {
             return Self::tokens(target, multiplier, fx);
         }
         let hint = RequestPricingHint::from_delivery(body);
-        if let Some((_, call)) = target.effective_call_price_for_candidates(
-            multiplier,
-            hint.call_candidates_for(quote.billing_mode),
-        ) {
-            let n = if quote.billing_mode == PriceBillingMode::Image {
+        if mode != PriceBillingMode::Video
+            && let Some((_, call)) = target
+                .effective_call_price_for_candidates(multiplier, hint.call_candidates_for(mode))
+        {
+            let n = if mode == PriceBillingMode::Image {
                 image_count(body)?
             } else {
                 1
             };
             return Some(Self::Call(call.raw().checked_mul(n)?));
         }
-        if quote.billing_mode == PriceBillingMode::Video || quote.has_any_video_price() {
+        if mode == PriceBillingMode::Video
+            || (mode == PriceBillingMode::Unknown && quote.has_any_video_price())
+        {
             let seconds = parse_i64_or_string(
                 body.get("seconds")
                     .or_else(|| body.get("duration"))
@@ -152,8 +162,10 @@ impl Price {
         fx: Multiplier,
     ) -> Option<Self> {
         if !target.has_any_token_price()
-            || target.upstream_price.billing_mode.is_per_call()
-            || target.upstream_price.billing_mode == PriceBillingMode::Video
+            || !matches!(
+                effective_upstream_billing_mode(target),
+                PriceBillingMode::Token | PriceBillingMode::Unknown
+            )
         {
             return None;
         }

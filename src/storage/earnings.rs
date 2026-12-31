@@ -9,12 +9,15 @@ use serde::Serialize;
 use super::{Store, store::SUCCESS};
 use crate::config::RuntimeConfig;
 use crate::domain::Multiplier;
+use crate::downstream::effective_upstream_billing_mode;
 use crate::earnings::{Price, group_name};
 use crate::multiplier::probe::PriceBillingMode;
 
 #[derive(Serialize, Default, Debug)]
 pub(crate) struct ModelCost {
     pub group_id: Option<i64>,
+    #[serde(skip)]
+    pub observed_group_id: Option<i64>,
     pub group_name: String,
     pub ambiguous_name: bool,
     pub model: String,
@@ -29,6 +32,7 @@ struct Batch {
     local_id: String,
     model: String,
     group_id: Option<i64>,
+    observed_group_id: Option<i64>,
     group_name: Option<String>,
     ambiguous_name: bool,
     requests: i64,
@@ -56,7 +60,7 @@ impl Store {
         // 避免异常缓存量被其他请求抵消，或某笔缺少报价影响原本可计价的请求。
         let sql = format!(
             "SELECT r.group_id AS local_id, COALESCE(c.requested_alias, logical_model) AS model,
-                    c.downstream_group_id AS group_id, c.group_name, COALESCE(c.ambiguous_name, 0) AS ambiguous_name,
+                    c.downstream_group_id AS group_id, c.observed_group_id, c.group_name, COALESCE(c.ambiguous_name, 0) AS ambiguous_name,
                     COUNT(*) AS requests, COUNT(c.cost_nanos) AS priced,
                     COALESCE(SUM(c.cost_nanos), 0) AS cost_nanos,
                     CASE WHEN c.request_id IS NULL THEN target_id END AS target,
@@ -72,7 +76,7 @@ impl Store {
              WHERE started_at >= ? AND started_at < ? AND {SUCCESS}
                AND attempts > 0 AND selected_layer IS NOT NULL
                AND r.group_id IS NOT NULL AND logical_model <> '' AND account_id IS NOT NULL
-             GROUP BY r.group_id, model, c.downstream_group_id, c.group_name, c.ambiguous_name,
+             GROUP BY r.group_id, model, c.downstream_group_id, c.observed_group_id, c.group_name, c.ambiguous_name,
                       CASE WHEN c.request_id IS NULL THEN r.request_id END"
         );
         let targets: HashMap<_, _> = config
@@ -116,7 +120,9 @@ impl Store {
                     }
                     match row.call_price {
                         Some(unit)
-                            if t.upstream_price.billing_mode == PriceBillingMode::PerRequest =>
+                            if t.upstream_price.billing_mode == PriceBillingMode::PerRequest
+                                && effective_upstream_billing_mode(t)
+                                    == PriceBillingMode::PerRequest =>
                         {
                             Some(Price::Call(unit))
                         }
@@ -140,9 +146,16 @@ impl Store {
             }
             let name = name.unwrap_or_else(|| format!("已删除分组 · {}", row.local_id));
             let entry = result
-                .entry((id, name.clone(), row.model.clone(), row.ambiguous_name))
+                .entry((
+                    id,
+                    row.observed_group_id,
+                    name.clone(),
+                    row.model.clone(),
+                    row.ambiguous_name,
+                ))
                 .or_insert_with(|| ModelCost {
                     group_id: id,
+                    observed_group_id: row.observed_group_id,
                     group_name: name,
                     ambiguous_name: row.ambiguous_name,
                     model: row.model,

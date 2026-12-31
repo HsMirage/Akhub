@@ -1658,5 +1658,6 @@ export interface DailyReport {
   retention_days: number;
   groups: GroupSales[];
   sales_error: string | null;
+  directory_unavailable: boolean;
   costs: ModelCost[];
 }

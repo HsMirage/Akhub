@@ -20,10 +20,10 @@ function cost(id: number | null, name: string, amount: number): ModelCost {
 }
 
 const report: DailyReport = {
-  date: "2026-01-01", generated_at: 0, retention_days: 30, sales_error: null,
+  date: "2026-01-01", generated_at: 0, retention_days: 30, sales_error: null, directory_unavailable: false,
   groups: [sale(1, "改名后", 2, 0.3), sale(2, "免费", 1, 0), sale(3, "缺价", 1, 8), sale(4, "缺记录", 2, 6)],
   costs: [
-    cost(1, "改名前", 0.1), cost(1, "改名后", 0.2), cost(null, " 免费 ", 0.03),
+    cost(1, "改名前", 0.1), cost(1, "改名后", 0.2), cost(2, " 免费 ", 0.03),
     { ...cost(3, "缺价", 0), priced: 0 }, cost(4, "缺记录", 0.1),
   ],
 };
@@ -58,3 +58,11 @@ const duplicated = groupLines({
 });
 equal(duplicated.length, 2);
 equal(totals(duplicated, true).profit, null);
+
+// 即使当天只有一个同名分组有销量，目录读取失败时也不得按名称合账。
+const unverified = groupLines({
+  ...report, directory_unavailable: true, groups: [sale(7, "主力", 1, 1)], costs: [cost(null, "主力", 0.5)],
+});
+equal(unverified.length, 2);
+equal(totals(unverified, true).profit, null);
+equal(totals(unverified, true).cost, 500_000_000);

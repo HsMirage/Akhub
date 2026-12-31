@@ -178,6 +178,11 @@ function Ledger({ report }: { report: LoadedReport | null }) {
           <a href="#/settings?tab=downstream">前往设置</a>
         </div>
       )}
+      {report.directory_unavailable && (
+        <div role="alert" className="earn-notice">
+          无法核对完整分组名单。请检查 Sub2API 管理员令牌的分组读取权限。未绑定 ID 的成本单独显示，暂不计算毛利。
+        </div>
+      )}
       {report.retention_days === 0 && (
         <div className="earn-notice">请求记录保留天数为 0，新增请求不保存上游成本。</div>
       )}

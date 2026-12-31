@@ -1,5 +1,7 @@
 //! 管理员只读日报。Sub2API 只取所选自然日的汇总，不拉取用户、密钥或逐笔日志。
-//! 分组列表一次请求，展开时才请求相应模型，避免每次刷新遍历全站分组。
+//! 展开时才请求相应模型。仅存在未绑定 ID 的成本时，额外读取完整分组目录核实名称。
+
+use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -48,6 +50,7 @@ pub(super) struct Report {
     retention_days: u32,
     groups: Vec<GroupSales>,
     sales_error: Option<String>,
+    directory_unavailable: bool,
     costs: Vec<ModelCost>,
 }
 
@@ -111,6 +114,63 @@ async fn sales<T: DeserializeOwned>(
         .map_err(|_| invalid.into())
 }
 
+#[derive(Deserialize)]
+struct Directory {
+    code: i64,
+    data: Vec<DirectoryGroup>,
+}
+
+#[derive(Deserialize)]
+struct DirectoryGroup {
+    id: i64,
+    name: String,
+}
+
+/// 当日有销量的分组只是全集的子集，不能证明名称唯一。目录不可读时保留成本，
+/// 不将按名称识别的记录分配给任何销售行；显式绑定的 ID 不受影响。
+async fn resolve_group_names(
+    state: &SharedState,
+    cfg: &downstream::Config,
+    token: &str,
+    costs: &mut [ModelCost],
+) -> anyhow::Result<()> {
+    let matches_by_name = |row: &ModelCost| row.group_id.is_none() && !row.ambiguous_name;
+    if !costs.iter().any(matches_by_name) {
+        return Ok(());
+    }
+    let bytes = downstream::fetch_sub2api(
+        &state.upstream,
+        cfg,
+        Some(token),
+        "api/v1/admin/groups/all",
+        &[("include_inactive", "true")],
+    )
+    .await?;
+    let directory: Directory = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(directory.code == 0, "无法读取下游完整分组");
+    let mut names = HashMap::new();
+    for group in directory.data {
+        let key = group.name.trim().to_ascii_lowercase();
+        anyhow::ensure!(group.id > 0 && !key.is_empty(), "下游分组信息不完整");
+        names
+            .entry(key)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(group.id));
+    }
+    for row in costs.iter_mut().filter(|c| matches_by_name(c)) {
+        let name = row.group_name.trim().to_ascii_lowercase();
+        match names.get(&name).copied() {
+            Some(Some(id)) if row.observed_group_id.is_none_or(|original| original == id) => {
+                row.group_id = Some(id);
+            }
+            Some(None) => row.ambiguous_name = true,
+            // 该名称已消失，或已被其他 ID 复用，无法确认归属。
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn daily(
     State(state): State<SharedState>,
     _admin: Admin,
@@ -129,13 +189,21 @@ pub(super) async fn daily(
         Ok(rows) => (rows, None),
         Err(error) => (Vec::new(), Some(error)),
     };
+    let mut costs = costs.map_err(AdminError::internal)?;
+    let directory_unavailable = match token.as_deref() {
+        Some(token) if !groups.is_empty() => resolve_group_names(&state, &cfg, token, &mut costs)
+            .await
+            .is_err(),
+        _ => false,
+    };
     Ok(Json(Report {
         date: query.date,
         generated_at: now_unix(),
         retention_days: state.settings.get().retention_days,
         groups,
         sales_error,
-        costs: costs.map_err(AdminError::internal)?,
+        directory_unavailable,
+        costs,
     }))
 }
 

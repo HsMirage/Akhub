@@ -928,11 +928,13 @@ impl Store {
                 && record.selected_layer.is_some()
             {
                 sqlx::query(
-                    "INSERT INTO request_costs (request_id, downstream_group_id, group_name, ambiguous_name, requested_alias, cost_nanos)
-                     VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO request_costs (request_id, downstream_group_id, observed_group_id,
+                         group_name, ambiguous_name, requested_alias, cost_nanos)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&record.request_id)
                 .bind(quote.group_id)
+                .bind(quote.observed_group_id)
                 .bind(&quote.group_name)
                 .bind(quote.ambiguous_name)
                 .bind(&quote.requested_alias)

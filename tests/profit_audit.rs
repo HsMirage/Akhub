@@ -386,7 +386,21 @@ async fn daily_earnings_uses_sub2api_debits_and_freezes_prices_at_dispatch() {
             .contains("管理员令牌")
     );
 
+    let directory = std::sync::Arc::new(std::sync::Mutex::new(json!({
+        "code":0, "data":[{"id":7,"name":" 主力 "}]
+    })));
+    let responder = directory.clone();
     let mock = Router::new().route(
+        "/api/v1/admin/groups/all",
+        get(move |headers: HeaderMap, Query(q): Query<HashMap<String,String>>| {
+            let responder = responder.clone();
+            async move {
+                assert_eq!(headers["x-api-key"],"test-dashboard-key");
+                assert_eq!(q["include_inactive"],"true");
+                Json(responder.lock().unwrap().clone())
+            }
+        }),
+    ).route(
         "/api/v1/admin/dashboard/{kind}",
         get(
             |axum::extract::Path(kind): axum::extract::Path<String>,
@@ -493,9 +507,45 @@ async fn daily_earnings_uses_sub2api_debits_and_freezes_prices_at_dispatch() {
     assert!(!report.to_string().contains("test-dashboard-key"));
     assert_eq!(
         report["costs"],
-        json!([{"group_id":null,"group_name":"主力","ambiguous_name":false,"model":"demo",
+        json!([{"group_id":7,"group_name":"主力","ambiguous_name":false,"model":"demo",
         "requests":2,"priced":2,"reference":0,"cost_nanos":36000}])
     );
+    // 仅有一个分组产生销售，也要识别同名的未交易分组。无法取得目录时保留金额。
+    *directory.lock().unwrap() =
+        json!({"code":0,"data":[{"id":7,"name":"主力"},{"id":8,"name":" 主力 "}]});
+    let duplicate = read(&day).await;
+    assert!(duplicate["costs"][0]["group_id"].is_null());
+    assert_eq!(duplicate["costs"][0]["ambiguous_name"], true);
+    *directory.lock().unwrap() = json!({"code":403,"message":"not authorized"});
+    let unavailable = read(&day).await;
+    assert!(unavailable["costs"][0]["group_id"].is_null());
+    assert_eq!(unavailable["costs"][0]["cost_nanos"], 36000);
+    assert_eq!(unavailable["directory_unavailable"], true);
+    assert_eq!(unavailable["groups"][0]["actual_cost"], 1.25);
+
+    // 已明确绑定 ID 的记录不依赖目录权限。
+    sqlx::query("UPDATE request_costs SET downstream_group_id = 7")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let bound = read(&day).await;
+    assert_eq!(bound["directory_unavailable"], false);
+    assert_eq!(bound["costs"][0]["group_id"], 7);
+    sqlx::query("UPDATE request_costs SET downstream_group_id = NULL, observed_group_id = 9")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    *directory.lock().unwrap() = json!({"code":0, "data":[{"id":7,"name":"主力"}]});
+    let recycled = read(&day).await;
+    assert!(
+        recycled["costs"][0]["group_id"].is_null(),
+        "不能将已知原 ID 的成本计入复用名称的新分组"
+    );
+    sqlx::query("UPDATE request_costs SET observed_group_id = NULL")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
     let models = read(&model_url).await;
     assert_eq!(models[0]["actual_cost"], 1.25);
     let wrong_day = read(&format!("{url}?date=2026-01-04")).await;
@@ -516,6 +566,7 @@ async fn daily_earnings_uses_sub2api_debits_and_freezes_prices_at_dispatch() {
     old.started_at = start;
     store.insert_request_records(&[old.clone()]).await.unwrap();
     let revalued = read(&day).await;
+    assert_eq!(revalued["costs"][0]["group_id"], 7);
     assert_eq!(revalued["costs"][0]["reference"], 1);
     assert_eq!(revalued["costs"][0]["cost_nanos"], 198000);
     old.error_code = Some("client_gone".into());
@@ -682,7 +733,7 @@ async fn earnings_keeps_dispatch_group_and_fx_while_waiting_for_upstream() {
     assert_eq!(send().await.status(), 200);
     hub.state.recorder.flush().await;
     let costs: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT downstream_group_id, cost_nanos FROM request_costs ORDER BY downstream_group_id",
+        "SELECT observed_group_id, cost_nanos FROM request_costs ORDER BY observed_group_id",
     )
     .fetch_all(hub.state.store.pool())
     .await
@@ -852,4 +903,70 @@ async fn earnings_requires_an_explicit_id_when_group_names_collide() {
                 .unwrap();
         assert_eq!((id, ambiguous), (binding, binding.is_none()));
     }
+}
+
+#[tokio::test]
+async fn earnings_honors_manual_call_then_manual_token_over_retained_media_prices() {
+    let hub = common::spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    let target = wire_target(
+        &hub,
+        TargetSpec::new(
+            "手动报价",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "demo",
+            10,
+        ),
+    )
+    .await;
+    let store = &hub.state.store;
+    let mut row = store
+        .list_account_models(&target.account_id)
+        .await
+        .unwrap()
+        .remove(0);
+    row.manual_token_prices.input_per_mtok = Some(Multiplier::ONE);
+    row.manual_token_prices.output_per_mtok = Some(Multiplier::parse("4").unwrap());
+    for (mode, manual) in [
+        (PriceBillingMode::PerRequest, None),
+        (PriceBillingMode::Image, None),
+        (PriceBillingMode::Video, None),
+        (
+            PriceBillingMode::PerRequest,
+            Some(Multiplier::parse("0.25").unwrap()),
+        ),
+    ] {
+        row.manual_call_price = manual;
+        row.upstream_call_price = mode
+            .is_per_call()
+            .then_some(Multiplier::parse("0.1").unwrap());
+        row.upstream_price = ModelPriceQuote {
+            billing_mode: mode,
+            call_price: row.upstream_call_price,
+            video_per_sec: (mode == PriceBillingMode::Video).then_some(Multiplier::ONE),
+            ..Default::default()
+        };
+        store
+            .upsert_account_model(&target.account_id, &row)
+            .await
+            .unwrap();
+        hub.state.reload_config().await.unwrap();
+        let res = common::chat(
+            &hub,
+            json!({"model":"demo","messages":[{"role":"user","content":"test"}],
+            "n":2,"seconds":5}),
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+    }
+    hub.state.recorder.flush().await;
+    // 假上游每次返回 10 个输入、2 个输出，手动按量单价下每次 0.000018 美元。
+    let costs: Vec<i64> =
+        sqlx::query_scalar("SELECT cost_nanos FROM request_costs ORDER BY cost_nanos")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(costs, [18_000, 18_000, 18_000, 250_000_000]);
 }

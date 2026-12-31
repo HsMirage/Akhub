@@ -1633,7 +1633,7 @@ fn target_has_any_upstream_price(target: &TargetView) -> bool {
         || target.upstream_price.has_any_video_price()
 }
 
-fn effective_upstream_billing_mode(target: &TargetView) -> PriceBillingMode {
+pub(crate) fn effective_upstream_billing_mode(target: &TargetView) -> PriceBillingMode {
     if target.manual_call_price.is_some() {
         return PriceBillingMode::PerRequest;
     }

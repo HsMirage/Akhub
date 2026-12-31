@@ -20,6 +20,7 @@ function line(name: string, sales: GroupSales | ModelSales | undefined, costs: M
   const reference = costs.reduce((n, c) => n + c.reference, 0);
   const cost = priced ? costs.reduce((n, c) => n + c.cost_nanos, 0) : null;
   const issue = costs.some((c) => c.ambiguous_name) ? "分组重名"
+    : !sales && costs.some((c) => c.group_id === null) ? "未确认分组"
     : !sales ? "缺销售记录"
     : !requests ? "无上游记录"
     : priced < requests ? `缺 ${requests - priced} 笔成本`
@@ -32,25 +33,14 @@ function line(name: string, sales: GroupSales | ModelSales | undefined, costs: M
 
 export type EarningsLine = ReturnType<typeof line>;
 
-function normalized(name: string) {
-  return name.trim().toLowerCase();
-}
-
 export function groupLines(report: DailyReport) {
   const groups = new Map<string, { sales?: GroupSales; costs: ModelCost[] }>();
-  const names = new Map<string, string | null>();
-  // 明确绑定 ID 时一直按 ID 归账，不能把已删除分组的账算到同名新分组。
+  // 只有服务端核实过的 ID 可以合账，不能依据当天有销售额的分组猜测名称唯一。
   for (const sales of report.groups) {
-    const key = `id:${sales.group_id}`;
-    groups.set(key, { sales, costs: [] });
-    const name = normalized(sales.group_name);
-    if (!sales.deleted && name) names.set(name, names.has(name) ? null : key);
+    groups.set(`id:${sales.group_id}`, { sales, costs: [] });
   }
   for (const cost of report.costs) {
-    const name = normalized(cost.group_name);
-    const key = cost.group_id !== null ? `id:${cost.group_id}`
-      : cost.ambiguous_name ? `ambiguous:${name}`
-      : names.get(name) ?? `name:${name}`;
+    const key = cost.group_id !== null ? `id:${cost.group_id}` : `unmatched:${cost.group_name}`;
     const group = groups.get(key) ?? { costs: [] as ModelCost[] };
     group.costs.push(cost);
     groups.set(key, group);
