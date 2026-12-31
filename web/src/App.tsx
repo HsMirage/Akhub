@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react"
 import { api } from "./lib/api";
 import { useData, useNow, useRoute, useTheme } from "./lib/store";
 import { ROUTES, ROUTE_META, type Route } from "./routes";
-import { Button, Modal, Skeleton, ToastProvider, useToast } from "./components/ui";
+import { Button, Modal, Skeleton, ToastProvider, useDismissable, useToast } from "./components/ui";
 import {
   IconBook,
   IconGauge,
@@ -222,6 +222,19 @@ function Console({
   );
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLElement>(null);
+  useDismissable(menuOpen, () => setMenuOpen(false), menuRef);
+
+  // 宽屏恢复常驻侧栏，必须同时解除移动菜单的焦点和滚动限制。
+  useEffect(() => {
+    if (!menuOpen) return;
+    const narrow = window.matchMedia("(max-width: 860px)");
+    const close = () => setMenuOpen(false);
+    if (!narrow.matches) close();
+    narrow.addEventListener("change", close);
+    return () => narrow.removeEventListener("change", close);
+  }, [menuOpen]);
+
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
@@ -247,7 +260,10 @@ function Console({
 
   // 多标签页并发编辑：后端返回 config_conflict 时给出明确的"重新加载"路径。
   useEffect(() => {
-    const onConflict = () => setConflictOpen(true);
+    const onConflict = () => {
+      setMenuOpen(false);
+      setConflictOpen(true);
+    };
     window.addEventListener("akhub-config-conflict", onConflict);
     return () => window.removeEventListener("akhub-config-conflict", onConflict);
   }, []);
@@ -272,6 +288,7 @@ function Console({
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        setMenuOpen(false);
         setPaletteOpen((current) => !current);
       }
     };
@@ -355,7 +372,14 @@ function Console({
           onClick={() => setMenuOpen(false)}
         />
       )}
-      <aside className={`sidebar${menuOpen ? " is-open" : ""}`}>
+      <aside
+        id="navigation"
+        ref={menuRef}
+        className={`sidebar${menuOpen ? " is-open" : ""}`}
+        role={menuOpen ? "dialog" : undefined}
+        aria-modal={menuOpen || undefined}
+        aria-label="导航"
+      >
         <div className="brand">
           <div className="brand-mark">A</div>
           <div>
@@ -363,7 +387,10 @@ function Console({
             <button
               type="button"
               className={`brand-version${updateStatus?.has_update ? " has-update" : ""}`}
-              onClick={() => setVersionOpen(true)}
+              onClick={() => {
+                setMenuOpen(false);
+                setVersionOpen(true);
+              }}
               aria-label="版本与更新"
               title={
                 updateStatus?.has_update
@@ -400,7 +427,10 @@ function Console({
                     aria-current={route === item ? "page" : undefined}
                     onMouseEnter={() => prefetchRoute(item)}
                     onFocus={() => prefetchRoute(item)}
-                    onClick={() => navigate(item)}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      navigate(item);
+                    }}
                   >
                     {icon}
                     {ROUTE_META[item].title}
@@ -444,7 +474,10 @@ function Console({
             <span className="repo-link-mark" aria-hidden="true">↗</span>
             GitHub 仓库
           </a>
-          <button className="nav-item" onClick={() => setGlossaryOpen(true)}>
+          <button className="nav-item" onClick={() => {
+            setMenuOpen(false);
+            setGlossaryOpen(true);
+          }}>
             <IconBook />
             术语表
           </button>
@@ -465,8 +498,12 @@ function Console({
             type="button"
             className="hamburger mobile-only"
             aria-label="打开导航"
+            aria-controls="navigation"
             aria-expanded={menuOpen}
-            onClick={() => setMenuOpen(true)}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setMenuOpen(true);
+            }}
           >
             <IconMenu />
           </button>

@@ -6863,7 +6863,7 @@ async fn classify_upstream_error(
         && prepared.endpoint.protocol() == Protocol::OpenAiResponses
         && full_message
             .as_deref()
-            .is_some_and(requires_client_context_rebuild)
+            .is_some_and(crate::gateway::error::requires_client_context_rebuild)
     {
         return Err(AttemptFailure::Terminal {
             error: GatewayError::new(ErrorCode::SessionUnroutable, "上游要求客户端重建会话")
@@ -7511,13 +7511,6 @@ fn is_upstream_audio_or_modality_unsupported(message: &str) -> bool {
     UNSUPPORTED_PATTERNS
         .iter()
         .any(|needle| lower.contains(needle))
-}
-
-fn requires_client_context_rebuild(message: &str) -> bool {
-    let lower = message.trim().to_ascii_lowercase();
-    let text = lower.strip_prefix("the ").unwrap_or(&lower);
-    text.starts_with("upstream could not validate ")
-        && text.contains("rebuild the conversation context in the client")
 }
 
 fn is_opaque_rejection(status: StatusCode, message: &str) -> bool {

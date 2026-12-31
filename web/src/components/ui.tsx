@@ -243,7 +243,7 @@ let unlockedOverflow = "";
  * 焦点管理是弹层最基本的可用性要求：少了它，键盘用户 Tab 会穿到遮罩后面，
  * 关闭后又要从页面顶部重新找触发按钮。
  */
-function useDismissable(
+export function useDismissable(
   open: boolean,
   onClose: () => void,
   container: React.RefObject<HTMLElement | null>,

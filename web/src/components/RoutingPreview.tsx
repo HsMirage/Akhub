@@ -24,8 +24,19 @@ function History({ traffic, accounts }: {
   const [accountsOpen, setAccountsOpen] = useState(false);
   if (!traffic) return null;
   const { summary: s, cache_price: price } = traffic;
+  const limit = traffic.capped && "仅统计最近两万条。";
+  if (!traffic.requests) {
+    return <p className="settings-note" role="status">这段时间没有请求记录，可扩大时间范围。</p>;
+  }
+  if (!traffic.dispatched) {
+    return <p className="settings-note" role="status">
+      有 {traffic.requests.toLocaleString()} 条记录，未参与调度。请在请求记录中区分投递前拒绝和直连查询。{limit}
+    </p>;
+  }
   if (!s.final_success) {
-    return <p className="settings-note">这段时间内没有可比较的成功调度。可扩大时间范围。{traffic.capped && "仅统计最近两万条。"}</p>;
+    return <div className="callout callout-warn" role="status">
+      {traffic.dispatched.toLocaleString()} 次调度均未记录成功结果。请先在请求记录中检查线路报错或客户端断开，再比较权重。{limit}
+    </div>;
   }
   const rows = traffic.accounts.filter((a) => a.final_success > 0)
     .sort((a, b) => b.final_success - a.final_success);
@@ -33,7 +44,7 @@ function History({ traffic, accounts }: {
     <section className="traffic-history" aria-label="历史缓存与输出">
       <div className="traffic-heading">
         <strong>缓存与输出</strong>
-        <span>{s.final_success.toLocaleString()} 次成功{traffic.capped && " · 仅最近两万条"}</span>
+        <span>{traffic.dispatched.toLocaleString()} 次调度 · {s.final_success.toLocaleString()} 次成功{traffic.capped && " · 仅最近两万条"}</span>
       </div>
       <dl className="traffic-readings">
         <div><dt>缓存读占比</dt><dd>{measured(s.cache_hit)}</dd><small>{s.cache_samples} 次上报</small></div>
@@ -55,9 +66,12 @@ function History({ traffic, accounts }: {
       ) : (
         <p className="traffic-sub">{!s.cache_samples ? "没有有效的缓存读用量。" : traffic.per_call_success ? "包含按次计费的请求。" : "缺少可核对的同名模型售价或用量。"}暂不估算缓存读价差。</p>
       )}
-      <details className="traffic-accounts" open={accountsOpen}
-        onToggle={(e) => setAccountsOpen(e.currentTarget.open)}>
-        <summary>查看最终成功账号与统计口径</summary>
+      <details className="traffic-accounts" open={accountsOpen}>
+        <summary onClick={(event) => {
+          // 浏览器的 toggle 事件可能晚于下一次选择范围，先记下本次展开状态。
+          event.preventDefault();
+          setAccountsOpen((open) => !open);
+        }}>查看最终成功账号与统计口径</summary>
         <table className="traffic-table">
           <thead><tr><th>账号</th><th>成功</th><th>缓存读</th><th>持续输出</th><th>完成</th></tr></thead>
           <tbody>{rows.map((a) => (
@@ -78,6 +92,39 @@ function History({ traffic, accounts }: {
   );
 }
 
+type PreviewQuery<T> = (signal: AbortSignal) => Promise<T>;
+
+// 展示时核对请求本身。只在 effect 里清空旧值，会让新范围短暂显示上一轮的费用或份额。
+function usePreviewQuery<T>(query: PreviewQuery<T> | null, delay = 0) {
+  const [response, setResponse] = useState<{
+    query: PreviewQuery<T>;
+    data?: T;
+    error?: string;
+  }>();
+  useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const read = () => {
+      void query(signal).then((data) => {
+        if (!signal.aborted) setResponse({ query, data });
+      }).catch((cause: unknown) => {
+        if (!signal.aborted) {
+          const error = cause instanceof Error && cause.message ? cause.message : "无法加载分流预览";
+          setResponse({ query, error });
+        }
+      });
+    };
+    const timer = delay ? window.setTimeout(read, delay) : undefined;
+    if (!delay) read();
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, delay]);
+  return response?.query === query ? response : undefined;
+}
+
 export function RoutingPreview({ group, data, weights }: {
   group: Group;
   data: Data;
@@ -87,10 +134,6 @@ export function RoutingPreview({ group, data, weights }: {
   const [minutes, setMinutes] = useState(60);
   const [choice, setChoice] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const [traffic, setTraffic] = useState<ModelTraffic | null>(null);
-  const [trafficError, setTrafficError] = useState("");
-  const [result, setResult] = useState<RoutingProjection | null>(null);
-  const [error, setError] = useState("");
   const models = useMemo(() => data.models
     .filter((m) => m.group_id === group.id && m.enabled)
     .sort((a, b) => Number(b.listed) - Number(a.listed) || b.dispatch_targets - a.dispatch_targets || a.name.localeCompare(b.name)),
@@ -100,35 +143,20 @@ export function RoutingPreview({ group, data, weights }: {
 
   // 调整权重时只重算分配，历史流量不必随每次按键重新读库。
   const enabled = data.settings.retention_days !== 0;
-  useEffect(() => {
-    setTraffic(null);
-    setTrafficError("");
-    if (!expanded || !model || !enabled) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void api.modelTraffic(group.id, model, minutes, signal).then((x) => {
-      if (!signal.aborted) setTraffic(x);
-    }).catch(() => {
-      if (!signal.aborted) setTrafficError("暂时读不到历史流量，可重新计算。");
-    });
-    return () => controller.abort();
-  }, [group.id, model, minutes, expanded, enabled, refresh]);
-
-  useEffect(() => {
-    setResult(null);
-    setError("");
-    if (!expanded || !model || !weights) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    const timer = window.setTimeout(() => {
-      void api.routingPreview(group.id, model, weights, signal).then((v) => {
-        if (!signal.aborted) setResult(v);
-      }).catch((cause: unknown) => {
-        if (!signal.aborted) setError(cause instanceof Error ? cause.message : "无法加载分流预览");
-      });
-    }, 220);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [group.id, expanded, model, weights, refresh]);
+  const trafficQuery = useMemo<PreviewQuery<ModelTraffic> | null>(
+    () => expanded && model && enabled ? (signal) => api.modelTraffic(group.id, model, minutes, signal) : null,
+    [group.id, model, minutes, expanded, enabled, refresh],
+  );
+  const projectionQuery = useMemo<PreviewQuery<RoutingProjection> | null>(
+    () => expanded && model && weights ? (signal) => api.routingPreview(group.id, model, weights, signal) : null,
+    [group.id, expanded, model, weights, refresh],
+  );
+  const history = usePreviewQuery(trafficQuery);
+  const traffic = history?.data ?? null;
+  const trafficError = history?.error ? "暂时读不到历史流量，可重新计算。" : "";
+  const projection = usePreviewQuery(projectionQuery, 220);
+  const result = projection?.data;
+  const error = projection?.error;
 
   return (
     <details className="routing-preview" onToggle={(e) => {
