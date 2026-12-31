@@ -1299,6 +1299,18 @@ impl StreamAccounting {
         })
     }
 
+    /// Chat 转 Messages 时，真实用量可能已经到达，但没有收到正常的流结束信号。
+    /// 仅补齐尚未交付的计数，不把中断改为成功，也不改变是否已经输出的判定。
+    pub(super) fn recover_chat_finish_usage(&mut self, usage: crate::protocol::canonical::Usage) {
+        self.usage = UsageBreakdown {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            reasoning: usage.reasoning,
+        };
+    }
+
     /// 输出 Token，供吞吐评分使用。
     /// 完整的 Token 细分，写进请求记录（§11.6）。
     pub fn usage_breakdown(&self) -> UsageBreakdown {
@@ -1515,8 +1527,8 @@ impl StreamAccounting {
             self.usage.output = Some(output);
         }
         // 使用与非流式解析相同的缓存和思考用量规则。
-        if let Some(cached) = crate::protocol::cache_read_tokens(usage) {
-            self.usage.cache_read = Some(cached);
+        if crate::protocol::reports_cache_read(usage) {
+            self.usage.cache_read = crate::protocol::cache_read_tokens(usage);
         }
         if let Some(reasoning) = crate::protocol::reasoning_tokens(usage) {
             self.usage.reasoning = Some(reasoning);
@@ -2070,6 +2082,46 @@ mod tests {
         assert_eq!(chat.cache_read, Some(640));
         assert_eq!(chat.reasoning, Some(16));
         assert_eq!(cache_hit_rate(chat), Some(0.64), "640/1000");
+    }
+
+    #[test]
+    fn invalid_cache_updates_clear_previous_hits_but_missing_counters_do_not() {
+        let initial = serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":8,"prompt_cache_miss_tokens":0});
+        for (counter, expected) in [
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":9}}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":8,"prompt_cache_miss_tokens":1}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_miss_tokens":1}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":"invalid"}}),
+                None,
+            ),
+            (serde_json::json!({"completion_tokens":20}), Some(8)),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8}),
+                Some(0),
+            ),
+        ] {
+            let mut accounting = StreamAccounting::new(Protocol::OpenAiChat);
+            let pair = [&initial, &counter].map(|usage| {
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices":[],"usage":usage})
+                )
+            });
+            feed_all(&mut accounting, &[&pair[0], &pair[1], "data: [DONE]\n\n"]);
+            let observed = accounting.usage_breakdown();
+            assert_eq!(observed.cache_read, expected);
+            assert_eq!(cache_hit_rate(observed), expected.map(|v| v as f64 / 8.0));
+        }
     }
 
     #[test]

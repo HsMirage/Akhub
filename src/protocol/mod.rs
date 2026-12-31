@@ -70,12 +70,32 @@ pub fn cache_read_tokens(usage: &Value) -> Option<u64> {
         .iter()
         .find_map(|parent| usage.get(*parent)?.get("cached_tokens")?.as_u64())
     {
+        if let Some(input) = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            && read > input
+        {
+            return None;
+        }
         return Some(read);
     }
     let hit = usage.get("prompt_cache_hit_tokens")?.as_u64()?;
     let miss = usage.get("prompt_cache_miss_tokens")?.as_u64()?;
     let total = usage.get("prompt_tokens")?.as_u64()?;
     (hit.checked_add(miss)? == total).then_some(hit)
+}
+
+/// 缺字段表示这帧没有更新缓存读量，显式给出的错误计数则必须撤销此前的读量。
+pub(crate) fn reports_cache_read(usage: &Value) -> bool {
+    usage.get("prompt_cache_hit_tokens").is_some()
+        || usage.get("prompt_cache_miss_tokens").is_some()
+        || CACHE_TOKEN_PARENTS.iter().any(|key| {
+            usage
+                .get(*key)
+                .and_then(|detail| detail.get("cached_tokens"))
+                .is_some()
+        })
 }
 
 /// 从一份 `usage` 对象里读出思考 Token，两种 OpenAI 形状都认（§11.6）。
@@ -211,6 +231,14 @@ impl StreamParser {
     /// 取走并清空解析阶段记录的能力降级，交给请求记录与响应头（§14.8）。
     pub fn take_degraded(&mut self) -> Vec<&'static str> {
         std::mem::take(&mut self.degraded)
+    }
+
+    /// Chat 的停止原因与用量同帧时，允许结算器在转换尚未交付收尾帧前取回真值。
+    pub(crate) fn chat_finish_usage(&self) -> Option<canonical::Usage> {
+        match &self.inner {
+            Inner::Chat(parser) if !self.done => parser.finish_usage(),
+            _ => None,
+        }
     }
 
     /// 记一次"这个东西跨协议表达不了，只能丢"。
@@ -975,6 +1003,22 @@ mod tests {
         out.iter()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .collect()
+    }
+
+    #[test]
+    fn inconsistent_cache_is_also_cleared_in_translated_replies() {
+        let raw = concat!(
+            "data: {\"id\":\"id\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":8,\"prompt_cache_hit_tokens\":8,\"prompt_cache_miss_tokens\":0}}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"prompt_cache_hit_tokens\":8,\"prompt_cache_miss_tokens\":1}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let text = pipe(Protocol::OpenAiChat, target, raw);
+            assert!(!text.contains("cached_tokens") && !text.contains("cache_read_input_tokens"));
+            assert!(text.contains(r#""input_tokens":8"#));
+            assert!(text.contains(r#""output_tokens":2"#));
+        }
     }
 
     #[test]

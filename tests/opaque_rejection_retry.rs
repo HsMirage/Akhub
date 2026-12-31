@@ -1418,3 +1418,30 @@ async fn stream_only_notice_never_replays_unrelated_or_metered_rejections() {
     }
     assert_eq!((a.requests(), b.requests()), (7, 0));
 }
+
+#[tokio::test]
+async fn explicit_parameters_and_limits_do_not_arm_model_outage_holds() {
+    for body in [
+        json!({"error":{"message":"模型服务暂时异常","code":"invalid_parameter","param":"temperature"}}),
+        json!({"error":{"message":"模型服务暂时异常","type":"rate_limit_error"}}),
+        json!({"error":{"message":"模型服务暂时异常","code":"rate_limit_exceeded"}}),
+        json!({"error":{"message":UNAVAILABLE,"code":"gateway_concurrency_limit"}}),
+    ] {
+        let (hub, a, b, _) = model_unavailable_lab().await;
+        let reject = Behavior::Json(400, body);
+        a.fallback(reject.clone());
+        b.fallback(reject);
+        for _ in 0..6 {
+            assert_eq!(named_model_chat(&hub).await.status(), 503);
+        }
+        advance_outage_clock(11).await;
+        for _ in 0..2 {
+            assert_eq!(named_model_chat(&hub).await.status(), 503);
+        }
+        assert_eq!((a.requests(), b.requests()), (8, 8));
+        a.fallback(Behavior::Ok);
+        b.fallback(Behavior::Ok);
+        assert_eq!(named_model_chat(&hub).await.status(), 200);
+        assert_eq!(a.requests() + b.requests(), 17);
+    }
+}

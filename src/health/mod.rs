@@ -834,7 +834,7 @@ impl KeyState {
 }
 
 /// 仅对相同入口和可尝试的上游端点组合做短暂限频。另一种请求可能允许协议转换。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ProbeRoute {
     downstream: Endpoint,
     upstream: [Option<Endpoint>; MAX_ENDPOINTS_PER_TARGET],
@@ -1209,7 +1209,7 @@ impl Admission {
         if !self.bypassed_target_circuit || self.shared_key {
             return Ok(());
         }
-        let (delay, reason) = {
+        let reason = {
             let circuit = crate::sync::lock(&self.target.circuit);
             if circuit.generation != self.target_generation {
                 return Ok(());
@@ -1221,9 +1221,9 @@ impl Admission {
                 return Err((until, ProbeDelay::ServiceUnavailable));
             }
             if circuit.structural {
-                (ALL_COOLING_PROBE_INTERVAL, ProbeDelay::RejectedRoute)
-            } else if allow_outage_delay && circuit.outage_generation == Some(circuit.generation) {
-                (COOLDOWN_BASE, ProbeDelay::ModelOutage)
+                ProbeDelay::RejectedRoute
+            } else if allow_outage_delay && circuit.model_outage {
+                ProbeDelay::ModelOutage
             } else {
                 return Ok(());
             }
@@ -1241,13 +1241,10 @@ impl Admission {
         let Some(until) = circuit.cooldown_until.filter(|&until| until > now) else {
             return Ok(());
         };
-        if let Some((rejected, at)) = circuit.rejected_fallback
-            && rejected == route
+        if let Some(&retry_at) = circuit.rejected_fallbacks.get(&route)
+            && retry_at > now
         {
-            let retry_at = (at + delay).min(until);
-            if retry_at > now {
-                return Err((retry_at, reason));
-            }
+            return Err((retry_at.min(until), reason));
         }
         self.probe_route = Some(route);
         Ok(())
@@ -1492,10 +1489,10 @@ impl Admission {
                     let outage = outcome == Outcome::ModelOutage;
                     if self.emergency_probe || self.bypassed_target_circuit {
                         if outage
-                            && circuit.outage_generation == Some(circuit.generation)
+                            && circuit.model_outage
                             && let Some(route) = self.probe_route
                         {
-                            circuit.rejected_fallback = Some((route, now));
+                            circuit.delay_route(route, now, COOLDOWN_BASE);
                         }
                         circuit.undo_half_open(self.half_open);
                     } else {
@@ -1506,8 +1503,7 @@ impl Admission {
                             && circuit.level >= 2
                             && !circuit.structural
                         {
-                            circuit.outage_generation = Some(circuit.generation);
-                            circuit.rejected_fallback = None;
+                            circuit.model_outage = true;
                         }
                     }
                 }
@@ -1522,7 +1518,7 @@ impl Admission {
                         && matches!(upstream_status, Some(404 | 405))
                         && circuit.structural
                     {
-                        circuit.rejected_fallback = Some((route, now));
+                        circuit.delay_route(route, now, ALL_COOLING_PROBE_INTERVAL);
                     }
                     if self.emergency_probe || self.bypassed_target_circuit {
                         circuit.undo_half_open(self.half_open);
@@ -2141,9 +2137,9 @@ struct Circuit {
     /// 当前是否处于结构性故障冷却（退避阶梯 60s..3600s）。
     structural: bool,
     /// 只在本轮冷却由明确的模型服务故障触发时生效。重置或下一轮冷却会改变代号。
-    outage_generation: Option<u64>,
-    /// 仅保留本轮冷却内最近一次被拒绝的兜底路由。
-    rejected_fallback: Option<(ProbeRoute, Instant)>,
+    model_outage: bool,
+    /// 一条路由只存一个到期时间，同一目标的其他入口仍可独立试探。
+    rejected_fallbacks: HashMap<ProbeRoute, Instant>,
     half_open_taken: bool,
     /// 当前这段冷却是不是上游 429 + `Retry-After` 造成的。
     rate_limited: bool,
@@ -2167,8 +2163,8 @@ impl Default for Circuit {
             last_emergency_probe: None,
             level: 0,
             structural: false,
-            outage_generation: None,
-            rejected_fallback: None,
+            model_outage: false,
+            rejected_fallbacks: HashMap::new(),
             half_open_taken: false,
             rate_limited: false,
             generation: 0,
@@ -2185,6 +2181,26 @@ impl Default for Circuit {
 }
 
 impl Circuit {
+    fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.rejected_fallbacks.clear();
+        self.model_outage = false;
+    }
+
+    fn delay_route(&mut self, route: ProbeRoute, now: Instant, delay: Duration) {
+        let Some(until) = self.cooldown_until.filter(|&t| t > now) else {
+            return;
+        };
+        // 上限覆盖每个推理入口及其可转换端点组合（含空位）。键不包含任何自由文本。
+        const N: usize = Endpoint::INFERENCE.len();
+        const LIMIT: usize = N * (N + 1).pow(MAX_ENDPOINTS_PER_TARGET as u32);
+        self.rejected_fallbacks.retain(|_, expires| *expires > now);
+        if self.rejected_fallbacks.len() < LIMIT || self.rejected_fallbacks.contains_key(&route) {
+            self.rejected_fallbacks
+                .insert(route, (now + delay).min(until));
+        }
+    }
+
     fn note_diag(&mut self, error_code: Option<&str>, upstream_status: Option<u16>, now_unix: i64) {
         if error_code.is_some() || upstream_status.is_some() {
             if let Some(code) = error_code {
@@ -2320,8 +2336,8 @@ impl Circuit {
     }
 
     fn on_success(&mut self, now: Instant) {
-        self.outage_generation = None;
-        self.rejected_fallback = None;
+        self.model_outage = false;
+        self.rejected_fallbacks.clear();
         self.service_retry_until = None;
         self.totals.try_consume(1, f64::INFINITY, now);
         self.consecutive = 0;
@@ -2355,7 +2371,7 @@ impl Circuit {
         self.half_open_taken = false;
         self.rate_limited = false;
         self.structural = false;
-        self.generation = self.generation.wrapping_add(1);
+        self.advance_generation();
     }
 
     /// 上游 429 带了 `Retry-After`：按它冷却，并记下这段冷却只是"忙"。
@@ -2391,7 +2407,7 @@ impl Circuit {
             self.cooldown_started_at = Some(now);
             self.last_emergency_probe = None;
             self.rate_limited = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
             return;
         }
 
@@ -2407,7 +2423,7 @@ impl Circuit {
             self.consecutive = 0;
             self.rate_limited = false;
             self.structural = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
         }
     }
 
@@ -2415,7 +2431,6 @@ impl Circuit {
     /// 2 次连续失败即触发长退避（60s -> 180s -> 540s -> 1620s -> 3600s），
     /// 避免永久坏目标以 5 分钟一次的频率反复打扰真实用户首跳。
     fn on_structural_fault(&mut self, now: Instant) {
-        self.rejected_fallback = None;
         self.totals.try_consume(1, f64::INFINITY, now);
         self.failures.try_consume(1, f64::INFINITY, now);
         self.consecutive = self.consecutive.saturating_add(1);
@@ -2429,7 +2444,7 @@ impl Circuit {
             self.cooldown_started_at = Some(now);
             self.last_emergency_probe = None;
             self.rate_limited = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
             return;
         }
 
@@ -2442,7 +2457,7 @@ impl Circuit {
             self.consecutive = 0;
             self.consecutive_structural = 0;
             self.rate_limited = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
         }
     }
 
@@ -2460,7 +2475,7 @@ impl Circuit {
             self.cooldown_started_at = Some(now);
             self.last_emergency_probe = None;
             self.rate_limited = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
             return;
         }
 
@@ -2478,7 +2493,7 @@ impl Circuit {
             self.consecutive_timeouts = 0;
             self.rate_limited = false;
             self.structural = false;
-            self.generation = self.generation.wrapping_add(1);
+            self.advance_generation();
         }
     }
 
@@ -3833,6 +3848,65 @@ mod tests {
         assert!(trial.is_half_open());
         trial.settle(Outcome::Success, None);
         assert_eq!(registry.check(c, Limits::default()), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_fallback_routes_keep_independent_wait_times() {
+        let registry = Registry::new();
+        let c = caller("acc", "model");
+        let normal = || registry.try_admit(c, Limits::default(), 0).unwrap();
+        let probe = || {
+            registry
+                .try_admit_fallback_probe(c, Limits::default(), 0)
+                .unwrap()
+        };
+        let a = Endpoint::ChatCompletions;
+        let b = Endpoint::Responses;
+        for _ in 0..CONSECUTIVE_TRIP {
+            normal().settle(Outcome::ModelOutage, None);
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+        normal().settle(Outcome::ModelOutage, None);
+        let start = Instant::now();
+        for endpoint in [a, b] {
+            let mut first = probe();
+            first
+                .check_fallback_route(endpoint, true, || [Some(endpoint), None])
+                .unwrap();
+            first.settle_with_diag(
+                Outcome::ModelOutage,
+                None,
+                Some("upstream_exhausted"),
+                Some(400),
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        for (endpoint, seconds) in [(a, 5), (b, 6)] {
+            let mut held = probe();
+            assert_eq!(
+                held.check_fallback_route(endpoint, true, || [Some(endpoint), None]),
+                Err((
+                    start + Duration::from_secs(seconds),
+                    ProbeDelay::ModelOutage
+                ))
+            );
+            held.cancel_before_upstream();
+        }
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let mut still_held = probe();
+        assert!(
+            still_held
+                .check_fallback_route(b, true, || [Some(b), None])
+                .is_err()
+        );
+        still_held.cancel_before_upstream();
+        let mut clear = probe();
+        clear
+            .check_fallback_route(a, true, || [Some(a), None])
+            .unwrap();
+        clear.settle(Outcome::Success, None);
+        assert_eq!(registry.check(c, Limits::default()), Ok(()));
+        assert_eq!(registry.target("model").inflight(), 0);
     }
 
     #[tokio::test(start_paused = true)]

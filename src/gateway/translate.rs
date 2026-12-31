@@ -70,7 +70,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         mut response,
         responses_id,
         request_id,
-        degraded,
+        report,
         redactor,
         idle_timeout,
     } = request;
@@ -131,12 +131,10 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 });
             }
             let mut committed = false;
-            for event in parser.push(&frame) {
+            for event in parse_recorded(&mut parser, &frame, &report) {
                 committed |= event.is_semantic();
                 prefix.extend(emitter.push(&event));
             }
-            // 解析阶段丢掉的东西要立刻收进 sink，不能等流结束（§14.8）。
-            drain_degraded(&mut parser, &degraded);
             if committed {
                 // 同一块里还没处理的帧必须一起交出去，否则它们连同上游已经
                 // 生成的内容一起消失。
@@ -145,7 +143,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     first_token: started.elapsed(),
                     body: continue_stream(StreamPlumbing {
                         prefix,
-                        degraded,
+                        report,
                         pending,
                         reader,
                         parser,
@@ -164,7 +162,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 first_token: started.elapsed(),
                 body: continue_stream(StreamPlumbing {
                     prefix,
-                    degraded,
+                    report,
                     pending: Vec::new(),
                     reader,
                     parser,
@@ -186,7 +184,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
 struct StreamPlumbing<'a> {
     redactor: crate::security::redact::ErrorRedactor,
     prefix: Vec<Bytes>,
-    degraded: DegradationSink,
+    report: TranslationReport,
     /// 提交那一刻还留在同一块字节里、尚未处理的帧。
     pending: Vec<sse::Frame>,
     reader: sse::FrameReader,
@@ -217,22 +215,20 @@ pub struct StreamRequest<'a> {
     pub responses_id: Option<String>,
     /// 网关请求 ID，写进流内错误帧（§18.2）。
     pub request_id: &'a str,
-    /// 解析阶段的能力降级收集器（§14.8）。
-    pub degraded: DegradationSink,
+    /// 将转换期间的降级及停止帧用量交给结算。
+    pub report: TranslationReport,
     /// 首字前单块上游读取的空闲超时；超时返回可切换的 `UpstreamTimeout`。
     pub idle_timeout: Option<Duration>,
 }
 
-/// 共享的"这次流丢了什么能力"收集器（§14.8）。
-///
-/// 解析器在流的中途才会发现丢东西（例如 Anthropic 的签名增量出现在思考块
-/// 末尾），而请求记录要到流结束才写，两边必须共享同一个位置。
-pub type DegradationSink = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
-
-/// 新建一个收集器。
-pub fn degradation_sink() -> DegradationSink {
-    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+/// 转换与结算共享的少量元数据，不保存响应正文。
+#[derive(Debug, Default)]
+pub struct StreamNotes {
+    pub(super) degraded: Vec<String>,
+    pub(super) chat_finish_usage: Option<protocol::canonical::Usage>,
 }
+
+pub type TranslationReport = std::sync::Arc<std::sync::Mutex<StreamNotes>>;
 
 /// 从跨协议转换帧里识别错误（含通用 error 事件与 Responses `response.failed` /
 /// `response.error` / `response.status == "failed"`），并按完整 JSON payload 分类错误码。
@@ -268,27 +264,38 @@ fn frame_error_classified(frame: &sse::Frame) -> Option<(ErrorCode, String)> {
     Some((code, message))
 }
 
-/// 把解析器刚记下的降级搬进共享收集器。
-fn drain_degraded(parser: &mut protocol::StreamParser, sink: &DegradationSink) {
+/// 在向下游交付内容前保存结算依据，避免中途断开时丢失已解析的元数据。
+/// 只有发生降级或已收到停止帧的实际用量时才加锁。
+fn parse_recorded(
+    parser: &mut protocol::StreamParser,
+    frame: &sse::Frame,
+    report: &TranslationReport,
+) -> Vec<protocol::canonical::Event> {
+    let events = parser.push(frame);
     let taken = parser.take_degraded();
-    if taken.is_empty() {
-        return;
+    let usage = parser.chat_finish_usage();
+    if taken.is_empty() && usage.is_none() {
+        return events;
     }
-    if let Ok(mut sink) = sink.lock() {
+    if let Ok(mut notes) = report.lock() {
         for capability in taken {
             let name = capability.to_string();
-            if !sink.contains(&name) {
-                sink.push(name);
+            if !notes.degraded.contains(&name) {
+                notes.degraded.push(name);
             }
         }
+        if let Some(actual) = usage {
+            notes.chat_finish_usage = Some(actual);
+        }
     }
+    events
 }
 
 /// 提交之后继续消费上游，把剩余事件转换给下游。
 fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
     let StreamPlumbing {
         prefix,
-        degraded,
+        report,
         pending,
         mut reader,
         mut parser,
@@ -313,12 +320,11 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
                 ));
                 return;
             }
-            for event in parser.push(&frame) {
+            for event in parse_recorded(&mut parser,&frame,&report) {
                 for bytes in emitter.push(&event) {
                     yield Ok(bytes);
                 }
             }
-            drain_degraded(&mut parser, &degraded);
         }
 
         let mut upstream = response.bytes_stream();
@@ -341,12 +347,11 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
                     ));
                     return;
                 }
-                for event in parser.push(&frame) {
+                for event in parse_recorded(&mut parser,&frame,&report) {
                     for bytes in emitter.push(&event) {
                         yield Ok(bytes);
                     }
                 }
-                drain_degraded(&mut parser, &degraded);
             }
             // 单帧超限：已经提交，同样只能在流内报错。不报的话下游会收到一个
             // 突然断掉的流，无从判断是正常结束还是上游坏了（§14.8、§19.4）。
@@ -370,12 +375,16 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         }
         // 上游正常结束：补齐下游协议要求的收尾事件。
         if let Some(frame) = reader.finish() {
-            for event in parser.push(&frame) {
+            // 最后一帧可能没有以空行结尾。明确的错误同样不能被正常收尾吞掉。
+            if let Some((code,message))=frame_error_classified(&frame){
+                yield Ok(emitter.error_public(code,&redactor.message(&message),Some(&request_id)));
+                return;
+            }
+            for event in parse_recorded(&mut parser,&frame,&report) {
                 for bytes in emitter.push(&event) {
                     yield Ok(bytes);
                 }
             }
-            drain_degraded(&mut parser, &degraded);
         }
         for event in parser.finish() {
             for bytes in emitter.push(&event) {
@@ -981,7 +990,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1010,7 +1019,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1033,7 +1042,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1061,7 +1070,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await

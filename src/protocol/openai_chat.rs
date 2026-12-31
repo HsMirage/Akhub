@@ -838,8 +838,10 @@ pub struct StreamParser {
     /// tool_calls 下标 → 中间格式的内容项序号。
     tools: Vec<(u64, usize)>,
     next_index: usize,
-    /// Chat 的 finish_reason 之后可能另有用量块。只暂存原因，正文和内容块照常发出。
+    /// 正文和内容块照常发出。结束原因后可能还有用量补充，收尾时交付最终计数。
     stop: Option<StopReason>,
+    usage: Usage,
+    usage_on_stop: bool,
 }
 
 /// 流式内容项的种类。工具调用带着它的 tool_calls 下标。
@@ -877,7 +879,14 @@ impl StreamParser {
             });
         }
 
-        let usage = parse_usage(data.get("usage"));
+        let raw = data.get("usage");
+        let usage = parse_usage(raw);
+        if let Some(raw) = raw {
+            self.usage.merge(usage);
+            if usage.cache_read.is_none() && super::reports_cache_read(raw) {
+                self.usage.cache_read = None;
+            }
+        }
         let choice = data
             .get("choices")
             .and_then(Value::as_array)
@@ -924,14 +933,14 @@ impl StreamParser {
             {
                 self.close_all(&mut events);
                 self.stop = Some(parse_finish(reason, &[]));
+                self.usage_on_stop = !usage.is_empty();
             }
         }
-
-        // `include_usage` 的收尾块没有 choices，只带 usage。
-        if !usage.is_empty() {
-            events.push(Event::Usage(usage));
-        }
         events
+    }
+
+    pub(super) fn finish_usage(&self) -> Option<Usage> {
+        self.usage_on_stop.then_some(self.usage)
     }
 
     /// 流结束（`[DONE]` 或连接正常关闭）。
@@ -942,6 +951,9 @@ impl StreamParser {
         }
         // Messages 在 Finish 时一并发送用量，因此要在收齐尾块后再交出结束原因。
         self.close_all(&mut events);
+        if !self.usage.is_empty() {
+            events.push(Event::Usage(self.usage));
+        }
         events.push(Event::Finish {
             stop: self.stop.unwrap_or(StopReason::EndTurn),
             stop_sequence: None,
@@ -1345,18 +1357,20 @@ mod tests {
         assert!(first.iter().any(|e| matches!(e, Event::ItemEnd { .. })));
         assert!(!first.iter().any(|e| matches!(e, Event::Finish { .. })));
         let last=parser.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2,"completion_tokens":2}}));
-        assert!(matches!(
-            last.as_slice(),
-            [Event::Usage(Usage {
-                input: Some(8),
-                cache_read: Some(6),
-                output: Some(2),
-                ..
-            })]
-        ));
+        assert!(last.is_empty());
+        assert!(
+            parser.finish_usage().is_none(),
+            "独立尾帧不标作停止原因同帧"
+        );
         assert!(matches!(
             parser.finish().as_slice(),
             [
+                Event::Usage(Usage {
+                    input: Some(8),
+                    cache_read: Some(6),
+                    output: Some(2),
+                    ..
+                }),
                 Event::Finish {
                     stop: StopReason::EndTurn,
                     ..

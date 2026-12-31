@@ -2516,7 +2516,7 @@ impl Walk<'_> {
                             admission: Some(admission),
                             responses: None,
                             upstream_activity: None,
-                            degraded: translate::degradation_sink(),
+                            translation_report: None,
                             drain_budget: Duration::ZERO,
                             sticky_key: None,
                             project_key: None,
@@ -2604,7 +2604,7 @@ impl Walk<'_> {
                             admission: Some(admission),
                             responses,
                             upstream_activity: success.upstream_activity,
-                            degraded: success.degraded.unwrap_or_else(translate::degradation_sink),
+                            translation_report: success.translation_report,
                             // 客户端断开后继续读完上游的时限（§26.3 修订）。
                             drain_budget: self.forward.state.settings.get().client_gone_drain,
                             // 流中途失败时按本目标条件解绑，避免客户重试仍被钉死在刚挂的账号。
@@ -4736,8 +4736,8 @@ struct Success {
     stream_state: Option<StreamStateSeed>,
     /// 早提交心跳等待阶段的上游真实活动时钟，用于防止上游注释帧期间假超时。
     upstream_activity: Option<Arc<settle::UpstreamActivity>>,
-    /// 流式过程中解析阶段丢掉的能力（§14.8）。非流式为 None。
-    degraded: Option<translate::DegradationSink>,
+    /// 协议转换期间的降级与停止帧用量。非转换请求无此项。
+    translation_report: Option<translate::TranslationReport>,
 }
 
 /// 流式 Responses 在提交时留下的状态种子。
@@ -5243,7 +5243,7 @@ async fn attempt_inner(
             usage_detail: Some(stream::usage_breakdown(&parsed)),
             stream_state: None,
             upstream_activity: None,
-            degraded: None,
+            translation_report: None,
         });
     }
     if let Some(adapter) = prepared.media_adapter {
@@ -5359,7 +5359,7 @@ fn commit_raw_stream(
         usage_detail: None,
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     }
 }
 
@@ -5449,13 +5449,13 @@ async fn commit_stream(
         };
         let responses_id = stream_state.as_ref().map(|seed| seed.gateway_id.clone());
         // 先建好收集器：它一路走到结算，记录里就能看见"这次流丢了什么"（§14.8）。
-        let degraded = translate::degradation_sink();
+        let report = translate::TranslationReport::default();
         // 转换器要等到首个语义事件才交出响应体。宽限期内照旧等它（期内失败
         // 仍可换号）；过了宽限期就先交出响应头、改发心跳，避免 CDN 524（§13.4）。
         let started = Instant::now();
         let account_name = target.account.name.clone();
         let owned_request_id = forward.request_id.to_string();
-        let sink = degraded.clone();
+        let sink = report.clone();
         let stream_redactor = redactor.clone();
         let mut committing = Box::pin(async move {
             translate::commit_stream(translate::StreamRequest {
@@ -5467,7 +5467,7 @@ async fn commit_stream(
                 responses_id,
                 request_id: &owned_request_id,
                 // 解析阶段丢掉的能力（如 Anthropic 签名）通过它汇总到结算（§14.8）。
-                degraded: sink,
+                report: sink,
                 redactor: stream_redactor,
                 idle_timeout: external_keepalive.then_some(idle_timeout),
             })
@@ -5545,7 +5545,7 @@ async fn commit_stream(
             usage_detail: None,
             stream_state,
             upstream_activity: None,
-            degraded: Some(degraded),
+            translation_report: Some(report),
         });
     }
 
@@ -5631,7 +5631,7 @@ async fn commit_stream(
                             endpoint: prepared.endpoint.as_str().to_string(),
                         }),
                         upstream_activity: Some(activity),
-                        degraded: None,
+                        translation_report: None,
                     });
                 }
             };
@@ -5697,7 +5697,7 @@ async fn commit_stream(
                                 }),
                                 upstream_activity: None,
                                 // 同协议原样透传：没有解析，也就没有解析侧降级。
-                                degraded: None,
+                                translation_report: None,
                             });
                         }
                         stream::Verdict::Error(message) => {
@@ -5874,7 +5874,7 @@ async fn commit_stream(
                     usage_detail: None,
                     stream_state: None,
                     upstream_activity: None,
-                    degraded: None,
+                    translation_report: None,
                 });
             }
         };
@@ -5908,7 +5908,7 @@ async fn commit_stream(
                     usage_detail: None,
                     stream_state: None,
                     upstream_activity: None,
-                    degraded: None,
+                    translation_report: None,
                 });
             }
             // 语义内容出现前的明确错误事件：还没花钱，可以换号。
@@ -6287,7 +6287,7 @@ async fn commit_body(
         usage_detail: Some(stream::usage_breakdown(&parsed)),
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     })
 }
 
@@ -6804,7 +6804,9 @@ async fn classify_upstream_error(
             upstream_status: Some(status),
             retry_after: retry_after.map(Duration::from_secs),
             upstream_body: Some(bytes.to_vec()),
-            fault: if inference {
+            // 切换沿用原判据。只有未附带其他分类、参数或计费数据的明确拒绝，
+            // 才能影响后续请求的同路由试探。
+            fault: if inference && plain_request_rejection(&error_payload).is_some() {
                 TargetFault::ModelOutage
             } else {
                 TargetFault::ByStatus
@@ -7293,24 +7295,28 @@ fn is_token_inference_request(forward: &Forward, target: &TargetView) -> bool {
         )
 }
 
-/// 仅接受单一、完整的未接单错误。不能因为一般的 400、权限错误或已上报用量而重投。
-fn rejects_nonstreaming(status: StatusCode, payload: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    if status != StatusCode::BAD_REQUEST || payload.as_object().is_none_or(|map| map.len() != 1) {
-        return false;
+/// 只接受单一且未附其他分类的错误。明确的参数、限流、权限或用量不能触发模型退避。
+fn plain_request_rejection(payload: &serde_json::Value) -> Option<&str> {
+    if payload.as_object()?.len() != 1 {
+        return None;
     }
-    let Some(error) = payload.get("error").and_then(Value::as_object) else {
-        return false;
-    };
-    error.get("message").and_then(Value::as_str).map(str::trim) == Some("当前分组不支持非流式请求")
-        && error.iter().all(|(key, v)| match key.as_str() {
-            "message" => true,
-            "param" => v.is_null() || v == "",
-            "code" | "type" => {
-                v.is_null() || v == "" || v == "invalid_request_error" || v == "bad_request"
-            }
-            _ => false,
-        })
+    let error = payload.get("error")?.as_object()?;
+    if !error.iter().all(|(key, v)| match key.as_str() {
+        "message" => true,
+        "param" => v.is_null() || v == "",
+        "code" | "type" => {
+            v.is_null() || v == "" || v == "invalid_request_error" || v == "bad_request"
+        }
+        _ => false,
+    }) {
+        return None;
+    }
+    error.get("message")?.as_str().map(str::trim)
+}
+
+fn rejects_nonstreaming(status: StatusCode, payload: &serde_json::Value) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && plain_request_rejection(payload) == Some("当前分组不支持非流式请求")
 }
 
 /// 部分兼容服务把指定型号暂不可用报成了 400。只识别当前上游型号的
@@ -8759,7 +8765,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&ark_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
         endpoints::MediaAdapter::ArkVideosToOpenAi => {
@@ -8810,7 +8816,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&openai_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
         endpoints::MediaAdapter::OpenAiVideosToMinimax => {
@@ -8864,7 +8870,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&mm_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
         endpoints::MediaAdapter::MinimaxToOpenAiVideos => {
@@ -8910,7 +8916,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&openai_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
         endpoints::MediaAdapter::OpenAiVideosToGeminiVeo => {
@@ -8963,7 +8969,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&veo_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
         endpoints::MediaAdapter::GeminiVeoToOpenAiVideos => {
@@ -9034,7 +9040,7 @@ async fn commit_adapted_media_response(
                 usage_detail: Some(stream::usage_breakdown(&openai_json)),
                 stream_state: None,
                 upstream_activity: None,
-                degraded: None,
+                translation_report: None,
             })
         }
     }
@@ -9126,7 +9132,7 @@ async fn finish_extracted_images_to_openai_response(
         usage_detail: Some(stream::usage_breakdown(usage_src)),
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     })
 }
 
@@ -9191,7 +9197,7 @@ async fn finish_gemini_to_images_success(
         usage_detail: Some(stream::usage_breakdown(images_json)),
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     })
 }
 
@@ -9244,7 +9250,7 @@ async fn finish_gemini_imagen_to_images_success(
         usage_detail: Some(stream::usage_breakdown(images_json)),
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     })
 }
 
@@ -9300,7 +9306,7 @@ fn finish_chat_to_images_success(
         usage_detail: Some(stream::usage_breakdown(images_json)),
         stream_state: None,
         upstream_activity: None,
-        degraded: None,
+        translation_report: None,
     })
 }
 

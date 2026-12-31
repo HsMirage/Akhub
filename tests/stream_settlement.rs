@@ -1927,3 +1927,58 @@ async fn wait_for_record(
     }
     panic!("请求记录没有在预期时间内落库");
 }
+
+#[tokio::test]
+async fn chat_finish_with_usage_then_error_preserves_real_usage_without_early_completion() {
+    for end in ["\n\n", ""] {
+        let upstream = FakeUpstream::spawn().await;
+        upstream.fallback(Behavior::RawSse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".into(),
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n".into(),
+        ["data: {\"error\":{\"message\":\"Upstream response stream was interrupted\"}}",end].concat(),
+    ]));
+        let hub = spawn_akhub().await;
+        wire_target(
+            &hub,
+            TargetSpec::new(
+                "source",
+                &upstream.base_url,
+                Protocol::OpenAiChat,
+                "claude-sonnet-4-5",
+                "demo",
+                50,
+            )
+            .pinned(),
+        )
+        .await;
+        let response = client()
+            .post(format!("{}/v1/messages", hub.base_url))
+            .header("x-api-key", &hub.key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&chat_request())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        let before = body.split_once("event: error").expect("收到真实错误").0;
+        assert!(!before.contains("message_stop") && !before.contains("max_tokens"));
+        assert!(
+            before.contains(r#""input_tokens":100"#) && before.contains(r#""output_tokens":20"#)
+        );
+        let record = wait_for_record(&hub, 1).await;
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("upstream_connection_aborted")
+        );
+        assert_eq!(
+            (
+                record.input_tokens,
+                record.output_tokens,
+                record.cache_read_tokens
+            ),
+            (Some(100), Some(20), Some(64))
+        );
+        assert_eq!(upstream.requests(), 1);
+    }
+}

@@ -107,11 +107,8 @@ pub struct StreamSettlement {
     pub responses: Option<ResponsesCompletion>,
     /// 早提交心跳路径共享的上游真实活动时钟（收到上游注释/心跳帧时由 `responses_ready` 刷新）。
     pub upstream_activity: Option<std::sync::Arc<UpstreamActivity>>,
-    /// 流式过程中解析阶段丢掉的能力（§14.8）。
-    ///
-    /// 响应头在流开始前就发出去了，中途才知道的降级只能落到请求记录里——
-    /// 记录页照样能标红，这是"不静默丢失"的实际落点。
-    pub degraded: crate::gateway::translate::DegradationSink,
+    /// 转换时才分配，包含降级明细和可能未送达的停止帧用量。
+    pub translation_report: Option<crate::gateway::translate::TranslationReport>,
     /// 客户端断开后继续读完上游的时间上限；0 表示立刻放弃（§26.3 修订）。
     pub drain_budget: Duration,
     /// 异常结束（EOF / 客户端断开）时补发终止帧所需的请求上下文。
@@ -939,6 +936,20 @@ struct SettlementGuard {
 }
 
 impl SettlementGuard {
+    fn recover_chat_finish_usage(&mut self) {
+        let Some(settlement) = self.settlement.as_ref() else {
+            return;
+        };
+        if settlement.protocol == Protocol::AnthropicMessages
+            && !self.accounting.answer_completed()
+            && let Some(report) = settlement.translation_report.as_ref()
+            && let Ok(notes) = report.lock()
+            && let Some(usage) = notes.chat_finish_usage
+        {
+            self.accounting.recover_chat_finish_usage(usage);
+        }
+    }
+
     /// 异常结束时交给下游计费的用量（上游 newapi 口径：缓存并入输入、不带缓存细分）。
     ///
     /// 上游没报输入时退回请求体估算（与 TPM 预留同一口径）；拿不到任何输入时
@@ -964,7 +975,8 @@ impl SettlementGuard {
     /// sub2api / newapi 读到错误事件就停止解析后续帧，但对任何带 usage 的帧都会
     /// 先累计用量。所以这帧不能带 finish_reason / message_stop / response.completed
     /// 之类的终止信号（否则下游提前收尾、看不到后面的错误），只带用量本身。
-    fn usage_only_frame(&self) -> Option<axum::body::Bytes> {
+    fn usage_only_frame(&mut self) -> Option<axum::body::Bytes> {
+        self.recover_chat_finish_usage();
         let settlement = self.settlement.as_ref()?;
         let (responses_id, _) = self.billing.as_ref()?;
         let usage = self.billed_usage()?;
@@ -979,6 +991,7 @@ impl SettlementGuard {
     /// 无论 sub2api / newapi 都按真实用量正常计费。拿不到输入用量时不补帧——没有
     /// 可计费的量，补一帧 0 用量反而是伪造。
     fn settle(&mut self, ending: Ending) -> Vec<axum::body::Bytes> {
+        self.recover_chat_finish_usage();
         let Some(settlement) = self.settlement.take() else {
             return Vec::new();
         };
@@ -1197,8 +1210,10 @@ fn settle_one(
     }
     // 把流中途记下的能力降级并进请求记录（§14.8）。去重后与发射阶段的
     // 降级合并，避免同一项出现两次。
-    if let Ok(extra) = settlement.degraded.lock() {
-        for capability in extra.iter() {
+    if let Some(report) = settlement.translation_report
+        && let Ok(notes) = report.lock()
+    {
+        for capability in &notes.degraded {
             let already = record
                 .degraded
                 .as_deref()
