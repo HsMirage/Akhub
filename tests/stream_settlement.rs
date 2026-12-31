@@ -925,6 +925,10 @@ async fn a_responses_cyber_failure_keeps_its_code_and_bills_usage_first() {
         usage_at.is_some() && failed_at.is_some() && usage_at < failed_at,
         "用量帧必须排在 response.failed 之前：{text}"
     );
+    assert!(
+        !text.contains("event: response.completed"),
+        "错误后不能再报完成"
+    );
     let failed = &text[failed_at.unwrap()..];
     assert!(
         failed.contains(r#""code":"cyber_policy""#),
@@ -1246,6 +1250,10 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
     let failed_pos = body2
         .find("event: response.failed")
         .expect("必须下发 response.failed");
+    assert!(
+        !body2.contains("event: response.completed"),
+        "已失败的流不能生成成功终态"
+    );
     let before_failed = &body2[..failed_pos];
     assert!(
         before_failed.contains("\"input_tokens\":12345")
@@ -1941,7 +1949,6 @@ async fn chat_stop_and_usage_then_error_preserve_real_usage_without_early_comple
         vec![&counts, &final_choice],
     ] {
         for end in ["\n\n", ""] {
-            let upstream = FakeUpstream::spawn().await;
             let mut stream =
                 vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".into()];
             stream.extend(frames.iter().map(|v| format!("data: {v}\n\n")));
@@ -1952,51 +1959,64 @@ async fn chat_stop_and_usage_then_error_preserve_real_usage_without_early_comple
                 ]
                 .concat(),
             );
-            upstream.fallback(Behavior::RawSse(stream));
-            let hub = spawn_akhub().await;
-            wire_target(
-                &hub,
-                TargetSpec::new(
-                    "source",
-                    &upstream.base_url,
-                    Protocol::OpenAiChat,
-                    "claude-sonnet-4-5",
-                    "demo",
-                    50,
-                )
-                .pinned(),
-            )
-            .await;
-            let response = client()
-                .post(format!("{}/v1/messages", hub.base_url))
-                .header("x-api-key", &hub.key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&chat_request())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let body = response.text().await.unwrap();
-            let before = body.split_once("event: error").expect("收到真实错误").0;
-            assert!(!before.contains("message_stop") && !before.contains("max_tokens"));
-            assert!(
-                before.contains(r#""input_tokens":100"#)
-                    && before.contains(r#""output_tokens":20"#)
-            );
-            let record = wait_for_record(&hub, 1).await;
-            assert_eq!(
-                record.error_code.as_deref(),
-                Some("upstream_connection_aborted")
-            );
-            assert_eq!(
-                (
-                    record.input_tokens,
-                    record.output_tokens,
-                    record.cache_read_tokens
-                ),
-                (Some(100), Some(20), Some(64))
-            );
-            assert_eq!(upstream.requests(), 1);
+            check_interrupted_chat_usage(stream.clone(), Protocol::OpenAiResponses).await;
+            check_interrupted_chat_usage(stream, Protocol::AnthropicMessages).await;
         }
     }
+}
+
+async fn check_interrupted_chat_usage(stream: Vec<String>, downstream: Protocol) {
+    let upstream = FakeUpstream::spawn().await;
+    upstream.fallback(Behavior::RawSse(stream));
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "source",
+            &upstream.base_url,
+            Protocol::OpenAiChat,
+            "claude-sonnet-4-5",
+            "demo",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let request = match downstream {
+        Protocol::OpenAiResponses => client()
+            .post(format!("{}/v1/responses", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"claude-sonnet-4-5","input":"你好","stream":true})),
+        Protocol::AnthropicMessages => client()
+            .post(format!("{}/v1/messages", hub.base_url))
+            .header("x-api-key", &hub.key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&chat_request()),
+        _ => unreachable!(),
+    };
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let before = body.split_once("event: error").expect("收到真实错误").0;
+    if downstream == Protocol::OpenAiResponses {
+        assert_eq!(body.matches("event: error").count(), 1);
+        assert_eq!(body.matches(r#""input_tokens":100"#).count(), 1);
+        assert!(!body.contains("response.completed") && !body.contains("response.incomplete"));
+    }
+    assert!(!before.contains("message_stop") && !before.contains("max_tokens"));
+    assert!(before.contains(r#""input_tokens":100"#) && before.contains(r#""output_tokens":20"#));
+    let record = wait_for_record(&hub, 1).await;
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("upstream_connection_aborted")
+    );
+    assert_eq!(
+        (
+            record.input_tokens,
+            record.output_tokens,
+            record.cache_read_tokens
+        ),
+        (Some(100), Some(20), Some(64))
+    );
+    assert_eq!(upstream.requests(), 1);
 }

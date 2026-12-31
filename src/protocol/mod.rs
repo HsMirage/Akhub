@@ -466,16 +466,13 @@ fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
     Value::Object(meta)
 }
 
-/// 流异常结束（EOF / 客户端断开）时补发的协议终止帧，携带结算用量。
-///
-/// 上游 newapi 在流没有正常收尾时仍会补一帧 usage 再 `[DONE]`（见
-/// `HandleFinalResponse`），下游据此记账。akhub 此前只发一个错误事件就断流，
-/// 下游（sub2api）拿不到终止帧与用量，整条调用被丢弃或按 95% 缓存读估算。这里
-/// 用与正常收尾相同的发射器补出终止帧：Chat 的 `finish_reason` + usage + `[DONE]`、
-/// Anthropic 的 `message_delta` + `message_stop`、Responses 的 `response.completed`、
-/// Gemini 的 `candidates[0].finishReason = "STOP"` + `usageMetadata`。
-/// 用量为空时不补帧——没有可计费的量，补一帧 0 用量反而是伪造。
-pub fn terminal_usage_frames(
+/// Responses 和 Gemini 不能在失败后合成正常结束。仅发送用量，再以错误事件收尾。
+pub(crate) fn needs_error_after_usage(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::OpenAiResponses | Protocol::Gemini)
+}
+
+/// 异常结算用量。Chat 和 Messages 需要协议收尾帧，其他协议不附带成功信号。
+pub fn failure_usage_frames(
     protocol: Protocol,
     usage: canonical::Usage,
     responses_id: Option<String>,
@@ -483,14 +480,10 @@ pub fn terminal_usage_frames(
     if usage.is_empty() {
         return Vec::new();
     }
-    if protocol == Protocol::Gemini {
-        // Gemini 超时或提前 EOF 不能合成 `finishReason: "STOP"`（STOP 仅表示模型正常结束）；
-        // 先发出仅含用量的帧，由结算器紧随其后补发对应的 Gemini 错误帧。
-        let value = serde_json::json!({
-            "candidates": [],
-            "usageMetadata": gemini_usage_metadata(&usage),
-        });
-        return vec![sse::format_frame(None, &value.to_string())];
+    if needs_error_after_usage(protocol) {
+        return usage_only_frame(protocol, usage, responses_id)
+            .into_iter()
+            .collect();
     }
     let mut emitter = StreamEmitter::new(protocol, true, responses_id);
     let mut frames = emitter.push(&Event::Usage(usage));
@@ -1332,10 +1325,9 @@ mod tests {
         assert!(parser.take_degraded().is_empty(), "没有丢东西就不该报降级");
     }
 
-    /// 异常结束补发的终止帧必须带用量、且是协议自己的终止信号——下游 sub2api /
-    /// newapi 正是靠它把这次调用记成"已完成"并计费，而不是当成可重放失败丢弃。
+    /// 异常补发帧必须保留用量。Responses 不能用完成事件掩盖失败。
     #[test]
-    fn terminal_usage_frames_carry_usage_and_a_stop_signal() {
+    fn failure_usage_frames_preserve_counts_without_a_false_responses_success() {
         let usage = canonical::Usage {
             input: Some(1000),
             output: Some(50),
@@ -1344,7 +1336,7 @@ mod tests {
             reasoning: None,
         };
         // Chat：finish_reason + usage 收尾块 + [DONE]。
-        let chat = terminal_usage_frames(Protocol::OpenAiChat, usage, None);
+        let chat = failure_usage_frames(Protocol::OpenAiChat, usage, None);
         let chat_text: String = chat
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1365,7 +1357,7 @@ mod tests {
         );
 
         // Anthropic：message_delta（带 stop_reason 与 usage）+ message_stop。
-        let anth = terminal_usage_frames(Protocol::AnthropicMessages, usage, None);
+        let anth = failure_usage_frames(Protocol::AnthropicMessages, usage, None);
         let anth_text: String = anth
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1380,8 +1372,8 @@ mod tests {
             "{anth_text}"
         );
 
-        // Responses：response.completed 带网关 ID 与 usage。
-        let resp = terminal_usage_frames(
+        // Responses 只补带网关 ID 的用量，随后以错误结束。
+        let resp = failure_usage_frames(
             Protocol::OpenAiResponses,
             usage,
             Some("resp_akh_test".into()),
@@ -1390,7 +1382,8 @@ mod tests {
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
-        assert!(resp_text.contains("response.completed"), "{resp_text}");
+        assert!(resp_text.contains("response.in_progress"), "{resp_text}");
+        assert!(!resp_text.contains("response.completed"), "{resp_text}");
         assert!(resp_text.contains("resp_akh_test"), "{resp_text}");
         assert!(resp_text.contains(r#""input_tokens":1000"#), "{resp_text}");
         assert!(!resp_text.contains("cached_tokens"), "{resp_text}");
@@ -1456,9 +1449,9 @@ mod tests {
     }
     /// 没有可计费的用量时不补帧——补一帧 0 用量是伪造，不如让下游按失败处理。
     #[test]
-    fn terminal_usage_frames_skip_empty_usage() {
+    fn failure_usage_frames_skip_empty_usage() {
         assert!(
-            terminal_usage_frames(Protocol::OpenAiChat, canonical::Usage::default(), None)
+            failure_usage_frames(Protocol::OpenAiChat, canonical::Usage::default(), None)
                 .is_empty()
         );
     }
@@ -1520,8 +1513,8 @@ mod tests {
         assert_eq!(only_json["usageMetadata"]["thoughtsTokenCount"], 20);
         assert_eq!(only_json["usageMetadata"]["totalTokenCount"], 150);
 
-        // 3) Gemini terminal_usage_frames: usage-only (never synthetic finishReason: STOP).
-        let term = terminal_usage_frames(Protocol::Gemini, usage, None);
+        // 3) Gemini failure_usage_frames: usage-only (never synthetic finishReason: STOP).
+        let term = failure_usage_frames(Protocol::Gemini, usage, None);
         assert_eq!(term.len(), 1);
         let term_text = String::from_utf8_lossy(&term[0]);
         assert!(!term_text.contains("finishReason"), "{term_text}");
@@ -1540,7 +1533,7 @@ mod tests {
             cache_write: None,
             reasoning: None,
         };
-        let partial_term = terminal_usage_frames(Protocol::Gemini, partial_usage, None);
+        let partial_term = failure_usage_frames(Protocol::Gemini, partial_usage, None);
         assert_eq!(partial_term.len(), 1);
         let partial_json: Value = serde_json::from_str(
             &sse::parse_frame(&String::from_utf8_lossy(&partial_term[0])).data,

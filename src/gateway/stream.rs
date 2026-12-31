@@ -1299,7 +1299,7 @@ impl StreamAccounting {
         })
     }
 
-    /// Chat 转 Messages 时，真实用量可能已经到达，但没有收到正常的流结束信号。
+    /// Chat 转 Messages 或 Responses 时，用量可能已经到达，但没有收到正常结束信号。
     /// 仅补齐尚未交付的计数，不把中断改为成功，也不改变是否已经输出的判定。
     pub(super) fn recover_chat_finish_usage(&mut self, usage: crate::protocol::canonical::Usage) {
         self.usage = UsageBreakdown {
@@ -1352,7 +1352,20 @@ impl StreamAccounting {
             && self.usage.output == Some(0)
     }
 
-    /// Responses：`response.completed` / `incomplete` / `failed` 里的最终对象。
+    /// 仅看终态自身携带的用量。较早事件里的累计数字可能只是中间值。
+    pub(super) fn has_final_response_usage(&self) -> bool {
+        let Some(usage) = self.finished_response().and_then(|r| r.get("usage")) else {
+            return false;
+        };
+        ["input_tokens", "output_tokens"].into_iter().all(|field| {
+            usage
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0)
+        })
+    }
+
+    /// Responses 的已完成或未完成对象。失败事件不能作为成功续聊的依据。
     pub fn finished_response(&self) -> Option<&serde_json::Value> {
         self.finished.as_ref()
     }
@@ -2084,6 +2097,42 @@ mod tests {
         assert_eq!(chat.cache_read, Some(640));
         assert_eq!(chat.reasoning, Some(16));
         assert_eq!(cache_hit_rate(chat), Some(0.64), "640/1000");
+    }
+
+    #[test]
+    fn only_counts_in_the_responses_terminal_allow_an_early_close() {
+        use serde_json::json;
+        for (kind, totals, ready) in [
+            (
+                "response.completed",
+                json!({"input_tokens":8,"output_tokens":2}),
+                true,
+            ),
+            (
+                "response.incomplete",
+                json!({"input_tokens":8,"output_tokens":2}),
+                true,
+            ),
+            ("response.completed", json!({"input_tokens":8}), false),
+            (
+                "response.completed",
+                json!({"input_tokens":0,"output_tokens":0}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"input_tokens":8,"output_tokens":2}),
+                false,
+            ),
+        ] {
+            let mut accounting = StreamAccounting::new(Protocol::OpenAiResponses);
+            let initial = json!({"type":"response.in_progress","response":{"usage":{"input_tokens":8,"output_tokens":1}}});
+            accounting.push(format!("data: {initial}\n\n").as_bytes());
+            assert!(!accounting.has_final_response_usage());
+            let end = json!({"type":kind,"response":{"usage":totals}});
+            accounting.push(format!("data: {end}\n\n").as_bytes());
+            assert_eq!(accounting.has_final_response_usage(), ready, "{end}");
+        }
     }
 
     #[test]

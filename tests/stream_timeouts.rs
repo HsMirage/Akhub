@@ -216,13 +216,19 @@ async fn idle_stream_times_out_once_without_replay_or_placeholder_usage() {
             .await
             .unwrap()
             .unwrap();
-        // 空闲超时也要按上游 newapi 口径补一帧带用量的终止事件，让下游 sub2api
-        // 记上这次调用并计费（而不是整条丢弃）。记录页仍记 upstream_timeout、
-        // 输出用量仍为空（上游没报，绝不估算）——计费估算只进补发的终止帧。
+        // 超时要保留用量，记录仍记 upstream_timeout，不能虚构输出。
+        // Responses 的超时事件必须跟在用量之后，不能把失败信号覆盖为成功。
         let terminal = match downstream {
             Protocol::AnthropicMessages => "message_stop",
             Protocol::OpenAiChat => "[DONE]",
-            Protocol::OpenAiResponses => "response.completed",
+            Protocol::OpenAiResponses => {
+                assert!(!text.contains("response.completed"));
+                assert_eq!(text.matches("event: error").count(), 1);
+                let before = text.split_once("event: error").unwrap().0;
+                assert!(before.contains(r#""input_tokens":"#), "{text}");
+                assert!(!before.contains(r#""output_tokens":"#), "{text}");
+                "upstream_timeout"
+            }
             Protocol::Gemini => "usageMetadata",
         };
         assert!(text.contains(terminal), "超时要补终止帧供下游计费：{text}");
@@ -243,6 +249,105 @@ async fn idle_stream_times_out_once_without_replay_or_placeholder_usage() {
                 .inflight(),
             0
         );
+    }
+}
+
+#[tokio::test]
+async fn responses_closure_keeps_one_outcome_and_does_not_invent_completion() {
+    for terminal in [Some("response.completed"), Some("response.failed"), None] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut frames = vec![
+            frame(
+                "response.created",
+                json!({"type":"response.created","response":{"id":"resp_up","status":"in_progress"}}),
+            ),
+            frame(
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","delta":"hello","output_index":0,"content_index":0}),
+            ),
+        ];
+        if let Some(kind) = terminal {
+            let mut result = json!({"id":"resp_up","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":20}});
+            if kind == "response.completed" {
+                result["status"] = json!("completed");
+                result["output"] = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]);
+            } else {
+                result["status"] = json!("failed");
+                result["error"] = json!({"message":"Upstream response stream was interrupted"});
+            }
+            frames.push(frame(kind, json!({"type":kind,"response":result})));
+        }
+        // 收到明确终态后连接保持打开，另测没有终态就直接关闭。
+        let url = scripted(Script {
+            frames,
+            delay: Duration::from_millis(10),
+            hang: terminal.is_some(),
+            hits: hits.clone(),
+        })
+        .await;
+        let hub = spawn_akhub_with(
+            Settings {
+                request_timeout: Duration::from_secs(3),
+                // 收到携带最终用量的完成事件后，不能一直等到空闲超时。
+                stream_idle_timeout: if terminal == Some("response.completed") {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(250)
+                },
+                ..Settings::default()
+            },
+            |_| {},
+        )
+        .await;
+        let protocol = Protocol::OpenAiResponses;
+        wire(&hub, &url, protocol).await;
+        let reply = request(&hub, protocol, body(protocol, true)).await;
+        assert_eq!(reply.status(), 200);
+        let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(text.contains("hello"));
+        let completed = text.matches("event: response.completed").count();
+        let failed = text.matches("event: response.failed").count();
+        let error = text.matches("event: error").count();
+        let row = record(&hub).await;
+        match terminal {
+            Some("response.completed") => {
+                assert_eq!((completed, failed, error), (1, 0, 0));
+                assert_eq!(row.error_code, None);
+            }
+            Some(_) => {
+                assert_eq!((completed, failed, error), (0, 1, 0));
+                assert_eq!(
+                    row.error_code.as_deref(),
+                    Some("upstream_connection_aborted")
+                );
+                assert!(
+                    text.split_once("event: response.failed")
+                        .unwrap()
+                        .0
+                        .contains(r#""input_tokens":100"#)
+                );
+            }
+            None => {
+                assert_eq!((completed, failed, error), (0, 0, 1));
+                assert!(
+                    text.split_once("event: error")
+                        .unwrap()
+                        .0
+                        .contains(r#""input_tokens":"#)
+                );
+                assert_eq!(row.error_code.as_deref(), Some("upstream_exhausted"));
+            }
+        }
+        if terminal.is_some() {
+            assert_eq!(
+                (row.input_tokens, row.output_tokens, row.cache_read_tokens),
+                (Some(100), Some(20), Some(64))
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
 
