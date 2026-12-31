@@ -27,7 +27,11 @@ struct Script {
 }
 
 async fn scripted(script: Script) -> String {
-    async fn handler(State(script): State<Script>) -> impl IntoResponse {
+    scripted_end(script, false).await
+}
+
+async fn scripted_end(script: Script, abort: bool) -> String {
+    async fn handler(State((script, abort)): State<(Script, bool)>) -> impl IntoResponse {
         script.hits.fetch_add(1, Ordering::SeqCst);
         let stream = async_stream::stream! {
             for frame in script.frames {
@@ -35,6 +39,7 @@ async fn scripted(script: Script) -> String {
                 tokio::time::sleep(script.delay).await;
             }
             if script.hang { std::future::pending::<()>().await; }
+            if abort { yield Err(std::io::Error::other("simulated stream interruption")); }
         };
         (
             [("content-type", "text/event-stream")],
@@ -46,7 +51,7 @@ async fn scripted(script: Script) -> String {
         .route("/v1/chat/completions", post(handler))
         .route("/v1/responses", post(handler))
         .route("/v1beta/models/{*rest}", post(handler))
-        .with_state(script);
+        .with_state((script, abort));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -571,6 +576,161 @@ async fn plain_text_or_explicitly_stopped_tools_can_finish_at_eof() {
         assert_eq!(record(&hub).await.error_code, None);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn native_chat_warns_before_the_required_billing_trailer_on_a_cutoff() {
+    for mode in ["eof", "timeout", "abort", "marker"] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hang = mode == "timeout";
+        let abort = mode == "abort";
+        let mut frames: Vec<_> = parallel_chat_frames().into_iter().take(2).collect();
+        if mode == "marker" {
+            frames.push("data: [DONE]\n\n".to_string());
+        }
+        let url = scripted_end(
+            Script {
+                frames,
+                delay: Duration::from_millis(30),
+                hang,
+                hits: hits.clone(),
+            },
+            abort,
+        )
+        .await;
+        let hub = spawn_akhub_with(
+            Settings {
+                stream_idle_timeout: Duration::from_millis(250),
+                ..Settings::default()
+            },
+            |_| {},
+        )
+        .await;
+        let p = Protocol::OpenAiChat;
+        wire(&hub, &url, p).await;
+        let mut payload = body(p, true);
+        payload["stream_options"] = json!({"include_usage":true});
+        let reply = request(&hub, p, payload).await;
+        assert_eq!(reply.status(), 200);
+        let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+            .await
+            .unwrap()
+            .unwrap();
+        let (before, after) = text.split_once(r#""error":"#).expect("Chat 未明确报告中断");
+        assert!(before.contains("call_a") && before.contains("call_b"));
+        assert!(!before.contains("[DONE]"));
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert!(!before.contains(r#""finish_reason":"stop""#));
+        assert_eq!(text.matches(r#""usage":"#).count(), 1, "{text}");
+        assert!(before.contains(r#""prompt_tokens":"#));
+        assert!(after.contains(r#""finish_reason":"stop""#) && after.contains("[DONE]"));
+        assert!(!after.contains(r#""error":"#));
+        let row = record(&hub).await;
+        assert!(row.error_code.is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_messages_unfinished_tool_ends_with_usage_error_and_one_stop() {
+    for (hang, abort) in [(false, false), (true, false), (false, true)] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let frames = vec![
+            frame(
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_a","role":"assistant","usage":{"input_tokens":16,"cache_read_input_tokens":48,"output_tokens":1}}}),
+            ),
+            frame(
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_a","name":"check","input":{}}}),
+            ),
+            frame(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\":123"}}),
+            ),
+        ];
+        let url = scripted_end(
+            Script {
+                frames,
+                delay: Duration::from_millis(30),
+                hang,
+                hits: hits.clone(),
+            },
+            abort,
+        )
+        .await;
+        let hub = spawn_akhub_with(
+            Settings {
+                stream_idle_timeout: Duration::from_millis(250),
+                ..Settings::default()
+            },
+            |_| {},
+        )
+        .await;
+        let p = Protocol::AnthropicMessages;
+        wire(&hub, &url, p).await;
+        let reply = request(&hub, p, body(p, true)).await;
+        assert_eq!(reply.status(), 200);
+        let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!text.contains("end_turn"), "{text}");
+        assert_eq!(text.matches("event: error").count(), 1, "{text}");
+        assert_eq!(text.matches("event: message_start").count(), 1);
+        assert_eq!(text.matches("event: message_stop").count(), 1);
+        let (before, after) = text.split_once("event: error").unwrap();
+        assert!(before.contains("123") && before.contains(r#""input_tokens":64"#));
+        assert!(before.contains(r#""cache_read_input_tokens":0"#));
+        assert!(!before.contains("message_stop"));
+        assert!(after.contains("event: message_stop") && !after.contains(r#""usage":"#));
+        let row = record(&hub).await;
+        let code = if hang {
+            "upstream_timeout"
+        } else {
+            "upstream_exhausted"
+        };
+        assert!(after.contains(code), "{text}");
+        assert_eq!(row.error_code.as_deref(), Some(code));
+        assert_eq!(
+            (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+            (Some(64), Some(48), None)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1)
+    }
+}
+
+#[tokio::test]
+async fn native_messages_does_not_send_a_second_result_after_a_real_stop() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let url = scripted(Script {
+        frames: anthropic_frames(Some(12)),
+        delay: Duration::ZERO,
+        hang: true,
+        hits: hits.clone(),
+    })
+    .await;
+    let hub = spawn_akhub_with(
+        Settings {
+            stream_idle_timeout: Duration::from_millis(250),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    let p = Protocol::AnthropicMessages;
+    wire(&hub, &url, p).await;
+    let reply = request(&hub, p, body(p, true)).await;
+    let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
+    assert!(!text.contains("event: error"));
+    let row = record(&hub).await;
+    assert_eq!(row.error_code, None);
+    assert_eq!(row.output_tokens, Some(12));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

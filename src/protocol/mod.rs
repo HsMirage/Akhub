@@ -508,34 +508,22 @@ fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
     Value::Object(meta)
 }
 
-/// Responses 和 Gemini 不能在失败后合成正常结束。仅发送用量，再以错误事件收尾。
-pub(crate) fn needs_error_after_usage(protocol: Protocol) -> bool {
-    matches!(protocol, Protocol::OpenAiResponses | Protocol::Gemini)
-}
-
-/// 异常结算用量。Chat 和 Messages 需要协议收尾帧，其他协议不附带成功信号。
-pub fn failure_usage_frames(
-    protocol: Protocol,
-    usage: canonical::Usage,
-    responses_id: Option<String>,
-) -> Vec<axum::body::Bytes> {
-    if usage.is_empty() {
-        return Vec::new();
+/// 错误后只补协议所需的封尾。用量已经在错误前单独交付，不能再累计一次。
+pub(crate) fn failure_trailer(protocol: Protocol) -> Vec<axum::body::Bytes> {
+    match protocol {
+        Protocol::AnthropicMessages => vec![anthropic::close_failed_message()],
+        Protocol::OpenAiChat => {
+            // Chat 下游的计费约定要求错误后仍收到 finish_reason 和 [DONE]。
+            let mut emitter = StreamEmitter::new(protocol, false, None);
+            let mut frames = emitter.push(&Event::Finish {
+                stop: canonical::StopReason::EndTurn,
+                stop_sequence: None,
+            });
+            frames.extend(emitter.done());
+            frames
+        }
+        Protocol::OpenAiResponses | Protocol::Gemini => Vec::new(),
     }
-    if needs_error_after_usage(protocol) {
-        return usage_only_frame(protocol, usage, responses_id)
-            .into_iter()
-            .collect();
-    }
-    let mut emitter = StreamEmitter::new(protocol, true, responses_id);
-    let mut frames = emitter.push(&Event::Usage(usage));
-    frames.extend(emitter.push(&Event::Finish {
-        stop: canonical::StopReason::EndTurn,
-        stop_sequence: None,
-    }));
-    frames.extend(emitter.push(&Event::Done));
-    frames.extend(emitter.done());
-    frames
 }
 
 /// 错误帧之前补的一帧「只有 usage、没有终止信号」的用量帧。
@@ -1570,8 +1558,8 @@ mod tests {
             cache_write: None,
             reasoning: None,
         };
-        // Chat：finish_reason + usage 收尾块 + [DONE]。
-        let chat = failure_usage_frames(Protocol::OpenAiChat, usage, None);
+        let mut chat = vec![usage_only_frame(Protocol::OpenAiChat, usage, None).unwrap()];
+        chat.extend(failure_trailer(Protocol::OpenAiChat));
         let chat_text: String = chat
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1591,14 +1579,17 @@ mod tests {
             "缓存细分不得下发：{chat_text}"
         );
 
-        // Anthropic：message_delta（带 stop_reason 与 usage）+ message_stop。
-        let anth = failure_usage_frames(Protocol::AnthropicMessages, usage, None);
+        // Messages 尚无开场时只补含用量的开头，不能合成正常结束。
+        let anth = [usage_only_frame(Protocol::AnthropicMessages, usage, None).unwrap()];
         let anth_text: String = anth
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
-        assert!(anth_text.contains("message_delta"), "{anth_text}");
-        assert!(anth_text.contains("message_stop"), "{anth_text}");
+        assert!(anth_text.contains("message_start"), "{anth_text}");
+        assert!(
+            !anth_text.contains("message_stop") && !anth_text.contains("end_turn"),
+            "{anth_text}"
+        );
         assert!(anth_text.contains(r#""output_tokens":50"#), "{anth_text}");
         // Anthropic 口径输入不含缓存：缓存已清空，input_tokens 就是全部输入。
         assert!(anth_text.contains(r#""input_tokens":1000"#), "{anth_text}");
@@ -1608,11 +1599,12 @@ mod tests {
         );
 
         // Responses 只补带网关 ID 的用量，随后以错误结束。
-        let resp = failure_usage_frames(
+        let resp = [usage_only_frame(
             Protocol::OpenAiResponses,
             usage,
             Some("resp_akh_test".into()),
-        );
+        )
+        .unwrap()];
         let resp_text: String = resp
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1682,13 +1674,26 @@ mod tests {
             usage_only_frame(Protocol::OpenAiChat, canonical::Usage::default(), None).is_none()
         );
     }
-    /// 没有可计费的用量时不补帧——补一帧 0 用量是伪造，不如让下游按失败处理。
+
     #[test]
-    fn failure_usage_frames_skip_empty_usage() {
-        assert!(
-            failure_usage_frames(Protocol::OpenAiChat, canonical::Usage::default(), None)
-                .is_empty()
-        );
+    fn failure_trailers_never_repeat_usage_or_a_messages_success() {
+        for protocol in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Gemini,
+        ] {
+            let tail = failure_trailer(protocol);
+            let text: String = tail.iter().map(|b| String::from_utf8_lossy(b)).collect();
+            assert!(!text.contains("usage") && !text.contains("end_turn"));
+            match protocol {
+                Protocol::OpenAiChat => assert!(text.ends_with("data: [DONE]\n\n")),
+                Protocol::AnthropicMessages => {
+                    assert_eq!(text.matches("event: message_stop").count(), 1)
+                }
+                _ => assert!(tail.is_empty()),
+            }
+        }
     }
 
     /// `"error": null` 不是错误帧，跨协议流式解析也不得因它丢弃正常内容。
@@ -1748,8 +1753,8 @@ mod tests {
         assert_eq!(only_json["usageMetadata"]["thoughtsTokenCount"], 20);
         assert_eq!(only_json["usageMetadata"]["totalTokenCount"], 150);
 
-        // 3) Gemini failure_usage_frames: usage-only (never synthetic finishReason: STOP).
-        let term = failure_usage_frames(Protocol::Gemini, usage, None);
+        // Gemini 错误前只补用量，不得发送正常结束信号。
+        let term = [usage_only_frame(Protocol::Gemini, usage, None).unwrap()];
         assert_eq!(term.len(), 1);
         let term_text = String::from_utf8_lossy(&term[0]);
         assert!(!term_text.contains("finishReason"), "{term_text}");
@@ -1768,7 +1773,7 @@ mod tests {
             cache_write: None,
             reasoning: None,
         };
-        let partial_term = failure_usage_frames(Protocol::Gemini, partial_usage, None);
+        let partial_term = [usage_only_frame(Protocol::Gemini, partial_usage, None).unwrap()];
         assert_eq!(partial_term.len(), 1);
         let partial_json: Value = serde_json::from_str(
             &sse::parse_frame(&String::from_utf8_lossy(&partial_term[0])).data,

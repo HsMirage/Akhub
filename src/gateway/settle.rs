@@ -232,13 +232,8 @@ pub fn settle_stream(
     let idle_timeout = settlement.idle_timeout;
     let keep_alive_interval = settlement.keep_alive_interval;
     let upstream_activity = settlement.upstream_activity.clone();
-    let request_id = settlement.record.request_id.clone();
     let drain_budget = settlement.drain_budget;
     let pending_resource = settlement.pending_resource.take();
-    let is_image_endpoint = settlement
-        .billing
-        .as_ref()
-        .is_some_and(|ctx| ctx.endpoint.is_image());
     let is_media_or_gemini = protocol == Protocol::Gemini
         || settlement.billing.as_ref().is_some_and(|ctx| {
             ctx.endpoint.is_image() || ctx.endpoint.is_video() || ctx.endpoint.is_gemini()
@@ -279,8 +274,6 @@ pub fn settle_stream(
         upstream_activity,
         drain_budget,
         client_gone: std::sync::Arc::clone(&client_gone),
-        request_id: request_id.clone(),
-        is_image: is_image_endpoint,
         protocol,
         pending_resource,
     }));
@@ -310,10 +303,6 @@ struct UpstreamPump {
     drain_budget: Duration,
     /// 下游已经走了（响应体被丢弃）。
     client_gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// 请求 ID：断流时写进流内错误帧（§18.2）。
-    request_id: String,
-    /// 图片端点：它的 usage 就挂在 `image_generation.completed` 上，不补终止帧。
-    is_image: bool,
     /// 下游协议：补发的终止帧/错误帧要长成它认的样子。
     protocol: Protocol,
     /// 流式创建有状态资源（如 Gemini Interactions）的延迟登记上下文。
@@ -338,15 +327,12 @@ async fn pump_upstream(pump: UpstreamPump) {
         upstream_activity,
         drain_budget,
         client_gone,
-        request_id,
-        is_image,
         protocol,
         mut pending_resource,
     } = pump;
     let mut bytes_read = 0usize;
     let mut saw_error_frame = false;
-    let usage_then_error = crate::protocol::needs_error_after_usage(protocol);
-    let mut upstream_broken = false;
+
     let mut usage_injected = false;
     let mut mid_oversized_frame = false;
     let mut frame_buf = Vec::<u8>::new();
@@ -457,8 +443,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     // 已有明确的成功或失败结果时，连接迟迟不关不能改判超时。
                     // 仍在短暂等待尾帧用量的错误也由下方统一收尾。
                     if gone_at.is_none()
-                        && (saw_error_frame
-                            || (protocol == Protocol::OpenAiResponses && guard.accounting.answer_completed()))
+                        && (saw_error_frame || guard.accounting.answer_completed())
                     {
                         break 'pump;
                     }
@@ -470,24 +455,10 @@ async fn pump_upstream(pump: UpstreamPump) {
                     } else {
                         Ending::Failed("upstream_timeout")
                     };
-                    let frames = guard.settle(ending);
-                    // Responses、Gemini 先交付用量，再报告超时。已转发的显式错误无需重复。
+                    let frames = guard.settle(ending, saw_error_frame);
                     if gone_at.is_none() {
-                        let send_timeout = usage_then_error || is_image || frames.is_empty();
-                        if !is_image {
-                            for frame in frames {
-                                let _ = sender.send(UpstreamChunk::Data(frame)).await;
-                            }
-                        }
-                        if send_timeout {
-                            let _ = sender
-                                .send(UpstreamChunk::Data(crate::protocol::stream_error(
-                                    protocol,
-                                    crate::gateway::error::ErrorCode::UpstreamTimeout,
-                                    "上游流式响应长时间未返回数据，请重试",
-                                    Some(&request_id),
-                                )))
-                                .await;
+                        for frame in frames {
+                            let _ = sender.send(UpstreamChunk::Data(frame)).await;
                         }
                     }
                     let _ = sender.send(UpstreamChunk::End).await;
@@ -573,8 +544,8 @@ async fn pump_upstream(pump: UpstreamPump) {
                         }
                         let parsed =
                             crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
-                        if is_empty_responses_terminal(protocol, &guard.accounting, &parsed) {
-                            // 这个空结果已按失败结算。不能先转发完成，再向客户端报错。
+                        if terminal_hides_failure(protocol, &guard.accounting, &parsed) {
+                            // 不能让客户端在读取真实错误之前就停止解析。
                             break 'pump;
                         }
                         if pending_resource.is_some()
@@ -660,11 +631,7 @@ async fn pump_upstream(pump: UpstreamPump) {
             }
             // 上游断流与正常读完都走统一收尾：结算后先补计费/终止帧，最后才发
             // End。在这里直接发 End 会让下游提前收尾，把后面那些帧全吞掉。
-            Some(Err(_)) => {
-                upstream_broken = true;
-                break;
-            }
-            None => break,
+            Some(Err(_)) | None => break,
         }
     }
     // 末帧没有空行时，也要先得到完整的用量与结束状态，再决定是否下发。
@@ -698,9 +665,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     usage_injected = true;
                 }
             }
-            if gone_at.is_none()
-                && !is_empty_responses_terminal(protocol, &guard.accounting, &parsed)
-            {
+            if gone_at.is_none() && !terminal_hides_failure(protocol, &guard.accounting, &parsed) {
                 push(
                     &sender,
                     UpstreamChunk::Data(raw_frame),
@@ -767,56 +732,10 @@ async fn pump_upstream(pump: UpstreamPump) {
     } else {
         Ending::Failed("upstream_exhausted")
     };
-    let frames = guard.settle(ending);
-    // 客户端还在：仅在流未正常完成时（包括未完成的图片流）发出错误帧；
-    // 已在显式错误前补过用量时，不再追加第二次计数或伪造成功事件。
-    if gone_at.is_none() && saw_error_frame && protocol == Protocol::AnthropicMessages {
-        // Messages 约定错误后仍需关闭消息，只发封尾标记。不得追加 end_turn 或重复用量。
-        if !guard.accounting.answer_completed() {
-            let stop = crate::protocol::anthropic::close_failed_message();
-            let _ = sender.send(UpstreamChunk::Data(stop)).await;
-        }
-    } else if gone_at.is_none() && (!saw_error_frame || protocol == Protocol::OpenAiChat) {
-        if usage_then_error && matches!(ending, Ending::Failed(_)) {
-            let failure = if protocol == Protocol::OpenAiResponses
-                && guard.accounting.is_empty_completion()
-            {
-                crate::gateway::error::ErrorCode::UpstreamProtocolError
-            } else {
-                crate::gateway::error::ErrorCode::UpstreamExhausted
-            };
-            for frame in frames {
-                let _ = sender.send(UpstreamChunk::Data(frame)).await;
-            }
-            let _ = sender
-                .send(UpstreamChunk::Data(crate::protocol::stream_error(
-                    protocol,
-                    failure,
-                    "上游流式响应中断",
-                    Some(&request_id),
-                )))
-                .await;
-        } else {
-            let needs_error_frame = (upstream_broken || is_image)
-                && !saw_error_frame
-                && !matches!(ending, Ending::Completed);
-            if needs_error_frame {
-                let _ = sender
-                    .send(UpstreamChunk::Data(crate::protocol::stream_error(
-                        protocol,
-                        crate::gateway::error::ErrorCode::UpstreamExhausted,
-                        "上游流式响应中断",
-                        Some(&request_id),
-                    )))
-                    .await;
-            }
-            // **图片端点不补 Chat 形状终止帧**：图片流的 usage 就挂在 `image_generation.completed`
-            // / `image_edit.completed` 事件上，再补一帧 Chat 形状的用量/收尾只会污染下游事件序列。
-            if !is_image {
-                for frame in frames {
-                    let _ = sender.send(UpstreamChunk::Data(frame)).await;
-                }
-            }
+    let frames = guard.settle(ending, saw_error_frame);
+    if gone_at.is_none() {
+        for frame in frames {
+            let _ = sender.send(UpstreamChunk::Data(frame)).await;
         }
     }
     let _ = sender.send(UpstreamChunk::End).await;
@@ -860,12 +779,16 @@ fn settled_usage(accounting: &StreamAccounting) -> bool {
     accounting.answer_completed() && accounting.output_tokens().is_some()
 }
 
-/// 同一个网络块可能包含多条事件，只拦截已经确认为空完成的那一帧。
-fn is_empty_responses_terminal(
+/// 只拦截会提前结束读取的那一帧。Chat 若尚未收到停止原因，
+/// [DONE] 须留到错误之后再交付，避免截断的工具参数被当成完整调用。
+fn terminal_hides_failure(
     protocol: Protocol,
     accounting: &StreamAccounting,
     frame: &crate::protocol::sse::Frame,
 ) -> bool {
+    if protocol == Protocol::OpenAiChat && frame.is_done_marker() {
+        return !accounting.answer_completed();
+    }
     if protocol != Protocol::OpenAiResponses || !accounting.is_empty_completion() {
         return false;
     }
@@ -1037,13 +960,22 @@ impl SettlementGuard {
     /// 结算并返回异常结束时要补发给下游的计费帧（正常结束返回空）。
     ///
     /// 异常时下游可能按缺失用量估算。补帧沿用合并缓存与普通输入的计费口径。
-    /// Responses 和 Gemini 的用量帧不附加成功信号，错误与正常完成不能同时出现。
-    fn settle(&mut self, ending: Ending) -> Vec<axum::body::Bytes> {
-        self.recover_chat_finish_usage();
+    /// 已提交的消息不能在传输中断后再补一个正常的结束原因。
+    fn settle(&mut self, ending: Ending, error_sent: bool) -> Vec<axum::body::Bytes> {
+        self.accounting.finish();
+        // 用量更新依赖消息开头和转换记录，必须在取走结算上下文之前生成。
+        let update = if matches!(ending, Ending::Failed(_))
+            && !error_sent
+            && !self.accounting.is_empty_completion()
+        {
+            self.usage_only_frame()
+        } else {
+            self.recover_chat_finish_usage();
+            None
+        };
         let Some(settlement) = self.settlement.take() else {
             return Vec::new();
         };
-        self.accounting.finish();
         let empty_completion = self.accounting.is_empty_completion();
         let stream_code = self
             .accounting
@@ -1074,23 +1006,47 @@ impl SettlementGuard {
             }
             other => other,
         };
-        // 协议与网关 ID 先取出来：settlement 马上要被 move 进 settle_one。
-        let protocol = settlement.protocol;
-        let responses_id = self.billing.as_ref().and_then(|(id, _)| id.clone());
-        let usage = self.billed_usage();
-        let input_estimate = self.billing.as_ref().map(|(_, estimate)| *estimate);
-        settle_one(settlement, ending, &self.accounting, input_estimate);
-        // 空完结流上游已发出终止帧且输出为 0，不再补发重复的正常终止/用量帧。
-        if empty_completion {
-            return Vec::new();
-        }
-        // 正常收尾的流上游已经发过 usage，不重复补发。
-        match (ending, usage) {
-            (Ending::Completed, _) | (_, None) => Vec::new(),
-            (Ending::Failed(_) | Ending::Aborted, Some(usage)) => {
-                crate::protocol::failure_usage_frames(protocol, usage, responses_id)
+        let mut frames = Vec::new();
+        if let Ending::Failed(reason) = ending {
+            use crate::gateway::error::ErrorCode;
+            let protocol = settlement.protocol;
+            let image = settlement
+                .billing
+                .as_ref()
+                .is_some_and(|ctx| ctx.endpoint.is_image());
+            // 上游显式错误已经在转发时结算过用量。对超时、提前 EOF 与传输中断，
+            // 让客户端先拿到唯一的结算用量，再得到明确的错误，最后只补协议封尾。
+            if !error_sent && (!empty_completion || protocol == Protocol::OpenAiResponses) {
+                if !image && !empty_completion {
+                    frames.extend(update);
+                }
+                let code = match reason {
+                    "upstream_timeout" => ErrorCode::UpstreamTimeout,
+                    "upstream_protocol_error" => ErrorCode::UpstreamProtocolError,
+                    _ => self
+                        .accounting
+                        .error_code()
+                        .unwrap_or(ErrorCode::UpstreamExhausted),
+                };
+                let message = if code == ErrorCode::UpstreamTimeout {
+                    "上游流式响应长时间未返回数据，请重试"
+                } else {
+                    "上游流式响应中断"
+                };
+                frames.push(crate::protocol::stream_error(
+                    protocol,
+                    code,
+                    message,
+                    Some(&settlement.record.request_id),
+                ));
+            }
+            if !image && !self.accounting.answer_completed() {
+                frames.extend(crate::protocol::failure_trailer(protocol));
             }
         }
+        let input_estimate = self.billing.as_ref().map(|(_, estimate)| *estimate);
+        settle_one(settlement, ending, &self.accounting, input_estimate);
+        frames
     }
 }
 
@@ -1098,7 +1054,7 @@ impl Drop for SettlementGuard {
     fn drop(&mut self) {
         // 客户端断开或任务被取消：不是上游的错，但状态链必须处理。
         // 连接已经没了，补发的终止帧无处可送，丢弃即可（结算照常落库）。
-        let _ = self.settle(Ending::Aborted);
+        let _ = self.settle(Ending::Aborted, false);
     }
 }
 
