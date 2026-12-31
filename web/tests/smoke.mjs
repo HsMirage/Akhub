@@ -372,14 +372,23 @@ try {
   }
   assert.equal(modelPaths.slice(beforeReject).filter(path => path === "/v1/chat/completions").length, 3);
   // 请求记录异步入库，等本轮记录可读后再打开列表。
+  let outages = [];
   for (let i = 0; i < 50; i++) {
     const records = await context.request.get(`${base}/admin/api/requests?http_status=503`);
     assert(records.ok(), `读取请求记录失败 ${records.status()}`);
-    if ((await records.json()).total === 4) break;
+    outages = (await records.json()).data;
+    if (outages.length === 4) break;
     await new Promise(done => setTimeout(done, 100));
   }
+  assert.equal(outages.length, 4);
+  const held = outages.filter(row => row.attempts === 0);
+  assert.equal(held.length, 1);
+  assert.equal(held[0].probe_delay, "rejected_route");
+  assert.equal(held[0].upstream_status, null);
+  assert.equal(held[0].attempts_detail.length, 0);
+  assert.equal(outages.filter(row => row.upstream_status === 404 && row.probe_delay === null).length, 3);
   await page.goto(`${base}/admin#/requests`);
-  const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
+  const blocked = page.locator(".request-row").filter({ hasText: "接口重复拒绝" });
   const explanation = blocked.getByRole("button", { name: /^错误码说明/ });
   assert.equal(await blocked.getAttribute("aria-expanded"), "false");
   await explanation.click();

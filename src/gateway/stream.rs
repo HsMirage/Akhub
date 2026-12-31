@@ -1191,7 +1191,10 @@ pub fn cache_hit_rate(usage: UsageBreakdown) -> Option<f64> {
     let input = usage.input?;
     // 不把异常读写量截成满命中。写入未知时只检查读取上限。
     let counted = read.checked_add(usage.cache_write.unwrap_or(0))?;
-    (input > 0 && counted <= input).then(|| read as f64 / input as f64)
+    if input == 0 || counted > input {
+        return None;
+    }
+    Some(read as f64 / input as f64)
 }
 
 /// 异常结束（EOF / 客户端断开）时下发给下游计费的用量。
@@ -2094,6 +2097,7 @@ mod tests {
                 ..Default::default()
             })
         };
+        assert_eq!(rate(0, 0, 0), None);
         assert_eq!(rate(4096, 4097, 0), None);
         assert_eq!(rate(4096, 4096, 1), None);
         assert_eq!(rate(u64::MAX, u64::MAX, 1), None);
