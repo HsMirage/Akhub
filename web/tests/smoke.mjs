@@ -319,6 +319,21 @@ try {
       return !head.querySelector(".card-actions") || text.getBoundingClientRect().width >= head.getBoundingClientRect().width - 64;
     })), `${route} 的说明文字不能被操作按钮挤成窄列`);
   }
+  // 历史超时和实时托管任务必须能同时看见。
+  const overviewApi = "**/admin/api/overview";
+  const withTimeout = async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, in_flight: 0, queued: 0, managed_tasks: 2, queue_timeouts: 1 } });
+  };
+  await page.route(overviewApi, withTimeout);
+  await page.goto(`${base}/admin#/overview`);
+  await page.reload();
+  const loadCard = page.locator(".overview-metrics .stat").filter({ hasText: "托管任务" });
+  await loadCard.getByText("0 / 0 / 2", { exact: true }).waitFor();
+  assert.match(await loadCard.innerText(), /队列超时 1 次/);
+  await page.unroute(overviewApi, withTimeout);
+
   // 真实模拟一次分组被删除的计费拒绝，从概览直达暂停列表并按账号尾号查找。
   await page.setViewportSize({ width: 1440, height: 1000 });
   await post(`/accounts/${account.id}`, { multiplier_mode: "sub2api" }, "PATCH");

@@ -1021,7 +1021,7 @@ async fn handle_with_meta(
         return error.with_request_id(request_id).into_response();
     }
 
-    let response = passthrough::forward(passthrough::Forward {
+    passthrough::forward(passthrough::Forward {
         state: std::sync::Arc::clone(&state),
         group: std::sync::Arc::clone(&group),
         endpoint,
@@ -1037,9 +1037,7 @@ async fn handle_with_meta(
         config_version: config.version as i64,
         chain,
     })
-    .await;
-    // 在途计数绑定到响应体：流式请求要等连接结束才算完成（§6.2）。
-    state.runtime.track_response(response)
+    .await
 }
 
 /// 按端点的 [`ModelSource`] 解析逻辑模型名；返回 `(requested_model, model_less)`。

@@ -151,17 +151,7 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         .recent_audit(5)
         .await
         .map_err(AdminError::internal)?;
-    let in_flight = state.runtime.in_flight();
-    let queued: u32 = config
-        .groups
-        .iter()
-        .map(|group| {
-            state
-                .runtime
-                .queues
-                .waiting(&group.group.id, group.group.queue_capacity)
-        })
-        .sum();
+    let activity = state.runtime.activity();
     let success_rate = (stats.total > 0).then_some(stats.success as f64 / stats.total as f64);
 
     Ok(Json(json!({
@@ -194,8 +184,9 @@ pub async fn overview(State(state): State<SharedState>, _: Admin) -> AdminResult
         "p95_latency_ms": stats.p95_latency_ms,
         // 保留期为 0 时明细不落库，这里明确告诉前端"数据只在内存里、只覆盖当日"。
         "retention_off": retention_off,
-        "in_flight": in_flight,
-        "queued": queued,
+        "in_flight": activity.in_flight,
+        "queued": activity.queued,
+        "managed_tasks": activity.managed_tasks,
         "queue_timeouts": stats.queue_timeouts,
         "recent_errors": stats.recent_errors,
         "recent_changes": recent_changes.iter().map(|entry| json!({

@@ -12,7 +12,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../lib/api";
-import type { UpdateOutcome, UpdateProgress, UpdateStatus } from "../lib/types";
+import type { SystemActivity, UpdateOutcome, UpdateProgress, UpdateStatus } from "../lib/types";
 import { Button, CopyButton, Modal, useToast } from "./ui";
 import { IconAlert, IconCheck, IconDownload, IconRefresh } from "./Icons";
 
@@ -23,6 +23,63 @@ const DEPLOY_LABELS: Record<string, string> = {
   source: "源码构建",
   windows: "Windows 二进制",
 };
+
+/** 仅版本面板打开时轮询轻量计数，避免覆盖配置编辑基线。 */
+function UpgradeActivity() {
+  const [activity, setActivity] = useState<SystemActivity | null>();
+  useEffect(() => {
+    let timer: number | undefined;
+    let current: AbortController | undefined;
+    const stop = () => {
+      window.clearTimeout(timer);
+      current?.abort();
+      current = undefined;
+    };
+    const refresh = async () => {
+      stop();
+      if (document.hidden) {
+        setActivity(undefined);
+        return;
+      }
+      const controller = new AbortController();
+      current = controller;
+      const deadline = window.setTimeout(() => controller.abort(), 4000);
+      try {
+        const data = await api.systemActivity(controller.signal);
+        if (current === controller) {
+          const counts = [data.in_flight, data.queued, data.managed_tasks];
+          setActivity(counts.every((v) => Number.isSafeInteger(v) && v >= 0) ? data : null);
+        }
+      } catch {
+        if (current === controller) setActivity(null);
+      } finally {
+        window.clearTimeout(deadline);
+        if (current === controller) timer = window.setTimeout(refresh, 3000);
+      }
+    };
+    void refresh();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      stop();
+    };
+  }, []);
+
+  if (activity === undefined) return <p className="card-desc">正在读取实时负载…</p>;
+  if (!activity) {
+    return <div className="callout callout-warn">暂时无法读取实时负载，升级前请确认是否有请求正在处理。</div>;
+  }
+  const { in_flight, queued, managed_tasks } = activity;
+  const busy = in_flight > 0 || queued > 0 || managed_tasks > 0;
+  return (
+    <div className={busy ? "callout callout-warn" : "callout callout-info"}>
+      <span>
+        <strong>实时负载</strong>　请求在途 {in_flight} · 排队 {queued} · 托管任务 {managed_tasks}
+        {busy && <><br />重启可能中断请求或任务，建议空闲时升级。</>}
+      </span>
+    </div>
+  );
+}
 
 export function VersionDialog({
   open,
@@ -321,6 +378,8 @@ export function VersionDialog({
             </span>
           ) : null}
         </div>
+
+        {open && !busyUpgrade && !restarting && <UpgradeActivity />}
 
         {phase !== "idle" && (
           <div

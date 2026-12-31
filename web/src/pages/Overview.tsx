@@ -191,14 +191,15 @@ export function Overview({
             />
             <Stat
               icon={<IconRoute size={13} />}
-              label="实时在途 / 排队"
-              value={`${formatMetricNumber(overview.in_flight)} / ${formatMetricNumber(overview.queued)}`}
+              label="在途 / 排队 / 托管任务"
+              value={[overview.in_flight, overview.queued, overview.managed_tasks]
+                .map((value) => formatMetricNumber(value)).join(" / ")}
               hint={
                 overview.queue_timeouts > 0
                   ? `${windowLabel}队列超时 ${overview.queue_timeouts} 次`
                   : `${overview.sticky_bindings} 条粘性会话绑定`
               }
-              live={overview.in_flight > 0 || overview.queued > 0}
+              live={overview.in_flight > 0 || overview.queued > 0 || overview.managed_tasks > 0}
               tone={overview.queued > 0 || overview.queue_timeouts > 0 ? "warn" : undefined}
             />
             <Stat

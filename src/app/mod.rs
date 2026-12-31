@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tower_http::metrics::{InFlightRequestsLayer, in_flight_requests::InFlightRequestsCounter};
 
 use crate::auth::session::SessionStore;
 use crate::config::ConfigService;
@@ -310,9 +311,8 @@ pub struct Runtime {
     pub credentials: CredentialService,
     /// 关闭信号：置位后排队中的请求立即取消并返回可重试错误（§25.3 第 2 步）。
     shutdown: tokio::sync::watch::Sender<bool>,
-    /// 当前在途请求数（§6.2 概览指标）。计数绑定在响应体上，流式请求直到
-    /// 连接结束才算完成。
-    in_flight: Arc<std::sync::atomic::AtomicU64>,
+    /// 从进入网关计到请求取消或响应体结束，包括等待首包的时间。
+    in_flight: InFlightRequestsCounter,
     /// 正在执行的托管后台任务（计划 §29.1）：保存句柄才能做到"真取消"。
     pub background: crate::gateway::background::RunningTasks,
     /// 保留期为 0 时的内存实时汇总（§3、§24.2）。与请求记录器共享同一个实例。
@@ -321,13 +321,12 @@ pub struct Runtime {
     pub update: crate::update::Registry,
 }
 
-/// 在途计数守卫：随响应体一起析构，客户端断开也会准确 -1。
-struct InFlightGuard(Arc<std::sync::atomic::AtomicU64>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
+/// 即时负载，独立于历史统计窗口。排队是等待名额数，可能包含托管任务。
+#[derive(Debug, serde::Serialize)]
+pub struct Activity {
+    pub in_flight: usize,
+    pub queued: usize,
+    pub managed_tasks: usize,
 }
 
 impl Default for Runtime {
@@ -346,7 +345,7 @@ impl Default for Runtime {
             evidence: Default::default(),
             credentials: CredentialService::default(),
             shutdown: tokio::sync::watch::channel(false).0,
-            in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: InFlightRequestsCounter::new(),
             background: crate::gateway::background::RunningTasks::new(),
             live: Arc::new(live_stats::LiveStats::new()),
             update: crate::update::Registry::default(),
@@ -370,30 +369,17 @@ impl Runtime {
         self.shutdown.subscribe()
     }
 
-    /// 当前在途请求数。
-    pub fn in_flight(&self) -> u64 {
-        self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+    /// 只挂在网关路由上。框架将同一个计数守卫从处理过程移交给响应体。
+    pub(crate) fn gateway_activity_layer(&self) -> InFlightRequestsLayer {
+        InFlightRequestsLayer::new(self.in_flight.clone())
     }
 
-    /// 把在途计数绑到响应体的生命周期上（§6.2）。
-    ///
-    /// 流式请求从进入网关一直算到连接结束；客户端中途断开时守卫随流一起析构，
-    /// 计数不会泄漏。
-    pub fn track_response(&self, response: axum::response::Response) -> axum::response::Response {
-        use futures::StreamExt as _;
-
-        self.in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let guard = InFlightGuard(Arc::clone(&self.in_flight));
-        let (parts, body) = response.into_parts();
-        let stream = async_stream::stream! {
-            let _guard = guard;
-            let mut body = body.into_data_stream();
-            while let Some(item) = body.next().await {
-                yield item;
-            }
-        };
-        axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+    pub fn activity(&self) -> Activity {
+        Activity {
+            in_flight: self.in_flight.get(),
+            queued: self.queues.waiting(),
+            managed_tasks: self.background.active(),
+        }
     }
 }
 

@@ -35,6 +35,7 @@ import type {
   StorageMaintenanceAction,
   StorageMaintenanceResponse,
   StorageStatsResponse,
+  SystemActivity,
   NewApiSite,
   Sub2ApiSite,
   Sub2ApiSiteTestResult,
@@ -586,6 +587,8 @@ export const api = {
   runStorageMaintenance: (action: StorageMaintenanceAction) =>
     post<StorageMaintenanceResponse>("/system/storage/maintenance", { action }),
 
+  systemActivity: (signal: AbortSignal) =>
+    request<SystemActivity>("/system/activity", { signal, cache: "no-store" }),
   /** 版本检查：默认走服务端 30 分钟缓存，refresh 表示用户手动重查。 */
   updateStatus: (refresh = false) =>
     request<UpdateStatus>(`/system/update${refresh ? "?refresh=1" : ""}`),

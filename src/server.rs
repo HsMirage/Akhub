@@ -71,6 +71,8 @@ pub fn router(state: SharedState) -> Router {
     // 同时只对网关路由挂载 CORS，避免扩大 `/admin` 管理后台的跨域暴露面。
     let gateway_routes = crate::gateway::router()
         .layer(DefaultBodyLimit::disable())
+        // CORS 在外层直接处理预检，不计入网关在途。
+        .layer(state.runtime.gateway_activity_layer())
         .layer(gateway_cors_layer());
     let admin_routes = crate::admin::router().layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES));
     assemble(
@@ -176,6 +178,9 @@ async fn live() -> StatusCode {
 ///
 /// 不暴露账号、模型、倍率或版本细节（§24.3）。
 async fn ready(axum::extract::State(state): axum::extract::State<SharedState>) -> Response {
+    if state.runtime.is_shutting_down() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response();
+    }
     match sqlx::query_scalar::<_, i64>("SELECT 1")
         .fetch_one(state.store.pool())
         .await
@@ -258,6 +263,8 @@ pub async fn serve_with_shutdown(
         // 先置位关闭标志：排队中的请求立刻拿到可重试错误，而不是干等到
         // 宽限期结束被强制切断（§25.3 第 2 步）。
         shutdown_state.runtime.begin_shutdown();
+        let activity = shutdown_state.runtime.activity();
+        tracing::info!(?activity, "停止接收请求，等待在途请求结束");
         let _ = stopping_tx.send(());
     };
     let serving = axum::serve(

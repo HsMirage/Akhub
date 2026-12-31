@@ -300,7 +300,10 @@ React + TypeScript 写的单页后台在编译期嵌进二进制，不需要单�
 | `POST /v1/images/generations` · `/v1/images/edits` · `/v1/images/variations` | 仅原生转发到 OpenAI 兼容上游，不做跨协议转换；multipart 原样透传，`stream: true` 的 SSE 逐字节转发 |
 | `POST /v1/images/generations/async` · `/edits/async` · `GET /v1/images/tasks/{id}` | 异步生图下单与轮询：轮询按定位表回到接单账号与下单那把 Key（定位记录保留 24 小时，按分组隔离），原生转发 |
 | `GET /v1/models` · `GET /v1/models/{model}` | 双形状模型目录 |
-| `GET /health/live` · `/health/ready` · `/health/version` | 运维探针，无需凭据 |
+| `GET /health/live` · `/health/ready` · `/health/version` | 运维探针，无需凭据。进入关闭流程后就绪检查返回 503 |
+| `GET /admin/api/system/activity` | 管理员会话可读的即时负载，包括网关在途、排队和托管任务数 |
+
+升级前打开「版本与更新」查看实时负载。网关从收到请求开始计数，包含等待首包、流式输出等阶段。排队数可能与在途请求或托管任务重叠，不能直接相加。页面只显示采样时的情况，升级期间仍可能有新请求到达。
 
 未知的顶层字段会原样带给原生协议的上游，只有跨协议时才明确拒绝。
 

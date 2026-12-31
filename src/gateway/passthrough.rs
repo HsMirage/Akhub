@@ -1869,9 +1869,12 @@ impl Walk<'_> {
         let started = Instant::now();
         // 只有真的要等，才占用分组的排队名额；一次等待只占一个。
         let mut ticket: Option<queue::QueueTicket> = None;
-        // 429 后的原地重试每个目标只给一次，否则一个一直 429 的上游能把整个
-        // 预算耗光。
-        let mut retried_after_429 = false;
+        // 只允许本轮实际投递的单一绑定目标原地重试一次。
+        let initial_attempts = self.telemetry.attempts;
+        let mut rate_limit_retry = match candidates {
+            [candidate] if sticky => Some(*candidate),
+            _ => None,
+        };
         // 关闭信号：置位后排队中的请求不再干等，立刻返回可重试错误（§25.3）。
         let mut shutdown = self.forward.state.runtime.subscribe_shutdown();
 
@@ -1906,25 +1909,11 @@ impl Walk<'_> {
                 };
                 match self.try_admit(candidate, credential.as_ref()) {
                     Ok(admission) => {
+                        // 准入后立即腾出分组等待位，包括轮询唤醒及原地重试。
+                        drop(ticket.take());
                         pending.remove(index);
                         match self.run(candidate, admission, sticky_key, credential).await {
                             Flow::Continue => {
-                                if sticky
-                                    && !retried_after_429
-                                    && let Some(wait) = self.retry_after_within(budget, started)
-                                {
-                                    // 原地等待也是排队，同样占用分组的总容量。
-                                    if ticket.is_none() {
-                                        match self.enter_queue() {
-                                            Some(entered) => ticket = Some(entered),
-                                            None => return Flow::QueueFull,
-                                        }
-                                    }
-                                    retried_after_429 = true;
-                                    self.wait_out_retry_after(wait).await;
-                                    self.forget_attempt(candidate);
-                                    pending.insert(index, candidate);
-                                }
                                 if !self.opaque_rejected_hosts.is_empty() && index < pending.len() {
                                     pending[index..]
                                         .sort_by_key(|c| self.is_opaque_rejected_host(c));
@@ -1941,6 +1930,24 @@ impl Walk<'_> {
                 }
             }
             if pending.is_empty() {
+                // 粘性路径只有一个目标。直接准入和排队唤醒必须共用相同的 429
+                // 等待预算，未投递过的目标不得借用上一轮的 Retry-After。
+                if self.telemetry.attempts > initial_attempts
+                    && let Some(candidate) = rate_limit_retry.take()
+                    && let Some(wait) = self.retry_after_within(budget, started)
+                {
+                    let Some(entered) = self.enter_queue() else {
+                        // 没有空位等待原账号恢复时，仍可立即尝试同层的其他候选。
+                        // 强钉资源的调用方会保留上游原错误，绝不换号。
+                        return Flow::Continue;
+                    };
+                    ticket = Some(entered);
+                    self.wait_out_retry_after(wait).await;
+                    self.forget_attempt(candidate);
+                    pending.push(candidate);
+                    // 重回循环顶部检查关闭信号，避免关闭时又发出一次上游请求。
+                    continue;
+                }
                 return Flow::Continue;
             }
 
@@ -2014,14 +2021,7 @@ impl Walk<'_> {
             };
 
             let elapsed = waited.elapsed();
-            // 粘性路径上的等待记到 sticky_wait，其余记到普通排队（§6.6、§24.1）。
-            // 两者分开才能回答"这次请求为前缀缓存等了多久"。
-            if sticky {
-                let total = self.telemetry.sticky_wait.unwrap_or_default() + elapsed;
-                self.telemetry.sticky_wait = Some(total);
-            } else {
-                self.telemetry.queued += elapsed;
-            }
+            self.note_queue_wait(elapsed, sticky);
 
             if let queue::CapacityWaitOutcome::ShuttingDown = outcome {
                 return Flow::Done(self.fail(
@@ -2064,6 +2064,8 @@ impl Walk<'_> {
                 };
                 match admission {
                     Ok(admission) => {
+                        // 容量等待结束，后续等待上游首包不再占排队名额。
+                        drop(ticket.take());
                         pending.remove(index);
                         match self.run(candidate, admission, sticky_key, credential).await {
                             Flow::Continue => {}
@@ -4123,6 +4125,15 @@ impl Walk<'_> {
         !matches!(outcome, queue::CapacityWaitOutcome::ShuttingDown)
     }
 
+    /// 资源定位也会等原账号，但不属于会话缓存命中。只将真实绑定路径计入粘性等待。
+    fn note_queue_wait(&mut self, elapsed: Duration, sticky: bool) {
+        if sticky && self.telemetry.sticky_hit {
+            *self.telemetry.sticky_wait.get_or_insert(Duration::ZERO) += elapsed;
+        } else {
+            self.telemetry.queued += elapsed;
+        }
+    }
+
     /// 最后一次失败若是带 `Retry-After` 的 429，且等得起，就返回要等多久。
     fn retry_after_within(&mut self, budget: Duration, started: Instant) -> Option<Duration> {
         if !matches!(self.last, Some((ErrorCode::RateLimited, _))) {
@@ -4143,7 +4154,7 @@ impl Walk<'_> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         let sleep_for = wait.saturating_add(RETRY_AFTER_MARGIN).min(remaining);
         let _ = queue::sleep_unless_shutdown(sleep_for, &mut shutdown).await;
-        self.telemetry.queued += waited.elapsed();
+        self.note_queue_wait(waited.elapsed(), true);
     }
 
     /// 允许一个目标被再试一次。只用于 §10.3 的粘性 429 重试。

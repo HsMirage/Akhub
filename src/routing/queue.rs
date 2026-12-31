@@ -8,182 +8,72 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::domain::QUEUE_UNLIMITED;
 use crate::health::{Capacity, CapacityPermit};
 
-/// 分组级的排队总容量。
-///
-/// 这是**唯一**的分组级队列语义：它不排序、不决定谁先走，只回答"现在还能不
-/// 能再多一个人在等"。超出即 `queue_full`。
+/// 分组总容量只做即时准入，真正的等待由目标、账号和凭据的并发名额负责。
+/// 每组只保存当前等待数，扩缩容均以本次准入上限为准，切换成不限也不清空计数。
+#[derive(Default)]
 pub struct GroupQueues {
-    inner: RwLock<HashMap<String, Arc<QueueSlot>>>,
-}
-
-impl Default for GroupQueues {
-    fn default() -> Self {
-        Self::new()
-    }
+    counts: RwLock<HashMap<String, Arc<AtomicUsize>>>,
 }
 
 impl GroupQueues {
     pub fn new() -> Self {
-        Self {
-            inner: RwLock::new(HashMap::new()),
-        }
+        Self::default()
     }
 
-    /// 占一个排队名额。返回 `None` 表示分组队列已满。
-    ///
-    /// 三档语义：`0` 不排队（需要等待的请求直接失败）、`QUEUE_UNLIMITED`
-    /// 不限、其余是正常上限。
+    /// 只在等待时持有名额。缩容不打断已有等待者，低于新上限后才允许再入队。
     pub fn enter(&self, group_id: &str, capacity: u32) -> Option<QueueTicket> {
         if capacity == 0 {
             return None;
         }
-        // 不限就是不设闸门：没有名额要占，也就没有「满了」这件事。
-        if capacity == QUEUE_UNLIMITED {
-            return Some(QueueTicket { _permit: None });
-        }
-        let semaphore = self.semaphore(group_id, capacity);
-        semaphore
-            .try_acquire_owned()
-            .ok()
-            .map(|permit| QueueTicket {
-                _permit: Some(permit),
-            })
-    }
-
-    /// 当前正在排队的请求数，供后台展示。
-    ///
-    /// 不限的队列不记这个数（没有信号量可查）：真实排队数由在途计数反映，
-    /// 这里报 0 比编一个数字诚实。
-    pub fn waiting(&self, group_id: &str, capacity: u32) -> u32 {
-        if capacity == QUEUE_UNLIMITED {
-            return 0;
-        }
-        // 分母用**信号量当前的额定容量**，不是外部传进来的配置值：缩容还没
-        // 收敛完时两者不同，用配置值减可用名额会算出一个偏大的排队数。
-        let semaphore = self.semaphore(group_id, capacity);
-        let rated = self
-            .inner
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(group_id).map(|slot| slot.rated()))
-            .unwrap_or(capacity as usize);
-        (rated as u32).saturating_sub(semaphore.available_permits() as u32)
-    }
-
-    /// 取这个分组的排队信号量，并让它追上当前配置的容量。
-    ///
-    /// **必须跟着 capacity 走。** 早先这里只在表里没有该分组时才用传入的
-    /// capacity 建信号量，已存在就原样返回——参数被静默丢弃。于是管理员改
-    /// 分组排队上限后，旧上限继续生效：调大仍按旧的小上限拒（客户端拿到
-    /// `queue_full`），从「不限」收回成有限值则根本收不回来。只有重启进程
-    /// （状态表重建）才恢复。
-    ///
-    /// 缩容只回收空闲名额（`forget_permits`），在途的等待者不受影响——与
-    /// `health::Budget::reconcile_capacity` 同一条规则：不打断已经在跑的，
-    /// 但总会收敛到新上限。
-    fn semaphore(&self, group_id: &str, capacity: u32) -> Arc<Semaphore> {
-        let wanted = capacity as usize;
-        if let Ok(guard) = self.inner.read()
-            && let Some(found) = guard.get(group_id)
-        {
-            reconcile_permits(found, wanted);
-            return Arc::clone(&found.semaphore);
-        }
-        let mut guard = crate::sync::write(&self.inner);
-        let entry = Arc::clone(
-            guard
+        let current = crate::sync::read(&self.counts).get(group_id).cloned();
+        let count = current.unwrap_or_else(|| {
+            crate::sync::write(&self.counts)
                 .entry(group_id.to_string())
-                .or_insert_with(|| Arc::new(QueueSlot::new(wanted))),
-        );
-        drop(guard);
-        // 两把锁之间可能有别的线程先建了它，容量得再对一次。
-        reconcile_permits(&entry, wanted);
-        entry.semaphore.clone()
-    }
-}
-
-/// 一个分组的排队闸门：信号量 + 它当前被校准到的额定容量。
-///
-/// **必须自己记着额定容量。** tokio 的 `Semaphore` 只暴露 `available_permits()`，
-/// 而「可用」与「额定」在有人占用时不同。拿 `available` 当额定去校准，会把
-/// 每个占着名额的等待者都当成「空闲名额」，越校准越松——上限直接失效。
-struct QueueSlot {
-    semaphore: Arc<Semaphore>,
-    /// 当前额定容量。校准只在它真的变了时才动信号量。
-    capacity: AtomicUsize,
-    /// 串行化「读容量 → 改信号量 → 写容量」这一步。
-    ///
-    /// 少了它，两个线程一扩一缩交错时 `add_permits` 与 `forget_permits` 会各自
-    /// 基于过期的旧容量算差额，净名额偏离配置值——而且这不是一次性收敛问题：
-    /// 每次 `enter` 都会走到校准。
-    calibrating: Mutex<()>,
-}
-
-impl QueueSlot {
-    fn new(capacity: usize) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(capacity)),
-            capacity: AtomicUsize::new(capacity),
-            calibrating: Mutex::new(()),
-        }
+                .or_default()
+                .clone()
+        });
+        // 各次修改只依赖计数自身，不通过它传递请求数据。
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if capacity == QUEUE_UNLIMITED || n < capacity as usize {
+                    n.checked_add(1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(QueueTicket(count))
     }
 
-    /// 当前额定容量（已被占用的也计入）。
-    fn rated(&self) -> usize {
-        self.capacity.load(Ordering::Acquire)
+    /// 无论是否限制容量，读取负载都不创建队列，也不改变准入上限。
+    pub fn waiting(&self) -> usize {
+        crate::sync::read(&self.counts)
+            .values()
+            .map(|count| count.load(Ordering::Relaxed))
+            .sum()
     }
-}
 
-/// 让信号量的额定容量追到 `wanted`。
-///
-/// 扩容直接补差额；缩容只回收**空闲**名额（`forget_permits`），在途的等待者
-/// 不受影响——与 `health::Budget::reconcile_capacity` 同一条规则：不打断已经
-/// 在跑的，但总会收敛到新上限。
-fn reconcile_permits(slot: &QueueSlot, wanted: usize) {
-    // 快路径：容量没变就完全不碰锁。热路径（每次 `enter`）绝大多数走这里。
-    if slot.rated() == wanted {
-        return;
-    }
-    let _guard = crate::sync::lock(&slot.calibrating);
-    let previous = slot.rated();
-    if wanted == previous {
-        return;
-    }
-    if wanted > previous {
-        slot.semaphore.add_permits(wanted - previous);
-        slot.capacity.store(wanted, Ordering::Release);
-    } else {
-        // 只按实际回收的空闲名额扣减额定容量，避免在途等待者归还后导致总名额永久漂移上浮。
-        let forgotten = slot.semaphore.forget_permits(previous - wanted);
-        slot.capacity
-            .store(previous.saturating_sub(forgotten), Ordering::Release);
-    }
-}
-
-impl GroupQueues {
-    /// 丢弃已不存在的分组。
     pub fn retain(&self, live_groups: &[String]) {
         let live: std::collections::HashSet<&str> =
             live_groups.iter().map(String::as_str).collect();
-        if let Ok(mut guard) = self.inner.write() {
-            guard.retain(|id, _| live.contains(id.as_str()));
-        }
+        crate::sync::write(&self.counts)
+            .retain(|id, count| live.contains(id.as_str()) || Arc::strong_count(count) > 1);
     }
 }
 
-/// 排队名额。析构即归还，客户端断开时自然退出队列（§13.6）。
-///
-/// 不限容量时没有信号量，`_permit` 为空——占位语义相同，只是不需要归还。
-pub struct QueueTicket {
-    _permit: Option<OwnedSemaphorePermit>,
+/// 准入、超时或取消都会归还等待名额。
+pub struct QueueTicket(Arc<AtomicUsize>);
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// 等待一组候选中**任意一个**的账号、Key 与目标容量同时可用。
@@ -210,13 +100,14 @@ pub async fn wait_for_any_capacity(
         Box::pin(async move { capacity.acquire().await.map(|permit| (index, permit)) })
     });
     tokio::select! {
+        biased;
+        _ = shutdown.changed() => CapacityWaitOutcome::ShuttingDown,
         result = tokio::time::timeout(budget, futures::future::select_all(acquisitions)) => {
             match result {
                 Ok((Some((index, permit)), _, _)) => CapacityWaitOutcome::Ready(index, permit),
                 _ => CapacityWaitOutcome::TimedOut,
             }
         }
-        _ = shutdown.changed() => CapacityWaitOutcome::ShuttingDown,
     }
 }
 
@@ -231,8 +122,9 @@ pub async fn sleep_unless_shutdown(
         return CapacityWaitOutcome::ShuttingDown;
     }
     tokio::select! {
-        _ = tokio::time::sleep(duration) => CapacityWaitOutcome::TimedOut,
+        biased;
         _ = shutdown.changed() => CapacityWaitOutcome::ShuttingDown,
+        _ = tokio::time::sleep(duration) => CapacityWaitOutcome::TimedOut,
     }
 }
 
@@ -247,14 +139,56 @@ pub enum CapacityWaitOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Semaphore;
 
-    /// 改了分组的排队总容量之后，新容量必须立刻生效。
-    ///
-    /// `semaphore()` 以前只在表里没有该分组时用传入的 capacity 建信号量；
-    /// 已存在就原样返回，capacity 参数被**静默丢弃**。于是管理员把排队上限从
-    /// 不限收回成一个有限值时，旧的不限队列继续生效（收不回来）；反过来调大
-    /// 上限时仍按旧的小上限拒绝，客户端拿到 `queue_full` 429——两种方向都错，
-    /// 只有重启进程（状态表重建）才恢复。
+    #[test]
+    fn lowering_an_unlimited_queue_preserves_existing_waiters() {
+        let queues = GroupQueues::new();
+        let first = queues.enter("g1", QUEUE_UNLIMITED).unwrap();
+        let second = queues.enter("g1", QUEUE_UNLIMITED).unwrap();
+        let other = queues.enter("g2", 1).unwrap();
+        assert_eq!(queues.waiting(), 3);
+        assert!(queues.enter("g1", 1).is_none());
+        drop(first);
+        assert!(queues.enter("g1", 1).is_none());
+        drop(second);
+        assert!(queues.enter("g1", 1).is_some());
+        assert!(queues.enter("g2", 1).is_none());
+        assert_eq!(queues.waiting(), 1);
+        drop(other);
+        assert_eq!(queues.waiting(), 0);
+    }
+
+    #[test]
+    fn configuration_cleanup_keeps_running_waiters() {
+        let queues = GroupQueues::new();
+        let ticket = queues.enter("retiring", 1).unwrap();
+        queues.retain(&[]);
+        assert_eq!(queues.waiting(), 1);
+        assert!(queues.enter("retiring", 1).is_none());
+        drop(ticket);
+        queues.retain(&[]);
+        assert!(crate::sync::read(&queues.counts).is_empty());
+    }
+
+    #[test]
+    fn concurrent_waiters_never_exceed_the_configured_limit() {
+        let queues = GroupQueues::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| queues.enter("group", 3)))
+                .collect();
+            let tickets: Vec<_> = handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect();
+            assert_eq!(tickets.len(), 3);
+            assert_eq!(queues.waiting(), 3);
+        });
+        assert_eq!(queues.waiting(), 0);
+    }
+
+    /// 扩容和缩容对下一次入队立即生效。
     #[tokio::test]
     async fn changing_the_group_queue_capacity_takes_effect_immediately() {
         let queues = GroupQueues::new();
@@ -291,7 +225,7 @@ mod tests {
         let _first = queues.enter("g1", 2).unwrap();
         let second = queues.enter("g1", 2).unwrap();
         assert!(queues.enter("g1", 2).is_none(), "超出总容量必须 queue_full");
-        assert_eq!(queues.waiting("g1", 2), 2);
+        assert_eq!(queues.waiting(), 2);
 
         drop(second);
         assert!(queues.enter("g1", 2).is_some());
@@ -303,7 +237,7 @@ mod tests {
         assert!(queues.enter("g1", 0).is_none());
     }
 
-    /// 不限容量（新默认）永远放行，且不占用任何名额。
+    /// 不限容量允许继续入队，同时仍能看到真实等待数。
     ///
     /// 这条与上面那条必须**同时**成立：`0` 是「不排队」，`QUEUE_UNLIMITED`
     /// 是「不限」。两者混用会把「关掉排队」和「放开排队」变成同一个值。
@@ -319,9 +253,9 @@ mod tests {
                     .expect("不限容量不得拒绝任何等待者"),
             );
         }
-        // 不限的队列不记排队数（没有信号量可查），报 0 而不是编一个数字。
-        assert_eq!(queues.waiting("g1", QUEUE_UNLIMITED), 0);
+        assert_eq!(queues.waiting(), tickets.len());
         drop(tickets);
+        assert_eq!(queues.waiting(), 0);
     }
 
     fn target_only(semaphore: &Arc<Semaphore>) -> Capacity {
