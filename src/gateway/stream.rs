@@ -1072,6 +1072,8 @@ pub struct StreamAccounting {
     /// 三个协议的终止信号形状不同，但语义一致：Chat 的 `finish_reason`、
     /// Anthropic 的 `stop_reason`、Responses 的 `response.completed`。
     stop_signalled: bool,
+    /// Messages 已有开场时，异常用量也只能更新，不能重新开始一条消息。
+    message_started: bool,
     /// 流中是否已经观察到至少一帧实质内容（用于兜底识别伪 200 空完结流）。
     saw_semantic_content: bool,
     /// 流中是否出现合法的内容审查/安全拒绝（允许无正文内容正常结束）。
@@ -1239,6 +1241,7 @@ impl StreamAccounting {
             total_tokens: None,
             finished: None,
             stop_signalled: false,
+            message_started: false,
             saw_semantic_content: false,
             saw_policy_refusal: false,
         }
@@ -1343,6 +1346,10 @@ impl StreamAccounting {
         self.stop_signalled
     }
 
+    pub(super) fn message_started(&self) -> bool {
+        self.message_started
+    }
+
     /// 兜底识别伪 200 空完结流：收到了终止信号且上游显式上报 `output_tokens == 0`，
     /// 但整条流未产生任何语义内容、也不是合法策略拒绝。
     pub fn is_empty_completion(&self) -> bool {
@@ -1383,6 +1390,7 @@ impl StreamAccounting {
             name.starts_with("response.")
                 || name.starts_with("interaction.")
                 || name == "error"
+                || name == "message_start"
                 || name == "message_stop"
                 || name == "image_generation.completed"
                 || name == "image_edit.completed"
@@ -1395,6 +1403,9 @@ impl StreamAccounting {
             || has(raw, b"finishReason")
             || has(raw, b"promptFeedback")
             || has(raw, b"stop_reason")
+            || (self.protocol == Protocol::AnthropicMessages
+                && !self.message_started
+                && has(raw, b"message_start"))
             || has(raw, b"response.completed")
             || has(raw, b"response.incomplete")
             || has(raw, b"response.failed")
@@ -1470,6 +1481,9 @@ impl StreamAccounting {
             Protocol::AnthropicMessages => {
                 // Anthropic 的输入用量在 `message_start.message.usage`，输出用量
                 // 在收尾的 `message_delta.usage`。
+                if kind == Some("message_start") {
+                    self.message_started = true;
+                }
                 let usage = match kind {
                     Some("message_start") => value
                         .get("message")

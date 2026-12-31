@@ -195,6 +195,10 @@ pub fn convert_response(from: Protocol, to: Protocol, body: &Value) -> Result<Va
 #[derive(Debug)]
 pub struct StreamParser {
     inner: Inner,
+    /// Responses 的 queued、created、in_progress 可能连续到达，只能开启一条回答。
+    started: bool,
+    /// 首个文本或思考增量可直接标明内容类型。没有起始帧时也要建立内容项。
+    started_items: std::collections::BTreeSet<usize>,
     /// 是否已经见过 `Finish`。
     finished: bool,
     /// 是否已经发出 `Done`。之后的任何事件都不再放行。
@@ -223,6 +227,8 @@ impl StreamParser {
                 Protocol::AnthropicMessages => Inner::Anthropic,
                 Protocol::Gemini => Inner::Gemini,
             },
+            started: false,
+            started_items: std::collections::BTreeSet::new(),
             finished: false,
             done: false,
             degraded: Vec::new(),
@@ -302,6 +308,25 @@ impl StreamParser {
         }
         let mut guarded = Vec::with_capacity(events.len() + 1);
         for event in events {
+            match &event {
+                Event::Start { .. } if self.started => continue,
+                Event::Start { .. } => self.started = true,
+                Event::ItemStart { index, .. } if !self.started_items.insert(*index) => continue,
+                Event::TextDelta { index, .. } | Event::ThinkingDelta { index, .. }
+                    if self.started_items.insert(*index) =>
+                {
+                    let kind = if matches!(event, Event::ThinkingDelta { .. }) {
+                        canonical::ItemKind::Thinking
+                    } else {
+                        canonical::ItemKind::Text
+                    };
+                    guarded.push(Event::ItemStart {
+                        index: *index,
+                        kind,
+                    });
+                }
+                _ => {}
+            }
             match event {
                 Event::Finish { .. } => {
                     self.finished = true;
@@ -1012,6 +1037,63 @@ mod tests {
             assert!(!text.contains("cached_tokens") && !text.contains("cache_read_input_tokens"));
             assert!(text.contains(r#""input_tokens":8"#));
             assert!(text.contains(r#""output_tokens":2"#));
+        }
+    }
+
+    #[test]
+    fn responses_lifecycle_updates_start_one_message_only() {
+        for kinds in [
+            &["response.created", "response.in_progress"][..],
+            &[
+                "response.queued",
+                "response.created",
+                "response.in_progress",
+            ],
+            &["response.in_progress", "response.in_progress"],
+        ] {
+            let mut parser = StreamParser::new(Protocol::OpenAiResponses);
+            let mut messages = anthropic::StreamEmitter::new();
+            let mut starts = 0;
+            for kind in kinds {
+                let data = json!({"type":kind,"response":{"id":"resp_a","model":"demo"}});
+                let frame = sse::parse_frame(&format!("event: {kind}\ndata: {data}\n\n"));
+                for e in parser.push(&frame) {
+                    starts += messages
+                        .push(&e)
+                        .iter()
+                        .filter(|(name, _)| name == "message_start")
+                        .count();
+                }
+            }
+            assert_eq!(starts, 1, "{kinds:?}");
+        }
+    }
+
+    #[test]
+    fn minimal_text_and_summary_deltas_open_their_item_exactly_once() {
+        for (protocol, frame, kind) in [
+            (
+                Protocol::AnthropicMessages,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                canonical::ItemKind::Text,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                canonical::ItemKind::Text,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                json!({"type":"response.reasoning_summary_text.delta","delta":"hello"}),
+                canonical::ItemKind::Thinking,
+            ),
+        ] {
+            let mut parser = StreamParser::new(protocol);
+            let data = sse::parse_frame(&format!("data: {frame}\n\n"));
+            let first = parser.push(&data);
+            assert_eq!(first.len(), 2);
+            assert_eq!(first[0], Event::ItemStart { index: 0, kind });
+            assert_eq!(parser.push(&data), [first[1].clone()]);
         }
     }
 

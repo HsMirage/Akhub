@@ -700,6 +700,16 @@ fn emit_stop(stop: StopReason) -> &'static str {
     }
 }
 
+/// 向已开始的消息补交累计用量。保留空停止原因，紧随其后的错误才能正常送达。
+pub(crate) fn usage_update(usage: &Usage) -> axum::body::Bytes {
+    let data = json!({
+        "type":"message_delta",
+        "delta":{"stop_reason":null,"stop_sequence":null},
+        "usage":emit_usage(usage),
+    });
+    super::sse::format_frame(Some("message_delta"), &data.to_string())
+}
+
 pub(crate) fn emit_usage(usage: &Usage) -> Value {
     let mut object = Map::new();
     // 缺失的项不写 0：伪造数字比留空更糟（§14.6）。
@@ -819,10 +829,8 @@ fn field(value: Option<&Value>, name: &str) -> String {
 /// 这个状态机负责补齐中间格式里没有、但 Anthropic 必需的帧。
 #[derive(Debug, Default)]
 pub struct StreamEmitter {
-    started: bool,
     open_block: Option<usize>,
     pending: VecDeque<PendingBlock>,
-    model: String,
     usage: Usage,
 }
 
@@ -923,8 +931,6 @@ impl StreamEmitter {
     fn emit(&mut self, event: &Event) -> Vec<(String, Value)> {
         match event {
             Event::Start { id, model } => {
-                self.started = true;
-                self.model = model.clone();
                 vec![(
                     "message_start".into(),
                     json!({

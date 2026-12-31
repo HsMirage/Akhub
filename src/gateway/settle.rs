@@ -980,10 +980,20 @@ impl SettlementGuard {
     /// 先累计用量。所以这帧不能带 finish_reason / message_stop / response.completed
     /// 之类的终止信号（否则下游提前收尾、看不到后面的错误），只带用量本身。
     fn usage_only_frame(&mut self) -> Option<axum::body::Bytes> {
+        let prior = self.accounting.usage_breakdown();
         self.recover_chat_finish_usage();
         let settlement = self.settlement.as_ref()?;
         let (responses_id, _) = self.billing.as_ref()?;
-        let usage = self.billed_usage()?;
+        let mut usage = self.billed_usage()?;
+        if self.accounting.message_started() {
+            // 增量会沿用旧字段。异常结算已经把缓存并入总输入，必须撤销开场时
+            // 单列的缓存，避免下游重复相加。未上报的字段仍留空。
+            if usage.input.is_some() {
+                usage.cache_read = prior.cache_read.map(|_| 0);
+                usage.cache_write = prior.cache_write.map(|_| 0);
+            }
+            return Some(crate::protocol::anthropic::usage_update(&usage));
+        }
         crate::protocol::usage_only_frame(settlement.protocol, usage, responses_id.clone())
     }
 
