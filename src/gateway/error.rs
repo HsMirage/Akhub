@@ -434,8 +434,19 @@ fn with_cyber_code(frame: &axum::body::Bytes) -> axum::body::Bytes {
 pub(super) fn requires_client_context_rebuild(message: &str) -> bool {
     let lower = message.trim().to_ascii_lowercase();
     let text = lower.strip_prefix("the ").unwrap_or(&lower);
-    text.starts_with("upstream could not validate ")
-        && text.contains("rebuild the conversation context in the client")
+    let Some((subject, instruction)) = text
+        .strip_prefix("upstream could not validate ")
+        .and_then(|reason| reason.split_once(". "))
+    else {
+        return false;
+    };
+    let instruction = instruction.strip_prefix("please ").unwrap_or(instruction);
+    (subject.ends_with(" context") || subject.ends_with(" conversation"))
+        && subject
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b' ')
+        && instruction.strip_suffix('.').unwrap_or(instruction)
+            == "rebuild the conversation context in the client"
 }
 
 /// 将流内/SSE 上游错误帧归类为稳定的网关错误码（不泄漏供应商自定义错误码）。
@@ -618,15 +629,26 @@ pub(crate) fn classify_stream_error(
         return ErrorCode::UpstreamExhausted;
     }
 
+    // 跨协议转换已按完整数据分类。输出帧的消息是展示用摘要，不能据此改写原判定。
+    if codes.iter().any(|code| code == "upstream_protocol_error") {
+        return ErrorCode::UpstreamProtocolError;
+    }
+
     // 上游能先回 200 再发送明确的拒绝或断流事件。仅认明确的上游标记，
     // 不把普通的 permission_error、内容审核或客户端鉴权失败当成上游账号停用。
-    // 逐条匹配原始字段。脱敏可能替换掉消息开头，合并后的文本也不再有可靠的字段边界。
+    // 展示文本可能已经截断或脱敏。只有完全没有原始消息时才用它识别原因。
+    let mut originals = raw_messages
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .peekable();
+    let fallback = originals.peek().is_none().then_some(message.trim());
+    let mut reasons = originals.chain(fallback);
     let has_reason = |matches: fn(&str) -> bool| {
-        raw_messages
-            .into_iter()
-            .flatten()
-            .chain(std::iter::once(message))
-            .any(|reason| matches(&reason.trim().to_ascii_lowercase()))
+        reasons
+            .clone()
+            .any(|reason| matches(&reason.to_ascii_lowercase()))
     };
     if codes.iter().any(|c| c == "upstream_access_denied")
         || has_reason(|reason| {
@@ -645,18 +667,13 @@ pub(crate) fn classify_stream_error(
         return ErrorCode::UpstreamConnectionAborted;
     }
 
-    // 这些提示有明确处理方式。仅在更具体的错误分类都未命中后使用。
-    if raw_messages
-        .into_iter()
-        .flatten()
-        .chain([message])
-        .any(requires_client_context_rebuild)
-    {
+    // 完整字段之间有矛盾时不按单条提示推断，保留未知错误分类。
+    if reasons.clone().all(requires_client_context_rebuild) {
         return ErrorCode::SessionUnroutable;
     }
-    if has_reason(|reason| {
+    if reasons.all(|reason| {
         matches!(
-            reason,
+            reason.to_ascii_lowercase().as_str(),
             "the service is temporarily unavailable."
                 | "the service is temporarily unavailable. please retry later."
         )
@@ -1166,6 +1183,77 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("upstream_protocol_error") && !text.contains("private_code"));
+    }
+
+    #[test]
+    fn stream_rebuild_requires_an_affirmative_standalone_instruction() {
+        for text in [
+            "Upstream could not validate this conversation. Do not rebuild the conversation context in the client; retry later.",
+            "Upstream could not validate this conversation. Do not rebuild the conversation context in the client.",
+            "Upstream could not validate this conversation. Please rebuild the conversation context in the client. Invalid parameter.",
+            "Upstream could not validate the input. Invalid parameter. Rebuild the conversation context in the client.",
+            "Upstream could not validate the input. Please rebuild the conversation context in the client.",
+        ] {
+            assert!(!requires_client_context_rebuild(text), "{text}");
+            assert_eq!(
+                classify_stream_error(None, text),
+                ErrorCode::UpstreamProtocolError
+            );
+        }
+    }
+
+    #[test]
+    fn stream_error_never_prefers_truncated_display_text_to_a_complete_message() {
+        let outage = "The service is temporarily unavailable.";
+        for prefix in [
+            outage,
+            "The upstream could not validate the saved context. Please rebuild the conversation context in the client.",
+        ] {
+            let long = format!("{prefix:<200}Invalid parameter.");
+            let body = json!({"response":{"error":{"message":long}}});
+            for display in [&long[..200], long.as_str()] {
+                assert_eq!(
+                    classify_stream_error(Some(&body), display),
+                    ErrorCode::UpstreamProtocolError
+                );
+            }
+        }
+        let conflict = json!({"error":{"message":outage},"message":"Invalid parameter."});
+        assert_eq!(
+            classify_stream_error(Some(&conflict), outage),
+            ErrorCode::UpstreamProtocolError
+        );
+        let blank = json!({"error":{"message":"  "}});
+        assert_eq!(
+            classify_stream_error(Some(&blank), outage),
+            ErrorCode::UpstreamExhausted
+        );
+    }
+
+    #[test]
+    fn stream_translation_keeps_the_classification_of_the_full_message() {
+        let redactor = ErrorRedactor::new("relay", "https://example.invalid", "fake-key");
+        for prefix in [
+            "The service is temporarily unavailable.",
+            "Upstream could not validate this conversation. Rebuild the conversation context in the client.",
+        ] {
+            let full = format!("{prefix:<200}Invalid parameter.");
+            let body = json!({"response":{"error":{"message":full}}});
+            let code = classify_stream_error(Some(&body), &full[..200]);
+            assert_eq!(code, ErrorCode::UpstreamProtocolError);
+            let summary = redactor.message(&full[..200]);
+            for &protocol in Protocol::all() {
+                let emitted = crate::protocol::stream_error_public(
+                    protocol,
+                    code,
+                    &summary,
+                    Some("req_test"),
+                );
+                let checked = private_error_frame(&emitted, protocol, "req_test", &redactor);
+                let text = std::str::from_utf8(&checked).unwrap();
+                assert!(text.contains(code.as_str()), "{protocol}: {text}");
+            }
+        }
     }
 
     #[test]
