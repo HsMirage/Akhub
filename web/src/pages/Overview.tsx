@@ -196,9 +196,11 @@ export function Overview({
               hint={
                 overview.queue_timeouts > 0
                   ? `${windowLabel}队列超时 ${overview.queue_timeouts} 次`
-                  : `${overview.sticky_bindings} 条粘性会话绑定`
+                  : overview.managed_tasks > 0
+                    ? `${overview.managed_tasks} 个托管任务正在执行`
+                    : `${overview.sticky_bindings} 条粘性会话绑定`
               }
-              live={overview.in_flight > 0 || overview.queued > 0}
+              live={overview.in_flight > 0 || overview.queued > 0 || overview.managed_tasks > 0}
               tone={overview.queued > 0 || overview.queue_timeouts > 0 ? "warn" : undefined}
             />
             <Stat

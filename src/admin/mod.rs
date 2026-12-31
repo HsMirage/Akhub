@@ -399,6 +399,7 @@ pub fn router() -> Router<SharedState> {
         .route("/admin/api/sticky/clear", post(r::clear_sticky))
         .route("/admin/api/requests", get(r::list_requests))
         // 数据库健康快照与维护动作（WAL checkpoint / 增量回收 / optimize）。
+        .route("/admin/api/system/activity", get(system::activity))
         .route("/admin/api/system/storage", get(r::get_storage_stats))
         .route(
             "/admin/api/system/storage/maintenance",

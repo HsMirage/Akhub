@@ -205,7 +205,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
     let mut tools = vec![
         tool::<Empty>(
             "akhub_status",
-            "返回版本、授权范围、配置修订号及调度预设。全局只读授权还可查看服务统计。",
+            "返回版本、授权范围、配置修订号及调度预设。全局只读授权还可查看统计、实时在途、排队及托管任务数。三个计数可能重叠。",
             true,
             false,
         ),
@@ -465,6 +465,7 @@ impl Handler {
                     .map_err(AdminError::internal)?;
                 (x.total, x.success, x.disconnected, x.p95_latency_ms)
             };
+            let activity = self.state.runtime.activity();
             value["summary"] = json!({
                 "window": if retention_off { "utc_today" } else { "24h" },
                 "requests": requests,
@@ -472,7 +473,9 @@ impl Handler {
                 "failed": requests - success - disconnected,
                 "client_gone": disconnected,
                 "recent_p95_ms": p95,
-                "in_flight": self.state.runtime.in_flight(),
+                "in_flight": activity.in_flight,
+                "queued": activity.queued,
+                "managed_tasks": activity.managed_tasks,
             });
         }
         Ok(value)

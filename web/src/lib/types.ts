@@ -875,7 +875,16 @@ export interface FailureGroup {
   last_at: number;
 }
 
-export interface Overview {
+export interface SystemActivity {
+  /** 网关请求，从进入到结束或取消，含等待上游首包的时间。 */
+  in_flight: number;
+  /** 所有分组中的等待数，含不限容量的队列。 */
+  queued: number;
+  /** 占用运行名额的托管任务，与网关请求分开计数。 */
+  managed_tasks: number;
+}
+
+export interface Overview extends SystemActivity {
   config_version: number;
   groups: number;
   logical_models: number;
@@ -909,8 +918,6 @@ export interface Overview {
   avg_latency_ms: number | null;
   p50_latency_ms: number | null;
   p95_latency_ms: number | null;
-  in_flight: number;
-  queued: number;
   queue_timeouts: number;
   recent_errors: RecentError[];
   recent_changes: RecentChange[];

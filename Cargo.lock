@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "akhub"
-version = "1.1.94"
+version = "1.1.95"
 dependencies = [
  "anyhow",
  "arc-swap",

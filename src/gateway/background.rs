@@ -88,6 +88,11 @@ impl RunningTasks {
         Self::default()
     }
 
+    /// 从预留名额到任务收尾都算在内，覆盖句柄登记前的短窗口。
+    pub(crate) fn active(&self) -> usize {
+        MAX_RUNNING_MANAGED_TASKS - self.slots.available_permits()
+    }
+
     /// 占一个运行名额；名额随任务结束归还。满了返回 `None`。
     pub fn try_reserve(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.slots).try_acquire_owned().ok()
@@ -150,7 +155,7 @@ impl RunningTasks {
         }
     }
 
-    /// 当前在跑的任务数，供概览与测试使用。
+    /// 当前已登记的任务句柄数。任务在登记前就可能占用运行名额。
     pub async fn len(&self) -> usize {
         self.handles.lock().await.len()
     }

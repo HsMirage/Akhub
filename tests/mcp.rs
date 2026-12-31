@@ -1459,3 +1459,106 @@ async fn price_filters_are_specific_local_and_do_not_include_private_details() {
         assert!(!report.to_string().contains(&up.base_url));
     }
 }
+
+/// 先让一个请求等首包，再让另一个请求只返回部分流。管理与 MCP 读数都不应把自己计入。
+#[tokio::test]
+async fn activity_includes_header_wait_and_streaming_without_counting_admin_or_mcp() {
+    use common::{Behavior, chat};
+    let lab = Lab::new().await;
+    let endpoint = format!("{}/admin/api/system/activity", lab.base);
+    assert_eq!(lab.http.get(&endpoint).send().await.unwrap().status(), 401);
+    let grant = lab.issue("read", None).await;
+    let token = grant["token"].as_str().unwrap();
+    let up = FakeUpstream::spawn().await;
+    up.script([Behavior::Hang, Behavior::StreamThenHang]);
+    wire_target(
+        &lab.hub,
+        TargetSpec::new("activity", &up.base_url, Protocol::OpenAiChat, "m", "m", 40),
+    )
+    .await;
+    let check = |in_flight: usize, queued: usize, managed: usize| {
+        let lab = &lab;
+        async move {
+            let response = lab
+                .admin(reqwest::Method::GET, "system/activity")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let live = response.json::<Value>().await.unwrap();
+            assert_eq!(
+                live,
+                json!({"in_flight":in_flight,"queued":queued,"managed_tasks":managed})
+            );
+            let overview = lab
+                .admin(reqwest::Method::GET, "overview")
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let report = lab.call(token, "akhub_status", json!({})).await;
+            let summary = &report["result"]["structuredContent"]["summary"];
+            for key in ["in_flight", "queued", "managed_tasks"] {
+                assert_eq!(overview[key], live[key], "overview.{key}");
+                assert_eq!(summary[key], live[key], "summary.{key}");
+            }
+        }
+    };
+    check(0, 0, 0).await;
+    let request = |stream| {
+        chat(
+            &lab.hub,
+            json!({
+                "model":"m", "stream":stream, "messages":[{"role":"user","content":"test"}],
+            }),
+        )
+    };
+    let first = tokio::spawn(request(false));
+    up.wait_for_requests(1).await;
+    check(1, 0, 0).await;
+    let mut stream = request(true).await;
+    assert_eq!(stream.status(), 200);
+    assert!(stream.chunk().await.unwrap().is_some());
+    check(2, 0, 0).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while lab.hub.state.runtime.activity().in_flight != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("首包前客户端断开后应释放计数");
+    check(1, 0, 0).await;
+    up.release();
+    let _remaining = stream.bytes().await.unwrap();
+    check(0, 0, 0).await;
+
+    // 实际托管任务在单独的运行名额内执行，可在 HTTP 返回后继续排队。
+    let task = lab.hub.state.runtime.background.try_reserve().unwrap();
+    let waiting = lab
+        .hub
+        .state
+        .runtime
+        .queues
+        .enter(&lab.hub.group_id, akhub::domain::QUEUE_UNLIMITED)
+        .unwrap();
+    check(0, 1, 1).await;
+    drop((waiting, task));
+    check(0, 0, 0).await;
+    lab.hub.state.runtime.begin_shutdown();
+    for (path, expected) in [("ready", 503), ("live", 200)] {
+        assert_eq!(
+            lab.http
+                .get(format!("{}/health/{path}", lab.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+}

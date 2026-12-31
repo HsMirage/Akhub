@@ -491,7 +491,7 @@ impl DirectResourceProxy {
                 )
             )
         {
-            let resp = handle_adapted_video_content(AdaptedContentContext {
+            return handle_adapted_video_content(AdaptedContentContext {
                 state: Arc::clone(&state),
                 group_id: group.group.id.clone(),
                 row,
@@ -508,7 +508,6 @@ impl DirectResourceProxy {
                 raw_query: req.raw_query,
             })
             .await;
-            return state.runtime.track_response(resp);
         }
 
         let mut trace = ResourceTrace::default();
@@ -971,7 +970,7 @@ impl DirectResourceProxy {
 
         trace.received(response.status());
         if req.binary_stream {
-            let resp = handle_binary_response(BinaryContext {
+            return handle_binary_response(BinaryContext {
                 trace,
                 state: Arc::clone(&state),
                 group_id: group.group.id.clone(),
@@ -990,10 +989,9 @@ impl DirectResourceProxy {
                 response,
             })
             .await;
-            return state.runtime.track_response(resp);
         }
 
-        let resp = handle_json_response(JsonContext {
+        handle_json_response(JsonContext {
             trace,
             state: Arc::clone(&state),
             group_id: group.group.id.clone(),
@@ -1011,8 +1009,7 @@ impl DirectResourceProxy {
             admission,
             response,
         })
-        .await;
-        state.runtime.track_response(resp)
+        .await
     }
 }
 

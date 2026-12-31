@@ -1,6 +1,6 @@
 [package]
 name = "akhub"
-version = "1.1.94"
+version = "1.1.95"
 edition = "2024"
 license-file = "LICENSE"
 description = "AI 协议网关与组内负载均衡工具：同协议透传、跨协议互转、严格优先级调度"
@@ -36,7 +36,7 @@ time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1.53.1", features = ["full"] }
 tower = "0.5.3"
 # catch-panic：单个请求任务的 panic 要隔离成 500，不能让客户端只看到连接被重置（§19.4）。
-tower-http = { version = "0.7.1", features = ["fs", "trace", "limit", "cors", "catch-panic"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace", "limit", "metrics", "cors", "catch-panic"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ulid = "3.0.0"

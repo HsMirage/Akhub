@@ -131,6 +131,161 @@ async fn a_busy_top_layer_queues_instead_of_sinking_to_the_next_layer() {
     assert_eq!(low.requests(), 0);
 }
 
+fn hold_slot(akhub: &Akhub, target: &common::Wired) -> akhub::health::Admission {
+    akhub
+        .state
+        .runtime
+        .health
+        .try_admit(
+            Caller {
+                account_id: &target.account_id,
+                key_id: None,
+                target_id: &target.target_id,
+            },
+            akhub::health::AdmissionLimits {
+                account: one_slot(),
+                key: Limits::default(),
+                target: Limits::default(),
+            },
+            0,
+        )
+        .unwrap()
+}
+
+async fn wait_until_queued(akhub: &Akhub) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while akhub.state.runtime.queues.waiting() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("请求应进入等待位");
+}
+
+/// 等待名额只给尚未获准投递的请求。首条开始执行后，下一条就能入队。
+#[tokio::test]
+async fn admitted_call_frees_the_waiting_slot_before_upstream_headers() {
+    let top = FakeUpstream::spawn().await;
+    top.fallback(Behavior::Hang);
+    let akhub = spawn_akhub_with(Settings::default(), |g| g.queue_capacity = 1).await;
+    let a = wire_target(
+        &akhub,
+        TargetSpec::new("A", &top.base_url, CHAT, MODEL, MODEL, 100).limits(one_slot()),
+    )
+    .await;
+    let runtime = &akhub.state.runtime;
+    let held = hold_slot(&akhub, &a);
+    let first = tokio::spawn(chat(&akhub, small_body("first", "wait")));
+    wait_until_queued(&akhub).await;
+    drop(held);
+    top.wait_for_requests(1).await;
+    assert_eq!(runtime.queues.waiting(), 0, "已投递的请求仍占用等待位");
+    assert_eq!(runtime.activity().in_flight, 1);
+    let second = tokio::spawn(chat(&akhub, small_body("second", "wait")));
+    wait_until_queued(&akhub).await;
+    assert_eq!(runtime.activity().in_flight, 2);
+    assert_eq!(top.requests(), 1);
+    let full = chat(&akhub, small_body("third", "full")).await;
+    assert_eq!(full.status(), 429);
+    assert_eq!(error_code(full).await, "queue_full");
+    top.release();
+    for req in [first, second] {
+        assert_eq!(req.await.unwrap().status(), 200);
+    }
+    assert_eq!(top.requests(), 2);
+    assert_eq!(runtime.queues.waiting(), 0);
+}
+
+#[tokio::test]
+async fn queued_sticky_request_also_honours_a_short_retry_after() {
+    let bound = FakeUpstream::spawn().await;
+    let other = FakeUpstream::spawn().await;
+    let hub = spawn_akhub_with(Settings::default(), |g| g.queue_capacity = 1).await;
+    let a = wire_target(
+        &hub,
+        TargetSpec::new("A", &bound.base_url, CHAT, MODEL, MODEL, 50).limits(one_slot()),
+    )
+    .await;
+    let body = |msg| strong_bulky_body("warm", msg, "queue-rate-limit");
+    assert_eq!(chat(&hub, body("first")).await.status(), 200);
+    wire_target(
+        &hub,
+        TargetSpec::new("B", &other.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let held = hold_slot(&hub, &a);
+    bound.script([Behavior::Status(429, Some(1)), Behavior::Ok]);
+    let call = tokio::spawn(chat(&hub, body("second")));
+    wait_until_queued(&hub).await;
+    drop(held);
+    bound.wait_for_requests(2).await;
+    assert_eq!(call.await.unwrap().status(), 200);
+    assert_eq!(
+        bound.requests(),
+        3,
+        "已经等过并发名额，短时限流仍应在剩余预算内保留会话"
+    );
+    assert_eq!(other.requests(), 0);
+    assert_eq!(hub.state.runtime.queues.waiting(), 0);
+    hub.state.recorder.flush().await;
+    let records = hub.state.store.list_request_records(10, 0).await.unwrap();
+    let row = records.iter().find(|r| r.sticky_hit).unwrap();
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.queued_ms, 0);
+    assert!(row.sticky_wait_ms.is_some_and(|t| t >= 1_000));
+}
+
+/// 再次限流必须让出原绑定，避免把所有时间花在一个账号上。
+#[tokio::test]
+async fn sticky_rate_limit_retries_only_once() {
+    let hub = spawn_akhub().await;
+    let primary = FakeUpstream::spawn().await;
+    let other = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("A", &primary.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let body = strong_bulky_body("cache", "question", "retry-once");
+    assert_eq!(chat(&hub, body.clone()).await.status(), 200);
+    wire_target(
+        &hub,
+        TargetSpec::new("B", &other.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    primary.fallback(Behavior::Status(429, Some(1)));
+    let response = chat(&hub, body).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(primary.requests(), 3, "预热、首发、一次原地重试");
+    assert_eq!(other.requests(), 1);
+    assert_eq!(hub.state.runtime.queues.waiting(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_sticky_retry_without_another_delivery() {
+    let hub = spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("A", &up.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let body = strong_bulky_body("cache", "question", "stop-before-retry");
+    assert_eq!(chat(&hub, body.clone()).await.status(), 200);
+    up.script([Behavior::Status(429, Some(5)), Behavior::Ok]);
+    let call = tokio::spawn(chat(&hub, body));
+    up.wait_for_requests(2).await;
+    wait_until_queued(&hub).await;
+    hub.state.runtime.begin_shutdown();
+    let response = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(error_code(response).await, "queue_timeout");
+    assert_eq!(up.requests(), 2);
+    assert_eq!(hub.state.runtime.queues.waiting(), 0);
+}
+
 #[tokio::test]
 async fn queue_full_when_the_group_forbids_waiting() {
     let top = FakeUpstream::spawn().await;

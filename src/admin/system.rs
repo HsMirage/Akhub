@@ -1,6 +1,6 @@
 //! 后台的版本检查、自更新与重启：顶部版本号点开的那块面板。
 //!
-//! 三个接口都要求管理员会话；写操作额外要求 CSRF 头与配置版本，规则由
+//! 全部接口都要求管理员会话；写操作额外要求 CSRF 头与配置版本，规则由
 //! [`super::Admin`] 提取器统一负责，这里只处理业务。
 
 use std::sync::Arc;
@@ -31,6 +31,17 @@ impl RefreshQuery {
             Some("1") | Some("true") | Some("yes")
         )
     }
+}
+
+/// 管理员检查升级窗口时只读取实时计数，避免轮询完整概览或触发版本检查。
+pub async fn activity(
+    State(state): State<SharedState>,
+    _: Admin,
+) -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(state.runtime.activity()),
+    )
 }
 
 /// `GET /admin/api/system/update`：当前版本、最新版本与升级方式。

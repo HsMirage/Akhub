@@ -127,6 +127,7 @@ try {
   await page.locator(".brand-version").click();
   const dialog = page.getByRole("dialog", { name: "版本与更新", exact: true });
   await dialog.waitFor();
+  await dialog.getByText(/请求在途 0.*排队 0.*托管任务 0/).waitFor();
   const button = dialog.getByRole("button", { name: /一键升级到 v9.9.9/ });
   await button.waitFor();
   console.log("一键升级按钮出现 =", await button.isVisible());

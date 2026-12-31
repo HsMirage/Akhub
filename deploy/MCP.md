@@ -27,7 +27,7 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 | 只读工具 | 用途 |
 |---|---|
-| `akhub_status` | 查看版本、授权和预设。全局只读还可查看请求量、延迟和在途数 |
+| `akhub_status` | 查看版本、授权和预设。全局只读还可查看请求量、延迟及实时负载（`in_flight` 包含首包等待，`queued` 包含不限容量队列，`managed_tasks` 为托管任务，三者可能重叠） |
 | `akhub_groups` | 查看分组 ID、权重和倍率上限 |
 | `akhub_accounts` | 查看账号、优先级、主备、密钥异常数量及倍率状态。`billing_rejection` 仅返回网关确认的固定拒绝码，未确认时为 null |
 | `akhub_models` | 查看组内模型的上架状态（`listed`）、目标数，以及当前可用的主用、备用账号数和 API 站点数。具体请求还受能力和限额影响 |
