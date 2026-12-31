@@ -262,6 +262,38 @@ async fn sticky_rate_limit_retries_only_once() {
 }
 
 #[tokio::test]
+async fn a_full_retry_queue_does_not_hide_a_ready_sibling() {
+    let hub = spawn_akhub_with(Settings::default(), |g| g.queue_capacity = 1).await;
+    let primary = FakeUpstream::spawn().await;
+    let sibling = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("A", &primary.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let body = strong_bulky_body("cache", "question", "retry-queue-full");
+    assert_eq!(chat(&hub, body.clone()).await.status(), 200);
+    wire_target(
+        &hub,
+        TargetSpec::new("B", &sibling.base_url, CHAT, MODEL, MODEL, 50),
+    )
+    .await;
+    let occupied = hub.state.runtime.queues.enter(&hub.group_id, 1).unwrap();
+    primary.script([Behavior::Status(429, Some(1))]);
+    let response = chat(&hub, body).await;
+    assert_eq!(
+        response.status(),
+        200,
+        "没有空余等待位时仍应尝试可立即接手的同层目标"
+    );
+    assert_eq!(primary.requests(), 2);
+    assert_eq!(sibling.requests(), 1);
+    assert_eq!(hub.state.runtime.queues.waiting(), 1);
+    drop(occupied);
+    assert_eq!(hub.state.runtime.queues.waiting(), 0);
+}
+
+#[tokio::test]
 async fn shutdown_cancels_a_sticky_retry_without_another_delivery() {
     let hub = spawn_akhub().await;
     let up = FakeUpstream::spawn().await;

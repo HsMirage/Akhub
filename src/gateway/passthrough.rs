@@ -1937,7 +1937,9 @@ impl Walk<'_> {
                     && let Some(wait) = self.retry_after_within(budget, started)
                 {
                     let Some(entered) = self.enter_queue() else {
-                        return Flow::QueueFull;
+                        // 没有空位等待原账号恢复时，仍可立即尝试同层的其他候选。
+                        // 强钉资源的调用方会保留上游原错误，绝不换号。
+                        return Flow::Continue;
                     };
                     ticket = Some(entered);
                     self.wait_out_retry_after(wait).await;
