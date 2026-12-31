@@ -233,7 +233,7 @@ impl StreamParser {
         std::mem::take(&mut self.degraded)
     }
 
-    /// Chat 的停止原因与用量同帧时，允许结算器在转换尚未交付收尾帧前取回真值。
+    /// 已收到 Chat 的停止原因时，允许结算器在转换尚未交付收尾帧前取回最新用量。
     pub(crate) fn chat_finish_usage(&self) -> Option<canonical::Usage> {
         match &self.inner {
             Inner::Chat(parser) if !self.done => parser.finish_usage(),

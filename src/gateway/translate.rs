@@ -265,7 +265,7 @@ fn frame_error_classified(frame: &sse::Frame) -> Option<(ErrorCode, String)> {
 }
 
 /// 在向下游交付内容前保存结算依据，避免中途断开时丢失已解析的元数据。
-/// 只有发生降级或已收到停止帧的实际用量时才加锁。
+/// 只有发生降级或 Chat 正文已停止时才加锁。
 fn parse_recorded(
     parser: &mut protocol::StreamParser,
     frame: &sse::Frame,
@@ -285,7 +285,8 @@ fn parse_recorded(
             }
         }
         if let Some(actual) = usage {
-            notes.chat_finish_usage = Some(actual);
+            // 允许后来的无效计数撤销旧值。未上报用量时继续使用原来的结算依据。
+            notes.chat_finish_usage = (!actual.is_empty()).then_some(actual);
         }
     }
     events

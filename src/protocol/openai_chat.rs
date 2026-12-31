@@ -841,7 +841,6 @@ pub struct StreamParser {
     /// 正文和内容块照常发出。结束原因后可能还有用量补充，收尾时交付最终计数。
     stop: Option<StopReason>,
     usage: Usage,
-    usage_on_stop: bool,
 }
 
 /// 流式内容项的种类。工具调用带着它的 tool_calls 下标。
@@ -933,14 +932,15 @@ impl StreamParser {
             {
                 self.close_all(&mut events);
                 self.stop = Some(parse_finish(reason, &[]));
-                self.usage_on_stop = !usage.is_empty();
             }
         }
         events
     }
 
     pub(super) fn finish_usage(&self) -> Option<Usage> {
-        self.usage_on_stop.then_some(self.usage)
+        // 正文停止前的计数可能仍在变化。停止后要保留至今收到的整份用量，
+        // 包括独立尾帧的更新，不能要求它和 finish_reason 同帧到达。
+        self.stop.map(|_| self.usage)
     }
 
     /// 流结束（`[DONE]` 或连接正常关闭）。
@@ -1358,9 +1358,10 @@ mod tests {
         assert!(!first.iter().any(|e| matches!(e, Event::Finish { .. })));
         let last=parser.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2,"completion_tokens":2}}));
         assert!(last.is_empty());
-        assert!(
-            parser.finish_usage().is_none(),
-            "独立尾帧不标作停止原因同帧"
+        let totals = parser.finish_usage().expect("已停止且已收到独立用量");
+        assert_eq!(
+            (totals.input, totals.output, totals.cache_read),
+            (Some(8), Some(2), Some(6))
         );
         assert!(matches!(
             parser.finish().as_slice(),
@@ -1378,6 +1379,25 @@ mod tests {
                 Event::Done
             ]
         ));
+    }
+
+    #[test]
+    fn chat_usage_before_stop_is_not_final_until_the_choice_has_stopped() {
+        let mut parser = StreamParser::new();
+        parser.push(&json!({"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":12}}}));
+        assert!(parser.finish_usage().is_none());
+        parser.push(&json!({"choices":[{"delta":{},"finish_reason":"length"}]}));
+        let reported = parser.finish_usage().expect("停止时保留已知用量");
+        assert_eq!(
+            (reported.input, reported.output, reported.cache_read),
+            (Some(16), Some(5), Some(12))
+        );
+        parser.push(&json!({"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":6,"prompt_cache_hit_tokens":12,"prompt_cache_miss_tokens":8}}));
+        let revised = parser.finish_usage().unwrap();
+        assert_eq!(
+            (revised.input, revised.output, revised.cache_read),
+            (Some(16), Some(6), None)
+        );
     }
 
     #[test]
