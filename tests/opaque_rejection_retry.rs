@@ -1219,13 +1219,12 @@ async fn named_unavailability_does_not_retry_per_call_models() {
         .bind(&primary.account_id).execute(hub.state.store.pool()).await.unwrap();
     assert_eq!(updated.rows_affected(), 1);
     hub.state.reload_config().await.unwrap();
-    a.fallback(Behavior::Json(
-        400,
-        json!({"error":{"message":UNAVAILABLE}}),
-    ));
-    let response = named_model_chat(&hub).await;
-    assert_eq!(response.status(), 400);
-    assert_eq!((a.requests(), b.requests()), (1, 0));
+    for message in [UNAVAILABLE, "当前分组不支持非流式请求"] {
+        a.fallback(Behavior::Json(400, json!({"error":{"message":message}})));
+        let response = named_model_chat(&hub).await;
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!((a.requests(), b.requests()), (2, 0));
 }
 
 async fn advance_outage_clock(seconds: u64) {
@@ -1335,4 +1334,87 @@ async fn nonstreaming_model_outage_does_not_block_streams_or_a_new_healthy_alter
     assert_eq!(reply.status(), 200);
     assert!(!reply.headers().contains_key("retry-after"));
     assert_eq!((a.requests(), b.requests(), c.requests()), (8, 8, 1));
+}
+
+#[tokio::test]
+async fn stream_only_target_keeps_nonstreaming_requests_on_the_same_model_and_mode() {
+    let hub = spawn_akhub().await;
+    let a = FakeUpstream::spawn().await;
+    let b = FakeUpstream::spawn().await;
+    let first = wire_target(
+        &hub,
+        TargetSpec::new("first", &a.base_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("second", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reject = Behavior::Json(
+        400,
+        json!({"error":{"message":"当前分组不支持非流式请求","type":"invalid_request_error"}}),
+    );
+    a.fallback(reject.clone());
+    assert_eq!(send_responses(&hub, None, "one").await.status(), 200);
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    for site in [&a, &b] {
+        let seen = site.seen.lock().unwrap();
+        assert_eq!(seen[0].body["model"], MODEL);
+        assert_ne!(seen[0].body["stream"], true);
+    }
+    assert_eq!(
+        hub.state
+            .runtime
+            .health
+            .target(&first.target_id)
+            .diagnostics()
+            .consecutive_failures,
+        0
+    );
+    b.fallback(reject);
+    assert_eq!(send_responses(&hub, None, "two").await.status(), 400);
+    assert_eq!((a.requests(), b.requests()), (2, 2));
+}
+
+#[tokio::test]
+async fn stream_only_notice_never_replays_unrelated_or_metered_rejections() {
+    let text = "当前分组不支持非流式请求";
+    let (hub, a, b, _) = model_unavailable_lab().await;
+    for (body, extra) in [
+        (json!({"error":{"message":text}}), json!({"stream":true})),
+        (
+            json!({"error":{"message":text}}),
+            json!({"background":true}),
+        ),
+        (
+            json!({"error":{"message":text,"param":"stream"}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text,"type":"permission_error"}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text},"usage":{"prompt_tokens":42}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text,"usage":{"total_tokens":42}}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":format!("{text}{}invalid parameter"," ".repeat(480))}}),
+            json!({}),
+        ),
+    ] {
+        a.fallback(Behavior::Json(400, body));
+        let mut request = json!({"model":MODEL,"messages":[{"role":"user","content":"test"}]});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(common::chat(&hub, request).await.status(), 400);
+    }
+    assert_eq!((a.requests(), b.requests()), (7, 0));
 }

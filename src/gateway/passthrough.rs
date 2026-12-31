@@ -6813,16 +6813,34 @@ async fn classify_upstream_error(
             quota_exhausted: false,
         });
     }
+    // 只在投递前台非流式推理且尚未接单时，把明确的模式限制当作线路能力差异。
+    // 保持原请求模式和重试预算，不强制切成流式，也不影响该线路的流式健康分。
+    let stream_only = rejects_nonstreaming(status, &error_payload)
+        && inference
+        && is_token_inference_request(forward, target)
+        && !target.upstream_price.has_any_call_price()
+        && forward.raw.is_none()
+        && forward.chain.reference.is_none()
+        && forward.chain.pinned.is_none()
+        && forward.chain.task_response.is_none()
+        && [forward.body.as_ref(), &prepared.body]
+            .into_iter()
+            .all(|body| {
+                ["stream", "background"]
+                    .into_iter()
+                    .all(|key| body.get(key).is_none_or(|v| v == false))
+            });
     // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
     // 不罚该渠道健康分（纯文本流量仍正常）。客户端自身损坏/超长音频已在谓词内排除。
     // 必须放在 `is_content_filtered` 等更高优先级分类之后，避免审核拒绝绕过单次换站限制。
     // 判定必须使用未截断的完整消息，避免截断点后的排除词被丢掉。
-    if matches!(
-        status,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-    ) && full_message
-        .as_deref()
-        .is_some_and(is_upstream_audio_or_modality_unsupported)
+    if stream_only
+        || (matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ) && full_message
+            .as_deref()
+            .is_some_and(is_upstream_audio_or_modality_unsupported))
     {
         tracing::warn!(
             request_id = forward.request_id,
@@ -6830,7 +6848,8 @@ async fn classify_upstream_error(
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
             detail = %message,
-            "上游不支持该音频/模态输入，换渠道重试"
+            stream_only,
+            "上游拒绝请求模式或输入模态，换渠道重试"
         );
         let public = crate::security::redact::ErrorRedactor::new(
             &target.account.name,
@@ -7272,6 +7291,26 @@ fn is_token_inference_request(forward: &Forward, target: &TargetView) -> bool {
             crate::multiplier::probe::PriceBillingMode::Unknown
                 | crate::multiplier::probe::PriceBillingMode::Token
         )
+}
+
+/// 仅接受单一、完整的未接单错误。不能因为一般的 400、权限错误或已上报用量而重投。
+fn rejects_nonstreaming(status: StatusCode, payload: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    if status != StatusCode::BAD_REQUEST || payload.as_object().is_none_or(|map| map.len() != 1) {
+        return false;
+    }
+    let Some(error) = payload.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    error.get("message").and_then(Value::as_str).map(str::trim) == Some("当前分组不支持非流式请求")
+        && error.iter().all(|(key, v)| match key.as_str() {
+            "message" => true,
+            "param" => v.is_null() || v == "",
+            "code" | "type" => {
+                v.is_null() || v == "" || v == "invalid_request_error" || v == "bad_request"
+            }
+            _ => false,
+        })
 }
 
 /// 部分兼容服务把指定型号暂不可用报成了 400。只识别当前上游型号的
