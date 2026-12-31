@@ -446,14 +446,11 @@ enum AttemptFailure {
         /// 应按 `QuotaExhausted` 隔离凭据并走指数退避、立即切换其他 Key/渠道，而非按瞬态限流原地干等。
         quota_exhausted: bool,
     },
-    /// 明确属于下游请求本身的问题，切换到别的目标也是同样结果。
-    /// 装箱是因为 `Response` 比其余变体大一个数量级，而这是**失败**分支：
-    /// 让成功路径为它多搬 128 字节不划算。
-    ///
-    /// 第二个字段是**上游**给出的状态码（网关自己判定的参数错误是 `None`）：
-    /// 请求记录靠它区分"上游拒绝"与"网关拒绝"，否则失败记录里这一列恒为空
-    /// （2026-10-15 生产库：821 条 400 全部没有上游状态码）。
-    Terminal(Box<Response>, Option<StatusCode>),
+    /// 终止性错误不再投递。保留分类及上游实际状态，统一在结算时生成响应。
+    Terminal {
+        error: GatewayError,
+        upstream_status: Option<StatusCode>,
+    },
     /// 已接单或已发出的不可重放计费任务失败：不得换号或再次下单，但必须记为失败。
     AcceptedJob {
         error: GatewayError,
@@ -2723,17 +2720,34 @@ impl Walk<'_> {
                     error.into_response(),
                 )))
             }
-            Err(AttemptFailure::Terminal(response, upstream_status)) => {
+            Err(AttemptFailure::Terminal {
+                error,
+                upstream_status,
+            }) => {
                 admission.settle(health::Outcome::Neutral, None);
-                let status = response.status();
+                // 未归类的上游拒绝仍不推断具体字段。明确的本地参数错误和
+                // 需要在客户端重建会话的提示，记录与尝试明细使用同一分类。
+                let code = match (error.code, upstream_status) {
+                    (ErrorCode::UnsupportedParameter, Some(_)) => None,
+                    (code, _) => Some(code),
+                };
+                let outcome = if code == Some(ErrorCode::SessionUnroutable) {
+                    "session_unroutable"
+                } else {
+                    "failed"
+                };
+                let mut response = error.into_response();
+                if let Some(status) = upstream_status {
+                    *response.status_mut() = status;
+                }
                 self.telemetry.upstream_status = upstream_status;
-                self.note_attempt(candidate, started, "failed", None, true);
+                self.note_attempt(candidate, started, outcome, code, true);
                 Attempted::Done(Flow::Done(self.finish(
                     Some(candidate),
-                    status,
-                    None,
+                    response.status(),
+                    code,
                     upstream_status,
-                    *response,
+                    response,
                 )))
             }
             // 内容审核拒绝（§13.3）：上游没开始生成、一个 token 都没消耗，而
@@ -3599,16 +3613,11 @@ impl Walk<'_> {
         // 跨协议媒体适配（生图 ↔ Chat、OpenAI Videos ↔ Ark Video Tasks）。
         if let Some(adapter) = choice.media_adapter {
             let upstream_model = &candidate.target.target.upstream_model;
-            let terminal_err = |msg: String| {
-                AttemptFailure::Terminal(
-                    Box::new(
-                        GatewayError::new(ErrorCode::UnsupportedParameter, msg)
-                            .with_protocol(downstream)
-                            .with_request_id(self.forward.request_id.as_str())
-                            .into_response(),
-                    ),
-                    None,
-                )
+            let terminal_err = |msg: String| AttemptFailure::Terminal {
+                error: GatewayError::new(ErrorCode::UnsupportedParameter, msg)
+                    .with_protocol(downstream)
+                    .with_request_id(self.forward.request_id.as_str()),
+                upstream_status: None,
             };
             return match adapter {
                 endpoints::MediaAdapter::ImagesToChat => {
@@ -3914,18 +3923,15 @@ impl Walk<'_> {
                         detail = %error,
                         "multipart 请求体无法改写上游模型名"
                     );
-                    return Err(AttemptFailure::Terminal(
-                        Box::new(
-                            GatewayError::new(
-                                ErrorCode::UnsupportedParameter,
-                                "上游模型名包含 multipart 不安全字符",
-                            )
-                            .with_protocol(self.forward.endpoint.protocol())
-                            .with_request_id(self.forward.request_id.as_str())
-                            .into_response(),
-                        ),
-                        None,
-                    ));
+                    return Err(AttemptFailure::Terminal {
+                        error: GatewayError::new(
+                            ErrorCode::UnsupportedParameter,
+                            "上游模型名包含 multipart 不安全字符",
+                        )
+                        .with_protocol(downstream)
+                        .with_request_id(self.forward.request_id.as_str()),
+                        upstream_status: None,
+                    });
                 }
                 Some(Some(upstream_model.clone()))
             } else {
@@ -3976,15 +3982,12 @@ impl Walk<'_> {
                     detail = %reason,
                     "请求无法转换成目标协议的表达"
                 );
-                AttemptFailure::Terminal(
-                    Box::new(
-                        GatewayError::new(ErrorCode::UnsupportedParameter, reason.to_string())
-                            .with_protocol(self.forward.endpoint.protocol())
-                            .with_request_id(self.forward.request_id.as_str())
-                            .into_response(),
-                    ),
-                    None,
-                )
+                AttemptFailure::Terminal {
+                    error: GatewayError::new(ErrorCode::UnsupportedParameter, reason.to_string())
+                        .with_protocol(downstream)
+                        .with_request_id(self.forward.request_id.as_str()),
+                    upstream_status: None,
+                }
             })?;
             // 原生透传的发射结果是独占的，直接移动大正文。只有共享的跨协议缓存才复制。
             let emitted = Arc::unwrap_or_clone(emitted);
@@ -6832,6 +6835,22 @@ async fn classify_upstream_error(
             public: Some(public),
         });
     }
+    // 上游明确要求客户端重建会话时，保持 HTTP 400，不换账号、不修改历史，
+    // 也不把客户可处理的问题记成供应商故障。
+    // 归因按实际投递协议，返回的错误格式仍由客户端入口决定。
+    if status == StatusCode::BAD_REQUEST
+        && prepared.endpoint.protocol() == Protocol::OpenAiResponses
+        && full_message
+            .as_deref()
+            .is_some_and(requires_client_context_rebuild)
+    {
+        return Err(AttemptFailure::Terminal {
+            error: GatewayError::new(ErrorCode::SessionUnroutable, "上游要求客户端重建会话")
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+            upstream_status: Some(status),
+        });
+    }
     // 无法归因的 400：上游在开始生成之前就拒了，**没有消耗任何 token**。
     // 换一个渠道重试几乎免费，而直接透给客户端就把"上游此刻抽了"变成了用户可见
     // 的失败（§13.7）。归因得到请求本身的 400 不走这条路。
@@ -6879,9 +6898,10 @@ async fn classify_upstream_error(
     if let Some(seconds) = retry_after {
         error = error.with_retry_after(seconds);
     }
-    let mut response = error.into_response();
-    *response.status_mut() = status;
-    Err(AttemptFailure::Terminal(Box::new(response), Some(status)))
+    Err(AttemptFailure::Terminal {
+        error,
+        upstream_status: Some(status),
+    })
 }
 
 /// 统一分类提交前 SSE 错误帧。
@@ -7417,6 +7437,13 @@ fn is_upstream_audio_or_modality_unsupported(message: &str) -> bool {
     UNSUPPORTED_PATTERNS
         .iter()
         .any(|needle| lower.contains(needle))
+}
+
+fn requires_client_context_rebuild(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    let text = lower.strip_prefix("the ").unwrap_or(&lower);
+    text.starts_with("upstream could not validate ")
+        && text.contains("rebuild the conversation context in the client")
 }
 
 fn is_opaque_rejection(status: StatusCode, message: &str) -> bool {
