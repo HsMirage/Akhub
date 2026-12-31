@@ -113,7 +113,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   upstream_connection_aborted: {
     label: "上游连接中断",
-    hint: "与上游的连接在完成前断开。可重试；若持续出现，检查网络或上游稳定性。",
+    hint: "上游未能完整返回回答。若已收到部分内容，请先核对请求记录和用量，避免重复提交。持续出现时请检查网络或上游服务状态。",
     retryable: true,
   },
   missing_endpoint: {
