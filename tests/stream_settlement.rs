@@ -1183,10 +1183,7 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
     assert_eq!(res.status(), 200);
     let _ = res.text().await.unwrap();
     let record1 = wait_for_record(&akhub1, 1).await;
-    assert_eq!(
-        record1.error_code.as_deref(),
-        Some("upstream_protocol_error")
-    );
+    assert_eq!(record1.error_code.as_deref(), Some("upstream_exhausted"));
     assert!(
         record1.input_tokens.unwrap_or(0) > 0 && record1.input_tokens.unwrap_or(0) < 500,
         "异常兜底输入估算不得叠加 max_tokens(48000)：{record1:?}"
@@ -1436,6 +1433,63 @@ async fn empty_completed_chat_response_fails_over_to_healthy_upstream() {
     assert_eq!(rec2.attempts, 2, "非流式空完结同样应自动切号：{rec2:?}");
     assert_eq!(rec2.output_tokens, Some(8));
     assert_eq!(bad_stream_hits.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn responses_stream_distinguishes_context_rejection_from_temporary_outage() {
+    async fn handler(body: String) -> impl IntoResponse {
+        let reason = if body.contains("outage") {
+            "The service is temporarily unavailable. Please retry later."
+        } else {
+            "The upstream could not validate the saved context. Please rebuild the conversation context in the client."
+        };
+        let mut frames = String::new();
+        if !body.contains("before") {
+            frames.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n");
+        }
+        let event = json!({
+            "type": "response.failed",
+            "response": {"status":"failed", "error": {"message":reason}}
+        });
+        frames.push_str(&format!("event: response.failed\ndata: {event}\n\n"));
+        ([("content-type", "text/event-stream")], frames)
+    }
+
+    let app = Router::new().route("/v1/responses", post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let akhub = spawn_akhub().await;
+    let wired = wire_target(
+        &akhub,
+        TargetSpec::new("A", &url, Protocol::OpenAiResponses, "demo", "demo", 50).pinned(),
+    )
+    .await;
+    let dimension = akhub::routing::score::Dimension {
+        protocol: Protocol::OpenAiResponses,
+        streaming: true,
+    };
+    for (n, input, status, code, samples) in [
+        (1, "before", 422, "session_unroutable", 0),
+        (2, "after", 200, "session_unroutable", 0),
+        (3, "outage", 200, "upstream_exhausted", 1),
+    ] {
+        let res = client()
+            .post(format!("{}/v1/responses", akhub.base_url))
+            .bearer_auth(&akhub.key)
+            .json(&json!({"model":"demo","stream":true,"input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{input}");
+        let text = res.text().await.unwrap();
+        assert!(text.contains(code), "{input}: {text}");
+        let record = wait_for_record(&akhub, n).await;
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.error_code.as_deref(), Some(code));
+        let stats = akhub.state.runtime.perf.stats(&wired.target_id, dimension);
+        assert_eq!(stats.samples, samples, "{input}");
+    }
 }
 
 /// 现场回归：流内 `response.failed` 的业务错误必须与真正的 `upstream_protocol_error` 区分落库，

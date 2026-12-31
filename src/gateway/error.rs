@@ -430,6 +430,14 @@ fn with_cyber_code(frame: &axum::body::Bytes) -> axum::body::Bytes {
     crate::protocol::sse::format_frame(frame.event.as_deref(), &value.to_string())
 }
 
+/// HTTP 与流式错误都要求同一个字段明确说明无法校验并要求重建会话。
+pub(super) fn requires_client_context_rebuild(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    let text = lower.strip_prefix("the ").unwrap_or(&lower);
+    text.starts_with("upstream could not validate ")
+        && text.contains("rebuild the conversation context in the client")
+}
+
 /// 将流内/SSE 上游错误帧归类为稳定的网关错误码（不泄漏供应商自定义错误码）。
 ///
 /// 仅匹配明确公开的标准错误码与错误文案；未知供应商错误码一律兜底为
@@ -635,6 +643,25 @@ pub(crate) fn classify_stream_error(
         })
     {
         return ErrorCode::UpstreamConnectionAborted;
+    }
+
+    // 这些提示有明确处理方式。仅在更具体的错误分类都未命中后使用。
+    if raw_messages
+        .into_iter()
+        .flatten()
+        .chain([message])
+        .any(requires_client_context_rebuild)
+    {
+        return ErrorCode::SessionUnroutable;
+    }
+    if has_reason(|reason| {
+        matches!(
+            reason,
+            "the service is temporarily unavailable."
+                | "the service is temporarily unavailable. please retry later."
+        )
+    }) {
+        return ErrorCode::UpstreamExhausted;
     }
 
     // 8. 兜底为协议错误（绝不透传供应商自定义错误码）。
@@ -1139,6 +1166,43 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("upstream_protocol_error") && !text.contains("private_code"));
+    }
+
+    #[test]
+    fn stream_errors_use_complete_fields_and_keep_more_specific_causes() {
+        let outage = "The service is temporarily unavailable. Please retry later.";
+        let rebuild = "Upstream could not validate this conversation. Rebuild the conversation context in the client.";
+        for (message, code) in [
+            (outage, ErrorCode::UpstreamExhausted),
+            (rebuild, ErrorCode::SessionUnroutable),
+        ] {
+            let event = json!({"response":{"error":{"message":message}}});
+            assert_eq!(classify_stream_error(Some(&event), "truncated"), code);
+            let limited = json!({"error":{"code":"rate_limit_exceeded","message":message}});
+            assert_eq!(
+                classify_stream_error(Some(&limited), message),
+                ErrorCode::RateLimited
+            );
+        }
+        for other in [
+            "Upstream could not validate this field.",
+            "Rebuild the conversation context in the client.",
+            "Invalid parameter. The service is temporarily unavailable.",
+            "The service is temporarily unavailable. Invalid parameter.",
+        ] {
+            assert_eq!(
+                classify_stream_error(None, other),
+                ErrorCode::UpstreamProtocolError
+            );
+        }
+        let split = json!({"error":{"message":"Upstream could not validate this conversation."}});
+        assert_eq!(
+            classify_stream_error(
+                Some(&split),
+                "Rebuild the conversation context in the client."
+            ),
+            ErrorCode::UpstreamProtocolError
+        );
     }
 
     #[test]
