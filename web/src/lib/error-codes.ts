@@ -90,7 +90,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   session_unroutable: {
     label: "会话不可路由",
-    hint: "会话携带了原渠道加密状态（如思考签名或加密推理内容），当前上游无法解密或路由回原渠道。建议新开会话后重试。",
+    hint: "当前上游无法继续这段会话。请在客户端开启新会话并补充必要的背景信息，避免反复提交同一份历史。",
     retryable: false,
   },
   content_filtered: {
