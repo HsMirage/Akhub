@@ -3386,6 +3386,7 @@ impl Walk<'_> {
                                     candidate,
                                     &prepared.pricing_body(self.forward.raw.as_ref()),
                                     self.forward.requested_alias.clone(),
+                                    success.usage_detail.is_some_and(|u| u.non_token_input),
                                 )));
                         }
                         return Ok(success);

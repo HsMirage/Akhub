@@ -769,6 +769,7 @@ impl GeminiRawUsage {
                 cache_read: self.cache_read,
                 cache_write: None,
                 reasoning: self.thoughts,
+                non_token_input: false,
             },
             self.total,
         )
@@ -1085,6 +1086,8 @@ pub struct StreamAccounting {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageBreakdown {
     pub input: Option<u64>,
+    /// 数量来自搜索单位或时长时仍保留原统计值，但不能按每百万 Token 计价。
+    pub non_token_input: bool,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
@@ -1128,12 +1131,18 @@ pub fn usage_breakdown(body: &serde_json::Value) -> UsageBreakdown {
             }),
         };
         let output = field("completion_tokens").or_else(|| field("output_tokens"));
+        let mut non_token_input = false;
         if input.is_none() && output.is_none() {
             // Rerank (`usage.total_tokens`) 或 Audio duration (`usage.seconds`)。
-            input = field("total_tokens").or_else(|| usage.get("seconds").and_then(seconds_as_u64));
+            input = field("total_tokens").or_else(|| {
+                let seconds = usage.get("seconds").and_then(seconds_as_u64)?;
+                non_token_input = true;
+                Some(seconds)
+            });
         }
         return UsageBreakdown {
             input,
+            non_token_input,
             output,
             cache_read,
             cache_write,
@@ -1154,11 +1163,13 @@ pub fn usage_breakdown(body: &serde_json::Value) -> UsageBreakdown {
     }
     if let Some(billed) = body.pointer("/meta/billed_units") {
         let field = |name: &str| billed.get(name).and_then(serde_json::Value::as_u64);
-        let input = field("input_tokens").or_else(|| field("search_units"));
+        let token_count = field("input_tokens");
+        let input = token_count.or_else(|| field("search_units"));
         let output = field("output_tokens");
         if input.is_some() || output.is_some() {
             return UsageBreakdown {
                 input,
+                non_token_input: token_count.is_none() && input.is_some(),
                 output,
                 ..UsageBreakdown::default()
             };
@@ -1211,6 +1222,7 @@ pub fn billing_usage(usage: UsageBreakdown, input_estimate: u64) -> UsageBreakdo
             .filter(|tokens| *tokens > 0)
             .or(Some(input_estimate).filter(|tokens| *tokens > 0)),
         output: usage.output,
+        non_token_input: usage.non_token_input,
         cache_read: None,
         cache_write: None,
         reasoning: usage.reasoning,
@@ -2374,6 +2386,7 @@ mod tests {
             cache_read: Some(768),
             cache_write: Some(100),
             reasoning: Some(32),
+            non_token_input: false,
         };
         let billed = billing_usage(reported, 999);
         assert_eq!(billed.input, Some(1000), "输入总量不变（本就含缓存）");
@@ -2645,6 +2658,8 @@ mod tests {
             "meta": {"billed_units": {"search_units": 3}}
         });
         assert_eq!(usage_breakdown(&rerank_billed).input, Some(3));
+        assert!(usage_breakdown(&rerank_billed).non_token_input);
+        assert!(!usage_breakdown(&rerank_tokens).non_token_input);
         assert_eq!(usage_tokens(&rerank_billed), Some(3));
 
         // 5) Rerank usage.total_tokens

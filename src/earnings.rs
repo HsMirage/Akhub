@@ -12,6 +12,7 @@ use crate::gateway::media::parse_i64_or_string;
 use crate::multiplier::probe::PriceBillingMode;
 use crate::routing::Candidate;
 use crate::storage::store::RequestRecord;
+use crate::upstream::Endpoint;
 
 #[derive(Debug, Clone)]
 pub struct CostQuote {
@@ -40,6 +41,7 @@ impl CostQuote {
         candidate: &Candidate,
         body: &Value,
         requested_alias: Option<String>,
+        non_token_input: bool,
     ) -> Self {
         let ambiguous_name =
             group.downstream_group_id.is_none() && snapshot.name_is_ambiguous(group_name(group));
@@ -60,7 +62,8 @@ impl CostQuote {
                 candidate.multiplier,
                 snapshot.cny_per_usd,
                 body,
-            ),
+            )
+            .filter(|price| !non_token_input || matches!(price, Price::Call(_))),
         }
     }
 
@@ -68,11 +71,28 @@ impl CostQuote {
         self.price.as_ref()?.cost_nanos(
             1,
             r.input_tokens,
-            r.output_tokens,
+            billable_output(r.endpoint.as_deref(), r.output_tokens),
             r.cache_read_tokens.unwrap_or(0),
             r.cache_write_tokens.unwrap_or(0),
         )
     }
+}
+
+/// 只在核算成本时将没有生成输出的向量、重排接口视作零输出。
+/// 不改动上游原始用量，不能把对话缺报输出当成免费。
+pub(crate) fn billable_output(endpoint: Option<&str>, output: Option<i64>) -> Option<i64> {
+    output.or_else(|| {
+        let name = endpoint?;
+        [
+            Endpoint::Embeddings,
+            Endpoint::Rerank,
+            Endpoint::GeminiEmbedContent,
+            Endpoint::GeminiBatchEmbedContents,
+        ]
+        .into_iter()
+        .any(|e| e.as_str() == name)
+        .then_some(0)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +236,29 @@ impl Price {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_is_optional_only_for_input_only_endpoints() {
+        for name in [
+            "embeddings",
+            "rerank",
+            "gemini_embed_content",
+            "gemini_batch_embed_contents",
+        ] {
+            assert_eq!(billable_output(Some(name), None), Some(0));
+            assert_eq!(billable_output(Some(name), Some(7)), Some(7));
+        }
+        for endpoint in [
+            None,
+            Some("chat_completions"),
+            Some("messages"),
+            Some("responses"),
+            Some("other"),
+        ] {
+            assert_eq!(billable_output(endpoint, None), None);
+            assert_eq!(billable_output(endpoint, Some(0)), Some(0));
+        }
+    }
 
     #[test]
     fn media_units_follow_dispatch_fields() {

@@ -10,7 +10,7 @@ use super::{Store, store::SUCCESS};
 use crate::config::RuntimeConfig;
 use crate::domain::Multiplier;
 use crate::downstream::effective_upstream_billing_mode;
-use crate::earnings::{Price, group_name};
+use crate::earnings::{Price, billable_output, group_name};
 use crate::multiplier::probe::PriceBillingMode;
 
 #[derive(Serialize, Default, Debug)]
@@ -41,6 +41,7 @@ struct Batch {
     target: Option<String>,
     account: Option<String>,
     old_model: Option<String>,
+    endpoint: Option<String>,
     multiplier: Option<i64>,
     call_price: Option<i64>,
     input: Option<i64>,
@@ -66,6 +67,7 @@ impl Store {
                     CASE WHEN c.request_id IS NULL THEN target_id END AS target,
                     CASE WHEN c.request_id IS NULL THEN account_id END AS account,
                     CASE WHEN c.request_id IS NULL THEN r.upstream_model END AS old_model,
+                    CASE WHEN c.request_id IS NULL THEN r.endpoint END AS endpoint,
                     CASE WHEN c.request_id IS NULL THEN effective_multiplier END AS multiplier,
                     CASE WHEN c.request_id IS NULL THEN effective_call_price END AS call_price,
                     CASE WHEN c.request_id IS NULL THEN input_tokens END AS input,
@@ -134,7 +136,7 @@ impl Store {
                     p.cost_nanos(
                         row.requests,
                         row.input,
-                        row.output,
+                        billable_output(row.endpoint.as_deref(), row.output),
                         row.cache_read,
                         row.cache_write,
                     )

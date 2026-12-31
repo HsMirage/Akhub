@@ -970,3 +970,105 @@ async fn earnings_honors_manual_call_then_manual_token_over_retained_media_price
             .unwrap();
     assert_eq!(costs, [18_000, 18_000, 18_000, 250_000_000]);
 }
+
+#[tokio::test]
+async fn earnings_prices_token_only_inputs_but_not_missing_chat_usage_or_search_units() {
+    use axum::routing::post;
+    let (hub, admin) = spawn_admin_hub().await;
+    let mock = Router::new()
+        .route("/v1/embeddings", post(|| async {
+            Json(json!({"object":"list","data":[{"embedding":[0.2]}],"usage":{"prompt_tokens":10,"total_tokens":10}}))
+        }))
+        .route("/v1/rerank", post(|Json(body): Json<Value>| async move {
+            let meta = if body["query"] == "units" {
+                json!({"billed_units":{"search_units":3}})
+            } else {
+                json!({"tokens":{"input_tokens":18}})
+            };
+            Json(json!({"results":[{"index":0,"relevance_score":1}],"meta":meta}))
+        }))
+        .route("/v1/chat/completions", post(|| async {
+            Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":20}}))
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let target = wire_target(
+        &hub,
+        TargetSpec::new(
+            "按量",
+            &format!("http://{addr}"),
+            Protocol::OpenAiChat,
+            "sample",
+            "sample",
+            10,
+        ),
+    )
+    .await;
+    set_model_quote(&hub, &target.account_id, "sample", "1", "4").await;
+    for (path, body) in [
+        ("embeddings", json!({"model":"sample","input":"a"})),
+        (
+            "rerank",
+            json!({"model":"sample","query":"tokens","documents":["a"]}),
+        ),
+        (
+            "rerank",
+            json!({"model":"sample","query":"units","documents":["a"]}),
+        ),
+        (
+            "chat/completions",
+            json!({"model":"sample","messages":[{"role":"user","content":"a"}]}),
+        ),
+    ] {
+        let response = common::client()
+            .post(format!("{}/v1/{path}", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+    hub.state.recorder.flush().await;
+    let store = &hub.state.store;
+    let costs:Vec<(i64,Option<i64>,Option<i64>)>=sqlx::query_as(
+        "SELECT r.input_tokens, r.output_tokens, c.cost_nanos FROM request_records r JOIN request_costs c USING(request_id) ORDER BY r.input_tokens"
+    ).fetch_all(store.pool()).await.unwrap();
+    // 计价不篡改请求记录。搜索单位和缺输出的聊天均不按 Token 推算。
+    assert_eq!(
+        costs,
+        [
+            (3, None, None),
+            (10, None, Some(10_000)),
+            (18, None, Some(18_000)),
+            (20, None, None)
+        ]
+    );
+
+    // 模拟没有成本快照的历史记录，仍须以实际投递端点区分纯输入请求和聊天。
+    sqlx::query("DELETE FROM request_costs WHERE request_id IN (SELECT request_id FROM request_records WHERE input_tokens <> 3)")
+        .execute(store.pool()).await.unwrap();
+    sqlx::query("UPDATE request_records SET started_at=?")
+        .bind(time::macros::datetime!(2026-01-02 04:00 UTC).unix_timestamp())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let report: Value = admin
+        .get(format!(
+            "{}/admin/api/daily-earnings?date=2026-01-02",
+            hub.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cost = &report["costs"][0];
+    assert_eq!(cost["requests"], 4);
+    assert_eq!(cost["reference"], 2);
+    assert_eq!(cost["priced"], 2);
+    assert_eq!(cost["cost_nanos"], 28_000);
+}
