@@ -1190,6 +1190,8 @@ pub struct AccountDto {
     pub hide_original: bool,
     /// 上一次模型同步完成的时间。
     pub model_synced_at: Option<i64>,
+    /// 本进程最近连续失败的托管目录同步。与倍率、按次补价、推理健康分别展示。
+    pub model_sync_failure: Option<crate::app::tasks::ModelSyncFailure>,
     /// 该账号当前启用中的调度目标里，带有按次单价的模型数量。
     pub call_price_models: usize,
     /// 账号级健康摘要（§6.9）。账号列表行内徽标直接用它，不必点进目标页。
@@ -1598,6 +1600,7 @@ fn account_dto_in_context(
         auto_sync: account.auto_sync,
         hide_original: account.hide_original,
         model_synced_at: account.model_synced_at,
+        model_sync_failure: state.model_sync.catalog_failure(account),
         call_price_models,
         health,
         issues,
@@ -2042,7 +2045,39 @@ struct PlaintextKeySpec {
 struct SyncedPeerOutcome {
     account: Account,
     group_name: String,
-    credentials_replaced: bool,
+    key_changes: KeyChanges,
+    token_updated: bool,
+}
+
+/// 轮换密钥才解除凭据熔断。启停、移除、重排有效密钥也应尽快重拉目录。
+#[derive(Default)]
+struct KeyChanges {
+    replaced: bool,
+    active_changed: bool,
+}
+
+fn key_changes(
+    current: &[crate::storage::store::AccountKeyRow],
+    writes: &[crate::storage::store::AccountKeyWrite],
+) -> KeyChanges {
+    let replaced = writes.iter().any(|key| {
+        current
+            .iter()
+            .find(|row| row.id == key.id)
+            .is_none_or(|row| row.sealed_key != key.sealed_key)
+    });
+    let active_changed = current
+        .iter()
+        .filter(|row| row.enabled)
+        .map(|row| (&row.id, &row.sealed_key))
+        .ne(writes
+            .iter()
+            .filter(|key| key.enabled)
+            .map(|key| (&key.id, &key.sealed_key)));
+    KeyChanges {
+        replaced,
+        active_changed,
+    }
 }
 
 fn same_site(a: &str, b: &str) -> bool {
@@ -2082,7 +2117,7 @@ fn build_peer_key_writes(
     state: &SharedState,
     source_keys: &[PlaintextKeySpec],
     peer_current_keys: &[crate::storage::store::AccountKeyRow],
-) -> AdminResult<(Vec<crate::storage::store::AccountKeyWrite>, bool)> {
+) -> AdminResult<(Vec<crate::storage::store::AccountKeyWrite>, KeyChanges)> {
     let mut peer_digests = Vec::with_capacity(peer_current_keys.len());
     for row in peer_current_keys {
         let plaintext = state
@@ -2122,13 +2157,8 @@ fn build_peer_key_writes(
         }
     }
 
-    let credentials_replaced = writes.iter().any(|key| {
-        peer_current_keys
-            .iter()
-            .find(|row| row.id == key.id)
-            .is_none_or(|row| row.sealed_key != key.sealed_key)
-    });
-    Ok((writes, credentials_replaced))
+    let changed = key_changes(peer_current_keys, &writes);
+    Ok((writes, changed))
 }
 
 /// 在 `BEGIN IMMEDIATE` 写锁事务内执行同名账号同步。
@@ -2372,17 +2402,17 @@ async fn sync_same_name_in_tx(
             )
         })?;
 
-        let (peer_keys, peer_credentials_replaced) = match source_plain_keys {
+        let (peer_keys, peer_key_changes) = match source_plain_keys {
             Some(plain_keys) => {
                 let peer_current_keys = tx
                     .list_account_key_rows(&peer.id)
                     .await
                     .map_err(AdminError::internal)?;
-                let (writes, replaced) =
+                let (writes, changes) =
                     build_peer_key_writes(state, plain_keys, &peer_current_keys)?;
-                (Some(writes), replaced)
+                (Some(writes), changes)
             }
-            None => (None, false),
+            None => (None, KeyChanges::default()),
         };
 
         tx.update_account(&peer, peer_sealed_token.as_deref())
@@ -2408,7 +2438,8 @@ async fn sync_same_name_in_tx(
         outcomes.push(SyncedPeerOutcome {
             account: peer,
             group_name,
-            credentials_replaced: peer_credentials_replaced,
+            key_changes: peer_key_changes,
+            token_updated: peer_sealed_token.is_some(),
         });
     }
 
@@ -2602,14 +2633,10 @@ pub async fn update_account(
 
     // 凭据换过就清掉"Key 失效"的硬停：这正是 §12.3 允许的恢复途径。没换的那些
     // Key 的熔断状态保留——按凭据摘要归类本来就认得出是同一把（§4.2.1）。
-    let credentials_replaced = key_writes.as_ref().is_some_and(|keys| {
-        keys.iter().any(|key| {
-            current_keys
-                .iter()
-                .find(|row| row.id == key.id)
-                .is_none_or(|row| row.sealed_key != key.sealed_key)
-        })
-    });
+    let changes = key_writes
+        .as_deref()
+        .map(|keys| key_changes(&current_keys, keys))
+        .unwrap_or_default();
     let sealed_token = token.map(|t| seal(&state, t)).transpose()?;
     let source_plain_keys = if sync_same_name {
         key_writes
@@ -2681,7 +2708,7 @@ pub async fn update_account(
             },
         )
         .await?;
-    if credentials_replaced {
+    if changes.replaced {
         state.runtime.health.clear_account_faults(&account.id);
     }
     state.runtime.balances.invalidate(&account.id);
@@ -2691,34 +2718,35 @@ pub async fn update_account(
     audit(&state, &admin, "update_account", &account.id).await;
     // 改过凭据/分组/来源/启停之后立刻插队探一次：否则列表上会继续显示旧值或困在旧退避里。
     kick_multiplier_refresh(&state, &account);
-    let should_kick_models = (!was_enabled && account.enabled)
-        || (!was_auto_sync && account.auto_sync)
-        || credentials_replaced
-        || group_changed
-        || sync_flags.base_url
+    let sync_source_changed = sync_flags.base_url
         || sync_flags.management_url
         || sync_flags.preferred_protocol
         || sync_flags.adaptive_protocol
+        || sync_flags.allow_private_network
+        || sync_flags.new_api_user_id
         || sync_flags.multiplier_mode;
+    let should_kick_models = (!was_enabled && account.enabled)
+        || was_auto_sync != account.auto_sync
+        || changes.active_changed
+        || sealed_token.is_some()
+        || group_changed
+        || sync_source_changed;
     if should_kick_models {
         kick_model_sync(&state, &account);
     }
 
     let mut synced_accounts = Vec::with_capacity(peer_syncs.len());
     for peer in &peer_syncs {
-        if peer.credentials_replaced {
+        if peer.key_changes.replaced {
             state.runtime.health.clear_account_faults(&peer.account.id);
         }
         state.runtime.balances.invalidate(&peer.account.id);
         audit(&state, &admin, "sync_account", &peer.account.id).await;
         kick_multiplier_refresh(&state, &peer.account);
-        if peer.credentials_replaced
+        if peer.key_changes.active_changed
+            || peer.token_updated
             || sync_flags.auto_sync
-            || sync_flags.base_url
-            || sync_flags.management_url
-            || sync_flags.preferred_protocol
-            || sync_flags.adaptive_protocol
-            || sync_flags.multiplier_mode
+            || sync_source_changed
         {
             kick_model_sync(&state, &peer.account);
         }
@@ -3104,9 +3132,6 @@ pub async fn sync_all_account_models(
         let mut managed_synced = 0usize;
         let mut price_total = 0usize;
         let mut price_refreshed = 0usize;
-        let gate = Arc::new(crate::multiplier::refresh::ProbeGate::new(
-            crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS,
-        ));
         let borrowed: Vec<&Account> = target_accounts.iter().collect();
         let interleaved: Vec<Account> =
             crate::multiplier::refresh::interleave_by_site(&borrowed, borrowed.len())
@@ -3118,22 +3143,14 @@ pub async fn sync_all_account_models(
             .clamp(1, crate::app::tasks::MAX_CONCURRENT_MODEL_SYNCS * 4);
         let mut results = stream::iter(interleaved.into_iter().map(|account| {
             let state = state.clone();
-            let gate = Arc::clone(&gate);
             async move {
                 let outcome = if account.auto_sync {
-                    BulkSyncOutcome::Managed(
-                        discovery::sync_managed_with_gate(&state, &account, &gate).await,
-                    )
+                    BulkSyncOutcome::Managed(discovery::sync_managed(&state, &account).await)
                 } else {
                     BulkSyncOutcome::PricingOnly(
-                        discovery::refresh_call_prices_with_gate(
-                            &state,
-                            &account,
-                            Revision::Background,
-                            &gate,
-                        )
-                        .await
-                        .map(|report| report.priced_models),
+                        discovery::refresh_call_prices(&state, &account, Revision::Background)
+                            .await
+                            .map(|report| report.priced_models),
                     )
                 };
                 (account, outcome)
@@ -3147,9 +3164,7 @@ pub async fn sync_all_account_models(
                 BulkSyncOutcome::Managed(Ok(managed_models)) => {
                     managed_total += 1;
                     managed_synced += 1;
-                    state
-                        .model_sync
-                        .record_external(&account.id, true, sync_interval);
+                    state.model_sync.record_success(&account.id, sync_interval);
                     synced.push(json!({
                         "account_id": account.id,
                         "name": account.name,
@@ -3168,9 +3183,7 @@ pub async fn sync_all_account_models(
                 BulkSyncOutcome::PricingOnly(Ok(priced_models)) => {
                     price_total += 1;
                     price_refreshed += 1;
-                    state
-                        .model_sync
-                        .record_external(&account.id, true, sync_interval);
+                    state.model_sync.record_success(&account.id, sync_interval);
                     synced.push(json!({
                         "account_id": account.id,
                         "name": account.name,
@@ -6520,7 +6533,7 @@ pub async fn refresh_account_models(
     state.price_sync.clear_upstream_cooldown(&account.id);
     state
         .model_sync
-        .record_external(&account.id, true, state.settings.get().model_sync);
+        .record_success(&account.id, state.settings.get().model_sync);
     audit(&state, &admin, "refresh_account_models", &id).await;
     let eff_mult = account_current_multiplier(&state, &account);
     let config = state.config.current();
@@ -6856,7 +6869,7 @@ pub async fn sync_account_models(
     state.price_sync.clear_upstream_cooldown(&account.id);
     state
         .model_sync
-        .record_external(&account.id, true, state.settings.get().model_sync);
+        .record_success(&account.id, state.settings.get().model_sync);
     audit(&state, &admin, "sync_account_models", &id).await;
     Ok(Json(json!({ "managed_models": managed })))
 }
@@ -8079,6 +8092,53 @@ fn trimmed_opt(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// 只投影网关自己的固定价格类别，后台和 MCP 复用同一份结果。
+/// 摘要还可能包含停用、限额或密钥标记。未命中的文字、用户提供的名字及原始说明均不返回。
+pub(super) fn price_filters(
+    record: &crate::storage::store::RequestRecord,
+) -> Option<std::collections::BTreeMap<&'static str, u64>> {
+    if record.http_status != 403
+        || record.attempts != 0
+        || record.upstream_status.is_some()
+        || !record.attempts_detail.is_empty()
+        || !matches!(
+            record.error_code.as_deref(),
+            Some("multiplier_exceeded" | "multiplier_unknown")
+        )
+    {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for entry in record.filter_summary.as_deref()?.split(',') {
+        let Some((label, count)) = entry.split_once('×') else {
+            continue;
+        };
+        let key = match label {
+            "倍率超限" => "multiplier_limit",
+            "倍率未知" => "multiplier_unknown",
+            "按次超限" => "call_price_limit",
+            "高于下游售价" => "downstream_check",
+            "输入价高于下游售价" => "input_price",
+            "输出价高于下游售价" => "output_price",
+            "缓存读价高于下游售价" => "cache_read_price",
+            "缓存写价高于下游售价" => "cache_write_price",
+            "缺少价格" => "missing_price",
+            "缺少上游价格" => "missing_upstream_price",
+            "缺少下游价格" => "missing_downstream_price",
+            "缺少上下游价格" => "missing_both_prices",
+            "下游报价过期" => "stale_price",
+            "下游分组未匹配" => "unmatched_group",
+            _ => continue,
+        };
+        if let Ok(n) = count.parse::<u32>()
+            && n > 0
+        {
+            *counts.entry(key).or_insert(0) += u64::from(n);
+        }
+    }
+    (!counts.is_empty()).then_some(counts)
+}
+
 /// 请求元数据分页查询（§6.6）。永远不包含正文；支持按时间/ID/分组/模型/
 /// 目标/账号/状态/错误码筛选，并返回命中总数供翻页。
 pub async fn list_requests(
@@ -8207,6 +8267,7 @@ pub async fn list_requests(
                 "attempts_detail": attempts_detail,
             });
             if let Some(map) = obj.as_object_mut() {
+                map.insert("price_filters".to_string(), json!(price_filters(record)));
                 map.insert("key_id".to_string(), json!(record.key_id));
                 map.insert("key_label".to_string(), json!(record.key_label));
                 map.insert(

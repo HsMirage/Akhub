@@ -240,6 +240,15 @@ export interface DownstreamPricingPatch {
   clear_admin_token?: boolean;
 }
 
+/** 后台目录托管连续失败时提供。时间均为 Unix 秒，重试时间是预计值。 */
+export interface ModelSyncFailure {
+  code: "empty_catalog" | "upstream_http" | "transport" | "invalid_config" | "invalid_response" | "no_key" | "sync_failed";
+  upstream_status: number | null;
+  consecutive_failures: number;
+  failed_at: number;
+  retry_at: number;
+}
+
 export interface Account {
   id: string;
   /** 所属分组；`null` 表示未分配，账号不参与任何调度（§4.2.3）。 */
@@ -281,8 +290,9 @@ export interface Account {
   auto_sync: boolean;
   /** 账号级"隐藏原始模型"：打开后只暴露设置了"下游模型名"的模型。 */
   hide_original: boolean;
-  /** 上一次托管同步完成的时间戳；null 表示从未同步。 */
+  /** 最近成功拉取模型目录的时间。 */
   model_synced_at: number | null;
+  model_sync_failure: ModelSyncFailure | null;
   /** 当前启用中的调度目标里，带有按次单价的模型数量。 */
   call_price_models?: number;
   /** 账号级健康摘要（§6.9）：列表行内徽标用它。 */
@@ -764,6 +774,8 @@ export interface RequestRecord {
   quota_status: string | null;
   /** 候选过滤原因摘要，形如 "倍率超限×2,能力不支持×1"（§24.1）。 */
   filter_summary: string | null;
+  /** 本地价格保护拦截的固定分类与候选数，无明确分类时为 null。 */
+  price_filters: Record<string, number> | null;
   /** 候选过滤原因的**具体**说明：哪个账号、哪项能力、哪个端点（§24.1）。 */
   filter_details: string | null;
   /** 最终选中的层（优先级数字）（§24.1）。 */

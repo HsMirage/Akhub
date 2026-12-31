@@ -4,6 +4,8 @@ import {
   csvCell,
   formatAttemptOutcome,
   formatTokenPair,
+  modelSyncProblem,
+  modelSyncRetry,
   multiplierProblem,
   outputUsageNote,
   routingFailure,
@@ -17,7 +19,7 @@ function equal(actual: unknown, expected: unknown) {
 
 const badKey = {enabled: true, status: "key_invalid"};
 const available = {
-  enabled: true, multiplier_status: "known" as const,
+  enabled: true, multiplier_status: "known" as const, auto_sync: true, model_sync_failure: null,
   health: { status: "active", keys: [{enabled: true, status: "active"}, badKey] },
 };
 equal(accountNeedsAttention(available), true);
@@ -25,6 +27,19 @@ equal(accountNeedsAttention({ ...available, enabled: false }), false);
 badKey.enabled = false;
 equal(accountNeedsAttention(available), false);
 equal(accountNeedsAttention({ ...available, multiplier_status: "multiplier_stale" }), true);
+const catalogFailure = {
+  code: "empty_catalog" as const, upstream_status: null,
+  consecutive_failures: 2, failed_at: 100, retry_at: 210,
+};
+equal(accountNeedsAttention({ ...available, model_sync_failure: catalogFailure }), true);
+equal(accountNeedsAttention({ ...available, auto_sync: false, model_sync_failure: catalogFailure }), false);
+equal(accountNeedsAttention({ ...available, enabled: false, model_sync_failure: catalogFailure }), false);
+equal(modelSyncProblem(catalogFailure), "上游目录为空");
+equal(modelSyncProblem({ ...catalogFailure, code: "upstream_http", upstream_status: 403 }), "目录访问被拒 (403)");
+equal(modelSyncProblem({ ...catalogFailure, code: "upstream_http", upstream_status: 429 }), "目录请求受限 (429)");
+equal(modelSyncRetry(catalogFailure, 100_000), "预计 2 分钟后重试");
+equal(modelSyncRetry(catalogFailure, 190_000), "预计 1 分钟内重试");
+equal(modelSyncRetry(catalogFailure, 210_000), "等待重试");
 
 equal(statusTone(200, "upstream_protocol_error"), "danger");
 equal(statusTone(200, "client_gone"), "warn");
@@ -46,6 +61,21 @@ const failed = {
   http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,
   attempts_detail: [{ upstream_status: 404 }, { upstream_status: 503 }],
 };
+const protectedRequest = {
+  http_status: 403, error_code: "multiplier_exceeded", attempts: 0, upstream_status: null, attempts_detail: [],
+  price_filters: { cache_write_price: 1 },
+};
+equal(routingFailure(protectedRequest)?.label, "缓存写入成本高于售价");
+equal(routingFailure({ ...protectedRequest, price_filters: { downstream_check: 1 } })?.label, "下游核价未通过");
+equal(routingFailure({ ...protectedRequest, price_filters: { multiplier_limit: 2 } })?.label, "分组倍率超限");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_price: 2, call_price_limit: 1 } })?.label, "多项价格保护");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_price: 2, call_price_limit: 1 } })?.detail.includes("缺少报价 × 2"), true);
+equal(routingFailure({ ...protectedRequest, price_filters: { unknown: 1, missing_price: 0 } }), null);
+equal(routingFailure({ ...protectedRequest, price_filters: null }), null);
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_upstream_price: 1 } })?.label, "缺少上游报价");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_both_prices: 2 } })?.detail.includes("大小写"), true);
+equal(routingFailure({ ...protectedRequest, attempts: 1, upstream_status: 403 }), null);
+equal(routingFailure({ ...protectedRequest, error_code: "another_error" }), null);
 equal(routingFailure(failed)?.label, "多种上游结果");
 equal(routingFailure(failed)?.detail.includes("404 × 1、503 × 1"), true);
 equal(routingFailure({ ...failed, http_status: 200 }), null);

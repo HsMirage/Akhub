@@ -22,6 +22,7 @@ use crate::domain::{
     Protocol,
 };
 use crate::multiplier::probe::{self, PricingCatalog};
+use crate::multiplier::refresh::{ProbeGate, ProbePermit};
 use crate::storage::ConfigTx;
 use crate::storage::now_unix;
 use crate::storage::store::{AccountKeyRow, AccountModelRow, ids};
@@ -85,10 +86,6 @@ struct FetchedCatalog {
 }
 
 impl FetchedCatalog {
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn resolve_call_price(
         &self,
         entry: &UpstreamModelEntry,
@@ -204,11 +201,36 @@ fn merge_price_quote_fields(
 const MAX_GEMINI_MODEL_PAGES: usize = 10;
 const MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CatalogError {
+    #[error("上游返回 0 个有效模型，已保留原目录")]
+    Empty,
+    #[error("账号还没有启用的 API Key")]
+    NoKey,
+}
+
+/// 取许可前解析实际面板。别名在排队期间可能变动，使用会话前还会复查。
+pub(crate) async fn catalog_permit(
+    state: &SharedState,
+    account: &Account,
+    gate: &ProbeGate,
+) -> Result<ProbePermit> {
+    let panel = if account.multiplier_mode == MultiplierMode::NewApi {
+        None
+    } else {
+        crate::multiplier::sub2api_session::matching_plaza_site(state, account.management_url())
+            .await?
+    };
+    Ok(gate.acquire_catalog(account, panel.as_deref()).await)
+}
+
 /// 用账号 Key 池拉上游模型目录并自动补全按次价格（§4.2.1）：第一把启用的 Key，401/403 换下一把。
 ///
 /// 只有"这把 Key 不被接受"才换：超时与 5xx 是站点的问题，换 Key 只会把同一个
 /// 故障重放一遍。
 async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result<FetchedCatalog> {
+    // 后台、批量同步和单账号拉取共用站点排队。进入配置写事务前释放。
+    let permit = catalog_permit(state, account, &state.model_sync_gate).await?;
     let (mut catalog, working_key, source_keys) = fetch_upstream_catalog_raw(
         state,
         account,
@@ -216,8 +238,12 @@ async fn fetch_upstream_models(state: &SharedState, account: &Account) -> Result
         account.adaptive_protocol,
     )
     .await?;
+    // 空目录无法更新任何条目，不再向同一站点额外请求定价。
+    if catalog.entries.is_empty() {
+        return Err(CatalogError::Empty.into());
+    }
     let site_pricing =
-        enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key)).await;
+        enrich_catalog_call_prices(state, account, &mut catalog, Some(&working_key), &permit).await;
     let authoritative_pricing = catalog.has_pricing_metadata || site_pricing.is_some();
     Ok(FetchedCatalog {
         source_keys,
@@ -234,6 +260,7 @@ async fn fetch_upstream_catalog_raw(
     adaptive_protocol: bool,
 ) -> Result<(UpstreamModelCatalog, String, Vec<AccountKeyRow>)> {
     let keys = state.store.list_account_key_rows(&account.id).await?;
+    verify_fetch_source(state, account).await?;
     let mut last_error = None;
     for row in keys.iter().filter(|row| row.enabled) {
         let plaintext = state.cipher.open(&row.sealed_key)?;
@@ -258,7 +285,7 @@ async fn fetch_upstream_catalog_raw(
     }
     match last_error {
         Some(error) => Err(error).context("上游模型列表请求失败"),
-        None => bail!("账号还没有启用的 API Key"),
+        None => Err(CatalogError::NoKey.into()),
     }
 }
 
@@ -268,6 +295,7 @@ async fn enrich_catalog_call_prices(
     account: &Account,
     catalog: &mut UpstreamModelCatalog,
     working_key: Option<&str>,
+    permit: &ProbePermit,
 ) -> Option<PricingCatalog> {
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
@@ -279,6 +307,9 @@ async fn enrich_catalog_call_prices(
         .await
         .ok()
         .flatten();
+    if new_api_creds.is_some() && verify_fetch_source(state, account).await.is_err() {
+        return None;
+    }
 
     match account.multiplier_mode {
         MultiplierMode::Sub2Api => {
@@ -334,7 +365,8 @@ async fn enrich_catalog_call_prices(
             {
                 let model_ids: Vec<String> = catalog.entries.iter().map(|e| e.id.clone()).collect();
                 if let Ok(plaza) =
-                    fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids).await
+                    fetch_sub2api_plaza_with_hints(state, account, working_key, &model_ids, permit)
+                        .await
                     && !plaza.is_empty()
                     && (!catalog.has_pricing_metadata
                         || plaza.per_call_count() > 0
@@ -615,11 +647,6 @@ pub async fn refresh_catalog(
     revision: Revision,
 ) -> Result<Vec<CatalogEntry>> {
     let fetched = fetch_upstream_models(state, account).await?;
-    // 0 个有效模型与请求失败同等对待：保留原列表和选择集，只报错（§16.1）。
-    // 否则上游一次抽风返回空列表就会把整份目录和选择集清空。
-    if fetched.is_empty() {
-        bail!("上游返回 0 个有效模型，已保留原目录");
-    }
     state
         .write_config(revision, async |tx| -> Result<Vec<CatalogEntry>> {
             let account = verified_catalog_account(tx, account, &fetched).await?;
@@ -631,6 +658,30 @@ pub async fn refresh_catalog(
         .await
 }
 
+fn same_catalog_source(account: &Account, current: &Account) -> bool {
+    account.auto_sync == current.auto_sync
+        && account.enabled == current.enabled
+        && account.base_url == current.base_url
+        && account.preferred_protocol == current.preferred_protocol
+        && account.adaptive_protocol == current.adaptive_protocol
+        && account.allow_private_network == current.allow_private_network
+        && account.group_id == current.group_id
+        && account.same_pricing_source(current)
+}
+
+/// 网络排队期间可能换址或更换凭据。取完凭据后、发送前复核来源。
+async fn verify_fetch_source(state: &SharedState, account: &Account) -> Result<()> {
+    let current = state
+        .store
+        .account(&account.id)
+        .await?
+        .context("账号不存在")?;
+    if !same_catalog_source(account, &current) {
+        bail!("同步期间账号配置已改变，已取消旧来源请求");
+    }
+    Ok(())
+}
+
 /// 只比较决定上游目录来源的配置，避免其他账号的编辑中断同步。
 async fn verified_catalog_account(
     tx: &mut ConfigTx,
@@ -638,14 +689,7 @@ async fn verified_catalog_account(
     fetched: &FetchedCatalog,
 ) -> Result<Account> {
     let current = current_account(tx, &account.id).await?;
-    if account.auto_sync != current.auto_sync
-        || account.enabled != current.enabled
-        || account.base_url != current.base_url
-        || account.preferred_protocol != current.preferred_protocol
-        || account.adaptive_protocol != current.adaptive_protocol
-        || account.allow_private_network != current.allow_private_network
-        || account.group_id != current.group_id
-        || !account.same_pricing_source(&current)
+    if !same_catalog_source(account, &current)
         || !tx
             .enabled_keys_match(&account.id, &fetched.source_keys)
             .await?
@@ -825,28 +869,11 @@ pub async fn sync_managed(state: &SharedState, account: &Account) -> Result<usiz
     apply_managed_catalog(state, account, &fetched).await
 }
 
-/// 带站点并发闸门的托管模型同步：仅在网络拉取阶段持有 `ProbeGate`，进入写库与
-/// 配置切换前立即释放，避免本地落盘阻塞同站点的其他探测与同步任务。
-pub(crate) async fn sync_managed_with_gate(
-    state: &SharedState,
-    account: &Account,
-    gate: &crate::multiplier::refresh::ProbeGate,
-) -> Result<usize> {
-    let fetched = {
-        let _permit = gate.acquire(&account.base_url).await;
-        fetch_upstream_models(state, account).await?
-    };
-    apply_managed_catalog(state, account, &fetched).await
-}
-
 async fn apply_managed_catalog(
     state: &SharedState,
     account: &Account,
     fetched: &FetchedCatalog,
 ) -> Result<usize> {
-    if fetched.is_empty() {
-        bail!("上游返回 0 个有效模型，已保留原目录");
-    }
     state
         .write_config(Revision::Background, async |tx| -> Result<usize> {
             let current = verified_catalog_account(tx, account, fetched).await?;
@@ -888,18 +915,7 @@ pub async fn refresh_call_prices(
     account: &Account,
     revision: Revision,
 ) -> Result<CallPriceSyncReport> {
-    let (resolution, source) = fetch_call_price_resolution(state, account).await?;
-    apply_call_price_resolution(state, account, revision, resolution, source).await
-}
-
-/// 带站点并发闸门的按次价格同步：仅在网络请求期间持有闸门，写库前立即释放。
-pub(crate) async fn refresh_call_prices_with_gate(
-    state: &SharedState,
-    account: &Account,
-    revision: Revision,
-    gate: &crate::multiplier::refresh::ProbeGate,
-) -> Result<CallPriceSyncReport> {
-    let permit = gate.acquire(account.management_url()).await;
+    let permit = catalog_permit(state, account, &state.model_sync_gate).await?;
     refresh_call_prices_with_permit(state, account, revision, permit).await
 }
 
@@ -909,12 +925,10 @@ pub(crate) async fn refresh_call_prices_with_permit(
     state: &SharedState,
     account: &Account,
     revision: Revision,
-    permit: crate::multiplier::refresh::ProbePermit,
+    permit: ProbePermit,
 ) -> Result<CallPriceSyncReport> {
-    let (resolution, source) = {
-        let _permit = permit;
-        fetch_call_price_resolution(state, account).await?
-    };
+    let (resolution, source) = fetch_call_price_resolution(state, account, &permit).await?;
+    drop(permit);
     apply_call_price_resolution(state, account, revision, resolution, source).await
 }
 
@@ -1162,6 +1176,7 @@ async fn apply_call_price_resolution(
 async fn fetch_call_price_resolution(
     state: &SharedState,
     account: &Account,
+    permit: &ProbePermit,
 ) -> Result<(PricingResolution, &'static str)> {
     let context = crate::multiplier::refresh::Context {
         store: state.store.clone(),
@@ -1175,6 +1190,7 @@ async fn fetch_call_price_resolution(
         .ok()
         .flatten();
 
+    verify_fetch_source(state, account).await?;
     let catalog_protocol = if account.preferred_protocol == Protocol::Gemini {
         Protocol::OpenAiChat
     } else {
@@ -1263,6 +1279,7 @@ async fn fetch_call_price_resolution(
                 account,
                 first_key.as_deref(),
                 &account_models,
+                permit,
             )
             .await
             {
@@ -1393,6 +1410,7 @@ async fn fetch_call_price_resolution(
                 account,
                 first_key.as_deref(),
                 &account_models,
+                permit,
             )
             .await
             {
@@ -1531,6 +1549,7 @@ async fn fetch_sub2api_plaza_with_hints(
     account: &Account,
     api_key: Option<&str>,
     account_models: &[String],
+    permit: &ProbePermit,
 ) -> Result<PricingCatalog> {
     let mut rate_hint = if account.multiplier_mode == MultiplierMode::Sub2Api {
         state
@@ -1585,6 +1604,7 @@ async fn fetch_sub2api_plaza_with_hints(
         account.management_url(),
         &hint,
         account.allow_private_network,
+        permit,
     )
     .await
     {

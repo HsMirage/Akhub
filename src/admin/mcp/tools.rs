@@ -217,7 +217,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<GroupPage>(
             "akhub_accounts",
-            "查看指定分组的账号、主备、优先级、密钥异常数量、倍率状态和已确认的计费拒绝码。",
+            "查看指定分组的账号、主备、优先级、密钥异常、倍率状态、计费拒绝码、托管目录同步失败及预计重试时间。",
             true,
             false,
         ),
@@ -241,7 +241,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Records>(
             "akhub_requests",
-            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。include_attempts 可检查实际的上游状态和重试。不返回正文、原始错误或凭据。",
+            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。price_filters 区分本地价格拦截原因，include_attempts 可核对真实上游状态和重试。不返回正文、原始错误或凭据。",
             true,
             false,
         ),
@@ -398,6 +398,7 @@ fn request_summary(r: &crate::storage::store::RequestRecord, include_attempts: b
         "attempts": r.attempts,
         "scheduled": r.attempts > 0 && r.selected_layer.is_some(),
         "all_candidates_disabled": disabled,
+        "price_filters": resources::price_filters(r),
         "effort_retries": r.effort_retries,
         "upstream_status": r.upstream_status,
         "sticky_kept": r.sticky_kept,
@@ -539,6 +540,9 @@ impl Handler {
                     "effective_multiplier": eff.status.is_usable().then_some(eff.value),
                     "stale_seconds": eff.stale_for,
                     "automatic": a.multiplier_mode.is_automatic(),
+                    "auto_sync": a.auto_sync,
+                    "model_synced_at": a.model_synced_at,
+                    "model_sync_failure": self.state.model_sync.catalog_failure(a),
                 })
             },
         )

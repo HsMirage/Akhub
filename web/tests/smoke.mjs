@@ -6,20 +6,29 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
-import { checkReporting } from "./reporting.mjs";
+import { checkPriceGuard, checkReporting } from "./reporting.mjs";
 import { checkMcp } from "./mcp.mjs";
+import { checkCatalogSync } from "./model-sync.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
 
 const directory = await mkdtemp(join(tmpdir(), "akhub-ui-review-"));
 const modelPaths = [];
 let rejectChat = false;
+let emptyCatalog = false;
 let identifyBilling = false;
 const adminPaths = [];
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   adminPaths.push(path);
   res.setHeader("content-type", "application/json");
-  if (path === "/api/user/self/groups") {
+  if (path === "/api/v1/model-plaza") {
+    res.end(JSON.stringify({ data: { groups: [{
+      id: 17, name: "费用验收", platform: "openai", rate_multiplier: 0.5,
+      models: [{ name: "review-model", pricing: {
+        billing_mode: "token", input_price: 2e-6, output_price: 8e-6, cache_write_price: 0,
+      } }],
+    }] } }));
+  } else if (path === "/api/user/self/groups") {
     res.end(JSON.stringify({ success: true, data: { review: { ratio: 0.5 } } }));
   } else {
     res.end(JSON.stringify({ success: true, data: { group: "review" } }));
@@ -46,7 +55,7 @@ const upstream = createServer((req, res) => {
     return;
   }
   res.end(JSON.stringify(req.url === "/v1/models"
-    ? { data: [{ id: "review-model" }] }
+    ? { data: emptyCatalog ? [] : [{ id: "review-model" }] }
     : { id: "chat-review", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } }));
 });
 await new Promise((done) => upstream.listen(0, "127.0.0.1", done));
@@ -329,6 +338,14 @@ try {
   await accountRow.getByText("上游分组已删除", { exact: true }).waitFor();
   assert.doesNotMatch(await accountRow.innerText(), /private-provider-diagnostic/);
   await page.screenshot({ path: join(directory, "billing-status.png"), fullPage: true, animations: "disabled" });
+  await checkCatalogSync({
+    page, context, base, directory, groupId: group.group.id, post,
+    upstream: `http://127.0.0.1:${upstream.address().port}`,
+    empty: (value) => { emptyCatalog = value; }, other: account,
+  });
+  await checkPriceGuard({
+    page, context, base, post, site, modelPaths, upstream: `http://127.0.0.1:${upstream.address().port}`,
+  });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
   console.log(`通过首次设置、模拟上游调用、503 诊断、八页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {

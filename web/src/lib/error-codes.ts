@@ -44,8 +44,8 @@ const CODES: Record<string, ErrorCodeInfo> = {
     retryable: false,
   },
   multiplier_exceeded: {
-    label: "超过分组倍率上限",
-    hint: "所有可用目标的有效倍率都高于分组上限，请求被拒绝。到「分组」页调整上限，或补充更低倍率的目标。",
+    label: "价格保护拦截",
+    hint: "未通过价格检查。请在请求详情中核对候选过滤原因，分别检查倍率、按次上限和上下游价格。",
     retryable: false,
   },
   queue_full: {

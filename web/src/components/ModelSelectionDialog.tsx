@@ -30,7 +30,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../lib/api";
 import { TokenPriceLines } from "./TokenPriceLines";
-import { computeEffectiveCallPrice, validateOptionalCallPrice } from "../lib/format";
+import { computeEffectiveCallPrice, formatTime, modelSyncProblem, modelSyncRetry, validateOptionalCallPrice } from "../lib/format";
+import { useNow } from "../lib/store";
 import type {
   Account,
   AccountModel,
@@ -198,23 +199,23 @@ function downstreamPriceTitle(row: AccountModel): string {
 export function ModelSelectionDialog({
   account,
   data,
-  open,
   onClose,
   onChanged,
 }: {
-  account: Account | null;
+  account: Account;
   data: ModelManagerData;
-  open: boolean;
   onClose: () => void;
   onChanged: () => Promise<unknown>;
 }) {
   const toast = useToast();
-  const accountId = account?.id ?? "";
-  const managed = account?.auto_sync ?? false;
+  const accountId = account.id;
+  const managed = account.auto_sync;
+  const syncFailure = managed && account.enabled ? account.model_sync_failure : null;
+  const now = useNow();
 
   const [rows, setRows] = useState<AccountModel[]>([]);
   const [groupModels, setGroupModels] = useState<{ public_name: string; accounts: string[] }[]>([]);
-  const [hideOriginal, setHideOriginal] = useState(account?.hide_original ?? false);
+  const [hideOriginal, setHideOriginal] = useState(account.hide_original);
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -261,12 +262,8 @@ export function ModelSelectionDialog({
   const pending = useRef<Map<string, PendingChange>>(new Map());
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
-  /** 当前账号 ID 的即时副本：慢响应回来时用它判断是否还有效。 */
-  const accountIdRef = useRef(accountId);
-  accountIdRef.current = accountId;
-  /** 当前账号的即时副本：打开 / 换账号的副作用只认 ID，不认对象引用。 */
-  const accountRef = useRef(account);
-  accountRef.current = account;
+  // 每次打开一个账号都挂载独立实例。旧响应不应覆盖下一次打开的目录或重试写入。
+  const active = useRef(true);
   /** 二次确认列表的即时副本，供异步回调判断确认框是否还开着。 */
   const confirmWarningsRef = useRef<SelectionWarning[] | null>(null);
   confirmWarningsRef.current = confirmWarnings;
@@ -274,35 +271,28 @@ export function ModelSelectionDialog({
   const conflictRetried = useRef(false);
 
   const load = useCallback(async () => {
-    if (!accountId) return;
+    if (!active.current) return;
     setLoading(true);
     try {
       const list = await api.accountModels(accountId);
-      setRows(list);
+      if (active.current) setRows(list);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "读取模型目录失败");
+      if (active.current) toast.error(cause instanceof Error ? cause.message : "读取模型目录失败");
     } finally {
-      setLoading(false);
+      if (active.current) setLoading(false);
     }
   }, [accountId, toast]);
 
-  const loadGroupNames = useCallback(async () => {
-    const current = accountRef.current;
-    if (!current) return;
-    // 未分配账号没有分组，也就没有"同组已有模型"可以挑（§4.2.3）。
-    if (current.group_id === null) {
-      setGroupModels([]);
-      return;
-    }
-    try {
-      const result = await api.availableGroupModels(current.group_id);
-      setGroupModels(result.models);
-    } catch {
-      setGroupModels([]);
-    }
-    // 依赖留空：它只该在"打开弹窗 / 换账号"时跑一次。跟着 account 对象引用
-    // 重跑会让数据刷新连带清掉用户正在改的草稿。
-  }, []);
+  useEffect(() => {
+    const group = account.group_id;
+    setGroupModels([]);
+    if (group === null) return;
+    let cancelled = false;
+    void api.availableGroupModels(group)
+      .then((result) => { if (!cancelled) setGroupModels(result.models); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [account.group_id]);
 
   /** 提交函数的即时副本：版本冲突的自动重试要重新走一遍 `commitDraft`。 */
   const commitDraftRef = useRef<(force?: boolean) => Promise<boolean>>(async () => true);
@@ -319,6 +309,7 @@ export function ModelSelectionDialog({
    */
   const commitDraft = useCallback(
     async (force = false) => {
+      if (!active.current) return false;
       const changes: ModelChange[] = [...pending.current.entries()].map(
         ([upstream_model, change]) => ({ upstream_model, ...change }),
       );
@@ -327,12 +318,14 @@ export function ModelSelectionDialog({
       // 失败时再整体放回去，不会出现"提交到一半又攒进新改动"的交错。
       pending.current.clear();
       setDraftCount(0);
-      // 请求发出后账号可能已经被切走：回来的目录只属于发出它的那个账号。
-      const requestedFor = accountId;
       setSaving(true);
       try {
-        const list = await api.applyAccountModels(requestedFor, changes, force);
-        if (accountIdRef.current === requestedFor) setRows(list);
+        const list = await api.applyAccountModels(accountId, changes, force);
+        if (!active.current) {
+          void onChangedRef.current().catch(() => undefined);
+          return false;
+        }
+        setRows(list);
         if (confirmWarningsRef.current !== null) setConfirmWarnings(null);
         setRemovedRows([]);
         toast.success(`已保存 ${changes.length} 项模型改动`);
@@ -347,15 +340,17 @@ export function ModelSelectionDialog({
       } catch (cause) {
         // 失败一律把改动放回草稿：用户刚点的是「保存」，界面不能在这个时候
         // 把他做的选择悄悄抹掉——那正是旧版本最糟的一种表现。
-        if (accountIdRef.current === requestedFor) {
-          for (const change of changes) {
-            pending.current.set(change.upstream_model, {
-              ...(pending.current.get(change.upstream_model) ?? {}),
-              ...change,
-            });
-          }
-          setDraftCount(pending.current.size);
+        if (!active.current) {
+          toast.error(`「${account.name}」的模型修改未保存，请重新打开该账号核对。`);
+          return false;
         }
+        for (const change of changes) {
+          pending.current.set(change.upstream_model, {
+            ...(pending.current.get(change.upstream_model) ?? {}),
+            ...change,
+          });
+        }
+        setDraftCount(pending.current.size);
         // 409 有两种完全不同的含义，必须分开：
         //
         // - `config_conflict`：乐观锁拦下的并发写（多半是后台任务刚推进过配置
@@ -399,7 +394,7 @@ export function ModelSelectionDialog({
         setSaving(false);
       }
     },
-    [accountId, load, toast],
+    [accountId, account.name, load, toast],
   );
   commitDraftRef.current = commitDraft;
 
@@ -416,15 +411,6 @@ export function ModelSelectionDialog({
     conflictRetried.current = false;
   }, []);
 
-  /**
-   * 打开 / 换账号：清空草稿并从服务端读一份新目录。
-   *
-   * 草稿是按上游模型名索引的，串到别的账号就是一次错误的写入，所以这里必须
-   * 先丢掉它。**依赖里只有账号 ID，没有 account 对象**：数据刷新会给父级一个
-   * 新的对象引用，跟着它重跑会把用户正在改的草稿清掉。
-   *
-   * 关闭时同样清空：Modal 的 `dirty` 守卫已经在放弃之前问过用户了。
-   */
   const forgetDraft = useCallback(() => {
     pending.current.clear();
     setDraftCount(0);
@@ -433,56 +419,25 @@ export function ModelSelectionDialog({
   }, []);
 
   useEffect(() => {
-    forgetDraft();
-    if (!open) return;
-    setQuery("");
-    setOnlyEnabled(false);
-    setOnlyPerCall(false);
-    setEditing(null);
-    setEditAlias("");
-    setEditCallPrice("");
-    setAdding(false);
-    setNewUpstream("");
-    setNewAlias("");
-    setNewCallPrice("");
-    setNotice(null);
-    setConfirmWarnings(null);
-    conflictRetried.current = false;
-    setHideOriginal(accountRef.current?.hide_original ?? false);
-    // 测试结果只属于发出它的那个账号：换账号 / 重开弹窗都清掉。
-    setTestOpen(false);
-    setTestModel("");
-    setTestResult(null);
+    active.current = true;
     void load();
-    void loadGroupNames();
-  }, [open, accountId, forgetDraft, load, loadGroupNames]);
+    return () => { active.current = false; };
+  }, [load]);
 
-  /**
-   * 弹窗还在、但组件被整个卸载时（浏览器后退 / ⌘K 跳转 / 切页）的兜底补交。
-   *
-   * `Modal` 的 dirty 守卫只覆盖它自己的关闭动作（X / Esc / 点遮罩）。hash 路由
-   * 一变化，`Accounts` 连同这个弹窗一起被卸载，`pending` ref 随之销毁——既没有
-   * 弹窗也没有补交，用户的勾选与改名就无声消失了。v1.1.14 在这里是"尽力补交"，
-   * 不能反而退化成"保证不保存"。
-   *
-   * 只在**卸载**时补交，正常关闭仍走「保存」/脏数据确认：那时组件还活着，
-   * 走这里会把用户明确放弃的改动又写回去。
-   */
+  // 整页跳转时保留原有补交行为。明确关闭弹窗时已清空 pending，不会提交已放弃的草稿。
   useEffect(() => {
+    const draft = pending.current;
     return () => {
-      const changes: ModelChange[] = [...pending.current.entries()].map(
+      const changes: ModelChange[] = [...draft.entries()].map(
         ([upstream_model, change]) => ({ upstream_model, ...change }),
       );
       if (changes.length === 0) return;
-      pending.current.clear();
-      // 卸载后没有人能看 toast，失败只能记日志：这条路已经是"无路可退"的兜底。
-      void api
-        .applyAccountModels(accountIdRef.current, changes, false)
-        .catch((cause) => {
-          console.warn("卸载时补交模型改动失败", cause);
-        });
+      draft.clear();
+      void api.applyAccountModels(accountId, changes, false).catch((cause) => {
+        console.warn("卸载时补交模型改动失败", cause);
+      });
     };
-  }, []);
+  }, [accountId]);
 
   const existingNames = useMemo(() => {
     const names = new Set<string>();
@@ -559,7 +514,8 @@ export function ModelSelectionDialog({
    * 一次「保存」必须是原子的——提交的内容和草稿不能交错，否则回来的是服务端的
    * 新目录，用户在这中间点的几下就会被悄悄吞掉。
    */
-  const rowBusy = saving || fetching || busy !== null;
+  const rowBusy = loading || saving || fetching || busy !== null;
+  const finishEditing = editing !== null || draftCount > 0;
 
   const mergeSuggestions = useMemo(() => {
     if (!editing) return [];
@@ -581,7 +537,7 @@ export function ModelSelectionDialog({
       row.effective_video_price != null ||
       row.upstream_video_price != null,
   ).length;
-  const accountMultiplier = account?.effective_multiplier ?? "1";
+  const accountMultiplier = account.effective_multiplier ?? "1";
   const blockedCount = hideOriginal ? rows.filter((row) => !hasDownstreamName(row)).length : 0;
   /** 被移除的行数：底部状态行与「撤销移除」都看它。 */
   const removedCount = removedRows.length;
@@ -620,7 +576,7 @@ export function ModelSelectionDialog({
   }, []);
 
   const saveEdit = useCallback(() => {
-    if (!account || !editing) return;
+    if (!editing) return;
     const priceError = validateOptionalCallPrice(editCallPrice);
     if (priceError) {
       toast.error(`按次单价填写有误：${priceError}`);
@@ -784,7 +740,6 @@ export function ModelSelectionDialog({
   ]);
 
   const saveHideOriginal = async (next: boolean) => {
-    if (!account) return;
     setBusy("hide");
     try {
       // 这个开关是账号级设置，单独立即生效；但账号目录必须先落库——下面会用
@@ -804,7 +759,6 @@ export function ModelSelectionDialog({
 
   const toggleRow = useCallback(
     (upstreamModel: string, selected: boolean) => {
-      if (!account) return;
       setRows((current) =>
         current.map((row) =>
           row.upstream_model === upstreamModel ? { ...row, selected } : row,
@@ -812,7 +766,7 @@ export function ModelSelectionDialog({
       );
       queueDraft(upstreamModel, { selected });
     },
-    [account, queueDraft],
+    [queueDraft],
   );
 
   /**
@@ -942,7 +896,7 @@ export function ModelSelectionDialog({
    * 顺手刷新一次全局数据，列表上的"Key 失效"徽标才不会残留在已经通了的 Key 上。
    */
   const runTest = async (model?: string) => {
-    if (!account || testing) return;
+    if (testing) return;
     const target = (model ?? testModel ?? defaultTestModel).trim();
     if (!target) {
       toast.error("请先启用至少一个模型再测试");
@@ -975,13 +929,16 @@ export function ModelSelectionDialog({
   }, []);
 
   const refreshUpstream = async () => {
-    if (!account) return;
     setFetching(true);
     setNotice(null);
     try {
       // 拉取会用上游目录 + 服务端的选择集重新合并出一份目录，草稿必须先落库。
       if (!(await commitDraft())) return;
       const list = await api.refreshAccountModels(account.id);
+      if (!active.current) {
+        void onChangedRef.current().catch(() => undefined);
+        return;
+      }
       setRows(list);
       const created = list.filter((row) => row.is_new).length;
       const missing = list.filter((row) => row.missing).length;
@@ -1001,7 +958,6 @@ export function ModelSelectionDialog({
   };
 
   const refreshCallPrices = async () => {
-    if (!account) return;
     setBusy("call-prices");
     setNotice(null);
     try {
@@ -1023,7 +979,7 @@ export function ModelSelectionDialog({
   };
 
   const addModel = async () => {
-    if (!account || !newUpstream.trim()) return;
+    if (!newUpstream.trim()) return;
     const priceErr = validateOptionalCallPrice(newCallPrice);
     if (priceErr) {
       toast.error(`按次单价填写有误：${priceErr}`);
@@ -1059,7 +1015,6 @@ export function ModelSelectionDialog({
    * 都能用：托管下这些行本来就不参与调度，清掉只是把列表收拾干净。
    */
   const removeMissing = async () => {
-    if (!account) return;
     setConfirmRemoveMissing(false);
     setBusy("missing");
     try {
@@ -1078,7 +1033,7 @@ export function ModelSelectionDialog({
   };
 
   const syncManaged = async () => {
-    if (!account) return;
+    if (rowBusy || finishEditing) return;
     setBusy("sync");
     try {
       const result = await api.syncAccountModels(account.id);
@@ -1095,10 +1050,16 @@ export function ModelSelectionDialog({
   return (
     <>
       <Modal
-        open={open}
-        // 关闭前不补交草稿：写只发生在「保存」。带着未保存的改动关窗时，
-        // Modal 的 dirty 守卫会先问一次"放弃未保存的修改？"。
-        onClose={onClose}
+        open
+        onClose={() => {
+          if (saving) {
+            toast.error("模型修改正在保存，请在保存完成后关闭。");
+            return;
+          }
+          // Modal 已经完成放弃确认。禁止卸载清理再次提交已放弃的修改。
+          pending.current.clear();
+          onClose();
+        }}
         // 草稿之外，"正在输入但还没点「加入待保存」"的内容同样算脏：
         // 行内改名框与添加模型表单填了一半就关窗，输入会无声消失。
         dirty={(() => {
@@ -1126,7 +1087,7 @@ export function ModelSelectionDialog({
               newCallPrice.trim() !== "")
           );
         })()}
-        title={account ? `模型管理 · ${account.name}` : "模型管理"}
+        title={`模型管理 · ${account.name}`}
         className="model-selection-modal"
         footer={
           <>
@@ -1159,14 +1120,25 @@ export function ModelSelectionDialog({
         }
       >
         <div className="model-dialog-content">
-          {account?.group_id === null && (
+          {account.group_id === null && (
             <div className="model-strip is-info">
               <span className="model-strip-text">未分配分组，暂不参与调度。</span>
             </div>
           )}
           {managed && (
-            <div className="model-strip is-info">
-              <span className="model-strip-text">自动同步已开启，仅可修改下游名与价格。</span>
+            <div className={`model-strip ${syncFailure ? "is-warn" : "is-info"}`} role="status">
+              <span className="model-strip-text">
+                {syncFailure ? (
+                  <>
+                    自动同步失败 {syncFailure.consecutive_failures} 次 · {modelSyncProblem(syncFailure)}。
+                    {account.model_synced_at
+                      ? `保留上次成功的目录（${formatTime(account.model_synced_at)}）。`
+                      : "尚无成功同步记录。"}
+                    {modelSyncRetry(syncFailure, now)}。
+                  </>
+                ) : "自动同步已开启，仅可修改下游名与价格。"}
+                {finishEditing && " 请先完成编辑并保存，再立即同步。"}
+              </span>
             </div>
           )}
           {missingCount > 0 && (
@@ -1258,7 +1230,7 @@ export function ModelSelectionDialog({
                 }
                 title={rows.length === 0 ? "请先拉取上游模型" : "同步上游单价，并同步刷新下游售价"}
                 onClick={() => void refreshCallPrices()}
-                disabled={rows.length === 0 || fetching || busy !== null || saving}
+                disabled={rows.length === 0 || rowBusy || editing !== null}
               >
                 {busy === "call-prices" ? "同步中…" : "同步单价"}
               </Button>
@@ -1315,7 +1287,8 @@ export function ModelSelectionDialog({
                     )
                   }
                   onClick={() => void syncManaged()}
-                  disabled={busy !== null}
+                  disabled={rowBusy || finishEditing}
+                  title={finishEditing ? "请先完成编辑并保存" : "重新拉取并应用托管目录"}
                 >
                   {busy === "sync" ? "同步中…" : "立即同步"}
                 </Button>
@@ -1331,7 +1304,7 @@ export function ModelSelectionDialog({
                   )
                 }
                 onClick={() => void refreshUpstream()}
-                disabled={fetching || busy !== null || saving}
+                disabled={rowBusy || editing !== null}
               >
                 {fetching ? "拉取中…" : "获取上游模型"}
               </Button>
@@ -1559,7 +1532,7 @@ export function ModelSelectionDialog({
                           key={row.upstream_model}
                           row={row}
                           accountMultiplier={accountMultiplier}
-                          accountMediaCapabilities={account?.media_capabilities ?? null}
+                          accountMediaCapabilities={account.media_capabilities ?? null}
                           renamed={hasDownstreamName(row)}
                           hiddenWithoutName={hideOriginal && !hasDownstreamName(row)}
                           hideOriginal={hideOriginal}

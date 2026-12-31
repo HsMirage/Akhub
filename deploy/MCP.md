@@ -44,6 +44,29 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 管理工具不提供任意 API 代理、创建或删除账号、读取密钥、备份下载、修改价格红线、执行命令或升级程序。服务端对授权及维护动作记录审计。修改管理员密码或导入配置备份会撤销本机原有授权，配置备份不会导出授权令牌。
 
+## 排查价格保护
+
+`akhub_requests` 的 `price_filters` 只在本地拦截、没有实际投递且存在明确价格分类时返回候选数。否则为 null。分类可以并存。不要仅凭 `multiplier_exceeded` 建议提高分组上限。
+
+| 分类 | 检查内容 |
+|---|---|
+| `multiplier_limit`、`multiplier_unknown` | 分组倍率上限、计费权限及最近一次有效报价 |
+| `call_price_limit` | 按次单价上限 |
+| `missing_upstream_price`、`missing_downstream_price`、`missing_both_prices` | 缺少上游价格、下游价格或双方报价。先核对完整型号、大小写和别名 |
+| `missing_price`、`stale_price`、`unmatched_group` | 未区分来源的报价缺失、下游快照过期、分组绑定未匹配 |
+| `input_price`、`output_price` | 输入或输出的折后成本高于下游售价 |
+| `cache_read_price`、`cache_write_price` | 读缓存或写缓存的折后成本高于下游售价 |
+| `downstream_check` | 下游核价未通过，未记录更细的分类。请在后台查看候选过滤说明 |
+
+## 查看模型目录同步异常
+
+`akhub_accounts` 返回 `auto_sync`、`model_synced_at` 和 `model_sync_failure`。最近成功拉取目录的时间可能早于一次新的失败。只查看这三个字段即可判断当前目录维护情况，无需重新发起推理。
+
+- 仅启用中的托管账号报告后台目录同步失败。手动选模账号的单价更新、计费接口拒绝码和推理是否成功分别判断。
+- 异常包含固定分类 `code`、上游状态码 `upstream_status`、连续失败次数 `consecutive_failures`、最近失败时刻 `failed_at`、预计重试时刻 `retry_at`。时间为 Unix 秒。实际重试还需等待后台轮询和站点排队。
+- `empty_catalog` 表示没有有效条目，保留现有目录。`upstream_http` 配合状态码查看。其他分类包括 `no_key`、`invalid_config`、`invalid_response`、`transport` 和 `sync_failed`。不会将上游原文或地址交给客户端。
+- `model_sync_failure` 为 null 表示没有当前生效的失败记录。成功刷新、重置同步计划或进程重启会清除此状态，最近一次成功时间仍由数据库保存。不要据此推断所有推理请求都能成功。
+
 ## 判断分流变化
 
 建议先查看实际首投情况，再用相同模型预览候选预设。流量的 `requests` 保留所有匹配的原始请求，`dispatched` 只计实际参加调度的投递。固定账号的任务轮询、本地回放和查询不计入调度分配、速度、缓存或成本。没有模型名的素材上传等操作会记录实际账号与接口，不将准入参考价计为模型费用。请求摘要的 `scheduled` 标明是否实际参与调度。`all_candidates_disabled` 仅在没有投递、过滤原因全部为停用时为真。

@@ -1104,10 +1104,15 @@ pub async fn insert_account_with_key(
 
 /// 在分组下建一个账号，并把它接到一个逻辑模型上。
 pub async fn wire_target(akhub: &Akhub, spec: TargetSpec<'_>) -> Wired {
+    wire_target_with_id(akhub, spec, ids::account()).await
+}
+
+/// 部分测试需要固定用于刷新抖动的账号 ID，让错峰时序可重复。
+pub async fn wire_target_with_id(akhub: &Akhub, spec: TargetSpec<'_>, account_id: String) -> Wired {
     let state = &akhub.state;
     let api_key = format!("key-{}", spec.name);
     let account = Account {
-        id: ids::account(),
+        id: account_id,
         group_id: Some(akhub.group_id.clone()),
         name: spec.name.into(),
         base_url: spec.base_url.into(),

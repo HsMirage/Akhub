@@ -513,6 +513,8 @@ impl MissingPriceScope {
 pub struct BlockDecision {
     pub kind: BlockKind,
     pub missing_scope: Option<MissingPriceScope>,
+    /// 只由四项 Token 单价比较填入，绝不从账号名或说明文字反推分类。
+    pub(crate) token_dimension: Option<&'static str>,
     pub reason: String,
 }
 
@@ -521,6 +523,7 @@ impl BlockDecision {
         Self {
             kind,
             missing_scope: None,
+            token_dimension: None,
             reason,
         }
     }
@@ -529,6 +532,7 @@ impl BlockDecision {
         Self {
             kind: BlockKind::MissingPrice,
             missing_scope: Some(scope),
+            token_dimension: None,
             reason,
         }
     }
@@ -1479,13 +1483,15 @@ fn evaluate_snapshot(
             if let (Some(cost), Some(sell)) = (up_usd, down_usd)
                 && cost > sell
             {
-                return Some(BlockDecision::new(
-                    BlockKind::PriceExceeded,
-                    format!(
+                return Some(BlockDecision {
+                    kind: BlockKind::PriceExceeded,
+                    missing_scope: None,
+                    token_dimension: Some(label),
+                    reason: format!(
                         "账号「{}」模型 {logical_model_name} {label}实付 ${cost}/MTok 高于下游「{}」售价 ${sell}/MTok",
                         target.account.name, dg.name
                     ),
-                ));
+                });
             }
         }
         if has_complete_core_token_prices(target, dm, snap.cny_per_usd) {
@@ -3033,7 +3039,8 @@ mod tests {
                             "billing_mode": "token",
                             "input_price": 2e-6,
                             "output_price": 8e-6,
-                            "cache_read_price": 0
+                            "cache_read_price": 0,
+                            "cache_write_price": 0
                         }
                     }]
                 }]
@@ -3071,6 +3078,25 @@ mod tests {
                 .is_some(),
             "下游缓存读价为 0 时应拦住正成本上游"
         );
+        let write = test_target(
+            "positive-write",
+            "gpt-zero-cache",
+            None,
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Token,
+                currency: Some("USD".into()),
+                input_per_mtok: Some(m("1")),
+                output_per_mtok: Some(m("3")),
+                cache_write_per_mtok: Some(m("0.5")),
+                ..Default::default()
+            },
+        );
+        let blocked = reg
+            .view()
+            .evaluate_target_detailed(&group, &write, "gpt-zero-cache", m("0.20"), None, now)
+            .expect("低倍率仍须检查下游为零的缓存写入售价");
+        assert_eq!(blocked.kind, BlockKind::PriceExceeded);
+        assert_eq!(blocked.token_dimension, Some("缓存写价"));
     }
 
     #[test]

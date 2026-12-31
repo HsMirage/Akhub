@@ -354,10 +354,13 @@ async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
         ("C", &broken),
         ("D", &healthy),
     ] {
-        wire_target(
+        // 刷新偏移由账号 ID 决定。四个随机 ID 合法地同时到期时，
+        // 无法保证这个用例真正覆盖了分批判定和单个成功批次。
+        common::wire_target_with_id(
             &akhub,
             TargetSpec::new(name, &upstream.base_url, CHAT, MODEL, MODEL, 50)
                 .multiplier(MultiplierMode::Sub2Api, "1"),
+            format!("acc_staggered_{name}"),
         )
         .await;
     }
@@ -379,6 +382,8 @@ async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
     // 与 `app::tasks` 的刷新循环同一套步骤：取到期账号 → 刷新 → 记录结果。
     let mut batches = Vec::new();
     let mut protected_since = None;
+    let mut saw_healthy_alone = false;
+    let mut failing = std::collections::HashSet::new();
     let mut offset = Duration::ZERO;
     while offset <= Duration::from_secs(1200) {
         let due: Vec<_> = scheduler
@@ -396,17 +401,32 @@ async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
                 refresh::run_round(&context, &due.iter().collect::<Vec<_>>(), now_unix).await;
             for (id, ok) in &stats.outcomes {
                 scheduler.record(id, *ok, start + offset);
+                if *ok {
+                    failing.remove(id);
+                } else {
+                    failing.insert(id.clone());
+                }
             }
             if offset.is_zero() {
                 assert_eq!(stats.failed, 0);
                 // 探针侧故障：broken 站点的计费接口从此全部失败。
                 broken.set_billing(None);
             } else {
+                if protected_since.is_some() && due.len() == 1 && due[0].name == "D" {
+                    assert_eq!(stats.failed, 0);
+                    saw_healthy_alone = true;
+                }
                 batches.push(due.len());
             }
         }
         // 一旦过半失败，之后任何一个批次（包括 D 单独成功的批次）都不能解除。
-        if registry.view().systemic_failure(now_unix) {
+        let protected = registry.view().systemic_failure(now_unix);
+        assert_eq!(
+            protected,
+            failing.len() > accounts.len() / 2,
+            "保护只能在各账号的最新结果过半失败时生效，时刻 {offset:?}"
+        );
+        if protected {
             protected_since.get_or_insert(offset);
         } else {
             assert!(
@@ -425,6 +445,7 @@ async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
         batches.iter().all(|size| *size < accounts.len()),
         "账号应当错开到期，否则测不到按批次判定的缺陷：{batches:?}"
     );
+    assert!(saw_healthy_alone, "保护期内必须实际观察到独立的成功批次");
     let end_unix = start_unix + 1200;
     let view = registry.view();
     assert!(
@@ -440,11 +461,12 @@ async fn a_systemic_failure_is_detected_and_held_across_staggered_ticks() {
         "探针自己坏了不该把网关打死"
     );
 
-    // 探针恢复：A、B 刷新成功后失败比例回落到一半以下，保护解除。
+    // A 恢复时失败占比降到 2/4，保护应立即解除。B 再恢复时仍保持解除。
     broken.set_billing(Some(billing(0.75)));
     for name in ["A", "B"] {
         let account = accounts.iter().find(|a| a.name == name).unwrap();
-        refresh::run_round(&context, &[account], end_unix).await;
+        let outcome = refresh::run_round(&context, &[account], end_unix).await;
+        assert_eq!(outcome.failed, 0);
+        assert!(!registry.view().systemic_failure(end_unix));
     }
-    assert!(!registry.view().systemic_failure(end_unix));
 }

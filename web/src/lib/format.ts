@@ -1,12 +1,37 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
-import type { Account, AccountKeyHealth, AttemptRecord, Limits, RequestRecord } from "./types";
+import type { Account, AccountKeyHealth, AttemptRecord, Limits, ModelSyncFailure, RequestRecord } from "./types";
 
 /** 可用的账号也可能有个别密钥需要处理。侧栏和列表共用同一筛选条件。 */
-export function accountNeedsAttention(a: Pick<Account, "enabled" | "multiplier_status"> & {
+export function accountNeedsAttention(a: Pick<Account, "enabled" | "multiplier_status" | "auto_sync" | "model_sync_failure"> & {
   health: { status: string; keys: Pick<AccountKeyHealth, "enabled" | "status">[] };
 }) {
   return a.enabled && (a.health.status !== "active" || a.multiplier_status !== "known" ||
+    (a.auto_sync && a.model_sync_failure !== null) ||
     a.health.keys.some((k) => k.enabled && k.status !== "active"));
+}
+
+/** 目录同步和报价是独立操作。目录异常不会使已有模型自动下架。 */
+export function modelSyncProblem(issue: ModelSyncFailure): string {
+  switch (issue.code) {
+    case "empty_catalog": return "上游目录为空";
+    case "no_key": return "目录缺少可用密钥";
+    case "invalid_config": return "目录连接配置异常";
+    case "invalid_response": return "目录响应无效";
+    case "transport": return "目录连接失败";
+    case "upstream_http":
+      if (issue.upstream_status === 401 || issue.upstream_status === 403) {
+        return `目录访问被拒 (${issue.upstream_status})`;
+      }
+      if (issue.upstream_status === 429) return "目录请求受限 (429)";
+      return `目录接口错误 (${issue.upstream_status})`;
+    default: return "模型自动同步失败";
+  }
+}
+
+export function modelSyncRetry(issue: ModelSyncFailure, nowMs: number): string {
+  const seconds = issue.retry_at - nowMs / 1000;
+  if (seconds <= 0) return "等待重试";
+  return seconds < 60 ? "预计 1 分钟内重试" : `预计 ${Math.ceil(seconds / 60)} 分钟后重试`;
 }
 
 /** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */
@@ -30,11 +55,48 @@ export function multiplierProblem(error: string) {
   return { label: "倍率刷新失败", hint: "检查管理地址与倍率来源，确认上游计费接口可用后重试。" };
 }
 
-/** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
+const PRICE_FILTER_LABELS = new Map([
+  ["multiplier_limit", "分组倍率超限"],
+  ["multiplier_unknown", "倍率未知"],
+  ["call_price_limit", "按次单价超限"],
+  ["downstream_check", "下游核价未通过"],
+  ["input_price", "输入成本高于售价"],
+  ["output_price", "输出成本高于售价"],
+  ["cache_read_price", "缓存读取成本高于售价"],
+  ["cache_write_price", "缓存写入成本高于售价"],
+  ["missing_price", "缺少报价"],
+  ["missing_upstream_price", "缺少上游报价"],
+  ["missing_downstream_price", "缺少下游售价"],
+  ["missing_both_prices", "缺少上下游报价"],
+  ["stale_price", "下游报价过期"],
+  ["unmatched_group", "下游分组未匹配"],
+]);
+
+/** 价格保护看投递前的过滤分类，503 看实际尝试过的上游。 */
 export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
   attempts_detail: Pick<AttemptRecord, "upstream_status">[];
   filter_summary?: string | null;
+  price_filters?: RequestRecord["price_filters"];
 }): { label: string; detail: string } | null {
+  if (record.http_status === 403 && record.attempts === 0 && !record.attempts_detail.length &&
+    record.upstream_status === null && record.price_filters &&
+    (record.error_code === "multiplier_exceeded" || record.error_code === "multiplier_unknown")) {
+    const reasons = Object.entries(record.price_filters).flatMap(([code, count]) => {
+      const label = PRICE_FILTER_LABELS.get(code);
+      return label && Number.isSafeInteger(count) && count > 0 ? [{ label, count }] : [];
+    });
+    const [first] = reasons;
+    if (!first) return null;
+    const label = reasons.length === 1 ? first.label : "多项价格保护";
+    const summary = reasons.map(({ label, count }) => `${label} × ${count}`).join("、");
+    let hint = "请按候选过滤详情核对实际成本、计价单位和生效的价格限制。";
+    if (reasons.length === 1 && record.price_filters.multiplier_unknown) {
+      hint = "请核对计费权限和最近一次报价。";
+    } else if (record.price_filters.missing_upstream_price || record.price_filters.missing_both_prices) {
+      hint = "先核对模型名的大小写和别名，再按候选过滤详情确认实际缺少的价格。";
+    }
+    return { label, detail: `未投递到上游。${summary}。${hint}` };
+  }
   if (record.http_status !== 503 ||
       (record.error_code !== "upstream_exhausted" && record.error_code !== "no_eligible_target")) return null;
   const attempts = record.attempts_detail;
