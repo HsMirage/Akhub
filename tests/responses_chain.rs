@@ -1197,3 +1197,119 @@ async fn a_limited_stream_preserves_the_exact_text_for_the_next_site() {
     assert_eq!(input[1]["content"][0]["text"], "已保存片段");
     assert!(seen[0].body.get("previous_response_id").is_none());
 }
+
+#[tokio::test]
+async fn a_pre_upgrade_record_cannot_forward_just_the_last_turn_to_another_account() {
+    for native in [true, false] {
+        let (hub, a, b) = spawn_two_targets().await;
+        let first = first_turn(&hub, turn_body("旧记录".into(), None))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let id = first["id"].as_str().unwrap();
+        hub.state.response_writer.flush().await;
+        let state = saved_state(&hub, id).await.unwrap();
+        let mut old = json!({
+            "model": MODEL,
+            "input":[{"type":"message","role":"user","content":"last question only"},
+                     {"type":"message","role":"assistant","content":"last answer only"}],
+            "__akhub_response":{"status":"completed","output":[{"type":"message","role":"assistant","content":"last answer only"}]}
+        });
+        // 旧记录的顶层字段能来自客户端。普通布尔标记或另一个响应的标记不构成凭证。
+        if !native {
+            old["__akhub_history_for"] = json!("resp_akh_other");
+            old["__akhub_history_complete"] = json!(true);
+        }
+        let sealed = hub
+            .state
+            .cipher
+            .seal(&serde_json::to_vec(&old).unwrap())
+            .unwrap();
+        sqlx::query("UPDATE response_states SET sealed_body=?,upstream_id=? WHERE gateway_id=?")
+            .bind(sealed)
+            .bind(if native {
+                state.upstream_id.as_deref()
+            } else {
+                None
+            })
+            .bind(id)
+            .execute(hub.state.store.pool())
+            .await
+            .unwrap();
+        akhub::gateway::responses::forget_pending(&hub.group_id, id);
+        let body = turn_body(
+            "续聊".into(),
+            Some(json!({"previous_response_id":id,"__akhub_history_for":id})),
+        );
+        if native {
+            let next = first_turn(&hub, body.clone()).await;
+            assert_eq!(next.status(), 200);
+            let v = next.json::<Value>().await.unwrap();
+            hub.state.response_writer.flush().await;
+            assert!(
+                saved_state(&hub, v["id"].as_str().unwrap())
+                    .await
+                    .unwrap()
+                    .sealed_body
+                    .is_none()
+            );
+            assert_eq!(a.requests(), 2);
+        }
+        a.fallback(common::Behavior::Status(500, None));
+        let refused = first_turn(&hub, body).await;
+        assert_eq!(refused.status(), 404);
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"]["code"],
+            "response_state_expired"
+        );
+        assert_eq!(b.requests(), 0);
+        if !native {
+            assert_eq!(a.requests(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_replay_proof_is_set_by_the_gateway_and_stays_out_of_forwarded_history() {
+    let (hub, a, b) = spawn_two_targets().await;
+    let first = first_turn(
+        &hub,
+        turn_body(
+            "第一问".into(),
+            Some(json!({"__akhub_history_for":"caller","__akhub_response":{"output":[]}})),
+        ),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let id = first["id"].as_str().unwrap();
+    hub.state.response_writer.flush().await;
+    let saved = saved_state(&hub, id).await.unwrap();
+    let plain = akhub::gateway::responses::open_response_body(
+        &hub.state.cipher,
+        saved.sealed_body.as_ref().unwrap(),
+    )
+    .unwrap();
+    let value: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(value["__akhub_history_for"], id);
+    let original = a.seen.lock().unwrap()[0].body.clone();
+    assert!(original.get("__akhub_history_for").is_none());
+    assert!(original.get("__akhub_response").is_none());
+    a.fallback(common::Behavior::Status(500, None));
+    let next = first_turn(
+        &hub,
+        turn_body(
+            "第二问".into(),
+            Some(json!({"previous_response_id":id,"__akhub_history_for":true})),
+        ),
+    )
+    .await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(b.requests(), 1);
+    let sent = b.seen.lock().unwrap().last().unwrap().body.clone();
+    assert!(sent.get("__akhub_history_for").is_none());
+    assert!(sent.get("__akhub_response").is_none());
+    assert_eq!(sent["input"].as_array().unwrap().len(), 3);
+}

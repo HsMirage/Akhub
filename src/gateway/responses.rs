@@ -132,7 +132,7 @@ pub fn rebuild_body(
     model: &str,
 ) -> Result<Value, String> {
     // 查询回放用的最终响应对象绝不是请求的一部分，重建时必须先剥掉。
-    strip_replay_object(&mut stored);
+    strip_saved_fields(&mut stored);
     let mut request: Request =
         crate::protocol::parse_request(entry_protocol, &stored).map_err(|e| e.to_string())?;
     // 历史属于旧请求；模型、流式开关与参数以本次请求为准的部分在调用方合并。
@@ -157,9 +157,14 @@ pub fn rebuild_body(
 /// 而不是从请求体拼一个"看起来像响应"的对象。续链重建前必须剥掉。
 pub const REPLAY_RESPONSE_KEY: &str = "__akhub_response";
 
-fn strip_replay_object(body: &mut Value) {
+/// 历史完整性的标记只跟本次网关生成的响应 ID 配套。旧记录可能保存了
+/// 客户端自带的任意字段，不能仅凭某一顶层键存在或为 true 就允许重建。
+const HISTORY_FOR_KEY: &str = "__akhub_history_for";
+
+fn strip_saved_fields(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
         object.remove(REPLAY_RESPONSE_KEY);
+        object.remove(HISTORY_FOR_KEY);
     }
 }
 
@@ -223,7 +228,7 @@ fn fits_string_budget(value: &Value, remaining: &mut usize) -> bool {
     }
 }
 
-fn stored_body(entry: &Value, response: &Value) -> Option<Vec<u8>> {
+fn stored_body(entry: &Value, response: &Value, gateway_id: &str) -> Option<Vec<u8>> {
     use serde::ser::{SerializeMap, Serializer};
 
     let object = entry.as_object()?;
@@ -262,6 +267,7 @@ fn stored_body(entry: &Value, response: &Value) -> Option<Vec<u8>> {
                 | "stream_options"
                 | "input"
                 | REPLAY_RESPONSE_KEY
+                | HISTORY_FOR_KEY
         ) {
             map.serialize_entry(key, value).ok()?;
         }
@@ -269,6 +275,7 @@ fn stored_body(entry: &Value, response: &Value) -> Option<Vec<u8>> {
     map.serialize_entry("input", &History(inputs, output))
         .ok()?;
     map.serialize_entry(REPLAY_RESPONSE_KEY, response).ok()?;
+    map.serialize_entry(HISTORY_FOR_KEY, gateway_id).ok()?;
     map.end().ok()?;
     Some(buffer.0)
 }
@@ -882,6 +889,8 @@ pub async fn resolve_request(
     body: &mut Value,
     downstream: Protocol,
 ) -> Result<(), GatewayError> {
+    // 客户端不得提供查询对象或替已保存的历史声明完整性。
+    strip_saved_fields(body);
     let Some(reference) = referenced_state(body).map(str::to_string) else {
         return Ok(());
     };
@@ -911,7 +920,11 @@ pub async fn resolve_request(
             .and_then(|plaintext| serde_json::from_slice::<Value>(&plaintext).ok());
         // 原生后台任务可能还在排队，部分供应商的终止帧也不带输出项。
         // 有最终对象供查询不等于可以在其他站点重建完整历史。
+        // 升级前的续链记录可能只存了最后一轮。没有本响应自己的标记时，
+        // 仍允许原账号原生续链，不把这份增量当作完整历史转给另一条线路。
         if let Some(saved) = saved
+            && saved.get(HISTORY_FOR_KEY).and_then(Value::as_str)
+                == Some(record.gateway_id.as_str())
             && let Some(response) = saved.get(REPLAY_RESPONSE_KEY)
             && replayable_output(response)
         {
@@ -957,7 +970,11 @@ fn merge_history(current: &Value, mut rebuilt: Value) -> Value {
         for (key, value) in fields {
             if !matches!(
                 key.as_str(),
-                "input" | "conversation" | "previous_response_id" | REPLAY_RESPONSE_KEY
+                "input"
+                    | "conversation"
+                    | "previous_response_id"
+                    | REPLAY_RESPONSE_KEY
+                    | HISTORY_FOR_KEY
             ) {
                 merged.insert(key.clone(), value.clone());
             }
@@ -1024,7 +1041,13 @@ pub fn record_state(
     let has_history = chain.reference.is_none() || chain.merged.is_some();
     let sealed_body = if has_history && sealable_body(entry_body, retention_days, durability) {
         final_response
-            .and_then(|response| stored_body(chain.body_for_translation(entry_body), response))
+            .and_then(|response| {
+                stored_body(
+                    chain.body_for_translation(entry_body),
+                    response,
+                    &pending.gateway_id,
+                )
+            })
             .and_then(|raw| seal_response_body(&state.cipher, &raw).ok())
             .filter(|bytes| bytes.len() <= crate::storage::store::MAX_RESPONSE_STATE_BODY)
     } else {
@@ -1500,6 +1523,8 @@ mod tests {
         response["incomplete_details"]["reason"] = json!("max_output_tokens");
         response["output"] = json!([{"type":"reasoning","status":"completed"},message]);
         assert!(replayable_output(&response));
+        response["output"] = json!([message,{"type":"function_call","status":"completed","call_id":"a","name":"b","arguments":"{}"}]);
+        assert!(!replayable_output(&response), "截断的整轮不能重放工具调用");
         for item in [
             json!({"type":"reasoning"}),
             json!({"type":"message","role":"assistant","content":[]}),
@@ -1619,16 +1644,26 @@ mod tests {
         assert_eq!(remaining, 0);
         assert!(!fits_string_budget(&json!("a"), &mut remaining));
         let big = "a".repeat(crate::storage::store::MAX_RESPONSE_STATE_BODY / 2 + 1);
-        assert!(stored_body(&json!({"input":[{"text":big},{"text":big}]}), &json!({})).is_none());
+        assert!(
+            stored_body(
+                &json!({"input":[{"text":big},{"text":big}]}),
+                &json!({}),
+                "resp_akh_test"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn replay_uses_only_the_final_object_and_never_user_supplied_state() {
-        let input = json!({"model":"m","input":"abc", "__akhub_response":{"data":"wrong"}});
+        let input = json!({"model":"m","input":"abc", "__akhub_response":{"data":"wrong"}, "__akhub_history_for":"outside"});
         let response = json!({"status":"completed","output":[{"type":"message"}]});
         let saved: Value =
-            serde_json::from_slice(&stored_body(&input, &response).unwrap()).unwrap();
+            serde_json::from_slice(&stored_body(&input, &response, "resp_akh_test").unwrap())
+                .unwrap();
+        assert_eq!(saved[HISTORY_FOR_KEY], "resp_akh_test");
         let result = replay_response(saved, "resp_akh_test").unwrap();
+        assert!(result.get(HISTORY_FOR_KEY).is_none());
         assert_eq!(result["output"], response["output"]);
         assert!(result.get("data").is_none());
         assert!(replay_response(json!({"input":["question"]}), "resp_akh_test").is_none());
@@ -1645,7 +1680,8 @@ mod tests {
             "temperature": 0.7,
         });
         let stored: Value =
-            serde_json::from_slice(&stored_body(&body, &json!({})).unwrap()).unwrap();
+            serde_json::from_slice(&stored_body(&body, &json!({}), "resp_akh_test").unwrap())
+                .unwrap();
         assert!(stored.get("previous_response_id").is_none());
         assert!(stored.get("store").is_none());
         assert!(stored.get("stream").is_none());
@@ -1663,9 +1699,10 @@ mod tests {
             {"type": "message", "role": "assistant",
              "content": [{"type": "output_text", "text": "你好"}]}
         ]);
-        let stored: Value =
-            serde_json::from_slice(&stored_body(&body, &json!({"output":output})).unwrap())
-                .unwrap();
+        let stored: Value = serde_json::from_slice(
+            &stored_body(&body, &json!({"output":output}), "resp_akh_test").unwrap(),
+        )
+        .unwrap();
         let input = stored["input"].as_array().unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["role"], "assistant");
