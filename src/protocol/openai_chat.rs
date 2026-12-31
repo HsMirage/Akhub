@@ -937,6 +937,10 @@ impl StreamParser {
         events
     }
 
+    pub(super) fn has_unfinished_tools(&self) -> bool {
+        self.stop.is_none() && !self.tools.is_empty()
+    }
+
     pub(super) fn finish_usage(&self) -> Option<Usage> {
         // 正文停止前的计数可能仍在变化。停止后要保留至今收到的整份用量，
         // 包括独立尾帧的更新，不能要求它和 finish_reason 同帧到达。

@@ -502,6 +502,78 @@ async fn interrupted_parallel_tools_flush_received_fragments_before_error() {
 }
 
 #[tokio::test]
+async fn clean_eof_without_a_tool_stop_keeps_partial_arguments_but_fails_the_request() {
+    for downstream in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        for (count, tail) in [
+            (1, ""),
+            (2, ""),
+            (1, "data: [DONE]\n\n"),
+            (2, "data: [DONE]\n\n"),
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let calls:Vec<_>=(0..count).map(|index|json!({
+                "index":index,"type":"function","id":format!("call_{index}"),
+                "function":{"name":"sample","arguments":if index==count-1{"{\"id\":123"}else{"{}"}}
+            })).collect();
+            let part = json!({"model":"demo","id":"chat","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":calls}}]});
+            let url = scripted(Script {
+                frames: vec![format!("data: {part}\n\n{tail}")],
+                delay: Duration::ZERO,
+                hang: false,
+                hits: hits.clone(),
+            })
+            .await;
+            let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+            wire(&hub, &url, Protocol::OpenAiChat).await;
+            let reply = request(&hub, downstream, body(downstream, true)).await;
+            assert_eq!(reply.status(), 200);
+            let text = reply.text().await.unwrap();
+            let (before, _) = text
+                .split_once("event: error")
+                .expect("残缺参数不能视为完成");
+            assert!(before.contains("123") && before.contains(&format!("call_{}", count - 1)));
+            assert!(
+                !text.contains("response.completed")
+                    && !text.contains("function_call_arguments.done")
+                    && !text.contains("end_turn")
+            );
+            let row = record(&hub).await;
+            assert_eq!(row.error_code.as_deref(), Some("upstream_exhausted"));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_text_or_explicitly_stopped_tools_can_finish_at_eof() {
+    let normal = json!({"choices":[{"delta":{"role":"assistant","content":"visible"}}]});
+    let tool = json!({"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_x","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]});
+    for (value, marker) in [(normal, "visible"), (tool, "call_x")] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = scripted(Script {
+            frames: vec![format!("data: {value}\n\n")],
+            delay: Duration::ZERO,
+            hang: false,
+            hits: hits.clone(),
+        })
+        .await;
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        wire(&hub, &url, Protocol::OpenAiChat).await;
+        let reply = request(
+            &hub,
+            Protocol::OpenAiResponses,
+            body(Protocol::OpenAiResponses, true),
+        )
+        .await;
+        let text = reply.text().await.unwrap();
+        assert!(text.contains(marker));
+        assert!(text.contains("event: response.completed") && !text.contains("event: error"));
+        assert_eq!(record(&hub).await.error_code, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn pre_stream_and_non_stream_waits_still_have_a_total_deadline() {
     for streaming in [true, false] {
         let upstream = FakeUpstream::spawn().await;

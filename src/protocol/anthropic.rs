@@ -842,6 +842,28 @@ struct PendingBlock {
     ended: bool,
 }
 
+/// JSON 控制字符最多膨胀到原来六倍，额外留出事件头、索引和字段名的空间。
+/// 在字符边界分段，保证每帧独立可解码，拼接后内容不变。
+fn block_deltas(index: usize, kind: &str, field: &str, mut text: &str) -> Vec<(String, Value)> {
+    const LIMIT: usize = super::sse::MAX_FRAME_BYTES / 8;
+    let mut frames = Vec::with_capacity(text.len().div_ceil(LIMIT).max(1));
+    loop {
+        let (chunk, remaining) = text.split_at(text.floor_char_boundary(LIMIT));
+        frames.push((
+            "content_block_delta".into(),
+            json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": kind, (field): chunk},
+            }),
+        ));
+        if remaining.is_empty() {
+            return frames;
+        }
+        text = remaining;
+    }
+}
+
 impl StreamEmitter {
     pub fn new() -> Self {
         Self::default()
@@ -972,30 +994,13 @@ impl StreamEmitter {
                 ));
                 frames
             }
-            Event::TextDelta { index, text } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": text},
-                }),
-            )],
-            Event::ThinkingDelta { index, text } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "thinking_delta", "thinking": text},
-                }),
-            )],
-            Event::ToolArgsDelta { index, fragment } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "input_json_delta", "partial_json": fragment},
-                }),
-            )],
+            Event::TextDelta { index, text } => block_deltas(*index, "text_delta", "text", text),
+            Event::ThinkingDelta { index, text } => {
+                block_deltas(*index, "thinking_delta", "thinking", text)
+            }
+            Event::ToolArgsDelta { index, fragment } => {
+                block_deltas(*index, "input_json_delta", "partial_json", fragment)
+            }
             Event::ItemEnd { .. } => self.close_open_block(),
             // usage 先记下来，等 Finish 时随 message_delta 一起发。
             Event::Usage(usage) => {
@@ -1539,6 +1544,71 @@ mod tests {
         let emitted = emit_request(&request).unwrap();
         assert_eq!(emitted.body["top_k"], 40);
         assert!(emitted.is_lossless());
+    }
+
+    #[test]
+    fn queued_tool_chunks_fit_the_wire_limit_and_reassemble_exactly() {
+        use crate::protocol::sse;
+        for interrupted in [false, true] {
+            let mut emitter = StreamEmitter::new();
+            let kind = |index| ItemKind::ToolCall {
+                id: format!("tool_{index}"),
+                name: "demo".to_owned(),
+            };
+            emitter.push(&Event::ItemStart {
+                index: 0,
+                kind: kind(0),
+            });
+            emitter.push(&Event::ToolArgsDelta {
+                index: 0,
+                fragment: "{}".into(),
+            });
+            assert!(
+                emitter
+                    .push(&Event::ItemStart {
+                        index: 1,
+                        kind: kind(1)
+                    })
+                    .is_empty()
+            );
+            // 多个小帧合并后远超单帧上限。覆盖跨边界的中文、四字节字符及 JSON 转义。
+            let part = "窗🌿\"\\\u{1}".repeat(6553);
+            let mut source = String::new();
+            for _ in 0..34 {
+                assert!(
+                    emitter
+                        .push(&Event::ToolArgsDelta {
+                            index: 1,
+                            fragment: part.clone()
+                        })
+                        .is_empty()
+                );
+                source.push_str(&part);
+            }
+            let emitted = if interrupted {
+                emitter.flush_interrupted()
+            } else {
+                emitter.push(&Event::ItemEnd { index: 0 })
+            };
+            let mut text = String::new();
+            let mut reader = sse::FrameReader::new();
+            let mut chunks = 0;
+            for (name, event) in emitted {
+                let raw = sse::format_frame(Some(&name), &event.to_string());
+                assert!(raw.len() <= sse::MAX_FRAME_BYTES, "{}", raw.len());
+                for frame in reader.push(&raw) {
+                    let d: Value = serde_json::from_str(&frame.data).unwrap();
+                    if d["type"] == "content_block_delta" {
+                        assert_eq!(d["index"], 1);
+                        text.push_str(d["delta"]["partial_json"].as_str().unwrap());
+                        chunks += 1;
+                    }
+                }
+            }
+            assert!(reader.overflow().is_none() && chunks > 1);
+            assert_eq!(text.len(), source.len());
+            assert!(text == source);
+        }
     }
 
     #[test]

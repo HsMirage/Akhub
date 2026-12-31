@@ -240,6 +240,11 @@ impl StreamParser {
         std::mem::take(&mut self.degraded)
     }
 
+    /// 连接结束不代表工具参数已收齐。只有 Chat 需要单独核对停止原因。
+    pub(crate) fn has_unfinished_chat_tools(&self) -> bool {
+        matches!(&self.inner, Inner::Chat(parser) if parser.has_unfinished_tools())
+    }
+
     /// 已收到 Chat 的停止原因时，允许结算器在转换尚未交付收尾帧前取回最新用量。
     pub(crate) fn chat_finish_usage(&self) -> Option<canonical::Usage> {
         match &self.inner {

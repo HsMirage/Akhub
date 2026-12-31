@@ -338,6 +338,10 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         let mut eof = false;
         let failure = 'read: loop {
             for frame in frames {
+                // [DONE] 和连接正常关闭都表示传输结束，不能替代工具调用的停止原因。
+                if frame.is_done_marker() {
+                    break 'read None;
+                }
                 if let Some((code, message)) = frame_error_classified(&frame) {
                     break 'read Some(emitter.error_public(
                         code,
@@ -384,7 +388,8 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
                 }
             }
         };
-        if failure.is_none() {
+        let unfinished_tools = parser.has_unfinished_chat_tools();
+        if failure.is_none() && !unfinished_tools {
             for event in parser.finish() {
                 for bytes in emitter.push(&event) {
                     yield Ok(bytes);
@@ -394,7 +399,7 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         // 显式错误、连接异常或结束时仍有暂存的并行参数，均先交付已收到的内容。
         // 只要还有暂存块，就不能把没有终态的响应视为正常结束。
         let interrupted = emitter.flush_interrupted();
-        if failure.is_some() || !interrupted.is_empty() {
+        if failure.is_some() || unfinished_tools || !interrupted.is_empty() {
             for bytes in interrupted {
                 yield Ok(bytes);
             }

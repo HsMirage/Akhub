@@ -407,6 +407,28 @@ try {
   assert.equal(await refused.count(), 3);
   await refused.first().locator(".request-expand-button").click();
   await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
+  // 请求列表允许横向滚动，展开后的诊断必须始终完整可读，投递表自行滚动。
+  const diagnostic = page.locator(".request-details").filter({ hasText: /404 × 1.*接口路径/ }).first();
+  for (const width of [320, 390, 1024]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert(await diagnostic.evaluate(async detail => {
+      const list = detail.closest(".table-wrap");
+      const summary = detail.querySelector(".request-diagnostics");
+      const attempts = detail.querySelector(".table-wrap");
+      if (!list || !summary || !attempts) return false;
+      for (const left of [0, list.scrollWidth, 0]) {
+        list.scrollLeft = left;
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const bounds = list.getBoundingClientRect();
+        for (const item of [summary, attempts, ...summary.children]) {
+          const box = item.getBoundingClientRect();
+          if (box.left < bounds.left - 1 || box.right > bounds.right + 1) return false;
+        }
+        if (summary.scrollWidth > summary.clientWidth + 1) return false;
+      }
+      return true;
+    }), "横向滚动后排查建议与投递明细应仍在可视范围，宽度 " + width);
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   for (const route of Object.keys(ready)) {
     await openRoute(route);
