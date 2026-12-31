@@ -12,6 +12,7 @@ use crate::domain::Multiplier;
 use crate::downstream::effective_upstream_billing_mode;
 use crate::earnings::{Price, billable_output, group_name};
 use crate::multiplier::probe::PriceBillingMode;
+use crate::upstream::Endpoint;
 
 #[derive(Serialize, Default, Debug)]
 pub(crate) struct ModelCost {
@@ -129,6 +130,9 @@ impl Store {
                             Some(Price::Call(unit))
                         }
                         Some(_) => None,
+                        // 旧版将 search_units 也写入 input_tokens，无法从重排请求的数字
+                        // 还原计量单位。只保留上述可核实的按次成本，不套用 Token 单价。
+                        None if row.endpoint.as_deref() == Some(Endpoint::Rerank.as_str()) => None,
                         None => Price::tokens(t, Multiplier::from_raw(row.multiplier?), fx),
                     }
                 });

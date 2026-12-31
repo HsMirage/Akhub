@@ -1047,28 +1047,42 @@ async fn earnings_prices_token_only_inputs_but_not_missing_chat_usage_or_search_
         ]
     );
 
-    // 模拟没有成本快照的历史记录，仍须以实际投递端点区分纯输入请求和聊天。
-    sqlx::query("DELETE FROM request_costs WHERE request_id IN (SELECT request_id FROM request_records WHERE input_tokens <> 3)")
-        .execute(store.pool()).await.unwrap();
     sqlx::query("UPDATE request_records SET started_at=?")
         .bind(time::macros::datetime!(2026-01-02 04:00 UTC).unix_timestamp())
         .execute(store.pool())
         .await
         .unwrap();
-    let report: Value = admin
-        .get(format!(
-            "{}/admin/api/daily-earnings?date=2026-01-02",
-            hub.base_url
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
+    let daily = || async {
+        let report: Value = admin
+            .get(format!(
+                "{}/admin/api/daily-earnings?date=2026-01-02",
+                hub.base_url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cost = &report["costs"][0];
+        assert_eq!(cost["requests"], 4);
+        (
+            cost["priced"].as_i64().unwrap(),
+            cost["reference"].as_i64().unwrap(),
+            cost["cost_nanos"].as_i64().unwrap(),
+        )
+    };
+    assert_eq!(daily().await, (2, 0, 28_000));
+
+    // 仅去掉搜索次数的快照，它也不能成为一笔按 Token 估算的参考成本。
+    sqlx::query("DELETE FROM request_costs WHERE request_id IN (SELECT request_id FROM request_records WHERE input_tokens = 3)")
+        .execute(store.pool()).await.unwrap();
+    assert_eq!(daily().await, (2, 0, 28_000));
+
+    // 模拟没有快照的旧数据。两笔重排的输入单位此时均不可辨，仅向量请求可核实。
+    sqlx::query("DELETE FROM request_costs")
+        .execute(store.pool())
         .await
         .unwrap();
-    let cost = &report["costs"][0];
-    assert_eq!(cost["requests"], 4);
-    assert_eq!(cost["reference"], 2);
-    assert_eq!(cost["priced"], 2);
-    assert_eq!(cost["cost_nanos"], 28_000);
+    assert_eq!(daily().await, (1, 1, 10_000));
 }
