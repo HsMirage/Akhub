@@ -15,7 +15,7 @@ function sale(id: number, name: string, requests: number, amount: number): Group
 }
 
 function cost(id: number | null, name: string, amount: number): ModelCost {
-  return { group_id: id, group_name: name, model: "demo", requests: 1, priced: 1,
+  return { ambiguous_name: false, group_id: id, group_name: name, model: "demo", requests: 1, priced: 1,
     reference: 0, cost_nanos: Math.round(amount * NANOS) };
 }
 
@@ -51,3 +51,10 @@ const ambiguous = groupLines({
 });
 equal(ambiguous.length, 5);
 equal(totals(ambiguous, true).profit, null);
+
+// 投递时就已重名的成本，即使今天只有一个同名分组出现在销售明细，也不能自动绑定。
+const duplicated = groupLines({
+  ...report, groups: [sale(9, "同名", 1, 1)], costs: [{ ...cost(null, "同名", 0.5), ambiguous_name: true }],
+});
+equal(duplicated.length, 2);
+equal(totals(duplicated, true).profit, null);

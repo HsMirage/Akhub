@@ -4,12 +4,14 @@ import { join } from "node:path";
 export async function checkEarnings(page, base, directory) {
   const endpoint = /\/admin\/api\/daily-earnings(?:\/models)?\?/;
   const day = (ms) => new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
-  const today = day(Date.now());
+  const stamp = Math.floor(Date.now() / 1000);
+  const today = day(stamp * 1000);
   const group = (group_id, group_name, requests, actual_cost) => ({ group_id, group_name, requests, actual_cost, deleted: false });
   const cost = (group_id, group_name, model, requests, amount, priced = requests, reference = 0) => ({
-    group_id, group_name, model, requests, priced, reference, cost_nanos: Math.round(amount * 1e9),
+    group_id, group_name, ambiguous_name: false, model, requests, priced, reference, cost_nanos: Math.round(amount * 1e9),
   });
   let modelLookups = 0;
+  let firstModelSales = 250;
   await page.route(endpoint, async (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const date = searchParams.get("date");
@@ -17,14 +19,14 @@ export async function checkEarnings(page, base, directory) {
       modelLookups++;
       assert.equal(searchParams.get("group_id"), "11");
       return route.fulfill({ json: [
-        { model: "deepseek-pro", requests: 2200, actual_cost: 250 },
+        { model: "deepseek-pro", requests: 2200, actual_cost: firstModelSales },
         { model: "deepseek-flash", requests: 1000, actual_cost: 50 },
       ] });
     }
     const json = {
-      date, generated_at: Math.floor(Date.now() / 1000), retention_days: 30, sales_error: null,
+      date, generated_at: stamp, retention_days: 30, sales_error: null,
       groups: [
-        group(11, "DeepSeek 主力", 3200, 300), group(12, "通用对话", 800, 150),
+        group(11, "DeepSeek 主力", 3200, firstModelSales + 50), group(12, "通用对话", 800, 150),
         group(13, "创意生图", 120, 80), group(14, "视频生成", 21, 70),
         group(15, "轻量推理", 135, 40), group(16, "语音合成", 18, 12),
       ],
@@ -58,6 +60,11 @@ export async function checkEarnings(page, base, directory) {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: join(directory, "earnings-mobile.png"), animations: "disabled" });
     assert(await page.locator(".earn-page").evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    // 日报生成时间精确到秒，第二次刷新时间不变也必须重新读取模型销售额。
+    firstModelSales = 251;
+    await page.getByRole("button", { name: "刷新收支" }).click();
+    await page.locator(".earn-model .earn-profit").filter({ hasText: "$91.00" }).waitFor();
+    assert.equal(modelLookups, 2);
     await page.getByRole("tab", { name: /亏损/ }).click();
     assert.equal(await page.locator(".earn-group").count(), 1);
     assert.equal(await page.locator(".earn-profit").innerText(), "-$8.00");

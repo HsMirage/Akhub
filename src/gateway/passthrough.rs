@@ -609,6 +609,8 @@ struct Telemetry {
     cheapest_call_price: Option<Multiplier>,
     dearest_call_price: Option<Multiplier>,
     effective_call_price: Option<Multiplier>,
+    /// 只记录成功投递的最终形态，拒绝和换线不会多算。
+    cost_quote: Option<Arc<crate::earnings::CostQuote>>,
     /// 实际使用的上游端点。
     endpoint: Option<Endpoint>,
     /// 本次为了完成请求丢弃的白名单能力（§14.8）。
@@ -786,6 +788,28 @@ struct Prepared {
     /// 跨协议视频适配时待落库的资源定位元数据。
     video_meta: Option<media::VideoResourceMeta>,
     degraded: Vec<String>,
+}
+
+impl Prepared {
+    /// 原生 JSON 与适配后的 JSON 都以实际投递正文为准。原生表单使用首遍扫描的摘要，
+    /// 适配器合成的 OpenAI 视频表单使用与写入 seconds、size 相同的元数据。
+    fn pricing_body<'a>(
+        &'a self,
+        raw: Option<&'a RawBody>,
+    ) -> std::borrow::Cow<'a, serde_json::Value> {
+        use std::borrow::Cow;
+        if self.multipart_model.is_some()
+            && let Some(raw) = raw
+        {
+            return Cow::Borrowed(&raw.summary.pricing_fields);
+        }
+        if self.adapted_multipart.is_some()
+            && let Some(meta) = &self.video_meta
+        {
+            return Cow::Owned(serde_json::json!({"seconds": meta.seconds, "size": meta.size}));
+        }
+        Cow::Borrowed(&self.body)
+    }
 }
 
 /// 强绑定的目标不在计划的最高层里、但只是"忙"时，返回这一轮要等多久。
@@ -3353,6 +3377,19 @@ impl Walk<'_> {
                 )
                 .await
                 {
+                    Ok(success) => {
+                        if success.status.is_success() && !self.forward.logical_model.is_empty() {
+                            self.telemetry.cost_quote =
+                                Some(Arc::new(crate::earnings::CostQuote::capture(
+                                    &self.forward.group.group,
+                                    self.dispatch_pricing.snapshot(),
+                                    candidate,
+                                    &prepared.pricing_body(self.forward.raw.as_ref()),
+                                    self.forward.requested_alias.clone(),
+                                )));
+                        }
+                        return Ok(success);
+                    }
                     Err(AttemptFailure::EffortRejected {
                         rejected,
                         status,
@@ -4546,20 +4583,7 @@ impl Walk<'_> {
                 .or(self.telemetry.effective_call_price),
             cheapest_call_price: self.telemetry.cheapest_call_price,
             dearest_call_price: self.telemetry.dearest_call_price,
-            cost_quote: candidate
-                .filter(|_| {
-                    status.is_success() && error_code.is_none() && !forward.logical_model.is_empty()
-                })
-                .map(|c| {
-                    Box::new(crate::earnings::CostQuote::capture(
-                        &forward.group.group,
-                        self.dispatch_pricing.snapshot(),
-                        c,
-                        &self.pricing_hint,
-                        &forward.body,
-                        forward.requested_alias.clone(),
-                    ))
-                }),
+            cost_quote: self.telemetry.cost_quote.clone(),
             attempts: self.telemetry.attempts,
             queued_ms: self.telemetry.queued.as_millis() as i64,
             sticky_hit: self.telemetry.sticky_hit,

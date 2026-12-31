@@ -19,7 +19,8 @@ function line(name: string, sales: GroupSales | ModelSales | undefined, costs: M
   const priced = costs.reduce((n, c) => n + c.priced, 0);
   const reference = costs.reduce((n, c) => n + c.reference, 0);
   const cost = priced ? costs.reduce((n, c) => n + c.cost_nanos, 0) : null;
-  const issue = !sales ? "缺销售记录"
+  const issue = costs.some((c) => c.ambiguous_name) ? "分组重名"
+    : !sales ? "缺销售记录"
     : !requests ? "无上游记录"
     : priced < requests ? `缺 ${requests - priced} 笔成本`
     : requests !== orders ? "笔数不符" : null;
@@ -47,7 +48,9 @@ export function groupLines(report: DailyReport) {
   }
   for (const cost of report.costs) {
     const name = normalized(cost.group_name);
-    const key = cost.group_id !== null ? `id:${cost.group_id}` : names.get(name) ?? `name:${name}`;
+    const key = cost.group_id !== null ? `id:${cost.group_id}`
+      : cost.ambiguous_name ? `ambiguous:${name}`
+      : names.get(name) ?? `name:${name}`;
     const group = groups.get(key) ?? { costs: [] as ModelCost[] };
     group.costs.push(cost);
     groups.set(key, group);

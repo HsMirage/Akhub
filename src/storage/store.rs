@@ -928,12 +928,13 @@ impl Store {
                 && record.selected_layer.is_some()
             {
                 sqlx::query(
-                    "INSERT INTO request_costs (request_id, downstream_group_id, group_name, requested_alias, cost_nanos)
-                     VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO request_costs (request_id, downstream_group_id, group_name, ambiguous_name, requested_alias, cost_nanos)
+                     VALUES (?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&record.request_id)
                 .bind(quote.group_id)
                 .bind(&quote.group_name)
+                .bind(quote.ambiguous_name)
                 .bind(&quote.requested_alias)
                 .bind(quote.cost_nanos(record))
                 .execute(&mut *tx)
@@ -2616,7 +2617,7 @@ pub struct RequestRecord {
     pub cheapest_call_price: Option<Multiplier>,
     pub dearest_call_price: Option<Multiplier>,
     /// 仅随写入队列传递。流结束取得用量后只持久化本次成本和分组归属。
-    pub cost_quote: Option<Box<crate::earnings::CostQuote>>,
+    pub cost_quote: Option<std::sync::Arc<crate::earnings::CostQuote>>,
     pub attempts: i64,
     pub queued_ms: i64,
     pub sticky_hit: bool,

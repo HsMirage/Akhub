@@ -493,7 +493,7 @@ async fn daily_earnings_uses_sub2api_debits_and_freezes_prices_at_dispatch() {
     assert!(!report.to_string().contains("test-dashboard-key"));
     assert_eq!(
         report["costs"],
-        json!([{"group_id":null,"group_name":"主力","model":"demo",
+        json!([{"group_id":null,"group_name":"主力","ambiguous_name":false,"model":"demo",
         "requests":2,"priced":2,"reference":0,"cost_nanos":36000}])
     );
     let models = read(&model_url).await;
@@ -688,4 +688,168 @@ async fn earnings_keeps_dispatch_group_and_fx_while_waiting_for_upstream() {
     .await
     .unwrap();
     assert_eq!(costs, [(7, 18_000), (8, 36_000)]);
+}
+
+#[tokio::test]
+async fn earnings_sums_only_individually_priceable_history() {
+    let (hub, admin) = spawn_admin_hub().await;
+    let up = FakeUpstream::spawn().await;
+    let target = wire_target(
+        &hub,
+        TargetSpec::new(
+            "历史",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "legacy",
+            "legacy",
+            10,
+        ),
+    )
+    .await;
+    let price = |n| Multiplier::from_raw(n);
+    save_quote(
+        &hub,
+        &target.account_id,
+        "legacy",
+        ModelPriceQuote {
+            billing_mode: PriceBillingMode::Token,
+            input_per_mtok: Some(Multiplier::ONE),
+            cache_read_per_mtok: Some(price(100_000)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let res = common::chat(
+        &hub,
+        json!({"model":"legacy","messages":[{"role":"user","content":"test"}]}),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    hub.state.recorder.flush().await;
+    let store = &hub.state.store;
+    let mut base = store.list_request_records(1, 0).await.unwrap().remove(0);
+    base.started_at = time::macros::datetime!(2026-01-02 04:00 UTC).unix_timestamp();
+    let mut records = Vec::new();
+    for (id, input, output, read) in [
+        ("known-input", 10, 0, 0),
+        ("missing-output-price", 10, 1, 0),
+        ("known-cache", 100, 0, 10),
+        ("invalid-cache", 1, 0, 10),
+    ] {
+        let mut row = base.clone();
+        row.request_id = id.into();
+        row.input_tokens = Some(input);
+        row.output_tokens = Some(output);
+        row.cache_read_tokens = Some(read);
+        records.push(row);
+    }
+    for (name, mode) in [
+        ("photo", PriceBillingMode::Image),
+        ("once", PriceBillingMode::PerRequest),
+    ] {
+        let wired = wire_target(
+            &hub,
+            TargetSpec::new(name, &up.base_url, Protocol::OpenAiChat, name, name, 10),
+        )
+        .await;
+        save_quote(
+            &hub,
+            &wired.account_id,
+            name,
+            ModelPriceQuote {
+                billing_mode: mode,
+                call_price: Some(price(100_000)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut row = base.clone();
+        row.request_id = name.into();
+        row.logical_model = Some(name.into());
+        row.upstream_model = Some(name.into());
+        row.account_id = Some(wired.account_id);
+        row.target_id = Some(wired.target_id);
+        row.effective_call_price = Some(price(100_000));
+        records.push(row.clone());
+        if name == "once" {
+            row.request_id = "removed".into();
+            row.target_id = Some("gone".into());
+            records.push(row);
+        }
+    }
+    store.insert_request_records(&records).await.unwrap();
+    let report: Value = admin
+        .get(format!(
+            "{}/admin/api/daily-earnings?date=2026-01-02",
+            hub.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let by_model = |name: &str| {
+        report["costs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["model"] == name)
+            .unwrap()
+    };
+    assert_eq!(by_model("legacy")["requests"], 4);
+    assert_eq!(by_model("legacy")["priced"], 2);
+    assert_eq!(by_model("legacy")["cost_nanos"], 101_000);
+    assert_eq!(by_model("photo")["priced"], 0);
+    assert_eq!(by_model("once")["requests"], 2);
+    assert_eq!(by_model("once")["priced"], 1);
+    assert_eq!(by_model("once")["cost_nanos"], 100_000_000);
+    assert_eq!(by_model("once")["reference"], 1);
+}
+
+#[tokio::test]
+async fn earnings_requires_an_explicit_id_when_group_names_collide() {
+    let up = FakeUpstream::spawn().await;
+    for binding in [None, Some(9)] {
+        let hub = spawn_akhub_with(Settings::default(), move |g| {
+            g.name = "api".into();
+            g.downstream_group_id = binding;
+            g.enforce_downstream_price = false;
+        })
+        .await;
+        wire_target(
+            &hub,
+            TargetSpec::new(
+                "报价",
+                &up.base_url,
+                Protocol::OpenAiChat,
+                "demo",
+                "demo",
+                10,
+            ),
+        )
+        .await;
+        let groups = downstream::parse_sub2api_downstream_plaza(
+            br#"{"groups":[{"id":7,"name":"API"},{"id":9,"name":" api "}]}"#,
+        )
+        .unwrap();
+        hub.state.runtime.downstream.replace_success(
+            &Default::default(),
+            groups,
+            akhub::storage::now_unix(),
+        );
+        let response = common::chat(
+            &hub,
+            json!({"model":"demo","messages":[{"role":"user","content":"test"}]}),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        hub.state.recorder.flush().await;
+        let (id, ambiguous): (Option<i64>, bool) =
+            sqlx::query_as("SELECT downstream_group_id, ambiguous_name FROM request_costs")
+                .fetch_one(hub.state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!((id, ambiguous), (binding, binding.is_none()));
+    }
 }

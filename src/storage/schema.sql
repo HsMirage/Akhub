@@ -312,6 +312,7 @@ CREATE TABLE IF NOT EXISTS request_costs (
     request_id TEXT PRIMARY KEY REFERENCES request_records(request_id) ON DELETE CASCADE,
     downstream_group_id INTEGER,
     group_name TEXT NOT NULL,
+    ambiguous_name INTEGER NOT NULL,
     requested_alias TEXT,
     cost_nanos INTEGER
 ) WITHOUT ROWID;

@@ -1642,6 +1642,7 @@ export interface ModelSales {
 }
 
 export interface ModelCost {
+  ambiguous_name: boolean;
   group_id: number | null;
   group_name: string;
   model: string;

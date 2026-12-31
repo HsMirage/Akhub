@@ -149,7 +149,9 @@ const columns: [Sort, string][] = [
   ["revenue", "销售额"], ["cost", "上游成本"], ["profit", "毛利"], ["margin", "毛利率"],
 ];
 
-function Ledger({ report }: { report: DailyReport | null }) {
+type LoadedReport = DailyReport & { generation: number };
+
+function Ledger({ report }: { report: LoadedReport | null }) {
   const groups = useMemo(() => report ? groupLines(report) : [], [report]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -202,7 +204,7 @@ function Ledger({ report }: { report: DailyReport | null }) {
           </header>
           {pending.length > 0 && (
             <p className="earn-caveat">
-              {pending.length} 个分组缺少记录、单价或笔数不符，保留已知金额，不计入毛利和毛利率。
+              {pending.length} 个分组待核对，保留已知金额，不计入毛利和毛利率。
             </p>
           )}
           <table className="earn-table" aria-label="每日分组收支">
@@ -234,7 +236,7 @@ function Ledger({ report }: { report: DailyReport | null }) {
                       </td>
                       <Amounts row={group} />
                     </tr>
-                    {open && <ModelRows date={report.date} group={group} key={report.date + "/" + report.generated_at} />}
+                    {open && <ModelRows date={report.date} group={group} key={report.generation} />}
                   </Fragment>
                 );
               })}
@@ -262,7 +264,7 @@ export default function DailyEarnings({ refreshTick }: { refreshTick: number }) 
   const yesterday = shiftDay(today, -1);
   const [chosen, setChosen] = useState<string | null>(null);
   const date = chosen ?? today;
-  const [report, setReport] = useState<DailyReport | null>(null);
+  const [report, setReport] = useState<LoadedReport | null>(null);
   const [error, setError] = useState("");
   const [revision, refresh] = useState(0);
   const [pending, setPending] = useState(true);
@@ -281,7 +283,8 @@ export default function DailyEarnings({ refreshTick }: { refreshTick: number }) 
     setPending(true);
     setError("");
     void api.dailyEarnings(date, signal).then((result) => {
-      if (!signal.aborted) setReport(result);
+      // 一秒内可刷新多次。只有成功收到的新日报才更新明细版本。
+      if (!signal.aborted) setReport((prev) => ({ ...result, generation: (prev?.generation ?? 0) + 1 }));
     }).catch((cause: unknown) => {
       if (!signal.aborted) setError(cause instanceof Error ? cause.message : "读取每日收支失败");
     }).finally(() => {

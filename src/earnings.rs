@@ -15,6 +15,7 @@ use crate::storage::store::RequestRecord;
 pub struct CostQuote {
     pub(crate) group_id: Option<i64>,
     pub(crate) group_name: String,
+    pub(crate) ambiguous_name: bool,
     pub(crate) requested_alias: Option<String>,
     price: Option<Price>,
 }
@@ -33,12 +34,14 @@ impl CostQuote {
         group: &Group,
         snapshot: &Snapshot,
         candidate: &Candidate,
-        hint: &RequestPricingHint,
         body: &Value,
         requested_alias: Option<String>,
     ) -> Self {
-        let downstream = snapshot.match_group(group);
+        let ambiguous_name =
+            group.downstream_group_id.is_none() && snapshot.name_is_ambiguous(group_name(group));
+        let downstream = snapshot.match_group(group).filter(|_| !ambiguous_name);
         Self {
+            ambiguous_name,
             group_id: group
                 .downstream_group_id
                 .or_else(|| downstream.map(|g| g.id).filter(|id| *id > 0)),
@@ -50,9 +53,7 @@ impl CostQuote {
             price: Price::for_request(
                 &candidate.target,
                 candidate.multiplier,
-                candidate.call_price,
                 snapshot.cny_per_usd,
-                hint,
                 body,
             ),
         }
@@ -77,27 +78,53 @@ pub(crate) enum Price {
     Tokens([Option<Multiplier>; 4]),
 }
 
+/// 与媒体适配器接受的字段保持一致。明确传入但无法解析的数量不能按一张计算。
+fn image_count(body: &Value) -> Option<i64> {
+    let count = body
+        .get("n")
+        .or_else(|| {
+            let config = body
+                .get("generationConfig")
+                .or_else(|| body.get("generation_config"))?;
+            config
+                .get("candidateCount")
+                .or_else(|| config.get("candidate_count"))
+        })
+        .or_else(|| {
+            let params = body.get("parameters")?;
+            params
+                .get("sampleCount")
+                .or_else(|| params.get("sample_count"))
+        });
+    match count {
+        Some(value) => parse_i64_or_string(Some(value)).filter(|n| *n > 0),
+        None => Some(1),
+    }
+}
+
 impl Price {
     fn for_request(
         target: &TargetView,
         multiplier: Multiplier,
-        call: Option<Multiplier>,
         fx: Multiplier,
-        hint: &RequestPricingHint,
         body: &Value,
     ) -> Option<Self> {
         let quote = &target.upstream_price;
         // 与价格门控和成本视图相同，按次、按张、按秒均为 1:1 记账单位。
         // 只有 Token 报价才做币种换算。
-        if let Some(call) = call {
+        if target.base_call_price().is_none()
+            && !quote.has_any_call_price()
+            && !quote.has_any_video_price()
+        {
+            return Self::tokens(target, multiplier, fx);
+        }
+        let hint = RequestPricingHint::from_delivery(body);
+        if let Some((_, call)) = target.effective_call_price_for_candidates(
+            multiplier,
+            hint.call_candidates_for(quote.billing_mode),
+        ) {
             let n = if quote.billing_mode == PriceBillingMode::Image {
-                let count = body
-                    .get("n")
-                    .or_else(|| body.pointer("/parameters/sampleCount"));
-                match count {
-                    None => 1,
-                    Some(value) => parse_i64_or_string(Some(value)).filter(|v| *v > 0)?,
-                }
+                image_count(body)?
             } else {
                 1
             };
@@ -177,6 +204,27 @@ impl Price {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_units_follow_dispatch_fields() {
+        use serde_json::json;
+        for body in [
+            json!({"n":"3"}),
+            json!({"generationConfig":{"candidateCount":3}}),
+            json!({"generation_config":{"candidate_count":3}}),
+            json!({"parameters":{"sampleCount":3}}),
+            json!({"parameters":{"sample_count":3}}),
+        ] {
+            assert_eq!(image_count(&body), Some(3));
+        }
+        assert_eq!(image_count(&json!({})), Some(1));
+        assert_eq!(image_count(&json!({"n":null})), None);
+        assert_eq!(image_count(&json!({"n":-1})), None);
+        let imagen = RequestPricingHint::from_delivery(&json!({"parameters":{"imageSize":"2K"}}));
+        assert_eq!(imagen.call_tier_candidates, ["2k"]);
+        let veo = RequestPricingHint::from_delivery(&json!({"parameters":{"resolution":"1080p"}}));
+        assert_eq!(veo.video_tier_candidates, ["1080p"]);
+    }
 
     #[test]
     fn token_costs_count_cache_only_once_and_distinguish_zero_from_missing() {
