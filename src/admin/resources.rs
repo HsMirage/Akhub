@@ -1306,19 +1306,15 @@ fn resolve_keys(
             (Some(key), old) => {
                 // 原生响应定位与创建它的凭据绑定。真正轮换时分配新 ID，
                 // 不让原生查询或续聊把旧引用交给新凭据。重填相同内容保留原 ID。
-                let id = match old {
-                    Some(row)
-                        if state
+                let id = old
+                    .filter(|row| {
+                        state
                             .cipher
                             .open(&row.sealed_key)
-                            .map_err(AdminError::internal)?
-                            .as_slice()
-                            == key.as_bytes() =>
-                    {
-                        row.id.clone()
-                    }
-                    _ => crate::storage::store::ids::account_key(),
-                };
+                            .is_ok_and(|previous| previous.as_slice() == key.as_bytes())
+                    })
+                    .map(|row| row.id.clone())
+                    .unwrap_or_else(crate::storage::store::ids::account_key);
                 (
                     id,
                     seal(state, key)?,

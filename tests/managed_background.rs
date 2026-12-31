@@ -17,6 +17,24 @@ use common::spawn_akhub_with;
 use serde_json::json;
 
 /// 造一条任务记录（模拟"上次进程留下的"）。
+fn task_response(id: &str) -> akhub::storage::store::ResponseStateRow {
+    let now = akhub::storage::now_unix();
+    akhub::storage::store::ResponseStateRow {
+        gateway_id: id.to_owned(),
+        group_id: "grp_test".to_string(),
+        logical_model: "m1".to_string(),
+        account_id: None,
+        target_id: None,
+        key_id: None,
+        endpoint: None,
+        upstream_id: None,
+        sealed_body: None,
+        protocol: None,
+        created_at: now,
+        expires_at: now + 86400,
+    }
+}
+
 async fn insert_task(state: &akhub::app::SharedState, id: &str, status: &str, heartbeat_at: i64) {
     let now = akhub::storage::now_unix();
     state
@@ -74,7 +92,7 @@ async fn cancelling_a_running_task_actually_interrupts_it() {
             .run(&task_id, "grp_test", || async move {
                 started_inner.notify_one();
                 // 一个"永不上报结果"的上游调用：只有被真正打断才会结束。
-                std::future::pending::<anyhow::Result<(Option<String>, serde_json::Value)>>().await
+                std::future::pending().await
             })
             .await;
     });
@@ -244,10 +262,7 @@ async fn a_completed_task_stores_its_output_encrypted() {
     let task_id = id.clone();
     runner
         .run(&task_id, "grp_test", || async move {
-            Ok((
-                Some("resp_upstream_1".to_string()),
-                json!({"output": ["hello"]}),
-            ))
+            Ok((task_response("resp_akh_test"), json!({"output": ["hello"]})))
         })
         .await
         .unwrap();
@@ -260,7 +275,15 @@ async fn a_completed_task_stores_its_output_encrypted() {
         .unwrap()
         .expect("任务还在");
     assert_eq!(task.status, background::status::COMPLETED);
-    assert_eq!(task.upstream_id.as_deref(), Some("resp_upstream_1"));
+    assert_eq!(task.upstream_id.as_deref(), Some("resp_akh_test"));
+    let inner = akhub
+        .state
+        .store
+        .response_state("resp_akh_test", "grp_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inner.expires_at, task.expires_at);
     let sealed = task.sealed_output.expect("输出要保存");
     assert!(
         !String::from_utf8_lossy(&sealed).contains("hello"),
@@ -338,7 +361,7 @@ async fn cancelled_and_deleted_jobs_cannot_be_restored_by_late_results() {
                         .unwrap();
                     assert_eq!(result.0["status"], "cancelled");
                 }
-                Ok((None, json!({"output":["late"]})))
+                Ok((task_response("resp_akh_late"), json!({"output":["late"]})))
             })
             .await
             .unwrap();
@@ -348,6 +371,14 @@ async fn cancelled_and_deleted_jobs_cannot_be_restored_by_late_results() {
             .background_task(&id, "grp_test")
             .await
             .unwrap();
+        assert!(
+            hub.state
+                .store
+                .response_state("resp_akh_late", "grp_test")
+                .await
+                .unwrap()
+                .is_none()
+        );
         if delete {
             assert!(row.is_none())
         } else {

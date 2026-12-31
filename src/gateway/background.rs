@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::storage::store::BackgroundTaskRow;
+use crate::storage::store::{BackgroundFinish, BackgroundTaskRow, ResponseStateRow};
 
 /// 任务 ID 前缀：与原生代理的 `resp_akh_*` 明确区分（计划 §29.1）。
 pub const BACKGROUND_PREFIX: &str = "bg_akh_";
@@ -235,7 +235,19 @@ pub fn public_object(task: &BackgroundTaskRow, gateway_url_id: &str) -> serde_js
     });
     if let Some(map) = object.as_object_mut() {
         if let Some(code) = task.error_code.as_deref() {
-            map.insert("error".into(), serde_json::json!({"code": code}));
+            let message = match code {
+                "task_start_failed" => "托管任务未能启动，请求尚未发送到上游。",
+                "task_result_failed" | "output_too_large" | "output_seal_failed" => {
+                    "上游调用已结束，但结果未能保存。请先核对用量，避免重复提交。"
+                }
+                "storage_disabled" => "正文保存已关闭，无法保存托管结果。请先检查任务和用量。",
+                "gateway_restart" => "服务重启中断了托管任务。请先检查任务和用量。",
+                _ => "托管任务未能完成，请提供任务编号供管理员核查。",
+            };
+            map.insert(
+                "error".into(),
+                serde_json::json!({"code": code,"message":message}),
+            );
         }
         if task.status == status::CANCELLED {
             map.insert(
@@ -261,8 +273,8 @@ impl TaskRunner {
 
     /// 把任务推进到终态并落库；被取消时 `JoinHandle::abort` 会打断这个 future。
     ///
-    /// `fetch_output` 由调用方注入：它负责真正调用上游并返回（上游响应 ID,
-    /// 输出 JSON）。这样测试可以注入一个可控的实现，而不用真的打网络。
+    /// `fetch_output` 由调用方注入，返回未落盘的内部响应状态与
+    /// 输出 JSON。结果只在任务仍有效时提交。
     pub async fn run<F, Fut>(
         &self,
         task_id: &str,
@@ -271,15 +283,29 @@ impl TaskRunner {
     ) -> anyhow::Result<()>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<(Option<String>, serde_json::Value)>>,
+        Fut: std::future::Future<Output = anyhow::Result<(ResponseStateRow, serde_json::Value)>>,
     {
-        if !self
+        match self
             .state
             .store
             .start_background_task(task_id, group_id)
-            .await?
+            .await
         {
-            return Ok(());
+            // 取消、删除、过期或另一执行器已领取时，不再发出请求。
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => {
+                drop(fetch_output);
+                self.mark_failed(task_id, group_id, "task_start_failed")
+                    .await?;
+                return Err(error);
+            }
+        }
+        if self.state.settings.get().response_state_days == 0 {
+            drop(fetch_output);
+            return self
+                .mark_failed(task_id, group_id, "storage_disabled")
+                .await;
         }
         let timeout = self.state.settings.get().request_timeout;
         let result = tokio::time::timeout(timeout, fetch_output())
@@ -290,47 +316,75 @@ impl TaskRunner {
                     timeout.as_secs()
                 ))
             });
-        let (upstream_id, output) = match result {
+        let (mut response, output) = match result {
             Ok(value) => value,
             Err(error) => {
                 let reason = truncate(&format!("{error:#}"), 200);
-                self.state
-                    .store
-                    .finish_background_task(
-                        task_id,
-                        group_id,
-                        status::FAILED,
-                        None,
-                        None,
-                        Some(&reason),
-                    )
-                    .await?;
+                self.mark_failed(task_id, group_id, &reason).await?;
                 return Err(error);
             }
         };
-
-        // 序列化、压缩与密封都不占用异步线程。读写共用体积限制。
         let cipher = self.state.cipher.clone();
         let sealed = tokio::task::spawn_blocking(move || {
             crate::gateway::responses::seal_task_output(&cipher, &output)
         })
         .await
         .unwrap_or(Err("output_seal_failed"));
-        // 等待上游或压缩期间，管理员可能已明确关闭正文保存。
-        let sealed = if self.state.settings.get().response_state_days == 0 {
-            Err("storage_disabled")
-        } else {
-            sealed
+        if self.state.settings.get().response_state_days == 0 {
+            drop((response, sealed));
+            return self
+                .mark_failed(task_id, group_id, "storage_disabled")
+                .await;
+        }
+        let bytes = match sealed {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                drop(response);
+                return self.mark_failed(task_id, group_id, code).await;
+            }
         };
-        let (end, bytes, error) = match &sealed {
-            Ok(bytes) => (status::COMPLETED, Some(bytes.as_slice()), None),
-            Err(code) => (status::FAILED, None, Some(*code)),
+        let result = BackgroundFinish::Completed {
+            response: &mut response,
+            output: &bytes,
         };
-        self.state
+        if let Err(error) = self
+            .state
             .store
-            .finish_background_task(task_id, group_id, end, upstream_id.as_deref(), bytes, error)
-            .await?;
+            .finish_background_task(task_id, group_id, result)
+            .await
+        {
+            drop((response, bytes));
+            self.mark_failed(task_id, group_id, "task_result_failed")
+                .await?;
+            return Err(error);
+        }
         Ok(())
+    }
+
+    /// 接单后若状态写入失败，只重试记录失败结果。保留执行器直到记录可见、
+    /// 任务已被终止或服务关闭，绝不再次执行计费请求。
+    async fn mark_failed(&self, id: &str, group_id: &str, reason: &str) -> anyhow::Result<()> {
+        let mut shutdown = self.state.runtime.subscribe_shutdown();
+        let mut delay = Duration::from_millis(250);
+        loop {
+            let Err(error) = self
+                .state
+                .store
+                .finish_background_task(id, group_id, BackgroundFinish::Failed(reason))
+                .await
+            else {
+                return Ok(());
+            };
+            if *shutdown.borrow() {
+                return Err(error);
+            }
+            tracing::warn!(task=%id, %error, "托管任务失败状态暂未写入，稍后重试");
+            tokio::select! {
+                _ = shutdown.changed() => return Err(error),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
     }
 
     /// 将后台调用交给与同步请求相同的路由、限额和结算逻辑。
@@ -340,6 +394,8 @@ impl TaskRunner {
         let result = self
             .run(&task_id, &group_id, || async move {
                 let mut chain = request.chain;
+                let task_response = Arc::new(std::sync::OnceLock::new());
+                chain.task_response = Some(Arc::clone(&task_response));
                 let mut body = Arc::unwrap_or_clone(request.body);
                 let remove_async_flags = |v: &mut serde_json::Value| {
                     if let Some(object) = v.as_object_mut() {
@@ -387,11 +443,15 @@ impl TaskRunner {
                         .unwrap_or("上游拒绝了这次托管请求");
                     anyhow::bail!("{message}");
                 }
-                let upstream_id = value
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                Ok((upstream_id, value))
+                let record = Arc::unwrap_or_clone(task_response)
+                    .into_inner()
+                    .ok_or_else(|| anyhow::anyhow!("托管响应未生成状态"))?;
+                anyhow::ensure!(
+                    value.get("id").and_then(serde_json::Value::as_str)
+                        == Some(record.gateway_id.as_str()),
+                    "托管响应 ID 不一致"
+                );
+                Ok((record, value))
             })
             .await;
         if let Err(error) = result {
@@ -446,7 +506,7 @@ pub async fn cancel(
 ) -> Option<(serde_json::Value, bool)> {
     let changed = state
         .store
-        .finish_background_task(id, group_id, status::CANCELLED, None, None, None)
+        .finish_background_task(id, group_id, BackgroundFinish::Cancelled)
         .await
         .ok()?;
     let aborted = changed && state.runtime.background.cancel(id).await;
@@ -460,10 +520,7 @@ pub async fn destroy(
     group_id: &str,
     id: &str,
 ) -> anyhow::Result<bool> {
-    let deleted = state
-        .store
-        .delete_background_task(id, group_id, crate::gateway::responses::forget_pending)
-        .await?;
+    let deleted = state.store.delete_background_task(id, group_id).await?;
     if deleted {
         state.runtime.background.cancel(id).await;
     }
@@ -570,8 +627,15 @@ pub async fn maybe_start_managed(
         expires_at: now + i64::from(retention_days) * 86_400,
     };
     if let Err(error) = forward.state.store.insert_background_task(&task).await {
-        tracing::warn!(%error, "登记托管后台任务失败，退回同步转发");
-        return None;
+        tracing::warn!(%error, "登记托管后台任务失败，未投递");
+        return Some(axum::response::IntoResponse::into_response(
+            crate::gateway::error::GatewayError::new(
+                crate::gateway::error::ErrorCode::InternalError,
+                "托管任务登记失败",
+            )
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str()),
+        ));
     }
 
     let request = ManagedRequest {

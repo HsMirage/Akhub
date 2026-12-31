@@ -2174,3 +2174,50 @@ async fn changing_a_key_cannot_transfer_an_unstored_response_to_its_replacement(
     assert_eq!(next.status(), 404);
     assert_eq!(up.requests(), 1);
 }
+
+/// 管理员补填新凭据不应依赖旧行还能读取。修复后必须使用全新的定位 ID。
+#[tokio::test]
+async fn replacing_an_unreadable_key_recovers_without_reusing_its_id() {
+    let hub = spawn_akhub().await;
+    let up = FakeUpstream::spawn().await;
+    let a = wire_target(
+        &hub,
+        TargetSpec::new("repair", &up.base_url, CHAT, MODEL, MODEL, 55),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE upstream_account_keys SET sealed_key = zeroblob(2) WHERE account_id=? AND id=?",
+    )
+    .bind(&a.account_id)
+    .bind(&a.key_id)
+    .execute(hub.state.store.pool())
+    .await
+    .unwrap();
+    let session = format!(
+        "akhub_session={}",
+        hub.state.sessions.create("test").unwrap()
+    );
+    let result = common::client()
+        .patch(format!(
+            "{}/admin/api/accounts/{}",
+            hub.base_url, a.account_id
+        ))
+        .header("cookie", &session)
+        .header("x-akhub-csrf", "1")
+        .header("x-akhub-config-version", hub.state.config.version())
+        .json(&json!({"keys":[{"id":a.key_id,"api_key":"replacement-fixture"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 200);
+    let config = hub
+        .state
+        .store
+        .list_account_key_rows(&a.account_id)
+        .await
+        .unwrap();
+    assert_eq!(config.len(), 1);
+    assert_ne!(config[0].id, a.key_id);
+    assert_eq!(chat(&hub, plain_body("test")).await.status(), 200);
+    assert_eq!(up.requests_with_key("replacement-fixture"), 1);
+}

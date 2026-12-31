@@ -324,40 +324,56 @@ impl Store {
         Ok(updated.rows_affected() == 1)
     }
 
-    /// 完成、失败和取消只允许一次终态写入。返回 true 表示由本次调用完成。
+    /// 托管任务只有一个终态。任务结果与续聊记录要么一起提交，要么都不写入。
     pub(crate) async fn finish_background_task(
         &self,
         id: &str,
         group_id: &str,
-        status: &str,
-        upstream_id: Option<&str>,
-        sealed_output: Option<&[u8]>,
-        error_code: Option<&str>,
+        outcome: BackgroundFinish<'_>,
     ) -> Result<bool> {
-        anyhow::ensure!(
-            sealed_output.is_none_or(|v| v.len() <= MAX_RESPONSE_STATE_BODY),
-            "托管任务输出超过上限"
-        );
+        let (status, error_code, completed) = match outcome {
+            BackgroundFinish::Completed { response, output } => {
+                anyhow::ensure!(response.group_id == group_id, "托管响应所属分组不一致");
+                anyhow::ensure!(
+                    output.len() <= MAX_RESPONSE_STATE_BODY,
+                    "托管任务输出超过上限"
+                );
+                ("completed", None, Some((response, output)))
+            }
+            BackgroundFinish::Failed(reason) => ("failed", Some(reason), None),
+            BackgroundFinish::Cancelled => ("cancelled", None, None),
+        };
         let now = super::now_unix();
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<i64> = sqlx::query_scalar(
             "UPDATE background_tasks
                 SET status = ?, heartbeat_at = ?, finished_at = ?, error_code = ?,
-                    upstream_id = COALESCE(?, upstream_id), sealed_output = ?
+                    upstream_id = ?, sealed_output = ?
               WHERE id = ? AND group_id = ? AND status IN ('queued','running')
-                AND finished_at IS NULL AND expires_at >= ?",
+                AND finished_at IS NULL AND expires_at >= ?
+              RETURNING expires_at",
         )
         .bind(status)
         .bind(now)
         .bind(now)
         .bind(error_code)
-        .bind(upstream_id)
-        .bind(sealed_output)
+        .bind(
+            completed
+                .as_ref()
+                .map(|(response, _)| response.gateway_id.as_str()),
+        )
+        .bind(completed.as_ref().map(|(_, output)| *output))
         .bind(id)
         .bind(group_id)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(updated.rows_affected() == 1)
+        if let (Some(expires_at), Some((response, _))) = (updated, completed) {
+            response.expires_at = response.expires_at.min(expires_at);
+            Self::upsert_response_state_on(&mut tx, response).await?;
+        }
+        tx.commit().await?;
+        Ok(updated.is_some())
     }
 
     /// 读取一条托管后台任务；分组不匹配时视为不存在（§26.8 的跨组隔离）。
@@ -414,14 +430,8 @@ impl Store {
         .await?)
     }
 
-    /// 托管记录与内部响应在同一事务中删除。释放写锁前撤下待落盘副本，
-    /// 避免并发的批量写入在删除完成后又把响应写回。
-    pub(crate) async fn delete_background_task(
-        &self,
-        id: &str,
-        group_id: &str,
-        forget_pending: impl FnOnce(&str, &str),
-    ) -> Result<bool> {
+    /// 托管记录与内部响应始终同时写入、同时删除。
+    pub(crate) async fn delete_background_task(&self, id: &str, group_id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let removed: Option<Option<String>> = sqlx::query_scalar(
             "DELETE FROM background_tasks WHERE id = ? AND group_id = ? AND expires_at >= ?
@@ -442,7 +452,6 @@ impl Store {
                 .bind(&response_id)
                 .execute(&mut *tx)
                 .await?;
-            forget_pending(group_id, &response_id);
         }
         tx.commit().await?;
         Ok(true)
@@ -2696,6 +2705,16 @@ pub struct AttemptRecord {
     /// 在请求记录里因此一目了然（§7.3）。
     pub key_id: Option<String>,
     pub key_label: Option<String>,
+}
+
+/// 成功时必须同时交付可查询的任务结果和其内部响应。
+pub(crate) enum BackgroundFinish<'a> {
+    Completed {
+        response: &'a mut ResponseStateRow,
+        output: &'a [u8],
+    },
+    Failed(&'a str),
+    Cancelled,
 }
 
 /// 一条网关托管的后台任务（计划 §29.1）。

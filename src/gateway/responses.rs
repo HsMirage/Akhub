@@ -746,6 +746,8 @@ pub struct ChainPlan {
     /// 可重放的合并请求体：非原生续链的候选（原账号失败或换账号）用它。
     /// 这是"无损切换需要保存可重放状态"的落点（§15.2）。
     pub merged: Option<Arc<Value>>,
+    /// 托管任务的内部响应交回执行器，和终态一起写入同一笔事务。
+    pub(super) task_response: Option<Arc<std::sync::OnceLock<ResponseStateRow>>>,
     /// 动态端点路由元信息（Gemini 路径参数、查询串、资源钉住、无模型入口）。
     pub meta: ForwardRouteMeta,
 }
@@ -766,6 +768,7 @@ impl ChainPlan {
             reference: None,
             pinned: None,
             merged: None,
+            task_response: None,
             meta: ForwardRouteMeta::default(),
         }
     }
@@ -944,7 +947,7 @@ pub fn record_state(
     let now = crate::storage::now_unix();
     // 0 天只关闭正文。最小映射保留 24 小时，供原生查询、续链、取消和删除使用。
     let expires_at = now + i64::from(retention_days.max(1)) * 86_400;
-    let record = Arc::new(ResponseStateRow {
+    let record = ResponseStateRow {
         gateway_id: pending.gateway_id,
         group_id: chain.group_id.clone(),
         logical_model: chain.logical_model.clone(),
@@ -957,7 +960,16 @@ pub fn record_state(
         protocol: Some(Protocol::OpenAiResponses.as_str().to_string()),
         created_at: now,
         expires_at,
-    });
+    };
+    if let Some(result) = &chain.task_response {
+        // 托管调用不走公共的待写表和异步落盘通道。取消、删除或封存失败时，
+        // 执行器丢弃未提交的结果，不留下可独立读取的内部响应。
+        if durability != Durability::MemoryOnly {
+            let _ = result.set(record);
+        }
+        return;
+    }
+    let record = Arc::new(record);
     let slot = (record.group_id.clone(), record.gateway_id.clone());
     {
         let mut pending = crate::sync::lock(&PENDING);

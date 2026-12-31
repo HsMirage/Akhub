@@ -551,3 +551,202 @@ async fn managed_jobs_require_permission_to_store_a_result_before_dispatch() {
         assert_eq!(hub.state.runtime.activity().managed_tasks, 0);
     }
 }
+
+async fn submit_and_wait(hub: &common::Akhub) -> String {
+    let response = client()
+        .post(format!("{}/v1/responses", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model":"gpt-5","input":"lab","background":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = response["id"].as_str().unwrap().to_owned();
+    assert!(background::is_managed(&id));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while hub.state.runtime.activity().managed_tasks > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("不能遗留无执行器的任务");
+    hub.state.response_writer.flush().await;
+    id
+}
+
+#[tokio::test]
+async fn a_failed_start_does_not_leave_a_queued_job_without_a_worker() {
+    let (hub, up, _) = managed_setup(true).await;
+    sqlx::query(
+        "CREATE TRIGGER blocked_start BEFORE UPDATE OF status ON background_tasks
+      WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    )
+    .execute(hub.state.store.pool())
+    .await
+    .unwrap();
+    let id = submit_and_wait(&hub).await;
+    let task = hub
+        .state
+        .store
+        .background_task(&id, &hub.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, background::status::FAILED);
+    assert_eq!(task.error_code.as_deref(), Some("task_start_failed"));
+    let reply = background::lookup(&hub.state, &hub.group_id, &id)
+        .await
+        .unwrap();
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("尚未发送")
+    );
+    assert!(!reply.to_string().contains("fixture"));
+    assert!(task.finished_at.is_some());
+    assert_eq!(up.requests(), 0);
+}
+
+#[tokio::test]
+async fn deleting_before_final_commit_leaves_no_response_or_replay_data() {
+    let (hub, up, _) = managed_setup(true).await;
+    // 在准备提交完成状态的时间点模拟删除先到，任务已经执行，结果不可再保存。
+    sqlx::query("CREATE TRIGGER delete_first BEFORE UPDATE OF status ON background_tasks
+       WHEN NEW.status='completed' BEGIN DELETE FROM background_tasks WHERE id=OLD.id; SELECT RAISE(IGNORE); END")
+       .execute(hub.state.store.pool()).await.unwrap();
+    let id = submit_and_wait(&hub).await;
+    assert_eq!(up.requests(), 1);
+    assert!(
+        hub.state
+            .store
+            .background_task(&id, &hub.group_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM response_states")
+        .fetch_one(hub.state.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "被删除的托管任务不应遗留任何内部响应记录");
+}
+
+#[tokio::test]
+async fn a_failed_result_write_is_terminal_without_a_second_delivery() {
+    let (hub, up, _) = managed_setup(true).await;
+    sqlx::query(
+        "CREATE TRIGGER blocked_result BEFORE INSERT ON response_states
+       BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    )
+    .execute(hub.state.store.pool())
+    .await
+    .unwrap();
+    let id = submit_and_wait(&hub).await;
+    assert_eq!(up.requests(), 1);
+    let task = hub
+        .state
+        .store
+        .background_task(&id, &hub.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, background::status::FAILED);
+    assert_eq!(task.error_code.as_deref(), Some("task_result_failed"));
+    let reply = background::lookup(&hub.state, &hub.group_id, &id)
+        .await
+        .unwrap();
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("避免重复提交")
+    );
+    assert!(!reply.to_string().contains("fixture"));
+    assert!(task.upstream_id.is_none() && task.sealed_output.is_none());
+}
+
+#[tokio::test]
+async fn temporary_failure_to_write_the_end_state_retries_storage_only() {
+    let (hub, up, _) = managed_setup(true).await;
+    let pool = hub.state.store.pool();
+    sqlx::query(
+        "CREATE TRIGGER block_result BEFORE UPDATE OF status ON background_tasks
+        WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER block_failure BEFORE UPDATE OF status ON background_tasks
+        WHEN NEW.status='failed' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let task = client()
+        .post(format!("{}/v1/responses", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model":"gpt-5","input":"test","background":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = task["id"].as_str().unwrap().to_string();
+    up.wait_for_requests(1).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(hub.state.runtime.activity().managed_tasks, 1);
+    sqlx::query("DROP TRIGGER block_failure")
+        .execute(pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while hub.state.runtime.activity().managed_tasks != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(up.requests(), 1);
+    let row = hub
+        .state
+        .store
+        .background_task(&id, &hub.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.error_code.as_deref(), Some("task_result_failed"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM response_states")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn registration_failure_does_not_fall_through_to_a_paid_synchronous_call() {
+    let (hub, up, _) = managed_setup(true).await;
+    sqlx::query("CREATE TRIGGER block_task BEFORE INSERT ON background_tasks BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+      .execute(hub.state.store.pool()).await.unwrap();
+    let response = client()
+        .post(format!("{}/v1/responses", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model":"gpt-5","input":"test","background":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(up.requests(), 0);
+    assert_eq!(hub.state.runtime.activity().managed_tasks, 0);
+}
