@@ -86,7 +86,15 @@ impl CacheTotals {
         self.samples += 1;
     }
     fn share(&self) -> Option<f64> {
-        (self.input > 0).then(|| self.read as f64 / self.input as f64)
+        ratio(self.read as f64, self.input as f64)
+    }
+}
+
+fn ratio(total: f64, count: f64) -> Option<f64> {
+    if count > 0.0 && total.is_finite() {
+        Some(total / count)
+    } else {
+        None
     }
 }
 
@@ -125,9 +133,8 @@ impl Measurements {
             median_duration_ms: percentile(&self.durations, 0.5),
             p95_duration_ms: percentile(&self.durations, 0.95),
             duration_samples: self.durations.len(),
-            mean_first_token_ms: (self.first_samples > 0)
-                .then(|| self.first_ms as f64 / self.first_samples as f64),
-            mean_output_tps: (self.speed_samples > 0).then(|| self.tps / self.speed_samples as f64),
+            mean_first_token_ms: ratio(self.first_ms as f64, self.first_samples as f64),
+            mean_output_tps: ratio(self.tps, self.speed_samples as f64),
         }
     }
 }
@@ -422,6 +429,9 @@ mod tests {
         assert_eq!(b.median_stream_tps, Some(100.));
         assert_eq!(b.mean_output_tps, Some(200. / 7.));
         let none = store.model_traffic("g", "other", 990, 1050).await.unwrap();
+        assert!(none.summary.cache_hit.is_none());
+        assert!(none.summary.mean_first_token_ms.is_none());
+        assert!(none.summary.mean_output_tps.is_none());
         assert!(none.summary.cache_read_tokens.is_none());
         assert!(none.summary.median_duration_ms.is_none());
         assert!(none.summary.median_stream_tps.is_none());
