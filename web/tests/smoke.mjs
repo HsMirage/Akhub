@@ -17,6 +17,7 @@ let rejectChat = false;
 let emptyCatalog = false;
 let identifyBilling = false;
 const adminPaths = [];
+let autoGroup = "review";
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   adminPaths.push(path);
@@ -29,9 +30,9 @@ const management = createServer((req, res) => {
       } }],
     }] } }));
   } else if (path === "/api/user/self/groups") {
-    res.end(JSON.stringify({ success: true, data: { review: { ratio: 0.5 } } }));
+    res.end(JSON.stringify({ success: true, data: { [autoGroup]: { ratio: 0.5 } } }));
   } else {
-    res.end(JSON.stringify({ success: true, data: { group: "review" } }));
+    res.end(JSON.stringify({ success: true, data: { group: autoGroup } }));
   }
 });
 await new Promise((done) => management.listen(0, "127.0.0.1", done));
@@ -309,9 +310,18 @@ try {
   const refreshed = await post(`/accounts/${account.id}/refresh-multiplier`);
   assert.equal(refreshed.effective_multiplier, "0.5");
   await accountRow.getByTitle(`管理 · ${site}`, { exact: true }).waitFor();
+  // 账号列表已加载后，模拟另一个会话刷新倍率。重新打开编辑时应读取网关最新快照。
+  await page.reload();
+  await accountRow.waitFor();
+  autoGroup = "review-updated";
+  const latest = await post(`/accounts/${account.id}/refresh-multiplier`);
+  assert.equal(latest.effective_multiplier, "0.5");
+  const checked = page.waitForResponse(r => r.request().method() === "GET" &&
+    r.url().endsWith(`/accounts/${account.id}`));
   await edit();
   assert.equal(await address.inputValue(), site);
-  await form.getByText(/当前自动识别分组：「review」/).waitFor();
+  assert((await checked).ok());
+  await form.getByText(/当前自动识别分组：「review-updated」/).waitFor();
   assert(adminPaths.includes("/api/user/self/groups"));
   assert(!modelPaths.slice(beforeSplit).some((path) => path.startsWith("/api/")));
   assert(!adminPaths.some((path) => path.startsWith("/v1/")));
