@@ -8092,6 +8092,53 @@ fn trimmed_opt(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// 只投影网关自己的固定价格类别，后台和 MCP 复用同一份结果。
+/// 摘要还可能包含停用、限额或密钥标记。未命中的文字、用户提供的名字及原始说明均不返回。
+pub(super) fn price_filters(
+    record: &crate::storage::store::RequestRecord,
+) -> Option<std::collections::BTreeMap<&'static str, u64>> {
+    if record.http_status != 403
+        || record.attempts != 0
+        || record.upstream_status.is_some()
+        || !record.attempts_detail.is_empty()
+        || !matches!(
+            record.error_code.as_deref(),
+            Some("multiplier_exceeded" | "multiplier_unknown")
+        )
+    {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for entry in record.filter_summary.as_deref()?.split(',') {
+        let Some((label, count)) = entry.split_once('×') else {
+            continue;
+        };
+        let key = match label {
+            "倍率超限" => "multiplier_limit",
+            "倍率未知" => "multiplier_unknown",
+            "按次超限" => "call_price_limit",
+            "高于下游售价" => "downstream_check",
+            "输入价高于下游售价" => "input_price",
+            "输出价高于下游售价" => "output_price",
+            "缓存读价高于下游售价" => "cache_read_price",
+            "缓存写价高于下游售价" => "cache_write_price",
+            "缺少价格" => "missing_price",
+            "缺少上游价格" => "missing_upstream_price",
+            "缺少下游价格" => "missing_downstream_price",
+            "缺少上下游价格" => "missing_both_prices",
+            "下游报价过期" => "stale_price",
+            "下游分组未匹配" => "unmatched_group",
+            _ => continue,
+        };
+        if let Ok(n) = count.parse::<u32>()
+            && n > 0
+        {
+            *counts.entry(key).or_insert(0) += u64::from(n);
+        }
+    }
+    (!counts.is_empty()).then_some(counts)
+}
+
 /// 请求元数据分页查询（§6.6）。永远不包含正文；支持按时间/ID/分组/模型/
 /// 目标/账号/状态/错误码筛选，并返回命中总数供翻页。
 pub async fn list_requests(
@@ -8220,6 +8267,7 @@ pub async fn list_requests(
                 "attempts_detail": attempts_detail,
             });
             if let Some(map) = obj.as_object_mut() {
+                map.insert("price_filters".to_string(), json!(price_filters(record)));
                 map.insert("key_id".to_string(), json!(record.key_id));
                 map.insert("key_label".to_string(), json!(record.key_label));
                 map.insert(

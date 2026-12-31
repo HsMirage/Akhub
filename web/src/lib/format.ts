@@ -55,11 +55,48 @@ export function multiplierProblem(error: string) {
   return { label: "倍率刷新失败", hint: "检查管理地址与倍率来源，确认上游计费接口可用后重试。" };
 }
 
-/** 503 的来源以本次实际尝试为准，不能把最后一跳的状态套在所有候选上。 */
+const PRICE_FILTER_LABELS = new Map([
+  ["multiplier_limit", "分组倍率超限"],
+  ["multiplier_unknown", "倍率未知"],
+  ["call_price_limit", "按次单价超限"],
+  ["downstream_check", "下游核价未通过"],
+  ["input_price", "输入成本高于售价"],
+  ["output_price", "输出成本高于售价"],
+  ["cache_read_price", "缓存读取成本高于售价"],
+  ["cache_write_price", "缓存写入成本高于售价"],
+  ["missing_price", "缺少报价"],
+  ["missing_upstream_price", "缺少上游报价"],
+  ["missing_downstream_price", "缺少下游售价"],
+  ["missing_both_prices", "缺少上下游报价"],
+  ["stale_price", "下游报价过期"],
+  ["unmatched_group", "下游分组未匹配"],
+]);
+
+/** 价格保护看投递前的过滤分类，503 看实际尝试过的上游。 */
 export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
   attempts_detail: Pick<AttemptRecord, "upstream_status">[];
   filter_summary?: string | null;
+  price_filters?: RequestRecord["price_filters"];
 }): { label: string; detail: string } | null {
+  if (record.http_status === 403 && record.attempts === 0 && !record.attempts_detail.length &&
+    record.upstream_status === null && record.price_filters &&
+    (record.error_code === "multiplier_exceeded" || record.error_code === "multiplier_unknown")) {
+    const reasons = Object.entries(record.price_filters).flatMap(([code, count]) => {
+      const label = PRICE_FILTER_LABELS.get(code);
+      return label && Number.isSafeInteger(count) && count > 0 ? [{ label, count }] : [];
+    });
+    const [first] = reasons;
+    if (!first) return null;
+    const label = reasons.length === 1 ? first.label : "多项价格保护";
+    const summary = reasons.map(({ label, count }) => `${label} × ${count}`).join("、");
+    let hint = "请按候选过滤详情核对实际成本、计价单位和生效的价格限制。";
+    if (reasons.length === 1 && record.price_filters.multiplier_unknown) {
+      hint = "请核对计费权限和最近一次报价。";
+    } else if (record.price_filters.missing_upstream_price || record.price_filters.missing_both_prices) {
+      hint = "先核对模型名的大小写和别名，再按候选过滤详情确认实际缺少的价格。";
+    }
+    return { label, detail: `未投递到上游。${summary}。${hint}` };
+  }
   if (record.http_status !== 503 ||
       (record.error_code !== "upstream_exhausted" && record.error_code !== "no_eligible_target")) return null;
   const attempts = record.attempts_detail;

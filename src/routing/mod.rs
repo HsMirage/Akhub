@@ -33,7 +33,7 @@ pub enum Ineligible {
     /// 有效按次单价高于分组或逻辑模型级独立按次单价上限。
     CallPriceExceeded(String),
     /// 上游有效倍率或模型绝对价格高于下游 Sub2API 售价，或严格模式下快照过期/绑定未命中。
-    DownstreamPriceExceeded(String),
+    DownstreamPriceExceeded(crate::downstream::BlockDecision),
     /// 严格模式下上游或下游缺少该模型定价（真实调用时可先触发按需同步再复核）。
     DownstreamMissingPrice {
         reason: String,
@@ -61,8 +61,27 @@ impl Ineligible {
             Self::Disabled => "已停用".to_string(),
             Self::MultiplierExceeded => "倍率超限".to_string(),
             Self::CallPriceExceeded(_) => "按次超限".to_string(),
-            Self::DownstreamPriceExceeded(_) => "高于下游售价".to_string(),
-            Self::DownstreamMissingPrice { .. } => "缺少价格".to_string(),
+            Self::DownstreamPriceExceeded(decision) => {
+                use crate::downstream::BlockKind;
+                match decision.kind {
+                    BlockKind::BindingUnmatched => "下游分组未匹配".to_string(),
+                    BlockKind::SnapshotStale => "下游报价过期".to_string(),
+                    BlockKind::MissingPrice => "缺少价格".to_string(),
+                    BlockKind::PriceExceeded => format!(
+                        "{}高于下游售价",
+                        decision.token_dimension.unwrap_or_default()
+                    ),
+                }
+            }
+            Self::DownstreamMissingPrice { scope, .. } => {
+                use crate::downstream::MissingPriceScope;
+                match scope {
+                    MissingPriceScope::Upstream => "缺少上游价格",
+                    MissingPriceScope::Downstream => "缺少下游价格",
+                    MissingPriceScope::Both => "缺少上下游价格",
+                }
+                .to_string()
+            }
             Self::MultiplierUnknown => "倍率未知".to_string(),
             Self::Unsupported(_) => "能力不支持".to_string(),
             Self::Unavailable(reason, key) => {
@@ -94,7 +113,9 @@ impl Ineligible {
         match self {
             Self::Unsupported(detail) => format!("{}（{detail}）", self.describe()),
             Self::CallPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
-            Self::DownstreamPriceExceeded(detail) => format!("{}（{detail}）", self.describe()),
+            Self::DownstreamPriceExceeded(decision) => {
+                format!("{}（{}）", self.describe(), decision.reason)
+            }
             Self::DownstreamMissingPrice { reason, .. } => {
                 format!("{}（{reason}）", self.describe())
             }
@@ -577,7 +598,7 @@ pub fn check_eligibility_for_model(
                     scope,
                 }
             }
-            _ => Ineligible::DownstreamPriceExceeded(decision.reason),
+            _ => Ineligible::DownstreamPriceExceeded(decision),
         });
     }
 
@@ -1608,7 +1629,7 @@ fn failure(
             _ => None,
         });
         let down_detail = reasons.iter().find_map(|r| match r {
-            Ineligible::DownstreamPriceExceeded(detail) => Some(detail.as_str()),
+            Ineligible::DownstreamPriceExceeded(decision) => Some(decision.reason.as_str()),
             Ineligible::DownstreamMissingPrice { reason, .. } => Some(reason.as_str()),
             _ => None,
         });

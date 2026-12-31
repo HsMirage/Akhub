@@ -61,6 +61,21 @@ const failed = {
   http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,
   attempts_detail: [{ upstream_status: 404 }, { upstream_status: 503 }],
 };
+const protectedRequest = {
+  http_status: 403, error_code: "multiplier_exceeded", attempts: 0, upstream_status: null, attempts_detail: [],
+  price_filters: { cache_write_price: 1 },
+};
+equal(routingFailure(protectedRequest)?.label, "缓存写入成本高于售价");
+equal(routingFailure({ ...protectedRequest, price_filters: { downstream_check: 1 } })?.label, "下游核价未通过");
+equal(routingFailure({ ...protectedRequest, price_filters: { multiplier_limit: 2 } })?.label, "分组倍率超限");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_price: 2, call_price_limit: 1 } })?.label, "多项价格保护");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_price: 2, call_price_limit: 1 } })?.detail.includes("缺少报价 × 2"), true);
+equal(routingFailure({ ...protectedRequest, price_filters: { unknown: 1, missing_price: 0 } }), null);
+equal(routingFailure({ ...protectedRequest, price_filters: null }), null);
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_upstream_price: 1 } })?.label, "缺少上游报价");
+equal(routingFailure({ ...protectedRequest, price_filters: { missing_both_prices: 2 } })?.detail.includes("大小写"), true);
+equal(routingFailure({ ...protectedRequest, attempts: 1, upstream_status: 403 }), null);
+equal(routingFailure({ ...protectedRequest, error_code: "another_error" }), null);
 equal(routingFailure(failed)?.label, "多种上游结果");
 equal(routingFailure(failed)?.detail.includes("404 × 1、503 × 1"), true);
 equal(routingFailure({ ...failed, http_status: 200 }), null);

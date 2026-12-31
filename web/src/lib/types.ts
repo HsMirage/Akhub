@@ -774,6 +774,8 @@ export interface RequestRecord {
   quota_status: string | null;
   /** 候选过滤原因摘要，形如 "倍率超限×2,能力不支持×1"（§24.1）。 */
   filter_summary: string | null;
+  /** 本地价格保护拦截的固定分类与候选数，无明确分类时为 null。 */
+  price_filters: Record<string, number> | null;
   /** 候选过滤原因的**具体**说明：哪个账号、哪项能力、哪个端点（§24.1）。 */
   filter_details: string | null;
   /** 最终选中的层（优先级数字）（§24.1）。 */

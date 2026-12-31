@@ -1370,3 +1370,92 @@ async fn automatic_catalog_failure_is_visible_without_removing_models_or_exposin
     let data = lab.call(token, "akhub_accounts", json!({})).await;
     assert!(data["result"]["structuredContent"]["items"][0]["model_sync_failure"].is_null());
 }
+
+#[tokio::test]
+async fn price_filters_are_specific_local_and_do_not_include_private_details() {
+    use akhub::domain::MultiplierMode;
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    wire_target(
+        &lab.hub,
+        TargetSpec::new(
+            "private-candidate",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "priced",
+            "priced",
+            50,
+        )
+        .multiplier(MultiplierMode::Manual, "2"),
+    )
+    .await;
+    let response = common::chat(
+        &lab.hub,
+        json!({"model":"priced","messages":[{"role":"user","content":"hello"}]}),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert_eq!(up.requests(), 0);
+    lab.hub.state.recorder.flush().await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    for (summary, attempts, expected) in [
+        (None, 0, json!({"multiplier_limit":1})),
+        (Some("高于下游售价×1"), 0, json!({"downstream_check":1})),
+        (
+            Some("缺少上游价格×1,缺少下游价格×2,缺少上下游价格×3"),
+            0,
+            json!({"missing_upstream_price":1,"missing_downstream_price":2,"missing_both_prices":3}),
+        ),
+        (
+            Some("已停用×2,缓存写价高于下游售价×1"),
+            0,
+            json!({"cache_write_price":1}),
+        ),
+        (
+            Some("按次超限×3,缺少价格×2,下游报价过期×1"),
+            0,
+            json!({"call_price_limit":3,"missing_price":2,"stale_price":1}),
+        ),
+        (
+            Some("下游分组未匹配×1,输入价高于下游售价×2"),
+            0,
+            json!({"unmatched_group":1,"input_price":2}),
+        ),
+        (
+            Some("倍率超限×0,密钥标记（private-digest）×1"),
+            0,
+            Value::Null,
+        ),
+        (Some("倍率超限×1"), 1, Value::Null),
+    ] {
+        if let Some(text) = summary {
+            sqlx::query("UPDATE request_records SET filter_summary=?,filter_details='private-diagnostic',attempts=? WHERE logical_model='priced'")
+                .bind(text).bind(attempts).execute(lab.hub.state.store.pool()).await.unwrap();
+        }
+        let admin: Value = lab
+            .admin(reqwest::Method::GET, "requests?logical_model=priced")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin["data"][0]["price_filters"], expected, "{summary:?}");
+        let report = lab
+            .call(
+                token,
+                "akhub_requests",
+                json!({"model":"priced","include_attempts":true}),
+            )
+            .await;
+        assert_eq!(
+            report["result"]["structuredContent"]["items"][0]["price_filters"],
+            expected
+        );
+        assert!(!report.to_string().contains("private-"));
+        assert!(!report.to_string().contains(&up.base_url));
+    }
+}

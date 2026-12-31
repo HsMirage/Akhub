@@ -54,6 +54,7 @@ export async function checkReporting(page, base, directory) {
   assert.equal(row["档位重发次数"], "0");
   assert.equal(row["上游状态码"], "200");
   assert.equal(row["最后尝试结果"], "ok");
+  assert.equal(row["排查分类"], "");
 
   const monthly = /\/admin\/api\/cost\?period=month$/;
   let resume;
@@ -102,4 +103,55 @@ export async function checkReporting(page, base, directory) {
   assert(await name.isVisible(), "迟到的月报不能替换当前的日统计");
   assert((await page.locator(".section-desc").first().innerText()).includes("UTC"));
   assert.equal(await page.getByRole("alert").count(), 0);
+}
+
+/** 低于分组倍率上限，但缓存写入成本高于下游售价。请求与界面必须指向实际限价项。 */
+export async function checkPriceGuard({ page, context, post, base, upstream, site, modelPaths }) {
+  const group = await post("/groups", {
+    name: "费用验收", multiplier_limit: "0.5", enforce_downstream_price: true,
+  });
+  const account = await post("/accounts", {
+    group_id: group.group.id, name: "低倍率账号", base_url: upstream,
+    keys: [{ api_key: "price-sample" }], allow_private_network: true,
+    preferred_protocol: "openai_chat", multiplier_mode: "manual", manual_multiplier: "0.2",
+  });
+  await post(`/accounts/${account.id}/models/refresh`);
+  await post(`/accounts/${account.id}/models/apply`, { changes: [{
+    upstream_model: "review-model", selected: true,
+    manual_input_price: "1", manual_output_price: "3", manual_cache_write_price: "0.5",
+  }] });
+  await post("/downstream-pricing", {
+    enabled: true, allow_private_network: true, base_url: site,
+    fail_closed_on_missing_price: true, fail_closed_on_stale: true,
+  }, "PUT");
+  await post("/downstream-pricing/refresh");
+  const sent = modelPaths.length;
+  const result = await context.request.post(`${base}/v1/chat/completions`, {
+    headers: { authorization: `Bearer ${group.key}` },
+    data: { model: "review-model", messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(result.status(), 403);
+  assert(!modelPaths.slice(sent).includes("/v1/chat/completions"), "价格保护必须在上游投递前生效");
+  let row;
+  for (let i = 0; i < 50; i++) {
+    const report = await context.request.get(`${base}/admin/api/requests?group_id=${group.group.id}`);
+    assert(report.ok());
+    row = (await report.json()).data[0];
+    if (row) break;
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  assert.equal(row?.attempts, 0);
+  assert.deepEqual(row.price_filters, { cache_write_price: 1 });
+  await page.goto(`${base}/admin#/requests`);
+  const failed = page.locator(".request-row").filter({ hasText: "缓存写入成本高于售价" });
+  await failed.locator(".request-expand-button").click();
+  const detail = page.locator(".request-details");
+  await detail.getByText(/缓存写价实付/).first().waitFor();
+  assert.doesNotMatch(await detail.innerText(), /调整上限|超过分组倍率上限/);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "导出当前页" }).click();
+  const exported = readExport(await readFile(await (await download).path(), "utf8"));
+  const entry = exported.find((item) => item["请求ID"] === row.request_id);
+  assert.equal(entry?.["错误码"], "multiplier_exceeded");
+  assert.equal(entry["排查分类"], "缓存写入成本高于售价");
 }
