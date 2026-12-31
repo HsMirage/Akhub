@@ -838,7 +838,8 @@ pub struct StreamParser {
     /// tool_calls 下标 → 中间格式的内容项序号。
     tools: Vec<(u64, usize)>,
     next_index: usize,
-    finished: bool,
+    /// Chat 的 finish_reason 之后可能另有用量块。只暂存原因，正文和内容块照常发出。
+    stop: Option<StopReason>,
 }
 
 /// 流式内容项的种类。工具调用带着它的 tool_calls 下标。
@@ -882,7 +883,9 @@ impl StreamParser {
             .and_then(Value::as_array)
             .and_then(|choices| choices.first());
 
-        if let Some(choice) = choice {
+        if self.stop.is_none()
+            && let Some(choice) = choice
+        {
             let delta = choice.get("delta");
             if let Some(text) = delta
                 .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
@@ -920,15 +923,7 @@ impl StreamParser {
                 .filter(|reason| !reason.is_empty())
             {
                 self.close_all(&mut events);
-                if !usage.is_empty() {
-                    events.push(Event::Usage(usage));
-                }
-                self.finished = true;
-                events.push(Event::Finish {
-                    stop: parse_finish(reason, &[]),
-                    stop_sequence: None,
-                });
-                return events;
+                self.stop = Some(parse_finish(reason, &[]));
             }
         }
 
@@ -945,13 +940,12 @@ impl StreamParser {
         if !self.started {
             return events;
         }
-        if !self.finished {
-            self.close_all(&mut events);
-            events.push(Event::Finish {
-                stop: StopReason::EndTurn,
-                stop_sequence: None,
-            });
-        }
+        // Messages 在 Finish 时一并发送用量，因此要在收齐尾块后再交出结束原因。
+        self.close_all(&mut events);
+        events.push(Event::Finish {
+            stop: self.stop.unwrap_or(StopReason::EndTurn),
+            stop_sequence: None,
+        });
         events.push(Event::Done);
         events
     }
@@ -1336,6 +1330,40 @@ mod tests {
             }
         )));
         assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn chat_final_usage_precedes_the_single_finish_without_delaying_text() {
+        let mut parser = StreamParser::new();
+        let first =
+            parser.push(&json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}));
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e,Event::TextDelta{text,..}if text=="hello"))
+        );
+        assert!(first.iter().any(|e| matches!(e, Event::ItemEnd { .. })));
+        assert!(!first.iter().any(|e| matches!(e, Event::Finish { .. })));
+        let last=parser.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2,"completion_tokens":2}}));
+        assert!(matches!(
+            last.as_slice(),
+            [Event::Usage(Usage {
+                input: Some(8),
+                cache_read: Some(6),
+                output: Some(2),
+                ..
+            })]
+        ));
+        assert!(matches!(
+            parser.finish().as_slice(),
+            [
+                Event::Finish {
+                    stop: StopReason::EndTurn,
+                    ..
+                },
+                Event::Done
+            ]
+        ));
     }
 
     #[test]

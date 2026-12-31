@@ -978,6 +978,40 @@ mod tests {
     }
 
     #[test]
+    fn chat_final_usage_reaches_messages_once_after_the_finish_reason() {
+        let head = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        let usage = json!({"prompt_tokens":4096,"prompt_tokens_details":{"cached_tokens":3072},"completion_tokens":96});
+        let tail = json!({"choices":[],"usage":usage});
+        for done in ["", "data: [DONE]\n\n", "data: [DONE]\n\ndata: [DONE]\n\n"] {
+            let wire = format!("{head}data: {tail}\n\n{done}");
+            let stream = pipe(Protocol::OpenAiChat, Protocol::AnthropicMessages, &wire);
+            let mut reader = sse::FrameReader::new();
+            let events = reader.push(stream.as_bytes());
+            let names: Vec<_> = events.iter().filter_map(|f| f.event.as_deref()).collect();
+            assert_eq!(
+                names,
+                [
+                    "message_start",
+                    "content_block_start",
+                    "content_block_delta",
+                    "content_block_stop",
+                    "message_delta",
+                    "message_stop"
+                ]
+            );
+            let delta: Value = serde_json::from_str(&events[4].data).unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(
+                delta["usage"],
+                json!({"input_tokens":1024,"cache_read_input_tokens":3072,"output_tokens":96})
+            );
+        }
+    }
+
+    #[test]
     fn streaming_text_survives_all_six_directions() {
         let streams = [
             (
