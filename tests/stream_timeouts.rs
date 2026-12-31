@@ -352,6 +352,156 @@ async fn responses_closure_keeps_one_outcome_and_does_not_invent_completion() {
 }
 
 #[tokio::test]
+async fn empty_responses_completion_is_replaced_not_followed_by_an_error() {
+    for (event_name, separator, empty) in [
+        (true, "\n\n", true),
+        (false, "\n\n", true),
+        (true, "", true),
+        (true, "\n\n", false),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let status = if empty { "completed" } else { "incomplete" };
+        let kind = format!("response.{status}");
+        let mut result = json!({"type":kind,"response":{"id":"resp_empty","status":status,"output":[],"usage":{"input_tokens":8,"output_tokens":0}}});
+        if !empty {
+            result["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let event = if event_name {
+            format!("event: {kind}\n")
+        } else {
+            String::new()
+        };
+        let url=scripted(Script{
+            frames:vec![
+                frame("response.created",json!({"type":"response.created","response":{"id":"resp_empty","status":"in_progress"}})),
+                frame("response.output_item.added",json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_a","role":"assistant","content":[],"status":"in_progress"}})),
+                format!("{event}data: {result}{separator}"),
+            ],delay:Duration::from_millis(15),hang:false,hits:hits.clone(),
+        }).await;
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        let protocol = Protocol::OpenAiResponses;
+        wire(&hub, &url, protocol).await;
+        let reply = request(&hub, protocol, body(protocol, true)).await;
+        assert_eq!(reply.status(), 200);
+        let text = reply.text().await.unwrap();
+        let row = record(&hub).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        if empty {
+            assert!(!text.contains("response.completed"), "{text}");
+            assert_eq!(text.matches("event: error").count(), 1);
+            assert!(text.contains("upstream_protocol_error"), "{text}");
+            assert_eq!(row.error_code.as_deref(), Some("upstream_protocol_error"));
+        } else {
+            assert_eq!(text.matches("event: response.incomplete").count(), 1);
+            assert!(!text.contains("event: error"));
+            assert_eq!(row.error_code, None);
+        }
+    }
+}
+
+fn parallel_chat_frames() -> Vec<String> {
+    let mut frames = vec![format!(
+        "data: {}\n\n",
+        json!({"id":"chat_test","model":"demo","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+            {"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":"{}"}},
+            {"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":"{\"id\":"}}
+        ]}}]})
+    )];
+    for val in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "}"] {
+        frames.push(format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":val}}]}}]})));
+    }
+    frames
+}
+
+async fn parallel_messages_reply(script: Script) -> (String, akhub::storage::store::RequestRecord) {
+    let hits = script.hits.clone();
+    let url = scripted(script).await;
+    let hub = spawn_akhub_with(
+        Settings {
+            request_timeout: Duration::from_secs(4),
+            stream_idle_timeout: Duration::from_millis(350),
+            keep_alive_interval: Duration::from_millis(55),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    wire(&hub, &url, Protocol::OpenAiChat).await;
+    let protocol = Protocol::AnthropicMessages;
+    let reply = request(&hub, protocol, body(protocol, true)).await;
+    assert_eq!(reply.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(4), reply.text())
+        .await
+        .unwrap()
+        .unwrap();
+    let row = record(&hub).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    (text, row)
+}
+
+#[tokio::test]
+async fn parallel_tool_activity_prevents_only_false_stream_timeouts() {
+    let mut frames = parallel_chat_frames();
+    frames.push(format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":32}})));
+    frames.push("data: [DONE]\n\n".into());
+    let (text, row) = parallel_messages_reply(Script {
+        frames,
+        delay: Duration::from_millis(80),
+        hang: false,
+        hits: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    assert_eq!(row.error_code, None, "{text}");
+    assert!(text.contains("call_b") && text.contains("123456789"));
+    assert_eq!(text.matches("event: message_stop").count(), 1);
+    assert_eq!(row.output_tokens, Some(32));
+}
+
+#[tokio::test]
+async fn interrupted_parallel_tools_flush_received_fragments_before_error() {
+    for (hang, eof) in [(true, false), (false, false), (false, true)] {
+        let mut frames = parallel_chat_frames();
+        frames.truncate(4);
+        if !hang {
+            let error = format!(
+                "data: {}",
+                json!({"error":{"message":"Upstream response stream was interrupted"}})
+            );
+            frames.push(if eof { error } else { format!("{error}\n\n") });
+        }
+        let (text, row) = parallel_messages_reply(Script {
+            frames,
+            delay: Duration::from_millis(20),
+            hang,
+            hits: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let (before, after) = text.split_once("event: error").expect("缺少错误结局");
+        assert!(
+            before.contains("call_a") && before.contains("call_b") && before.contains("123"),
+            "{text}"
+        );
+        assert!(
+            !before.contains("message_stop") && !text.contains("end_turn"),
+            "{text}"
+        );
+        assert_eq!(after.matches("event: ").count(), 1, "{text}");
+        assert!(
+            after.contains("event: message_stop") && !after.contains(r#""usage":"#),
+            "{text}"
+        );
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some(if hang {
+                "upstream_timeout"
+            } else {
+                "upstream_connection_aborted"
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn pre_stream_and_non_stream_waits_still_have_a_total_deadline() {
     for streaming in [true, false] {
         let upstream = FakeUpstream::spawn().await;

@@ -57,6 +57,35 @@ impl Failure {
     }
 }
 
+/// 按真实上游字节计时。协议转换可能暂存并行参数，不能用下游多久没有
+/// 收到转换结果判断空闲。空字节和网关合成的保活均不能重置期限。
+async fn read_upstream_chunk(
+    response: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
+) -> Result<Option<Bytes>, ErrorCode> {
+    let read = async {
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) if bytes.is_empty() => continue,
+                result => return result,
+            }
+        }
+    };
+    let next = match idle_timeout {
+        Some(idle) => tokio::time::timeout(idle, read)
+            .await
+            .map_err(|_| ErrorCode::UpstreamTimeout)?,
+        None => read.await,
+    };
+    next.map_err(|e| {
+        if e.is_timeout() {
+            ErrorCode::UpstreamTimeout
+        } else {
+            ErrorCode::UpstreamExhausted
+        }
+    })
+}
+
 /// 读取上游流，转换成下游协议后提交。
 ///
 /// 在第一个语义事件之前返回 `Err` 表示"还没花钱，可以换目标"；一旦提交，
@@ -82,35 +111,23 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
     let mut buffered = 0usize;
 
     loop {
-        let next = match idle_timeout {
-            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
-                Ok(next) => next,
-                Err(_elapsed) => {
-                    return Err(Failure::new(
-                        ErrorCode::UpstreamTimeout,
-                        format!("账号「{account}」的流式响应在首个语义内容前空闲超时"),
-                    ));
-                }
-            },
-            None => response.chunk().await,
-        };
-        let chunk = match next {
+        let chunk = match read_upstream_chunk(&mut response, idle_timeout).await {
             Ok(Some(chunk)) => chunk,
-            // 一个语义事件都没有就结束：这是损坏响应，允许换目标（§13.2）。
             Ok(None) => {
                 return Err(Failure::new(
                     ErrorCode::UpstreamProtocolError,
                     format!("账号「{account}」的流式响应在产生内容前就结束"),
                 ));
             }
-            Err(error) => {
+            Err(code) => {
+                let reason = if code == ErrorCode::UpstreamTimeout {
+                    "在首个语义内容前空闲超时"
+                } else {
+                    "中断"
+                };
                 return Err(Failure::new(
-                    if error.is_timeout() {
-                        ErrorCode::UpstreamTimeout
-                    } else {
-                        ErrorCode::UpstreamExhausted
-                    },
-                    format!("账号「{account}」的流式响应中断"),
+                    code,
+                    format!("账号「{account}」的流式响应{reason}"),
                 ));
             }
         };
@@ -145,6 +162,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                         prefix,
                         report,
                         pending,
+                        idle_timeout,
                         reader,
                         parser,
                         emitter,
@@ -164,6 +182,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     prefix,
                     report,
                     pending: Vec::new(),
+                    idle_timeout,
                     reader,
                     parser,
                     emitter,
@@ -187,6 +206,7 @@ struct StreamPlumbing<'a> {
     report: TranslationReport,
     /// 提交那一刻还留在同一块字节里、尚未处理的帧。
     pending: Vec<sse::Frame>,
+    idle_timeout: Option<Duration>,
     reader: sse::FrameReader,
     parser: protocol::StreamParser,
     emitter: protocol::StreamEmitter,
@@ -217,7 +237,7 @@ pub struct StreamRequest<'a> {
     pub request_id: &'a str,
     /// 将转换期间的降级及停止帧用量交给结算。
     pub report: TranslationReport,
-    /// 首字前单块上游读取的空闲超时；超时返回可切换的 `UpstreamTimeout`。
+    /// 逐块读取上游的空闲期限。提交前超时可以换线，交付内容后只发错误。
     pub idle_timeout: Option<Duration>,
 }
 
@@ -298,6 +318,7 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         prefix,
         report,
         pending,
+        idle_timeout,
         mut reader,
         mut parser,
         mut emitter,
@@ -308,89 +329,79 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
     } = plumbing;
     let account = account.to_string();
     let request_id = request_id.to_string();
+    let mut response = response;
     let stream = async_stream::stream! {
         for bytes in prefix {
             yield Ok::<Bytes, std::io::Error>(bytes);
         }
-        for frame in pending {
-            if let Some((code, message)) = frame_error_classified(&frame) {
-                yield Ok(emitter.error_public(
-                    code,
-                    &redactor.message(&message),
-                    Some(&request_id),
-                ));
-                return;
-            }
-            for event in parse_recorded(&mut parser,&frame,&report) {
-                for bytes in emitter.push(&event) {
-                    yield Ok(bytes);
-                }
-            }
-        }
-
-        let mut upstream = response.bytes_stream();
-        let mut broken = false;
-        while let Some(item) = upstream.next().await {
-            let chunk = match item {
-                Ok(chunk) => chunk,
-                Err(_) => {
-                    broken = true;
-                    break;
-                }
-            };
-            for frame in reader.push(&chunk) {
+        let mut frames = pending;
+        let mut eof = false;
+        let failure = 'read: loop {
+            for frame in frames {
                 if let Some((code, message)) = frame_error_classified(&frame) {
-                    // 已经提交，只能在流内报错（§18.2）；绝不伪造正常完成。
-                    yield Ok(emitter.error_public(
+                    break 'read Some(emitter.error_public(
                         code,
                         &redactor.message(&message),
                         Some(&request_id),
                     ));
-                    return;
                 }
-                for event in parse_recorded(&mut parser,&frame,&report) {
+                for event in parse_recorded(&mut parser, &frame, &report) {
                     for bytes in emitter.push(&event) {
                         yield Ok(bytes);
                     }
+                    // 终态一旦交付，不能因为对端保持连接而补发第二个结局。
+                    if matches!(event, protocol::canonical::Event::Done) {
+                        for bytes in emitter.done() {
+                            yield Ok(bytes);
+                        }
+                        return;
+                    }
                 }
             }
-            // 单帧超限：已经提交，同样只能在流内报错。不报的话下游会收到一个
-            // 突然断掉的流，无从判断是正常结束还是上游坏了（§14.8、§19.4）。
             if let Some(reason) = reader.overflow() {
-                yield Ok(emitter.error(
+                break Some(emitter.error(
                     ErrorCode::UpstreamProtocolError,
                     reason,
                     Some(&request_id),
                 ));
-                return;
             }
-        }
-
-        if broken {
-            yield Ok(emitter.error(
-                ErrorCode::UpstreamExhausted,
-                &format!("账号「{account}」的上游流式响应中断"),
-                Some(&request_id),
-            ));
-            return;
-        }
-        // 上游正常结束：补齐下游协议要求的收尾事件。
-        if let Some(frame) = reader.finish() {
-            // 最后一帧可能没有以空行结尾。明确的错误同样不能被正常收尾吞掉。
-            if let Some((code,message))=frame_error_classified(&frame){
-                yield Ok(emitter.error_public(code,&redactor.message(&message),Some(&request_id)));
-                return;
+            if eof {
+                break None;
             }
-            for event in parse_recorded(&mut parser,&frame,&report) {
+            match read_upstream_chunk(&mut response, idle_timeout).await {
+                Ok(Some(chunk)) => frames = reader.push(&chunk),
+                Ok(None) => {
+                    // 末帧可以没有空行，错误识别与普通帧一致。
+                    eof = true;
+                    frames = reader.finish().into_iter().collect();
+                }
+                Err(code) => {
+                    break Some(emitter.error(
+                        code,
+                        &format!("账号「{account}」的上游流式响应中断"),
+                        Some(&request_id),
+                    ));
+                }
+            }
+        };
+        if failure.is_none() {
+            for event in parser.finish() {
                 for bytes in emitter.push(&event) {
                     yield Ok(bytes);
                 }
             }
         }
-        for event in parser.finish() {
-            for bytes in emitter.push(&event) {
+        // 显式错误、连接异常或结束时仍有暂存的并行参数，均先交付已收到的内容。
+        // 只要还有暂存块，就不能把没有终态的响应视为正常结束。
+        let interrupted = emitter.flush_interrupted();
+        if failure.is_some() || !interrupted.is_empty() {
+            for bytes in interrupted {
                 yield Ok(bytes);
             }
+            yield Ok(failure.unwrap_or_else(|| emitter.error(
+                ErrorCode::UpstreamExhausted, "上游流式响应中断", Some(&request_id),
+            )));
+            return;
         }
         for bytes in emitter.done() {
             yield Ok(bytes);

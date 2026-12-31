@@ -897,6 +897,11 @@ impl StreamEmitter {
         }
     }
 
+    /// 已收到的调用编号和参数仍有意义。最后一个块可以不完整，由错误事件结束整条消息。
+    pub(super) fn flush_interrupted(&mut self) -> Vec<(String, Value)> {
+        self.release_pending(true)
+    }
+
     fn release_pending(&mut self, finish: bool) -> Vec<(String, Value)> {
         let mut frames = Vec::new();
         while (finish || self.open_block.is_none())
@@ -1015,7 +1020,7 @@ impl StreamEmitter {
                 ));
                 frames
             }
-            Event::Done => vec![("message_stop".into(), json!({"type": "message_stop"}))],
+            Event::Done => vec![message_stop()],
         }
     }
 
@@ -1029,6 +1034,16 @@ impl StreamEmitter {
             None => Vec::new(),
         }
     }
+}
+
+fn message_stop() -> (String, Value) {
+    ("message_stop".into(), json!({"type":"message_stop"}))
+}
+
+/// 仅关闭已失败的消息，不生成正常结束原因或第二份结算用量。
+pub(crate) fn close_failed_message() -> axum::body::Bytes {
+    let (event, data) = message_stop();
+    super::sse::format_frame(Some(&event), &data.to_string())
 }
 
 /// 流中途出错时的错误帧（§18.2）。

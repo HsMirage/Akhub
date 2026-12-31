@@ -2583,8 +2583,10 @@ impl Walk<'_> {
                         settle::StreamSettlement {
                             state: self.forward.state.clone(),
                             protocol: self.forward.endpoint.protocol(),
-                            idle_timeout: (!self.forward.endpoint.spec().is_image)
-                                .then(|| self.forward.state.settings.get().stream_idle_timeout),
+                            // 跨协议在读取真实上游时检查空闲。转换暂未输出不等于上游无活动。
+                            idle_timeout: (!self.forward.endpoint.spec().is_image
+                                && success.translation_report.is_none())
+                            .then(|| self.forward.state.settings.get().stream_idle_timeout),
                             keep_alive_interval: {
                                 let interval =
                                     self.forward.state.settings.get().keep_alive_interval;
@@ -5450,6 +5452,7 @@ async fn commit_stream(
         let responses_id = stream_state.as_ref().map(|seed| seed.gateway_id.clone());
         // 先建好收集器：它一路走到结算，记录里就能看见"这次流丢了什么"（§14.8）。
         let report = translate::TranslationReport::default();
+        let translated_idle = (!forward.endpoint.spec().is_image).then_some(idle_timeout);
         // 转换器要等到首个语义事件才交出响应体。宽限期内照旧等它（期内失败
         // 仍可换号）；过了宽限期就先交出响应头、改发心跳，避免 CDN 524（§13.4）。
         let started = Instant::now();
@@ -5469,7 +5472,7 @@ async fn commit_stream(
                 // 解析阶段丢掉的能力（如 Anthropic 签名）通过它汇总到结算（§14.8）。
                 report: sink,
                 redactor: stream_redactor,
-                idle_timeout: external_keepalive.then_some(idle_timeout),
+                idle_timeout: translated_idle,
             })
             .await
         });

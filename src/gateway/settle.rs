@@ -573,6 +573,10 @@ async fn pump_upstream(pump: UpstreamPump) {
                         }
                         let parsed =
                             crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+                        if is_empty_responses_terminal(protocol, &guard.accounting, &parsed) {
+                            // 这个空结果已按失败结算。不能先转发完成，再向客户端报错。
+                            break 'pump;
+                        }
                         if pending_resource.is_some()
                             && let Some(resource_id) =
                                 crate::gateway::stream::extract_gemini_interaction_id(&parsed)
@@ -663,6 +667,8 @@ async fn pump_upstream(pump: UpstreamPump) {
             None => break,
         }
     }
+    // 末帧没有空行时，也要先得到完整的用量与结束状态，再决定是否下发。
+    guard.accounting.finish();
     if !frame_buf.is_empty() {
         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
         if pending_error.is_some() {
@@ -692,7 +698,9 @@ async fn pump_upstream(pump: UpstreamPump) {
                     usage_injected = true;
                 }
             }
-            if gone_at.is_none() {
+            if gone_at.is_none()
+                && !is_empty_responses_terminal(protocol, &guard.accounting, &parsed)
+            {
                 push(
                     &sender,
                     UpstreamChunk::Data(raw_frame),
@@ -707,7 +715,6 @@ async fn pump_upstream(pump: UpstreamPump) {
     if gone_at.is_none() && client_gone.load(std::sync::atomic::Ordering::Relaxed) {
         gone_at = Some(tokio::time::Instant::now());
     }
-    guard.accounting.finish();
     // 若暂存了错误帧（尾帧未到或流在等待期内结束），在结算前按最终观测用量（或估算）刷出。
     if let Some((err_frame, _)) = pending_error.take()
         && gone_at.is_none()
@@ -763,22 +770,36 @@ async fn pump_upstream(pump: UpstreamPump) {
     let frames = guard.settle(ending);
     // 客户端还在：仅在流未正常完成时（包括未完成的图片流）发出错误帧；
     // 已在显式错误前补过用量时，不再追加第二次计数或伪造成功事件。
-    if gone_at.is_none() && (!usage_then_error || !saw_error_frame) {
+    if gone_at.is_none() && saw_error_frame && protocol == Protocol::AnthropicMessages {
+        // Messages 约定错误后仍需关闭消息，只发封尾标记。不得追加 end_turn 或重复用量。
+        if !guard.accounting.answer_completed() {
+            let stop = crate::protocol::anthropic::close_failed_message();
+            let _ = sender.send(UpstreamChunk::Data(stop)).await;
+        }
+    } else if gone_at.is_none() && (!saw_error_frame || protocol == Protocol::OpenAiChat) {
         if usage_then_error && matches!(ending, Ending::Failed(_)) {
+            let failure = if protocol == Protocol::OpenAiResponses
+                && guard.accounting.is_empty_completion()
+            {
+                crate::gateway::error::ErrorCode::UpstreamProtocolError
+            } else {
+                crate::gateway::error::ErrorCode::UpstreamExhausted
+            };
             for frame in frames {
                 let _ = sender.send(UpstreamChunk::Data(frame)).await;
             }
             let _ = sender
                 .send(UpstreamChunk::Data(crate::protocol::stream_error(
                     protocol,
-                    crate::gateway::error::ErrorCode::UpstreamExhausted,
+                    failure,
                     "上游流式响应中断",
                     Some(&request_id),
                 )))
                 .await;
         } else {
-            let needs_error_frame = (upstream_broken && !matches!(ending, Ending::Completed))
-                || (is_image && !matches!(ending, Ending::Completed) && !saw_error_frame);
+            let needs_error_frame = (upstream_broken || is_image)
+                && !saw_error_frame
+                && !matches!(ending, Ending::Completed);
             if needs_error_frame {
                 let _ = sender
                     .send(UpstreamChunk::Data(crate::protocol::stream_error(
@@ -837,6 +858,22 @@ async fn register_stream_resource(pending: PendingStreamResource, resource_id: S
 /// 那时 `answer_completed` 还是假）。
 fn settled_usage(accounting: &StreamAccounting) -> bool {
     accounting.answer_completed() && accounting.output_tokens().is_some()
+}
+
+/// 同一个网络块可能包含多条事件，只拦截已经确认为空完成的那一帧。
+fn is_empty_responses_terminal(
+    protocol: Protocol,
+    accounting: &StreamAccounting,
+    frame: &crate::protocol::sse::Frame,
+) -> bool {
+    if protocol != Protocol::OpenAiResponses || !accounting.is_empty_completion() {
+        return false;
+    }
+    match frame.event.as_deref() {
+        Some(name) => name == "response.completed",
+        None => serde_json::from_str::<Value>(&frame.data)
+            .is_ok_and(|v| v["type"] == "response.completed"),
+    }
 }
 
 /// 错误帧：裸 error 事件，或 Responses 的 `response.failed` / `response.error` /

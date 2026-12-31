@@ -425,6 +425,18 @@ impl StreamEmitter {
         }
     }
 
+    /// 交付因并行顺序而暂存的内容，不发出正常终止事件。
+    pub(crate) fn flush_interrupted(&mut self) -> Vec<axum::body::Bytes> {
+        let Self::Anthropic(emitter) = self else {
+            return Vec::new();
+        };
+        emitter
+            .flush_interrupted()
+            .into_iter()
+            .map(|(name, data)| sse::format_frame(Some(&name), &data.to_string()))
+            .collect()
+    }
+
     /// 流正常结束时的收尾字节。只有 Chat 需要 `[DONE]`。
     pub fn done(&self) -> Vec<axum::body::Bytes> {
         match self {
