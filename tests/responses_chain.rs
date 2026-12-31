@@ -75,6 +75,72 @@ async fn first_turn(akhub: &Akhub, body: Value) -> reqwest::Response {
         .unwrap()
 }
 
+fn context_request() -> common::Behavior {
+    common::Behavior::Json(
+        400,
+        json!({"error":{
+            "message":"The upstream could not validate the saved context. Please rebuild the conversation context in the client.",
+            "type":"invalid_request_error"
+        }}),
+    )
+}
+
+#[tokio::test]
+async fn responses_upstream_classification_preserves_the_downstream_format() {
+    for downstream in [Protocol::OpenAiChat, Protocol::AnthropicMessages] {
+        let (hub, a, b) = spawn_two_targets().await;
+        a.fallback(context_request());
+        let payload = json!({
+            "model":MODEL,"max_tokens":128,
+            "messages":[{"role":"user","content":"test"}]
+        });
+        let response = common::request(&hub, downstream, payload).await;
+        assert_eq!(response.status(), 400);
+        assert!(response.headers().get("retry-after").is_none());
+        let body = response.json::<Value>().await.unwrap();
+        if downstream == Protocol::AnthropicMessages {
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["akhub_error_code"], "session_unroutable");
+            assert!(body["error"].get("code").is_none());
+        } else {
+            assert_eq!(body["error"]["code"], "session_unroutable");
+        }
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(a.requests(), 1);
+        assert_eq!(a.seen.lock().unwrap()[0].path, "/v1/responses");
+        assert_eq!(b.requests(), 0);
+        hub.state.recorder.flush().await;
+        let rows = hub.state.store.list_request_records(1, 0).await.unwrap();
+        assert_eq!(rows[0].attempts, 1);
+        assert_eq!(rows[0].upstream_status, Some(400));
+        assert_eq!(rows[0].error_code.as_deref(), Some("session_unroutable"));
+        assert_eq!(
+            rows[0].attempts_detail[0].error_code.as_deref(),
+            Some("session_unroutable")
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_client_alone_does_not_imply_a_responses_provider() {
+    let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+    let up = FakeUpstream::spawn().await;
+    up.fallback(context_request());
+    wire_target(
+        &hub,
+        TargetSpec::new("chat", &up.base_url, Protocol::OpenAiChat, MODEL, "up", 50).pinned(),
+    )
+    .await;
+    let response = first_turn(&hub, turn_body("test".into(), None)).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "unsupported_parameter"
+    );
+    assert_eq!(up.requests(), 1);
+    assert_eq!(up.seen.lock().unwrap()[0].path, "/v1/chat/completions");
+}
+
 #[tokio::test]
 async fn an_explicit_request_to_rebuild_client_context_is_terminal_and_searchable() {
     let (hub, a, b) = spawn_two_targets().await;

@@ -6844,8 +6844,9 @@ async fn classify_upstream_error(
     }
     // 上游明确要求客户端重建会话时，保持 HTTP 400，不换账号、不修改历史，
     // 也不把客户可处理的问题记成供应商故障。
+    // 归因按实际投递协议，返回的错误格式仍由客户端入口决定。
     if status == StatusCode::BAD_REQUEST
-        && forward.endpoint.protocol() == Protocol::OpenAiResponses
+        && prepared.endpoint.protocol() == Protocol::OpenAiResponses
         && full_message
             .as_deref()
             .is_some_and(requires_client_context_rebuild)
