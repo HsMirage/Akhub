@@ -21,6 +21,8 @@ import {
   formatLimits,
   formatRelative,
   formatStaleFor,
+  modelSyncProblem,
+  modelSyncRetry,
   multiplierProblem,
   parseLimit,
   validateMultiplier,
@@ -62,7 +64,7 @@ const loadCalibrationDialog = () =>
 const ModelSelectionDialog = lazy(loadModelSelectionDialog);
 const CalibrationDialog = lazy(loadCalibrationDialog);
 
-type AccountStatusFilter = "all" | "issues" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_overdue" | "multiplier" | "multiplier_unknown" | "multiplier_stale";
+type AccountStatusFilter = "all" | "issues" | "enabled" | "disabled" | "normal" | "backup" | "unhealthy" | "sync_failed" | "sync_overdue" | "multiplier" | "multiplier_unknown" | "multiplier_stale";
 
 const REDUNDANT_ISSUE_REASONS = new Set([
   "倍率未知",
@@ -86,7 +88,7 @@ function issueTagTone(reason: string): "danger" | "warn" {
 function accountIssueLevel(account: Account, isOverdue: boolean): "danger" | "warn" | "none" {
   if (!account.enabled) return "none";
   if (account.issues?.severity === "danger") return "danger";
-  if (account.issues?.severity === "warn" || isOverdue) return "warn";
+  if (account.issues?.severity === "warn" || isOverdue || account.model_sync_failure) return "warn";
   return "none";
 }
 
@@ -190,11 +192,7 @@ export function Accounts({
     );
   }, [data.accounts]);
   const [calibrating, setCalibrating] = useState<Account | null>(null);
-  const [modelDialogMounted, setModelDialogMounted] = useState(false);
   const [calibrationMounted, setCalibrationMounted] = useState(false);
-  useEffect(() => {
-    if (selecting) setModelDialogMounted(true);
-  }, [selecting]);
   useEffect(() => {
     if (calibrating) setCalibrationMounted(true);
   }, [calibrating]);
@@ -209,7 +207,8 @@ export function Accounts({
   const [protocolFilter, setProtocolFilter] = useState<"all" | Protocol>("all");
   const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>(() => {
     const filter = params.get("status");
-    return filter === "multiplier_unknown" || filter === "multiplier_stale" || filter === "multiplier"
+    return filter === "sync_failed" || filter === "sync_overdue" ||
+      filter === "multiplier_unknown" || filter === "multiplier_stale" || filter === "multiplier"
       ? filter : "all";
   });
   const [search, setSearch] = useState("");
@@ -235,6 +234,14 @@ export function Accounts({
     a.model_synced_at === null || now / 1000 - a.model_synced_at >= 86400,
   ).map((a) => a.id)), [managed, now]);
 
+  const syncFailed = managed.filter((a) => a.model_sync_failure).length;
+  function showProblem(filter: AccountStatusFilter) {
+    setSearch("");
+    setGroupFilter("all");
+    setProtocolFilter("all");
+    setStatusFilter(filter);
+  }
+
   const issueAccountCount = useMemo(
     () =>
       data.accounts.filter((account) => accountIssueLevel(account, overdue.has(account.id)) !== "none")
@@ -250,7 +257,8 @@ export function Accounts({
         const needle = deferredSearch.trim().toLowerCase();
         if (needle) {
           const problem = account.multiplier_error ? multiplierProblem(account.multiplier_error).label : "";
-          const haystack = `${account.id} ${account.name} ${account.base_url} ${account.management_url ?? ""} ${problem}`.toLowerCase();
+          const sync = account.model_sync_failure ? modelSyncProblem(account.model_sync_failure) : "";
+          const haystack = `${account.id} ${account.name} ${account.base_url} ${account.management_url ?? ""} ${problem} ${sync}`.toLowerCase();
           if (!haystack.includes(needle)) return false;
         }
         if (groupFilter === UNASSIGNED) {
@@ -267,6 +275,7 @@ export function Accounts({
         ) {
           return false;
         }
+        if (statusFilter === "sync_failed" && !account.model_sync_failure) return false;
         if (statusFilter === "sync_overdue" && !overdue.has(account.id)) return false;
         if (statusFilter === "multiplier" && (!account.enabled || account.multiplier_status === "known")) return false;
         if ((statusFilter === "multiplier_unknown" || statusFilter === "multiplier_stale") &&
@@ -721,22 +730,21 @@ export function Accounts({
       <section className="section">
         <header className="section-head">
           <span className="section-desc">
-            托管 {managed.length} 个 · 近 24h 成功 {managed.length - overdue.size} 个
+            托管 {managed.length} 个
+            {syncFailed > 0 && <>{" · "}
+              <button type="button" className="link-button text-warn" onClick={() => showProblem("sync_failed")}>
+                自动同步失败 {syncFailed}
+              </button>
+            </>}
             {overdue.size > 0 && <>{" · "}
-              <button type="button" className="link-button text-warn" onClick={() => {
-                setSearch("");
-                setGroupFilter("all");
-                setProtocolFilter("all");
-                setStatusFilter("sync_overdue");
-              }}>{overdue.size} 个未同步</button>
+              <button type="button" className="link-button text-warn" onClick={() => showProblem("sync_overdue")}>
+                近 24h 未成功 {overdue.size}
+              </button>
             </>}
             {multiplierIssues.length > 0 && <>{" · "}
-              <button type="button" className="link-button text-warn" onClick={() => {
-                setSearch("");
-                setGroupFilter("all");
-                setProtocolFilter("all");
-                setStatusFilter("multiplier");
-              }}>倍率异常 {multiplierIssues.length}</button>
+              <button type="button" className="link-button text-warn" onClick={() => showProblem("multiplier")}>
+                倍率异常 {multiplierIssues.length}
+              </button>
             </>}
           </span>
           <div className="section-actions">
@@ -840,6 +848,7 @@ export function Accounts({
                 <option value="disabled">已停用</option>
                 <option value="normal">仅正常账号</option>
                 <option value="backup">仅备用账号</option>
+                <option value="sync_failed">自动同步失败 ({syncFailed})</option>
                 <option value="sync_overdue">近 24 小时未同步成功</option>
                 <option value="multiplier">倍率异常 ({multiplierIssues.length})</option>
                 <option value="multiplier_unknown">倍率异常 · 已暂停</option>
@@ -967,7 +976,7 @@ export function Accounts({
                     <th>优先级</th>
                     <th>倍率</th>
                     <th>限制</th>
-                    <th>健康</th>
+                    <th title="按可用密钥和调度线路判断，模型目录同步单独显示">调度健康</th>
                     <th>状态</th>
                     <th />
                   </tr>
@@ -984,6 +993,7 @@ export function Accounts({
                       const level = accountIssueLevel(account, overdue.has(account.id));
                       const isDanger = level === "danger";
                       const isWarn = level === "warn";
+                      const sync = account.model_sync_failure;
                       const allReasons = account.enabled ? (account.issues?.reasons ?? []) : [];
                       const inlineReasons = allReasons.filter((r) => !REDUNDANT_ISSUE_REASONS.has(r));
                       const shownReasons = inlineReasons.slice(0, 2);
@@ -1021,7 +1031,7 @@ export function Accounts({
                             >
                               {account.name}
                             </span>
-                            {overdue.has(account.id) && (
+                            {!sync && overdue.has(account.id) && (
                               <Badge tone="warn" title="启用中的托管账号近 24 小时没有成功同步记录">
                                 {account.model_synced_at === null ? "暂无同步记录" : `上次同步 ${formatRelative(account.model_synced_at, now)}`}
                               </Badge>
@@ -1035,6 +1045,19 @@ export function Accounts({
                               </Badge>
                             )}
                           </div>
+                          {sync && (
+                            <div className="account-issue-tags">
+                              <button
+                                type="button"
+                                className="account-issue-tag is-clickable is-warn"
+                                title="查看同步详情与保留的模型目录"
+                                onClick={() => setSelecting(account)}
+                              >
+                                {modelSyncProblem(sync)}
+                              </button>
+                              <span className="text-faint">{modelSyncRetry(sync, now)}</span>
+                            </div>
+                          )}
                           {shownReasons.length > 0 && (
                             <div
                               className="account-issue-tags"
@@ -1256,12 +1279,12 @@ export function Accounts({
         onRefreshed={refresh}
       />
 
-      {modelDialogMounted && (
+      {selecting && (
         <Suspense fallback={null}>
           <ModelSelectionDialog
+            key={selecting.id}
             account={selecting}
             data={data}
-            open={selecting !== null}
             onClose={() => setSelecting(null)}
             onChanged={refresh}
           />

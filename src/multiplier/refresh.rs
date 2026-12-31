@@ -345,7 +345,7 @@ pub(crate) struct ProbeGate {
 
 pub(crate) struct ProbePermit {
     _global: tokio::sync::OwnedSemaphorePermit,
-    _site: tokio::sync::OwnedSemaphorePermit,
+    _sites: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl ProbeGate {
@@ -366,41 +366,51 @@ impl ProbeGate {
     }
 
     pub(crate) async fn acquire(&self, base_url: &str) -> ProbePermit {
-        let key = site_key(base_url);
-        let site_sem = {
-            let mut sites = crate::sync::lock(&self.per_site);
-            if sites.len() > 128 {
-                sites.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() == 0);
-            }
-            Arc::clone(
-                sites
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
-            )
-        };
-        let site_permit = site_sem
-            .acquire_owned()
-            .await
-            .expect("站点探测信号量不会被关闭");
-        let global_permit = Arc::clone(&self.global)
+        self.acquire_sites(vec![site_key(base_url)]).await
+    }
+
+    /// 模型与价格同步可能同时访问 API 与独立的管理站点。统一加锁顺序，
+    /// 同一来源只取一次许可，两站互为管理地址时也不会循环等待。
+    pub(crate) async fn acquire_catalog(&self, account: &Account) -> ProbePermit {
+        let mut keys = vec![site_key(&account.base_url)];
+        if let Some(url) = &account.management_url {
+            keys.push(site_key(url));
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        self.acquire_sites(keys).await
+    }
+
+    async fn acquire_sites(&self, keys: Vec<String>) -> ProbePermit {
+        let mut permits = Vec::with_capacity(keys.len());
+        for key in keys {
+            let site = {
+                let mut sites = crate::sync::lock(&self.per_site);
+                if sites.len() > 128 {
+                    sites.retain(|_, sem| {
+                        Arc::strong_count(sem) > 1 || sem.available_permits() == 0
+                    });
+                }
+                Arc::clone(
+                    sites
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))),
+                )
+            };
+            permits.push(
+                site.acquire_owned()
+                    .await
+                    .expect("站点探测信号量不会被关闭"),
+            );
+        }
+        let global = Arc::clone(&self.global)
             .acquire_owned()
             .await
             .expect("全局探测信号量不会被关闭");
         ProbePermit {
-            _global: global_permit,
-            _site: site_permit,
+            _global: global,
+            _sites: permits,
         }
-    }
-
-    /// 带排队超时的闸门获取：超时仅取消等待许可本身，绝不强杀已开始的会话续期或网络请求。
-    pub(crate) async fn acquire_timeout(
-        &self,
-        base_url: &str,
-        timeout: Duration,
-    ) -> Option<ProbePermit> {
-        tokio::time::timeout(timeout, self.acquire(base_url))
-            .await
-            .ok()
     }
 }
 
@@ -1100,6 +1110,44 @@ mod tests {
                 assert!(seen.insert(site_key(&acc.base_url)));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_gate_covers_both_origins_and_releases_cancelled_waiters() {
+        use tokio::time::timeout;
+
+        let gate = ProbeGate::new(2);
+        let on_demand = gate.with_shared_sites(2);
+        let mut a = account("a", MultiplierMode::Manual);
+        a.base_url = "https://a.example.com/v1".into();
+        let b = "https://b.example.com/api";
+        a.management_url = Some(b.into());
+        let deadline = Duration::from_secs(2);
+        let hold = gate.acquire(b).await;
+        // 先拿 A、等 B 时取消，必须把已经取得的 A 站许可一并归还。
+        assert!(
+            timeout(deadline, on_demand.acquire_catalog(&a))
+                .await
+                .is_err()
+        );
+        drop(timeout(deadline, gate.acquire(&a.base_url)).await.unwrap());
+        drop(hold);
+        let both = gate.acquire_catalog(&a).await;
+        assert!(timeout(deadline, on_demand.acquire(b)).await.is_err());
+        assert!(
+            timeout(deadline, on_demand.acquire(&a.base_url))
+                .await
+                .is_err()
+        );
+        drop(
+            timeout(deadline, gate.acquire("https://c.example.com"))
+                .await
+                .unwrap(),
+        );
+        drop(both);
+        // 仅路径、大小写和默认端口不同，不能自己等待自己。
+        a.management_url = Some("https://A.EXAMPLE.com:443/".into());
+        drop(timeout(deadline, gate.acquire_catalog(&a)).await.unwrap());
     }
 
     #[tokio::test]

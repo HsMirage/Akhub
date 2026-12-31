@@ -1271,3 +1271,78 @@ async fn mcp_disconnect_does_not_release_a_running_tools_slot() {
     assert_eq!(blocked.status(), 429);
     assert_eq!(ping().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn automatic_catalog_failure_is_visible_without_removing_models_or_exposing_secrets() {
+    let lab = Lab::new().await;
+    let up = FakeUpstream::spawn().await;
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let account: Value = lab
+        .admin(reqwest::Method::POST, "accounts")
+        .json(&json!({
+            "group_id": lab.hub.group_id, "name": "managed", "base_url": up.base_url,
+            "allow_private_network": true, "keys": [{"api_key":"catalog-fixture-secret"}],
+            "preferred_protocol":"openai_chat", "auto_sync":true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = account["id"].as_str().unwrap();
+    let sync = || {
+        lab.admin(reqwest::Method::POST, &format!("accounts/{id}/models/sync"))
+            .send()
+    };
+    let account_view = || {
+        lab.admin(reqwest::Method::GET, &format!("accounts/{id}"))
+            .send()
+    };
+    up.set_models(Some(json!({"data":[{"id":"keep-this-model"}]})));
+    assert_eq!(sync().await.unwrap().status(), 200);
+    let before: Value = account_view().await.unwrap().json().await.unwrap();
+    assert!(before["model_synced_at"].is_number());
+    up.set_models(Some(json!({"data":[]})));
+    lab.hub.state.model_sync.force(id);
+    akhub::app::tasks::spawn(&lab.hub.state);
+    let current = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row: Value = account_view().await.unwrap().json().await.unwrap();
+            if !row["model_sync_failure"].is_null() {
+                break row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("自动同步失败后仍只看到历史成功");
+    let failure = &current["model_sync_failure"];
+    assert_eq!(failure["code"], "empty_catalog");
+    assert_eq!(failure["consecutive_failures"], 1);
+    assert!(failure["retry_at"].as_i64().unwrap() > failure["failed_at"].as_i64().unwrap());
+    assert_eq!(current["model_synced_at"], before["model_synced_at"]);
+    assert_eq!(current["multiplier_status"], "known");
+    let seen = lab.call(token, "akhub_accounts", json!({})).await;
+    assert!(!seen.to_string().contains("catalog-fixture-secret"));
+    assert!(!seen.to_string().contains(&up.base_url));
+    let row = &seen["result"]["structuredContent"]["items"][0];
+    assert_eq!(row["auto_sync"], true);
+    assert_eq!(row["model_synced_at"], before["model_synced_at"]);
+    assert_eq!(&row["model_sync_failure"], failure);
+    let models = lab.call(token, "akhub_models", json!({})).await;
+    assert_eq!(
+        models["result"]["structuredContent"]["items"][0]["model"],
+        "keep-this-model"
+    );
+
+    up.set_models(Some(json!({"data":[{"id":"new-model"}]})));
+    assert_eq!(sync().await.unwrap().status(), 200);
+    let recovered: Value = account_view().await.unwrap().json().await.unwrap();
+    assert!(recovered["model_sync_failure"].is_null());
+    let data = lab.call(token, "akhub_accounts", json!({})).await;
+    assert!(data["result"]["structuredContent"]["items"][0]["model_sync_failure"].is_null());
+}

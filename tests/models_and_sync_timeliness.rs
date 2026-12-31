@@ -603,3 +603,164 @@ async fn delayed_catalog_cannot_overwrite_a_rotated_credential() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn single_and_bulk_sync_serialize_catalog_fetches_per_origin_and_recheck_the_source() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (hub, client) = spawn_admin().await;
+    let visits = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new().route(
+        "/v1/models",
+        get({
+            let visits = visits.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let count = visits.fetch_add(1, Ordering::SeqCst);
+                let release = release.clone();
+                entered.notify_one();
+                async move {
+                    if count == 0 {
+                        release.notified().await;
+                    }
+                    Json(json!({"data":[{"id":"same-site"}]}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let first = create_account(&hub, &client, &origin, "managed", json!({"auto_sync":true})).await;
+    let second = create_account(&hub, &client, &origin, "manual", json!({})).await;
+    let other = FakeUpstream::spawn().await;
+    other.set_models(Some(json!({"data":[{"id":"other-site"}]})));
+    let outside = create_account(&hub, &client, &other.base_url, "other", json!({})).await;
+    let run = |path: String| {
+        let request = client
+            .post(format!("{}/admin/api/accounts/{path}", hub.base_url))
+            .header("x-akhub-csrf", "1")
+            .header("x-akhub-config-version", "*");
+        tokio::spawn(async move { request.send().await.unwrap() })
+    };
+    // 批量同步先占住同站点的许可，另一个站点不应被它阻塞。
+    let batch = run("sync-models".into());
+    tokio::time::timeout(Duration::from_secs(4), entered.notified())
+        .await
+        .unwrap();
+    let manual = run(format!("{second}/models/refresh"));
+    let separate = run(format!("{outside}/models/refresh"));
+    let response = tokio::time::timeout(Duration::from_secs(4), separate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), entered.notified())
+            .await
+            .is_err(),
+        "同站点的手动获取与批量同步发生重叠"
+    );
+    // 等待时切换了第二个账号的地址和凭据，不能把新凭据发往旧地址。
+    patch_account(
+        &hub,
+        &client,
+        &second,
+        json!({"base_url":other.base_url,"keys":[{"api_key":"new-fixture"}]}),
+    )
+    .await;
+    release.notify_one();
+    let batch_response = tokio::time::timeout(Duration::from_secs(5), batch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch_response.status(), 200);
+    let manual_response = tokio::time::timeout(Duration::from_secs(5), manual)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(manual_response.status().as_u16(), 409 | 502));
+    assert_eq!(visits.load(Ordering::SeqCst), 1);
+    assert!(
+        hub.state
+            .store
+            .account(&first)
+            .await
+            .unwrap()
+            .unwrap()
+            .model_synced_at
+            .is_some()
+    );
+    assert!(
+        hub.state
+            .store
+            .list_account_models(&second)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn enabling_an_existing_key_retries_a_managed_catalog_without_waiting_for_backoff() {
+    let (hub, client) = spawn_admin().await;
+    let upstream = FakeUpstream::spawn().await;
+    upstream.set_models(Some(json!({"data":[{"id":"available"}]})));
+    let id = create_account(
+        &hub,
+        &client,
+        &upstream.base_url,
+        "recovery",
+        json!({
+            "auto_sync":true, "keys":[{"api_key":"assignment-fixture","enabled":false}]
+        }),
+    )
+    .await;
+    let read = || {
+        client
+            .get(format!("{}/admin/api/accounts/{id}", hub.base_url))
+            .send()
+    };
+    let key = hub
+        .state
+        .store
+        .list_account_key_rows(&id)
+        .await
+        .unwrap()
+        .remove(0);
+    akhub::app::tasks::spawn(&hub.state);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let state: Value = read().await.unwrap().json().await.unwrap();
+            if state["model_sync_failure"]["code"] == "no_key" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("缺少可用密钥应在首次自动同步后显示");
+    patch_account(
+        &hub,
+        &client,
+        &id,
+        json!({"keys":[{"id":key.id,"enabled":true}]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let state: Value = read().await.unwrap().json().await.unwrap();
+            if state["model_synced_at"].is_number() {
+                assert!(state["model_sync_failure"].is_null());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("重新启用同一把密钥也应立即唤醒目录同步");
+    assert_eq!(list_openai_models(&hub).await, vec!["available"]);
+}

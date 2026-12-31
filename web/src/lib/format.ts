@@ -1,12 +1,37 @@
 /** 展示层的格式化工具。只做显示，不参与任何判定逻辑。 */
-import type { Account, AccountKeyHealth, AttemptRecord, Limits, RequestRecord } from "./types";
+import type { Account, AccountKeyHealth, AttemptRecord, Limits, ModelSyncFailure, RequestRecord } from "./types";
 
 /** 可用的账号也可能有个别密钥需要处理。侧栏和列表共用同一筛选条件。 */
-export function accountNeedsAttention(a: Pick<Account, "enabled" | "multiplier_status"> & {
+export function accountNeedsAttention(a: Pick<Account, "enabled" | "multiplier_status" | "auto_sync" | "model_sync_failure"> & {
   health: { status: string; keys: Pick<AccountKeyHealth, "enabled" | "status">[] };
 }) {
   return a.enabled && (a.health.status !== "active" || a.multiplier_status !== "known" ||
+    (a.auto_sync && a.model_sync_failure !== null) ||
     a.health.keys.some((k) => k.enabled && k.status !== "active"));
+}
+
+/** 目录同步和报价是独立操作。目录异常不会使已有模型自动下架。 */
+export function modelSyncProblem(issue: ModelSyncFailure): string {
+  switch (issue.code) {
+    case "empty_catalog": return "上游目录为空";
+    case "no_key": return "目录缺少可用密钥";
+    case "invalid_config": return "目录连接配置异常";
+    case "invalid_response": return "目录响应无效";
+    case "transport": return "目录连接失败";
+    case "upstream_http":
+      if (issue.upstream_status === 401 || issue.upstream_status === 403) {
+        return `目录访问被拒 (${issue.upstream_status})`;
+      }
+      if (issue.upstream_status === 429) return "目录请求受限 (429)";
+      return `目录接口错误 (${issue.upstream_status})`;
+    default: return "模型自动同步失败";
+  }
+}
+
+export function modelSyncRetry(issue: ModelSyncFailure, nowMs: number): string {
+  const seconds = issue.retry_at - nowMs / 1000;
+  if (seconds <= 0) return "等待重试";
+  return seconds < 60 ? "预计 1 分钟内重试" : `预计 ${Math.ceil(seconds / 60)} 分钟后重试`;
 }
 
 /** 仅解释计费接口的固定拒绝码，不能把所有 403 都判成密钥失效。 */

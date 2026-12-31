@@ -217,7 +217,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<GroupPage>(
             "akhub_accounts",
-            "查看指定分组的账号、主备、优先级、密钥异常数量、倍率状态和已确认的计费拒绝码。",
+            "查看指定分组的账号、主备、优先级、密钥异常、倍率状态、计费拒绝码、托管目录同步失败及预计重试时间。",
             true,
             false,
         ),
@@ -539,6 +539,9 @@ impl Handler {
                     "effective_multiplier": eff.status.is_usable().then_some(eff.value),
                     "stale_seconds": eff.stale_for,
                     "automatic": a.multiplier_mode.is_automatic(),
+                    "auto_sync": a.auto_sync,
+                    "model_synced_at": a.model_synced_at,
+                    "model_sync_failure": self.state.model_sync.catalog_failure(a),
                 })
             },
         )

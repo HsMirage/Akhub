@@ -369,9 +369,8 @@ impl Coordinator {
             };
             // 仅对闸门排队等待加超时：拿到许可后不强杀正在进行的 Sub2API refresh_token 轮换，
             // 各底层 HTTP 请求均自带 reqwest timeout，保证轮换结果与 PendingRotation 完整落库后再释放槽位。
-            let Some(permit) = gate
-                .acquire_timeout(account.management_url(), SYNC_TASK_HARD_TIMEOUT)
-                .await
+            let Ok(permit) =
+                tokio::time::timeout(SYNC_TASK_HARD_TIMEOUT, gate.acquire_catalog(&account)).await
             else {
                 tracing::warn!(
                     account = %account.name,
@@ -384,7 +383,9 @@ impl Coordinator {
             // 拿到站点许可后复查账号状态与站点地址，避免等待期间被禁用或换址后仍探测旧地址。
             let account = match state.store.account(&account_id).await {
                 Ok(Some(fresh))
-                    if fresh.enabled && fresh.management_url() == account.management_url() =>
+                    if fresh.enabled
+                        && fresh.base_url == account.base_url
+                        && fresh.management_url() == account.management_url() =>
                 {
                     fresh
                 }
