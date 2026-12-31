@@ -2,6 +2,7 @@
 export const ROUTES = [
   "overview",
   "profit",
+  "earnings",
   "groups",
   "accounts",
   "targets",
@@ -25,6 +26,11 @@ export const ROUTE_META: Record<
     title: "盈利总览",
     subtitle: "",
     keywords: "盈利 余额 亏本 倒挂 漏定价 薄利 风控 体检 充值",
+  },
+  earnings: {
+    title: "每日收支",
+    subtitle: "",
+    keywords: "每日 收支 日报 分组 模型 营收 销售额 上游成本 利润 毛利 亏损 Sub2API",
   },
   groups: {
     title: "分组",

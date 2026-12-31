@@ -2,6 +2,7 @@
 
 pub mod config;
 mod cost_days;
+pub(crate) mod earnings;
 pub mod store;
 pub(crate) mod traffic;
 

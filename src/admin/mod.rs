@@ -1,5 +1,6 @@
 //! 管理后台 REST API 与会话（§7.4）。
 
+mod earnings;
 mod mcp;
 pub mod resources;
 pub mod system;
@@ -263,6 +264,8 @@ pub fn router() -> Router<SharedState> {
         .merge(mcp::router())
         .route("/admin/api/overview", get(r::overview))
         .route("/admin/api/profit-audit", get(r::profit_audit))
+        .route("/admin/api/daily-earnings", get(earnings::daily))
+        .route("/admin/api/daily-earnings/models", get(earnings::models))
         .route("/admin/api/balances/refresh", post(r::refresh_balances))
         .route(
             "/admin/api/accounts/{id}/refresh-balance",

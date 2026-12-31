@@ -104,6 +104,15 @@ async fn set_model_quote(
         output_per_mtok: Some(Multiplier::parse(output).unwrap()),
         ..ModelPriceQuote::default()
     };
+    save_quote(akhub, account_id, upstream_model, quote).await;
+}
+
+async fn save_quote(
+    akhub: &common::Akhub,
+    account_id: &str,
+    upstream_model: &str,
+    quote: ModelPriceQuote,
+) {
     let row = AccountModelRow {
         upstream_model: upstream_model.into(),
         public_name: upstream_model.into(),
@@ -111,7 +120,7 @@ async fn set_model_quote(
         excluded: false,
         missing: false,
         discovered_at: akhub::storage::now_unix(),
-        upstream_call_price: None,
+        upstream_call_price: quote.call_price,
         manual_call_price: None,
         manual_token_prices: Default::default(),
         media_capabilities: None,
@@ -329,4 +338,282 @@ async fn account_models_and_targets_expose_official_prices() {
     assert_eq!(tgt["official_matched_model"], "deepseek-v4.1-flash");
     assert_eq!(tgt["official_input_price"], "0.2778");
     assert_eq!(tgt["official_output_price"], "1.1111");
+}
+
+#[tokio::test]
+async fn daily_earnings_uses_sub2api_debits_and_freezes_prices_at_dispatch() {
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use std::collections::HashMap;
+
+    let (hub, admin) = spawn_admin_hub().await;
+    let url = format!("{}/admin/api/daily-earnings", hub.base_url);
+    let date = "2026-01-02";
+    let day = format!("{url}?date={date}");
+    let model_url = format!("{url}/models?date={date}&group_id=7");
+    for path in [&day, &model_url] {
+        assert_eq!(reqwest::get(path).await.unwrap().status(), 401);
+    }
+    for query in [
+        "?date=2026-02-29",
+        "?date=9999-01-01",
+        "/models?date=2026-01-02&group_id=0",
+    ] {
+        assert_eq!(
+            admin
+                .get(format!("{url}{query}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+
+    let read = |url: &str| {
+        let req = admin.get(url);
+        async move {
+            let res = req.send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            res.json::<Value>().await.unwrap()
+        }
+    };
+    let no_token = read(&day).await;
+    assert!(
+        no_token["sales_error"]
+            .as_str()
+            .unwrap()
+            .contains("管理员令牌")
+    );
+
+    let mock = Router::new().route(
+        "/api/v1/admin/dashboard/{kind}",
+        get(
+            |axum::extract::Path(kind): axum::extract::Path<String>,
+             headers: HeaderMap,
+             Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(headers["x-api-key"], "test-dashboard-key");
+                assert_eq!(q["timezone"], "Asia/Shanghai");
+                assert_eq!(q["start_date"], q["end_date"]);
+                let mut data = json!({"start_date":q["start_date"],"end_date":q["end_date"]});
+                if q["start_date"] == "2026-01-04" {
+                    return Json(json!({"code":0,"data":{"groups":[], "start_date":"2026-01-03", "end_date":"2026-01-03"}}));
+                }
+                if q["start_date"] == "2026-01-05" {
+                    data["groups"] = Value::Null;
+                    return Json(json!({"code":0, "data":data}));
+                }
+                if kind == "groups" {
+                    assert!(!q.contains_key("group_id"));
+                    data["groups"] = json!([{"group_id":7, "group_name":"主力", "requests":2,
+                    "cost":10.0, "actual_cost":1.25, "account_cost":99.0}]);
+                } else {
+                    assert_eq!(kind, "models");
+                    assert_eq!(q["group_id"], "7");
+                    assert_eq!(q["model_source"], "upstream");
+                    data["models"] = json!([{"model":"demo","requests":2,"actual_cost":1.25}]);
+                }
+                Json(json!({"code":0, "data":data}))
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let cfg = downstream::Config {
+        base_url: format!("http://{addr}/v1/"),
+        allow_private_network: true,
+        ..Default::default()
+    };
+    downstream::save_config(
+        &hub.state.store,
+        &hub.state.cipher,
+        &cfg,
+        Some(Some("test-dashboard-key")),
+    )
+    .await
+    .unwrap();
+
+    let up = FakeUpstream::spawn().await;
+    let wired = wire_target(
+        &hub,
+        TargetSpec::new(
+            "测试账号",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "demo",
+            "demo",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.5"),
+    )
+    .await;
+    set_model_quote(&hub, &wired.account_id, "demo", "2", "8").await;
+    let mut ids = Vec::new();
+    for stream in [false, true] {
+        if stream {
+            up.script([common::Behavior::RawSse(vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n".into(),
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n".into(),
+                "data: [DONE]\n\n".into()
+            ])]);
+        }
+        let res = common::chat(
+            &hub,
+            json!({"model":"demo","stream":stream,
+            "messages":[{"role":"user","content":"test"}]}),
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+        ids.push(
+            res.headers()["x-akhub-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        );
+        let _ = res.bytes().await.unwrap();
+    }
+    hub.state.recorder.flush().await;
+    set_model_quote(&hub, &wired.account_id, "demo", "20", "80").await;
+    let start = time::macros::datetime!(2026-01-01 16:00 UTC).unix_timestamp();
+    let store = &hub.state.store;
+    for (id, ts) in ids.iter().zip([start, start + 86399]) {
+        sqlx::query("UPDATE request_records SET started_at = ? WHERE request_id = ?")
+            .bind(ts)
+            .bind(id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    let report = read(&day).await;
+    assert_eq!(report["sales_error"], Value::Null, "{report}");
+    assert_eq!(report["groups"][0]["actual_cost"], 1.25);
+    assert!(report["groups"][0].get("account_cost").is_none());
+    assert!(!report.to_string().contains("test-dashboard-key"));
+    assert_eq!(
+        report["costs"],
+        json!([{"group_id":null,"group_name":"主力","model":"demo",
+        "requests":2,"priced":2,"reference":0,"cost_nanos":36000}])
+    );
+    let models = read(&model_url).await;
+    assert_eq!(models[0]["actual_cost"], 1.25);
+    let wrong_day = read(&format!("{url}?date=2026-01-04")).await;
+    assert!(wrong_day["sales_error"].is_string());
+    let empty = read(&format!("{url}?date=2026-01-05")).await;
+    assert!(empty["sales_error"].is_null());
+    assert_eq!(empty["groups"], json!([]));
+    for adjacent in ["2026-01-01", "2026-01-03"] {
+        assert_eq!(
+            read(&format!("{url}?date={adjacent}")).await["costs"],
+            json!([])
+        );
+    }
+
+    // 同一 ID 覆写应清掉旧快照。无历史报价时，当前单价估算单独标记。
+    let mut old = store.list_request_records(1, 0).await.unwrap().remove(0);
+    old.request_id = ids[0].clone();
+    old.started_at = start;
+    store.insert_request_records(&[old.clone()]).await.unwrap();
+    let revalued = read(&day).await;
+    assert_eq!(revalued["costs"][0]["reference"], 1);
+    assert_eq!(revalued["costs"][0]["cost_nanos"], 198000);
+    old.error_code = Some("client_gone".into());
+    store.insert_request_records(&[old]).await.unwrap();
+    assert_eq!(read(&day).await["costs"][0]["requests"], 1);
+    store
+        .prune_request_records(start + 86400, 10)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_costs")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn earnings_counts_images_and_video_seconds_at_the_chosen_tier() {
+    let (hub, _) = spawn_admin_hub().await;
+    let up = FakeUpstream::spawn().await;
+    let price = |s: &str| Multiplier::parse(s).unwrap();
+    let target = wire_target(
+        &hub,
+        TargetSpec::new(
+            "媒体账号",
+            &up.base_url,
+            Protocol::OpenAiChat,
+            "media-primary",
+            "media",
+            10,
+        )
+        .multiplier(MultiplierMode::Manual, "0.5"),
+    )
+    .await;
+    let send = |mut body: Value| {
+        body["model"] = json!("media");
+        body["messages"] = json!([{"role":"user", "content":"test"}]);
+        common::chat(&hub, body)
+    };
+
+    // 按张或按秒均按中转站记账单位，不能误用 Token 的人民币换汇规则。
+    save_quote(
+        &hub,
+        &target.account_id,
+        "media",
+        ModelPriceQuote {
+            currency: Some("CNY".into()),
+            billing_mode: PriceBillingMode::Image,
+            call_price: Some(price("0.1")),
+            call_price_tiers: [("2k".into(), price("0.25"))].into_iter().collect(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(send(json!({"n":3, "resolution":"2k"})).await.status(), 200);
+    save_quote(
+        &hub,
+        &target.account_id,
+        "media",
+        ModelPriceQuote {
+            currency: Some("CNY".into()),
+            billing_mode: PriceBillingMode::Video,
+            video_per_sec: Some(price("0.1")),
+            video_price_tiers: [("1080p".into(), price("0.5"))].into_iter().collect(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        send(json!({"resolution":"1080p","seconds":"5"}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(send(json!({"resolution":"1080p"})).await.status(), 200);
+    save_quote(
+        &hub,
+        &target.account_id,
+        "media",
+        ModelPriceQuote {
+            currency: Some("CNY".into()),
+            billing_mode: PriceBillingMode::Token,
+            input_per_mtok: Some(price("14.4")),
+            output_per_mtok: Some(price("57.6")),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(send(json!({})).await.status(), 200);
+    hub.state.recorder.flush().await;
+    let values: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT cost_nanos FROM request_costs WHERE requested_alias = 'media' ORDER BY cost_nanos",
+    )
+    .fetch_all(hub.state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        values,
+        [None, Some(18_000), Some(375_000_000), Some(1_250_000_000)]
+    );
 }

@@ -395,6 +395,7 @@ pub struct Forward {
     /// 可选的原始请求体（目前用于 multipart 图片编辑）。
     pub raw: Option<RawBody>,
     pub logical_model: String,
+    pub requested_alias: Option<String>,
     pub request_bytes: usize,
     pub started_at: Instant,
     /// 请求进入网关时的 Unix 秒，用于请求记录按真实开始时间归档。
@@ -4541,6 +4542,20 @@ impl Walk<'_> {
                 .or(self.telemetry.effective_call_price),
             cheapest_call_price: self.telemetry.cheapest_call_price,
             dearest_call_price: self.telemetry.dearest_call_price,
+            cost_quote: candidate
+                .filter(|_| {
+                    status.is_success() && error_code.is_none() && !forward.logical_model.is_empty()
+                })
+                .map(|c| {
+                    Box::new(crate::earnings::CostQuote::capture(
+                        &forward.group.group,
+                        forward.state.runtime.downstream.view().snapshot(),
+                        c,
+                        &self.pricing_hint,
+                        &forward.body,
+                        forward.requested_alias.clone(),
+                    ))
+                }),
             attempts: self.telemetry.attempts,
             queued_ms: self.telemetry.queued.as_millis() as i64,
             sticky_hit: self.telemetry.sticky_hit,
@@ -8094,6 +8109,7 @@ impl Drop for PreWalkRecordGuard {
             effective_call_price: None,
             cheapest_call_price: None,
             dearest_call_price: None,
+            cost_quote: None,
             attempts: 0,
             queued_ms: 0,
             sticky_hit: false,

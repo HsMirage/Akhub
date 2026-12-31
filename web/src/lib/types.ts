@@ -1626,3 +1626,36 @@ export interface ProfitAuditReport {
   account_balances: AccountBalanceSnapshot[];
   items: ProfitAuditFinding[];
 }
+
+export interface GroupSales {
+  group_id: number;
+  group_name: string;
+  requests: number;
+  actual_cost: number;
+  deleted: boolean;
+}
+
+export interface ModelSales {
+  model: string;
+  requests: number;
+  actual_cost: number;
+}
+
+export interface ModelCost {
+  group_id: number | null;
+  group_name: string;
+  model: string;
+  requests: number;
+  priced: number;
+  reference: number;
+  cost_nanos: number;
+}
+
+export interface DailyReport {
+  date: string;
+  generated_at: number;
+  retention_days: number;
+  groups: GroupSales[];
+  sales_error: string | null;
+  costs: ModelCost[];
+}

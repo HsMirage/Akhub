@@ -306,6 +306,16 @@ CREATE TABLE IF NOT EXISTS request_records (
     effort_retries   INTEGER NOT NULL DEFAULT 0
 );
 
+-- 准入时锁定报价，流式请求结束后按最终用量结算。金额为空表示这一笔缺价或缺用量。
+-- 跟随请求的覆盖、清理一起删除，不保存请求内容。
+CREATE TABLE IF NOT EXISTS request_costs (
+    request_id TEXT PRIMARY KEY REFERENCES request_records(request_id) ON DELETE CASCADE,
+    downstream_group_id INTEGER,
+    group_name TEXT NOT NULL,
+    requested_alias TEXT,
+    cost_nanos INTEGER
+) WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS idx_records_started ON request_records(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_records_group ON request_records(group_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_records_account_started ON request_records(account_id, started_at DESC);

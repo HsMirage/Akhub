@@ -167,6 +167,7 @@ pub(crate) mod tests {
             effective_call_price: None,
             cheapest_call_price: None,
             dearest_call_price: None,
+            cost_quote: None,
             attempts: 1,
             first_token_ms: None,
             input_tokens: None,

@@ -41,7 +41,7 @@ pub const SETTINGS_KEY: &str = "downstream_pricing";
 /// `app_settings` 中已密封的下游管理员令牌键（与本机主密钥绑定，不随备份导出）。
 pub const TOKEN_KEY: &str = "downstream_pricing_token";
 
-/// 下游广场响应体上限（8 MiB）。
+/// 下游接口响应体上限（8 MiB）。
 const MAX_DOWNSTREAM_BODY: usize = 8 * 1024 * 1024;
 /// 拉取超时（秒）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -2350,19 +2350,35 @@ pub async fn fetch_downstream_groups(
     cfg: &Config,
     admin_token: Option<&str>,
 ) -> Result<Vec<DownstreamGroup>> {
-    let base = cfg.base_url.trim().trim_end_matches('/');
-    let base = base
-        .strip_suffix("/v1")
-        .unwrap_or(base)
-        .trim_end_matches('/');
     let token = admin_token.map(str::trim).filter(|s| !s.is_empty());
-    ensure_transport_safe_for_token(cfg, token.is_some())?;
     let path = if token.is_some() {
         "api/v1/admin/model-plaza"
     } else {
         "api/v1/model-plaza"
     };
-    let url = reqwest::Url::parse(&format!("{base}/{path}")).context("下游 Sub2API 地址非法")?;
+    let bytes = fetch_sub2api(client, cfg, token, path, &[]).await?;
+    parse_sub2api_downstream_plaza(&bytes)
+}
+
+/// 只允许代码指定路径。模型广场和经营报表共用令牌来源、传输限制、鉴权与响应上限。
+pub(crate) async fn fetch_sub2api(
+    client: &UpstreamClient,
+    cfg: &Config,
+    token: Option<&str>,
+    path: &'static str,
+    query: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    ensure_transport_safe_for_token(cfg, token.is_some())?;
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1")
+        .unwrap_or(base)
+        .trim_end_matches('/');
+    let mut url =
+        reqwest::Url::parse(&format!("{base}/{path}")).context("下游 Sub2API 地址非法")?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
     url_guard::assert_resolvable(&url, cfg.allow_private_network).await?;
 
     let auth_modes: Vec<Option<bool>> = match token {
@@ -2392,31 +2408,30 @@ pub async fn fetch_downstream_groups(
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("{}", crate::security::redact::text(&e.to_string())))
-            .context("请求下游 Sub2API 模型广场失败")?;
+            .context("请求下游 Sub2API 失败")?;
         let status = resp.status();
         if matches!(status.as_u16(), 401 | 403) && idx + 1 < auth_modes.len() {
             last_err = Some(anyhow::anyhow!("下游 Sub2API 返回 HTTP {status}"));
             continue;
         }
         if !status.is_success() {
-            bail!("下游 Sub2API 模型广场返回 HTTP {status}");
+            bail!("下游 Sub2API 返回 HTTP {status}");
         }
         if let Some(len) = resp.content_length()
             && len as usize > MAX_DOWNSTREAM_BODY
         {
-            bail!("下游 Sub2API 模型广场响应体超过上限");
+            bail!("下游 Sub2API 响应体超过上限");
         }
-        let bytes = read_body_capped(resp, MAX_DOWNSTREAM_BODY).await?;
-        return parse_sub2api_downstream_plaza(&bytes);
+        return read_body_capped(resp, MAX_DOWNSTREAM_BODY).await;
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("请求下游 Sub2API 模型广场失败")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("请求下游 Sub2API 失败")))
 }
 
 async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.context("读取下游 Sub2API 响应流失败")? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("下游 Sub2API 模型广场响应体超过上限");
+            bail!("下游 Sub2API 响应体超过上限");
         }
         buf.extend_from_slice(&chunk);
     }

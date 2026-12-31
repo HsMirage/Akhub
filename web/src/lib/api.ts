@@ -11,6 +11,8 @@ import type {
   CalibrationRecord,
   CalibrationResult,
   CostView,
+  DailyReport,
+  ModelSales,
   DeleteAccountResult,
   DispatchTarget,
   DownstreamPricing,
@@ -642,6 +644,14 @@ export const api = {
   updateDownstreamPricing: (values: DownstreamPricingPatch) =>
     put<DownstreamPricing>("/downstream-pricing", values),
   refreshDownstreamPricing: () => post<DownstreamPricing>("/downstream-pricing/refresh"),
+  dailyEarnings: (date: string, signal: AbortSignal) =>
+    request<DailyReport>(`/daily-earnings?${new URLSearchParams({ date })}`, { signal }),
+  modelSales: (date: string, group: number, signal: AbortSignal) =>
+    request<ModelSales[]>(
+      `/daily-earnings/models?${new URLSearchParams({ date, group_id: String(group) })}`,
+      { signal },
+    ),
+
   /** 盈利总览体检（仅统计已启用且已分配分组的账号）。 */
   profitAudit: (thinMarginPct?: number, balanceThresholdUsd?: number) => {
     const params = new URLSearchParams();

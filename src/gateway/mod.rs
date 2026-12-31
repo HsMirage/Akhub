@@ -797,13 +797,14 @@ async fn handle_with_meta(
 
     // 下游可以用别名请求同一个逻辑模型；记录、成本与粘性统一落到主名，
     // 避免同一模型因为入口名字不同被拆成多份（§16.4 修订）。
-    let logical_model = if model_less {
-        String::new()
+    // 日报按 Sub2API 发来的名字核算，单独保留它用过的别名，不改变调度和粘性的主名。
+    let (logical_model, requested_alias) = if model_less {
+        (String::new(), None)
+    } else if let Some(model) = group.find_model(&requested_model) {
+        let alias = (model.model.name != requested_model).then_some(requested_model);
+        (model.model.name.clone(), alias)
     } else {
-        group
-            .find_model(&requested_model)
-            .map(|model| model.model.name.clone())
-            .unwrap_or(requested_model)
+        (requested_model, None)
     };
 
     // Anthropic Message Batches 单次请求只能发往同一个上游账号：校验所有项的
@@ -1030,6 +1031,7 @@ async fn handle_with_meta(
         body: std::sync::Arc::new(body),
         raw,
         logical_model,
+        requested_alias,
         request_bytes,
         started_at,
         started_unix,

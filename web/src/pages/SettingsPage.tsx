@@ -1097,7 +1097,7 @@ export function Settings({
 
             <Field
               label="管理员令牌（可选）"
-              hint="填写后覆盖专属分组，加密保存且不进备份。"
+              hint="每日收支需要有统计读取权限的令牌。也用于同步专属分组，加密保存且不进备份。"
             >
               {(id) => (
                 <div className="row" style={{ gap: 8 }}>

@@ -4,6 +4,7 @@ import { useData, useNow, useRoute, useTheme } from "./lib/store";
 import { ROUTES, ROUTE_META, type Route } from "./routes";
 import { Button, Modal, Skeleton, ToastProvider, useToast } from "./components/ui";
 import {
+  IconBarChart,
   IconBook,
   IconGauge,
   IconKey,
@@ -28,6 +29,7 @@ import { Overview } from "./pages/Overview";
 // 除首屏 Overview / Gate 外，其余页面与重型弹层按需代码分割，
 // 并在侧边栏悬停/聚焦时预加载，兼顾首屏下载体积与切页零卡顿。
 const PAGE_LOADERS: Partial<Record<Route, () => Promise<unknown>>> = {
+  earnings: () => import("./pages/DailyEarnings"),
   profit: () => import("./pages/ProfitOverview"),
   groups: () => import("./pages/Groups"),
   accounts: () => import("./pages/Accounts"),
@@ -37,6 +39,7 @@ const PAGE_LOADERS: Partial<Record<Route, () => Promise<unknown>>> = {
   settings: () => import("./pages/SettingsPage"),
 };
 
+const DailyEarnings = lazy(() => import("./pages/DailyEarnings"));
 const ProfitOverview = lazy(() =>
   import("./pages/ProfitOverview").then((m) => ({ default: m.ProfitOverview })),
 );
@@ -182,6 +185,7 @@ const NAV_GROUPS: {
     items: [
       { route: "overview", icon: <IconGauge /> },
       { route: "profit", icon: <IconShield /> },
+      { route: "earnings", icon: <IconBarChart /> },
       { route: "targets", icon: <IconRoute /> },
       { route: "requests", icon: <IconList /> },
       { route: "cost", icon: <IconLayers /> },
@@ -563,6 +567,9 @@ function Console({
               <Suspense fallback={<Skeleton rows={4} />}>
                 {route === "overview" && (
                   <Overview data={data} navigate={navigate} />
+                )}
+                {route === "earnings" && (
+                  <DailyEarnings refreshTick={refreshTick} />
                 )}
                 {route === "profit" && (
                   <ProfitOverview
