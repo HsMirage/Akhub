@@ -8,7 +8,8 @@ export async function setupAdmin(page, directory) {
   await page.locator('input[name="setup_token"]').fill(token.trim());
   await page.getByLabel("密码", { exact: true }).fill("review-only-password-123");
   await page.getByRole("button", { name: "创建管理员", exact: true }).click();
-  await page.locator(".nav-item").first().waitFor();
+  // 手机上首次进入后台时，侧栏尚未展开。
+  await page.getByRole("main").locator(".topbar").waitFor();
 }
 
 // 独立于被测页面的配置写入，模拟另一位管理员。每次读取当前版本，避免使用通配符覆盖配置。

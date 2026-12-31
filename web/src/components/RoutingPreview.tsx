@@ -24,8 +24,19 @@ function History({ traffic, accounts }: {
   const [accountsOpen, setAccountsOpen] = useState(false);
   if (!traffic) return null;
   const { summary: s, cache_price: price } = traffic;
+  const limit = traffic.capped && "仅统计最近两万条。";
+  if (!traffic.requests) {
+    return <p className="settings-note" role="status">这段时间没有请求记录，可扩大时间范围。</p>;
+  }
+  if (!traffic.dispatched) {
+    return <p className="settings-note" role="status">
+      有 {traffic.requests.toLocaleString()} 条记录，未参与调度。请在请求记录中区分投递前拒绝和直连查询。{limit}
+    </p>;
+  }
   if (!s.final_success) {
-    return <p className="settings-note">这段时间内没有可比较的成功调度。可扩大时间范围。{traffic.capped && "仅统计最近两万条。"}</p>;
+    return <div className="callout callout-warn" role="status">
+      {traffic.dispatched.toLocaleString()} 次调度均未记录成功结果。请先在请求记录中检查线路报错或客户端断开，再比较权重。{limit}
+    </div>;
   }
   const rows = traffic.accounts.filter((a) => a.final_success > 0)
     .sort((a, b) => b.final_success - a.final_success);
@@ -33,7 +44,7 @@ function History({ traffic, accounts }: {
     <section className="traffic-history" aria-label="历史缓存与输出">
       <div className="traffic-heading">
         <strong>缓存与输出</strong>
-        <span>{s.final_success.toLocaleString()} 次成功{traffic.capped && " · 仅最近两万条"}</span>
+        <span>{traffic.dispatched.toLocaleString()} 次调度 · {s.final_success.toLocaleString()} 次成功{traffic.capped && " · 仅最近两万条"}</span>
       </div>
       <dl className="traffic-readings">
         <div><dt>缓存读占比</dt><dd>{measured(s.cache_hit)}</dd><small>{s.cache_samples} 次上报</small></div>

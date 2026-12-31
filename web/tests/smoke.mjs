@@ -208,6 +208,31 @@ try {
     await history.locator(".traffic-table").waitFor();
   }
   await history.locator("summary").click();
+  assert.match(await history.locator(".traffic-heading").innerText(), /次调度 · .*次成功/);
+  const trafficUrl = "**/groups/*/traffic?*";
+  const noSuccess = async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const minutes = new URL(route.request().url()).searchParams.get("minutes");
+    const requests = minutes === "360" ? 0 : 8;
+    const dispatched = minutes === "60" ? 8 : 0;
+    await route.fulfill({ response, json: {
+      ...data, requests, dispatched, accounts: [], cache_price: null,
+      summary: { ...data.summary, final_success: 0 },
+    } });
+  };
+  await page.route(trafficUrl, noSuccess);
+  for (const [value, text] of [["360", "没有请求记录"], ["1440", "8 条记录，未参与调度"], ["60", "8 次调度均未记录成功结果"]]) {
+    await range.selectOption(value);
+    await groupEdit.getByRole("status").filter({ hasText: text }).waitFor();
+    assert.equal(await history.count(), 0, "没有成功样本时不应保留上个时间范围的缓存和速度");
+  }
+  await page.unroute(trafficUrl, noSuccess);
+  await range.selectOption("360");
+  await history.waitFor();
+  await range.selectOption("60");
+  await groupEdit.getByText(/近 1 小时实际调度/).waitFor();
+  await history.waitFor();
   await groupEdit.locator(".routing-comparison").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(directory, "mcp-routing-preview.png"), animations: "disabled" });
   const savedWeights = page.waitForResponse(response => response.request().method() === "PATCH" &&
@@ -360,6 +385,47 @@ try {
       return !head.querySelector(".card-actions") || text.getBoundingClientRect().width >= head.getBoundingClientRect().width - 64;
     })), `${route} 的说明文字不能被操作按钮挤成窄列`);
   }
+  // 通过真实导航路径打开弹窗。仅检查可见性无法发现遮罩挡住操作按钮。
+  const menuTrigger = page.getByRole("button", { name: "打开导航" });
+  const sidebar = page.locator(".sidebar");
+  async function expectMenuClosed() {
+    assert.equal(await menuTrigger.getAttribute("aria-expanded"), "false");
+    await sidebar.waitFor({ state: "hidden" });
+    assert.equal(await page.locator(".sidebar-scrim").count(), 0);
+    assert(await menuTrigger.evaluate(el => el === document.activeElement), "焦点应归还到导航按钮");
+  }
+  for (const title of ["版本与更新", "术语表", "搜索与跳转"]) {
+    await menuTrigger.click();
+    if (title === "搜索与跳转") await page.keyboard.press("Control+k");
+    else await sidebar.getByRole("button", { name: title, exact: true }).click();
+    const panel = page.getByRole("dialog", { name: title, exact: true });
+    await panel.waitFor();
+    assert.equal(await menuTrigger.getAttribute("aria-expanded"), "false", "弹窗打开时导航应已收起");
+    await panel.getByRole("button", { name: "关闭", exact: true }).click();
+    await panel.waitFor({ state: "hidden" });
+    await expectMenuClosed();
+  }
+  await menuTrigger.click();
+  await sidebar.locator('[aria-current="page"]').click();
+  await expectMenuClosed();
+  await menuTrigger.click();
+  await sidebar.locator(":focus").waitFor();
+  for (const key of ["Shift+Tab", "Tab"]) {
+    await page.keyboard.press(key);
+    assert(await sidebar.evaluate(el => el.contains(document.activeElement)), "焦点不能穿过导航遮罩");
+  }
+  await page.keyboard.press("Escape");
+  await expectMenuClosed();
+  await menuTrigger.click();
+  await page.locator(".sidebar-scrim").click({ position: { x: 375, y: 64 } });
+  await expectMenuClosed();
+  await menuTrigger.click();
+  await page.setViewportSize({ width: 1000, height: 844 });
+  await page.locator(".sidebar-scrim").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => document.body.style.overflow), "");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await sidebar.waitFor({ state: "hidden" });
+
   // 历史超时和实时托管任务必须能同时看见。
   const overviewApi = "**/admin/api/overview";
   const withTimeout = async (route) => {

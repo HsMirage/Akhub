@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use futures::TryStreamExt;
 use serde::Serialize;
-use sqlx::Row;
 
 use super::Store;
 
 const MAX_RECORDS: i64 = 20_000;
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct Traffic {
     pub since: i64,
     pub until: i64,
@@ -151,6 +150,74 @@ fn stream_tps_milli(first: Option<i64>, duration: i64, output: Option<i64>) -> O
     (tps <= MAX_OBSERVABLE_TPS).then_some((tps * 1000.0).round() as i64)
 }
 
+/// 由 SQLite 合并首投账号、成功账号和绑定状态相同的请求，避免逐行传递重复列。
+#[derive(sqlx::FromRow)]
+struct TrafficBatch {
+    capped: bool,
+    dispatched: bool,
+    sticky_hit: bool,
+    kept: bool,
+    had_binding: bool,
+    first_id: Option<String>,
+    success_id: Option<String>,
+    per_call: bool,
+    requests: i64,
+    speed_sum: f64,
+    speed_count: i64,
+    samples: sqlx::types::Json<Vec<Sample>>,
+}
+
+/// 字段顺序对应 json_array。只传递计算缓存和速度所需的原始整数，保留未上报的空值。
+#[derive(serde::Deserialize)]
+struct Sample {
+    duration_ms: i64,
+    first_ms: Option<i64>,
+    output_tokens: Option<i64>,
+    final_attempt_ms: Option<i64>,
+    input_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+}
+
+impl Sample {
+    fn record(
+        self,
+        summary: &mut Measurements,
+        account: &mut Measurements,
+        by_binding: Option<&mut CacheTotals>,
+    ) {
+        let duration = self.duration_ms;
+        let first = self.first_ms.filter(|v| (0..=duration).contains(v));
+        let speed = self
+            .final_attempt_ms
+            .and_then(|ms| stream_tps_milli(first, ms, self.output_tokens));
+        let write = self.cache_write_tokens;
+        if let Some((input, read)) = self.input_tokens.zip(self.cache_read_tokens)
+            && input > 0
+            && (0..=input).contains(&read)
+            && write.is_none_or(|w| (0..=input - read).contains(&w))
+        {
+            summary.cache.add(input, read, write);
+            account.cache.add(input, read, write);
+            if let Some(bucket) = by_binding {
+                bucket.add(input, read, write);
+            }
+        }
+        for totals in [summary, account] {
+            if let Some(ms) = first {
+                totals.first_ms += i128::from(ms);
+                totals.first_samples += 1;
+            }
+            if let Some(v) = speed {
+                totals.speeds.push(v);
+            }
+            if duration >= 0 {
+                totals.durations.push(duration);
+            }
+        }
+    }
+}
+
 impl Store {
     pub(crate) async fn model_traffic(
         &self,
@@ -159,149 +226,106 @@ impl Store {
         since: i64,
         until: i64,
     ) -> Result<Traffic> {
-        let mut stream = sqlx::query(
-            "SELECT r.attempts, r.selected_layer, r.sticky_hit, r.sticky_kept, r.sticky_freshness, r.account_id,
-                    a.account_id AS first_id, r.http_status, r.error_code, r.first_token_ms,
-                    r.streaming, r.output_tps, r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens,
-                    r.duration_ms, r.effective_call_price,
-                    CASE WHEN r.streaming AND r.first_token_ms IS NOT NULL THEN (
-                        SELECT CASE WHEN last.outcome='ok' AND last.error_code IS NULL
-                                AND last.account_id=r.account_id AND last.target_id IS r.target_id
-                                AND last.duration_ms BETWEEN 0 AND r.duration_ms
-                            THEN last.duration_ms END
-                        FROM request_attempts last WHERE last.request_id=r.request_id
-                        ORDER BY last.seq DESC LIMIT 1
-                    ) END AS final_attempt_ms
-             FROM request_records r
+        // 仅排序行号与时间，截取最新请求后再取明细。多读的行只用于判断是否截断。
+        // 首投以 seq=1 为准，只有单次投递缺明细时可以从最终账号确定首投账号。
+        // 同一目标可能多次投递。持续速度只取同账号、同目标的最后一次成功记录。
+        let mut stream = sqlx::query_as::<_, TrafficBatch>(
+            "WITH recent AS (
+                SELECT rowid AS id, started_at FROM request_records
+                WHERE group_id=?1 AND logical_model=?2 AND started_at BETWEEN ?3 AND ?4
+                ORDER BY started_at DESC, id DESC LIMIT ?5 + 1
+             ), selected AS (
+                SELECT id FROM recent ORDER BY started_at DESC, id DESC LIMIT ?5
+             )
+             SELECT (SELECT COUNT(*) > ?5 FROM recent) AS capped, COUNT(*) AS requests,
+                    (r.attempts>0 AND r.selected_layer IS NOT NULL) AS dispatched,
+                    r.sticky_hit, COALESCE(r.sticky_kept,0) AS kept,
+                    r.sticky_freshness IS NOT NULL AS had_binding,
+                    COALESCE(a.account_id, CASE WHEN r.attempts=1 THEN r.account_id END) AS first_id,
+                    CASE WHEN r.http_status BETWEEN 200 AND 299 AND r.error_code IS NULL
+                         THEN r.account_id END AS success_id,
+                    r.effective_call_price IS NOT NULL AS per_call,
+                    TOTAL(r.output_tps) FILTER (WHERE r.output_tps > 0 AND r.output_tps <= ?6) AS speed_sum,
+                    COUNT(*) FILTER (WHERE r.output_tps > 0 AND r.output_tps <= ?6) AS speed_count,
+                    json_group_array(json_array(
+                        r.duration_ms, CASE WHEN r.streaming THEN r.first_token_ms END, r.output_tokens,
+                        CASE WHEN r.streaming AND r.first_token_ms IS NOT NULL THEN (
+                            SELECT CASE WHEN last.outcome='ok' AND last.error_code IS NULL
+                                    AND last.account_id=r.account_id AND last.target_id IS r.target_id
+                                    AND last.duration_ms BETWEEN 0 AND r.duration_ms
+                                THEN last.duration_ms END
+                            FROM request_attempts last WHERE last.request_id=r.request_id
+                            ORDER BY last.seq DESC LIMIT 1
+                        ) END,
+                        r.input_tokens, r.cache_read_tokens, r.cache_write_tokens
+                    )) FILTER (WHERE r.attempts>0 AND r.selected_layer IS NOT NULL
+                         AND r.http_status BETWEEN 200 AND 299 AND r.error_code IS NULL
+                         AND r.account_id IS NOT NULL) AS samples
+             FROM selected s JOIN request_records r ON r.rowid=s.id
              LEFT JOIN request_attempts a ON r.request_id=a.request_id AND a.seq=1
-             WHERE r.group_id=? AND r.logical_model=? AND r.started_at BETWEEN ? AND ?
-             ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?",
+             GROUP BY dispatched, r.sticky_hit, kept, had_binding, first_id, success_id, per_call",
         )
         .bind(group)
         .bind(model)
         .bind(since)
         .bind(until)
-        .bind(MAX_RECORDS + 1)
+        .bind(MAX_RECORDS)
+        .bind(f64::MAX)
         .fetch(self.reader_pool());
 
         let mut report = Traffic {
             since,
             until,
-            requests: 0,
-            dispatched: 0,
-            reused: 0,
-            reselected: 0,
-            unbound_first: 0,
-            capped: false,
-            summary: Experience::default(),
-            reused_cache_hit: None,
-            reused_cache_samples: 0,
-            unbound_cache_hit: None,
-            unbound_cache_samples: 0,
-            per_call_success: 0,
-            accounts: Vec::new(),
+            ..Traffic::default()
         };
         let mut totals = BTreeMap::<String, AccountTotals>::new();
         let mut summary = Measurements::default();
         let mut unbound_cache = CacheTotals::default();
         let mut reused_cache = CacheTotals::default();
         while let Some(row) = stream.try_next().await? {
-            if report.requests >= MAX_RECORDS as u64 {
-                report.capped = true;
-                break;
-            }
-            report.requests += 1;
-            let attempts: i64 = row.try_get("attempts")?;
-            // 直连的资源轮询可能有模型、账号和尝试明细，却没有参加本次调度。
-            // 保留在原始请求量中，不计入分流、缓存或速度。
-            if attempts <= 0 || row.try_get::<Option<i64>, _>("selected_layer")?.is_none() {
+            report.capped = row.capped;
+            let n = row.requests as u64;
+            report.requests += n;
+            // 直连轮询可带模型和账号，仅计入总数，不参与调度统计。
+            if !row.dispatched {
                 continue;
             }
-            report.dispatched += 1;
-            let hit = row.try_get::<bool, _>("sticky_hit")?;
-            let kept = row.try_get::<Option<bool>, _>("sticky_kept")? == Some(true);
-            let account: Option<String> = row.try_get("account_id")?;
-            let first: Option<String> = row.try_get("first_id")?;
-            // 只有单次投递才可以在缺少明细时从最终账号确定首次账号。
-            if let Some(id) = first
-                .as_ref()
-                .or_else(|| account.as_ref().filter(|_| attempts == 1))
-            {
-                let t = totals.entry(id.clone()).or_default();
-                t.first += 1;
+            report.dispatched += n;
+            let hit = row.sticky_hit;
+            let kept = row.kept;
+            if let Some(id) = row.first_id {
+                let t = totals.entry(id).or_default();
+                t.first += n;
                 if !hit {
-                    t.unbound += 1;
-                    report.unbound_first += 1;
-                    if row.try_get::<Option<f64>, _>("sticky_freshness")?.is_some() {
-                        report.reselected += 1;
+                    t.unbound += n;
+                    report.unbound_first += n;
+                    if row.had_binding {
+                        report.reselected += n;
                     }
                 }
             }
             if kept {
-                report.reused += 1
+                report.reused += n;
             }
-            let status: i64 = row.try_get("http_status")?;
-            if !(200..300).contains(&status)
-                || row.try_get::<Option<&str>, _>("error_code")?.is_some()
-            {
-                continue;
+            let Some(id) = row.success_id else { continue };
+            if row.per_call {
+                report.per_call_success += n;
             }
-            let Some(id) = account else { continue };
-            if row
-                .try_get::<Option<i64>, _>("effective_call_price")?
-                .is_some()
-            {
-                report.per_call_success += 1;
+            let account = &mut totals.entry(id).or_default().results;
+            for t in [&mut summary, &mut *account] {
+                t.success += n;
+                t.tps += row.speed_sum;
+                t.speed_samples += row.speed_count as u64;
             }
-            let streaming = row.try_get::<bool, _>("streaming")?;
-            let duration = row.try_get::<i64, _>("duration_ms")?;
-            let first_ms = row
-                .try_get::<Option<i64>, _>("first_token_ms")?
-                .filter(|v| streaming && (0..=duration).contains(v));
-            let output = row.try_get::<Option<i64>, _>("output_tokens")?;
-            // 目标数不等于明细序号。末步必须同属最终账号与目标，缺失时
-            // 保留完整耗时，但不把前置排队、失败或端点回退算入持续速度。
-            let stream_speed = row
-                .try_get::<Option<i64>, _>("final_attempt_ms")?
-                .and_then(|ms| stream_tps_milli(first_ms, ms, output));
-            let tps = row
-                .try_get::<Option<f64>, _>("output_tps")?
-                .filter(|v| v.is_finite() && *v > 0.0);
-            let write = row.try_get::<Option<i64>, _>("cache_write_tokens")?;
-            let cache = row
-                .try_get::<Option<i64>, _>("input_tokens")?
-                .zip(row.try_get::<Option<i64>, _>("cache_read_tokens")?)
-                .filter(|&(input, read)| {
-                    input > 0
-                        && (0..=input).contains(&read)
-                        && write.is_none_or(|w| (0..=input - read).contains(&w))
-                });
-            if let Some((input, read)) = cache {
-                if kept {
-                    reused_cache.add(input, read, write);
-                } else if !hit {
-                    unbound_cache.add(input, read, write);
-                }
-            }
-            for t in [&mut summary, &mut totals.entry(id).or_default().results] {
-                t.success += 1;
-                if let Some((input, read)) = cache {
-                    t.cache.add(input, read, write);
-                }
-                if let Some(ms) = first_ms {
-                    t.first_ms += i128::from(ms);
-                    t.first_samples += 1;
-                }
-                if let Some(v) = tps {
-                    t.tps += v;
-                    t.speed_samples += 1;
-                }
-                if let Some(v) = stream_speed {
-                    t.speeds.push(v);
-                }
-                if duration >= 0 {
-                    t.durations.push(duration);
-                }
+            let mut by_binding = if kept {
+                Some(&mut reused_cache)
+            } else if !hit {
+                Some(&mut unbound_cache)
+            } else {
+                None
+            };
+            for sample in row.samples.0 {
+                sample.record(&mut summary, account, by_binding.as_deref_mut());
             }
         }
         report.summary = summary.summary();
@@ -549,6 +573,63 @@ mod tests {
         assert!(none.summary.cache_read_tokens.is_none());
         assert!(none.summary.median_duration_ms.is_none());
         assert!(none.summary.median_stream_tps.is_none());
+    }
+
+    #[tokio::test]
+    async fn traffic_caps_newest_records_before_grouping_and_keeps_large_tokens_exact() {
+        let store = Store::new(crate::storage::open_in_memory().await.unwrap());
+        // 同秒写入超过上限的记录。最早的一条单独成组且按次计费，必须完全排除。
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM seq WHERE n < ?)
+             INSERT INTO request_records
+                (request_id, started_at, duration_ms, protocol, streaming, group_id, logical_model,
+                 account_id, request_bytes, http_status, attempts, queued_ms, selected_layer,
+                 sticky_hit, sticky_kept, effective_call_price, input_tokens, cache_read_tokens,
+                 cache_write_tokens, output_tps)
+             SELECT 'batch-' || n, 1000, 1200, 'openai_chat', 0, 'g', 'm',
+                    CASE WHEN n = 0 THEN 'excluded' ELSE 'a' END, 100, 200, 1, 0, 1,
+                    n%2, n%2, CASE WHEN n = 0 THEN 9 END, 100, n%2 * 80, 1, 24.5
+             FROM seq ORDER BY n",
+        )
+        .bind(MAX_RECORDS)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let result = store.model_traffic("g", "m", 1000, 1000).await.unwrap();
+        let limit = MAX_RECORDS as u64;
+        assert!(result.capped);
+        assert_eq!(result.requests, limit);
+        assert_eq!(result.dispatched, limit);
+        assert_eq!(result.reused, limit / 2);
+        assert_eq!(result.unbound_first, limit / 2);
+        assert_eq!(result.per_call_success, 0);
+        assert_eq!(result.accounts.len(), 1);
+        assert_eq!(result.accounts[0].account_id, "a");
+        assert_eq!(result.accounts[0].first, limit);
+        assert_eq!(result.summary.final_success, limit);
+        assert_eq!(result.summary.cache_read_tokens, Some(limit * 40));
+        assert_eq!(result.summary.cache_write_tokens, Some(limit));
+        assert_eq!(result.reused_cache_hit, Some(0.8));
+        assert_eq!(result.unbound_cache_hit, Some(0.0));
+        assert_eq!(result.summary.mean_output_tps, Some(24.5));
+
+        sqlx::query("DELETE FROM request_records WHERE request_id='batch-0'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // 两条超大记录相加超出 i64，不能溢出，也不能以不精确的读量提供报价。
+        sqlx::query("UPDATE request_records SET input_tokens=?1, cache_read_tokens=?1,
+                       cache_write_tokens=0, output_tps=?2 WHERE request_id IN ('batch-1','batch-2')")
+            .bind(i64::MAX).bind(f64::INFINITY)
+            .execute(store.pool()).await.unwrap();
+        let result = store.model_traffic("g", "m", 1000, 1000).await.unwrap();
+        assert!(!result.capped);
+        assert_eq!(result.requests, limit);
+        assert_eq!(result.summary.cache_samples, limit);
+        assert_eq!(result.summary.cache_read_tokens, None);
+        assert_eq!(result.summary.cache_write_tokens, Some(limit - 2));
+        assert_eq!(result.summary.mean_output_tps, Some(24.5));
     }
 
     #[tokio::test]
