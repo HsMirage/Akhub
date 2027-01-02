@@ -358,7 +358,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
     let MeteredFailureStream {
         downstream,
         responses_id,
-        anthropic_started,
+        mut anthropic_started,
         prefix,
         mut seen_usage,
         code,
@@ -370,6 +370,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
         for chunk in prefix {
             yield Ok::<Bytes, std::io::Error>(chunk);
         }
+        let mut emitted_usage = protocol::canonical::Usage::default();
         if let Some((mut reader, mut resp, pending)) = trailing {
             for frame in pending {
                 if !frame.data.is_empty()
@@ -377,6 +378,21 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                 {
                     merge_responses_usage(&mut seen_usage, &value);
                 }
+            }
+            // 在进入尾随用量等待前先下发已知用量，避免客户端在窗口内断开时结算器丢失计数。
+            if !seen_usage.is_empty() {
+                for frame in protocol::usage_detail_frames(
+                    downstream,
+                    &seen_usage,
+                    responses_id.as_deref(),
+                    anthropic_started,
+                ) {
+                    if downstream == Protocol::AnthropicMessages {
+                        anthropic_started = true;
+                    }
+                    yield Ok(frame);
+                }
+                emitted_usage = seen_usage;
             }
             let deadline = tokio::time::Instant::now() + stream::TRAILING_USAGE_WAIT;
             while !(seen_usage.input.is_some() && seen_usage.output.is_some()) {
@@ -412,7 +428,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                 }
             }
         }
-        if !seen_usage.is_empty() {
+        if !seen_usage.is_empty() && seen_usage != emitted_usage {
             for frame in protocol::usage_detail_frames(
                 downstream,
                 &seen_usage,
@@ -1033,6 +1049,18 @@ pub(crate) fn rewrite_responses_prefix(prefix: &[u8], gateway_id: &str) -> Bytes
     Bytes::from(out)
 }
 
+/// 单独提取有效的正 `total_tokens`（绝不据此推算输入或输出分项）。
+fn extract_responses_total_tokens(value: &serde_json::Value) -> Option<u64> {
+    ["/response/usage/total_tokens", "/usage/total_tokens"]
+        .into_iter()
+        .find_map(|path| {
+            value
+                .pointer(path)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n > 0)
+        })
+}
+
 /// 已计量但无明确错误事件的 Responses 失败（如空 `output` 的 `response.completed` / `[DONE]` / EOF）：
 /// 剥离成功终态、保留其中的有效用量并转为 `response.in_progress`，丢弃截断尾帧，再追加独立错误帧。
 pub(crate) fn sanitize_metered_responses_error_prefix(
@@ -1044,6 +1072,7 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
 ) -> Bytes {
     let mut out = Vec::with_capacity(prefix.len() + 128);
     let mut hidden_usage = protocol::canonical::Usage::default();
+    let mut hidden_total: Option<u64> = None;
     for raw in complete_sse_frames(prefix) {
         if let Ok(text) = std::str::from_utf8(raw) {
             let parsed = sse::parse_frame(text);
@@ -1057,6 +1086,7 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
                     .or_else(|| value.get("type").and_then(serde_json::Value::as_str));
                 if kind == Some("response.completed") {
                     merge_responses_usage(&mut hidden_usage, &value);
+                    hidden_total = extract_responses_total_tokens(&value).or(hidden_total);
                     continue;
                 }
             }
@@ -1064,13 +1094,34 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
         let rewritten = rewrite_frame(raw, gateway_id);
         push_framed(&mut out, &rewritten);
     }
-    for frame in protocol::usage_detail_frames(
-        Protocol::OpenAiResponses,
-        &hidden_usage,
-        Some(gateway_id),
-        false,
-    ) {
-        out.extend_from_slice(&frame);
+    let has_emitted_total = hidden_usage.input.is_some() && hidden_usage.output.is_some();
+    if !hidden_usage.is_empty() {
+        for frame in protocol::usage_detail_frames(
+            Protocol::OpenAiResponses,
+            &hidden_usage,
+            Some(gateway_id),
+            false,
+        ) {
+            out.extend_from_slice(&frame);
+        }
+    }
+    if let Some(total) = hidden_total
+        && !has_emitted_total
+    {
+        let value = serde_json::json!({
+            "type": "response.in_progress",
+            "response": {
+                "id": gateway_id,
+                "object": "response",
+                "status": "in_progress",
+                "output": [],
+                "usage": { "total_tokens": total },
+            },
+        });
+        out.extend_from_slice(&sse::format_frame(
+            Some("response.in_progress"),
+            &value.to_string(),
+        ));
     }
     let err_frame = protocol::stream_error(
         Protocol::OpenAiResponses,

@@ -2051,8 +2051,9 @@ async fn responses_ready_after_keepalive_preserves_metered_failure_without_fake_
     use akhub::app::Settings;
     let hub = common::spawn_akhub_with(
         Settings {
-            first_content_grace: std::time::Duration::from_millis(150),
-            keep_alive_interval: std::time::Duration::from_millis(100),
+            request_timeout: std::time::Duration::from_millis(500),
+            first_content_grace: std::time::Duration::from_millis(120),
+            keep_alive_interval: std::time::Duration::from_millis(80),
             ..Settings::default()
         },
         |_| {},
@@ -2068,7 +2069,7 @@ async fn responses_ready_after_keepalive_preserves_metered_failure_without_fake_
     );
     let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
         (0, created.into_bytes()),
-        (320, failure.into_bytes()),
+        (380, failure.into_bytes()),
     ])
     .await;
     let b = FakeUpstream::spawn().await;
@@ -2127,6 +2128,7 @@ async fn cross_protocol_keepalive_and_trailing_usage_after_metered_failure() {
     use akhub::app::Settings;
     let hub = common::spawn_akhub_with(
         Settings {
+            request_timeout: std::time::Duration::from_millis(500),
             first_content_grace: std::time::Duration::from_millis(120),
             keep_alive_interval: std::time::Duration::from_millis(80),
             ..Settings::default()
@@ -2148,7 +2150,7 @@ async fn cross_protocol_keepalive_and_trailing_usage_after_metered_failure() {
     );
     let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
         (0, created.into_bytes()),
-        (260, failure.into_bytes()),
+        (380, failure.into_bytes()),
         (80, trailing.into_bytes()),
     ])
     .await;
@@ -2195,9 +2197,10 @@ async fn cross_protocol_keepalive_and_trailing_usage_after_metered_failure() {
 #[tokio::test]
 async fn empty_completed_responses_with_usage_becomes_error_without_retry() {
     use akhub::app::Settings;
-    for delay_ms in [0u64, 260u64] {
+    for delay_ms in [0u64, 380u64] {
         let hub = common::spawn_akhub_with(
             Settings {
+                request_timeout: std::time::Duration::from_millis(500),
                 first_content_grace: std::time::Duration::from_millis(120),
                 keep_alive_interval: std::time::Duration::from_millis(80),
                 ..Settings::default()
@@ -2482,5 +2485,139 @@ async fn cross_protocol_anthropic_metered_failure_emits_single_message_start() {
         (Some(240), Some(200), Some(8))
     );
     assert!(rows[0].error_code.is_some());
+    assert!(rows[0].first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn cross_protocol_keepalive_disconnect_during_trailing_wait_keeps_known_usage() {
+    use akhub::app::Settings;
+    use futures::StreamExt as _;
+    let hub = common::spawn_akhub_with(
+        Settings {
+            request_timeout: std::time::Duration::from_millis(500),
+            first_content_grace: std::time::Duration::from_millis(120),
+            keep_alive_interval: std::time::Duration::from_millis(80),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    let created = format!(
+        "event: response.created\ndata: {}\n\n",
+        json!({"type":"response.created","response":{"id":"resp_disc","status":"in_progress"}})
+    );
+    let failure = format!(
+        "event: response.failed\ndata: {}\n\n",
+        json!({"type":"response.failed","response":{"id":"resp_disc","status":"failed","error":{"message":RESPONSES_TOOLS},"usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200}}}})
+    );
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
+        (0, created.into_bytes()),
+        (380, failure.into_bytes()),
+        (1200, Vec::new()),
+    ])
+    .await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::chat(
+        &hub,
+        json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+        }),
+    )
+    .await;
+    let mut stream = reply.bytes_stream();
+    let mut saw_usage = false;
+    while let Some(Ok(chunk)) = stream.next().await {
+        let text = String::from_utf8_lossy(&chunk);
+        if text.contains("\"prompt_tokens\":240") {
+            saw_usage = true;
+            break;
+        }
+    }
+    assert!(saw_usage, "expected usage frame before trailing wait");
+    drop(stream);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    hub.state.recorder.flush().await;
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.input_tokens, Some(240));
+    assert_eq!(row.cache_read_tokens, Some(200));
+    assert!(row.first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn empty_completed_responses_with_only_total_tokens_preserves_total_without_splitting() {
+    let created = format!(
+        "event: response.created\ndata: {}\n\n",
+        json!({"type":"response.created","response":{"id":"resp_tot","status":"in_progress"}})
+    );
+    let empty_total = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({"type":"response.completed","response":{"id":"resp_tot","status":"completed","output":[],"usage":{"total_tokens":248}}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
+        (0, created.into_bytes()),
+        (5, empty_total.into_bytes()),
+    ])
+    .await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::responses(&hub, with_tools()).await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    let frames = parse_sse_frames(&body);
+    assert!(
+        !frames
+            .iter()
+            .any(|(ev, _)| ev.as_deref() == Some("response.completed"))
+    );
+    assert!(frames.iter().any(|(ev, _)| ev.as_deref() == Some("error")));
+    let total_frame = frames
+        .iter()
+        .filter(|(ev, _)| ev.as_deref() == Some("response.in_progress"))
+        .find_map(|(_, data)| {
+            let v: Value = serde_json::from_str(data).ok()?;
+            v.pointer("/response/usage").cloned()
+        })
+        .expect("expected response.in_progress frame carrying total_tokens");
+    assert_eq!(total_frame["total_tokens"], 248);
+    assert!(total_frame.get("input_tokens").is_none());
+    assert!(total_frame.get("output_tokens").is_none());
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("upstream_protocol_error")
+    );
+    assert_eq!(rows[0].output_tokens, None);
+    assert_ne!(rows[0].input_tokens, Some(248));
     assert!(rows[0].first_token_ms.is_none());
 }
