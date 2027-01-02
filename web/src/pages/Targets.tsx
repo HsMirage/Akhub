@@ -17,7 +17,7 @@ import type {
   TargetStatsSample,
 } from "../lib/types";
 import { PROTOCOL_LABELS, TARGET_STATUS_LABELS } from "../lib/types";
-import { formatLimits, validateOptionalCallPrice } from "../lib/format";
+import { formatCacheShare, formatLimits, formatTokenSpeed, validateOptionalCallPrice } from "../lib/format";
 import { errorCodeInfo } from "../lib/error-codes";
 import { formatMediaCapabilitiesTitle } from "../components/MediaCapabilitiesEditor";
 import { TokenPriceLines } from "../components/TokenPriceLines";
@@ -62,6 +62,27 @@ interface ModelEntry {
   targets: ResolvedTarget[];
   /** 下游也能用来调用同一模型的其它名字（未隐藏的上游模型名）。 */
   aliases: string[];
+  coverage: { normal: number; backup: number } | null;
+}
+
+function isTargetActive({ target, account }: ResolvedTarget): boolean {
+  return target.enabled && account?.enabled === true &&
+    (target.status === "active" || target.status === "multiplier_stale" || target.status === "half_open") &&
+    target.pause_reason === null;
+}
+
+/** 和 MCP 的模型清单一样，按账号去重。管理页分批刷新时，跳过尚未对齐的数据。 */
+function accountCoverage(model: LogicalModel, targets: ResolvedTarget[]): ModelEntry["coverage"] {
+  if (!model.exposed || targets.length !== model.targets.length) return null;
+  const ids = new Set(model.targets.map(t => t.id));
+  const normal = new Set<string>();
+  const backup = new Set<string>();
+  for (const item of targets) {
+    const { target, account } = item;
+    if (!ids.has(target.id) || account?.group_id !== model.group_id) return null;
+    if (isTargetActive(item)) (item.isBackup ? backup : normal).add(target.account_id);
+  }
+  return { normal: normal.size, backup: backup.size };
 }
 
 interface TargetProps {
@@ -114,7 +135,7 @@ function TargetList({
   const [intraSort, setIntraSort] = useState<"default" | "call_price_asc" | "call_price_desc">(
     "default",
   );
-  const [availability, setAvailability] = useState<"all" | "issues" | "unlisted">("all");
+  const [availability, setAvailability] = useState<"all" | "issues" | "unlisted" | "no_route" | "backup_only" | "single">("all");
   /**
    * 已展开的模型卡片。
    *
@@ -273,6 +294,7 @@ function TargetList({
           groupCallPriceLimit: group?.call_price_limit ?? null,
           perCallLowestPriceFirst: group?.per_call_lowest_price_first ?? false,
           targets: resolved,
+          coverage: accountCoverage(model, resolved),
           aliases,
         };
       })
@@ -359,6 +381,12 @@ function TargetList({
         return false;
       }
       if (availability === "unlisted") return !entry.model.listed;
+      if (availability === "no_route" || availability === "backup_only" || availability === "single") {
+        if (!entry.coverage) return false;
+        const { normal, backup } = entry.coverage;
+        if (availability === "single") return normal + backup === 1;
+        return normal === 0 && (availability === "backup_only" ? backup > 0 : backup === 0);
+      }
       if (availability !== "issues") return true;
       return entry.targets.some(({ target, account }) => targetHasIssue(target, account));
     });
@@ -501,6 +529,9 @@ function TargetList({
               >
                 <option value="all">全部状态</option>
                 <option value="issues">只看异常</option>
+                <option value="no_route">暂无可用账号</option>
+                <option value="backup_only">仅备用可用</option>
+                <option value="single">仅一个可用账号</option>
                 <option value="unlisted">只看未上架</option>
               </select>
               <span className="toolbar-spacer" />
@@ -661,18 +692,13 @@ const ModelBlock = memo(function ModelBlock({
   };
   const handleToggle = () => onToggle(model.id);
   const issueCount = targets.filter(({ target, account }) => targetHasIssue(target, account)).length;
-  const isTargetActive = ({ target, account }: ResolvedTarget) =>
-    target.enabled &&
-    account?.enabled !== false &&
-    (target.status === "active" || target.status === "multiplier_stale" || target.status === "half_open") &&
-    target.pause_reason === null;
   const activeCount = targets.filter(isTargetActive).length;
   const normalTargets = targets.filter((item) => !item.isBackup);
   const backupTargets = targets.filter((item) => item.isBackup);
   const normalActiveCount = normalTargets.filter(isTargetActive).length;
-  const backupActiveCount = backupTargets.filter(isTargetActive).length;
-  const backupTakeover =
-    normalTargets.length > 0 && normalActiveCount === 0 && backupActiveCount > 0;
+  const coverage = entry.coverage;
+  const backupTakeover = coverage?.normal === 0 && coverage.backup > 0;
+  const availableAccounts = coverage ? coverage.normal + coverage.backup : null;
   const backupActive = normalTargets.length === 0 || normalActiveCount === 0;
 
   const normalLayers = [...new Set(normalTargets.map((item) => item.layer))]
@@ -700,14 +726,16 @@ const ModelBlock = memo(function ModelBlock({
     (best, item) => !best || item.share > best.share ? item : best, undefined,
   );
   // 只比较参与本层分配、有足够成功样本的流式目标，避免把总耗时当作首字延迟。
-  const comparableLatency = ({ target, share }: ResolvedTarget) =>
-    share > 0 && target.score?.perf_warm && target.score.latency_mode === "first_token"
-      ? target.score.effective_first_token_ms : null;
+  const comparableLatency = (item: ResolvedTarget) =>
+    isTargetActive(item) && item.share > 0 && item.target.score?.perf_warm &&
+      item.target.score.latency_mode === "first_token" && !item.target.score.degraded
+      ? item.target.score.effective_first_token_ms : null;
   const leaderLatency = primaryLeader && comparableLatency(primaryLeader);
   const fastest = activeLayer?.targets.reduce((best, item) => {
     const ms = comparableLatency(item);
     return ms && ms > 0 ? Math.min(ms, best) : best;
   }, Infinity);
+  const leader = primaryLeader?.target.score;
   const slowLeader = leaderLatency != null && fastest != null && leaderLatency > 4 * fastest;
   const pricePool = (backupActive ? backupTargets : normalTargets).filter(isTargetActive);
   const comparisonPool = pricePool.length > 0 ? pricePool : targets.filter((t) => t.target.enabled);
@@ -807,13 +835,21 @@ const ModelBlock = memo(function ModelBlock({
               混合计费
             </Badge>
           )}
-          {backupTakeover && <Badge tone="warn">备用接管</Badge>}
-          {slowLeader && <Badge tone="warn">主力首字偏慢</Badge>}
+          {availableAccounts === 0 && <Badge tone="danger">暂无可用账号</Badge>}
+          {backupTakeover && <Badge tone="warn">仅备用可用</Badge>}
+          {availableAccounts === 1 && (
+            <Badge tone="info" title="普通和备用合计只有一个可用账号。同一账号的多条映射只计一次。">单账号</Badge>
+          )}
           {issueCount > 0 && <Badge tone="warn">{issueCount} 个异常</Badge>}
           {!expanded && primaryLeader?.account && primaryLeader.share > 0 && (
             <span className="text-faint" style={{ fontSize: 12 }}>
-              {backupTakeover ? "备用接管" : "主力"} {primaryLeader.account.name} (
-              {Math.round(primaryLeader.share * 100)}%)
+              {backupTakeover ? "备用" : "主力"} {primaryLeader.account.name} · 预计 {formatCacheShare(primaryLeader.share)}
+              {leader?.perf_warm && leader.signals.cache_hit_rate != null && (
+                <> · 缓存 {formatCacheShare(leader.signals.cache_hit_rate)}</>
+              )}
+              {leader?.speed_warm && leader.signals.output_tps != null && (
+                <> · {leader.signals.streaming ? "持续" : "全程"} {formatTokenSpeed(leader.signals.output_tps)}</>
+              )}
             </span>
           )}
         </div>
@@ -928,7 +964,7 @@ const ModelBlock = memo(function ModelBlock({
           <div className="callout callout-warn">
             <span>
               主力线路的评分首字耗时约 {(leaderLatency / 1000).toFixed(1)} 秒，同层最快约 {(fastest / 1000).toFixed(1)} 秒，均含波动修正。
-              如更看重响应速度，可在分组的调度权重中选择“响应优先”，成本可能上升。
+              切换权重前，请一起核对同层的持续输出、缓存读写价格和实际完成耗时。
             </span>
           </div>
         )}
@@ -980,7 +1016,7 @@ const ModelBlock = memo(function ModelBlock({
                     <th>{modelHasCallPrice ? "有效单价 / 倍率" : "有效倍率"}</th>
                     <th>综合评分</th>
                     <th>可用性 / 诊断</th>
-                    <th>延迟 / 速度 / 缓存</th>
+                    <th title="账号常用模式下的近期表现，可能与评分明细中的协议或模式不同。">延迟 / 速度 / 缓存</th>
                     <th title="当前并发 / 上限；下行显示 RPM / TPM">并发</th>
                     <th title="同优先级内的预计份额，已计入实时并发。实际调度还会考虑会话绑定和请求能力。">
                       层内份额
@@ -1235,6 +1271,11 @@ const ModelBlock = memo(function ModelBlock({
                             <ScoreMeter score={score} />
                             <InfoTip label={`评分明细：${account?.name ?? ""}`}>
                               <span className="stack" style={{ gap: 4 }}>
+                                <b>{PROTOCOL_LABELS[score.signals.protocol]} · {score.signals.streaming ? "流式" : "非流式"}评分</b>
+                                <span>缓存读占比 {formatCacheShare(score.signals.cache_hit_rate)} · {score.signals.cache_samples} 次上报</span>
+                                <span>{score.signals.streaming ? "持续输出" : "全程平均"} {formatTokenSpeed(score.signals.output_tps)}</span>
+                                {!score.perf_warm && <span>成功样本不足，性能观测仅供参考</span>}
+                                <span>有效测速约 {score.effective_speed_samples.toFixed(1)} 次{!score.speed_warm && `，未达 ${score.warm_threshold} 次，速度按中性分或不计入`}</span>
                                 <span>
                                   {score.pricing_basis === "per_call" ? "按次价格" : "倍率"}{" "}
                                   {score.multiplier.toFixed(2)}（贡献 {(contrib?.multiplier ?? 0).toFixed(3)}）
@@ -1341,10 +1382,10 @@ const ModelBlock = memo(function ModelBlock({
                             )}
                             <div className="text-faint" style={{ fontSize: 12 }}>
                               {target.output_tps != null
-                                ? `${target.output_tps.toFixed(1)} tok/s`
+                                ? `${target.stats?.streaming ? "持续" : "全程"} ${formatTokenSpeed(target.output_tps)}`
                                 : "—"}
                               {target.cache_hit_rate != null && (
-                                <span> · 缓 {Math.round(target.cache_hit_rate * 100)}%</span>
+                                <span> · 缓 {formatCacheShare(target.cache_hit_rate)}</span>
                               )}
                             </div>
                           </>

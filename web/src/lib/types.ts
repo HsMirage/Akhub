@@ -525,6 +525,8 @@ export interface LogicalModel {
   group_id: string;
   name: string;
   enabled: boolean;
+  /** 当前配置是否对外暴露。临时无法调度时仍可为 true。 */
+  exposed: boolean;
   /** 模型级按次单价上限（null 表示继承分组级上限）。 */
   call_price_limit?: string | null;
   /** 生效的按次单价上限（模型级覆盖分组级）。 */
@@ -538,6 +540,14 @@ export interface LogicalModel {
 
 /** 综合评分与五个分维得分（Scoring Engine v2）。 */
 export interface Score {
+  /** 主备池各自的算分模式与近期观测，可能与账号的常用模式不同。 */
+  signals: {
+    protocol: Protocol;
+    streaming: boolean;
+    output_tps: number | null;
+    cache_hit_rate: number | null;
+    cache_samples: number;
+  };
   total: number;
   multiplier: number;
   reliability: number;
@@ -549,12 +559,16 @@ export interface Score {
   effective_samples: number;
   /** 仅计成功请求的有效性能样本量。 */
   effective_perf_samples?: number;
+  /** 仅计有效速度观测的衰减样本量。 */
+  effective_speed_samples: number;
   /** 判定可信的有效样本量门槛，由后端下发，界面不得写死。 */
   warm_threshold: number;
   /** 有效样本量不足门槛时性能各维用的是保守中性分。 */
   warm: boolean;
   /** 成功性能样本是否已达热身门槛。 */
   perf_warm?: boolean;
+  /** 有效速度样本是否已达独立热身门槛。 */
+  speed_warm: boolean;
   /** 探索口粮（基础探活保底 + UCB 冷启动额外权重）。 */
   exploration: number;
   /** Softmax 核心权重 `exp(10·(score - s_max))`。 */
@@ -646,7 +660,7 @@ export interface DispatchTarget {
   score: Score | null;
   /** 首字延迟的当前 EWMA（毫秒）；一项样本都没采到时为 null（§6.5）。 */
   first_token_ms: number | null;
-  /** 输出速度的当前 EWMA（token/秒）（§6.5）。 */
+  /** 近期输出速度（Token/秒）。流式按持续速度，非流式按完整投递用时。 */
   output_tps: number | null;
   /** 非流式总延迟的当前 EWMA（毫秒）（§6.5）。 */
   total_ms: number | null;

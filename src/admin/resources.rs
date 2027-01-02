@@ -4319,6 +4319,8 @@ pub struct LogicalModelDto {
     pub group_id: String,
     pub name: String,
     pub enabled: bool,
+    /// 当前配置是否对外暴露，和临时不可用导致的未上架分开。
+    pub exposed: bool,
     /// 模型级按次单价上限（`null` 表示继承分组级上限）。
     pub call_price_limit: Option<Multiplier>,
     /// 生效的按次单价上限（模型级覆盖分组级）。
@@ -4394,6 +4396,7 @@ pub async fn update_logical_model(
         call_price_limit: model.call_price_limit,
         effective_call_price_limit: model.effective_call_price_limit(&group_view.group),
         dispatch_targets: view.targets.len(),
+        exposed: view.is_exposed(),
         listed: listed.is_some(),
         aliases: listed.into_iter().flatten().skip(1).collect(),
         targets: view
@@ -4483,6 +4486,7 @@ pub async fn list_logical_models(
                     .group_by_id(&model.group_id)
                     .and_then(|g| model.effective_call_price_limit(&g.group)),
                 dispatch_targets: view.targets.len(),
+                exposed: view.is_exposed(),
                 listed: listed.is_some(),
                 aliases: listed.into_iter().flatten().skip(1).collect(),
                 targets: view
@@ -4609,9 +4613,20 @@ pub struct TargetDto {
     pub effective_media_capabilities: Option<MediaCapabilities>,
 }
 
+/// 用来算分的近期表现。可能与该账号自己样本最多的模式不同。
+#[derive(Serialize, Clone, Copy)]
+pub struct ScoreSignals {
+    pub protocol: Protocol,
+    pub streaming: bool,
+    pub output_tps: Option<f64>,
+    pub cache_hit_rate: Option<f64>,
+    pub cache_samples: u64,
+}
+
 /// 分维得分。流式与非流式分开统计，这里给出该模型下样本更多的那一份。
 #[derive(Serialize, Clone)]
 pub struct ScoreDto {
+    pub signals: ScoreSignals,
     pub total: f64,
     pub multiplier: f64,
     pub reliability: f64,
@@ -4623,6 +4638,8 @@ pub struct ScoreDto {
     pub effective_samples: f64,
     /// 仅统计成功请求的**有效性能样本量**（与总有效样本量分离）。
     pub effective_perf_samples: f64,
+    /// 仅由有效输出速度观测贡献的样本量。
+    pub effective_speed_samples: f64,
     /// 判定"可信"的有效样本量门槛，由后端下发（§9.4）。
     pub warm_threshold: f64,
     /// 这个目标此刻的探索口粮（基础探活保底 + UCB 冷启动额外权重）。
@@ -4644,6 +4661,8 @@ pub struct ScoreDto {
     pub warm: bool,
     /// 成功性能样本是否已达热身门槛。
     pub perf_warm: bool,
+    /// 有效输出速度样本是否已达独立热身门槛。
+    pub speed_warm: bool,
     /// 延迟长尾抖动（MAD EWMA，毫秒）与计分实际采用的有效延迟（mean + 0.5·dev）。
     pub first_token_dev_ms: Option<f64>,
     pub total_dev_ms: Option<f64>,
@@ -5003,7 +5022,7 @@ fn target_dto(
         account_inflight,
         score: row.and_then(|row| row.score.clone()),
         first_token_ms: ewma_metric(&stats, |value| value.first_token_ms),
-        output_tps: ewma_metric(&stats, |value| value.output_tps),
+        output_tps: (stats.effective_speed_samples(now) > 0.0).then_some(stats.output_tps),
         total_ms: ewma_metric(&stats, |value| value.total_ms),
         stats: row
             .and_then(|row| row.stats_dimension)
@@ -5596,7 +5615,20 @@ fn model_scores(
             } else {
                 "multiplier"
             };
+            let dimension = if value.is_backup {
+                backup_dimension
+            } else {
+                normal_dimension
+            };
             ScoreDto {
+                signals: ScoreSignals {
+                    protocol: dimension.protocol,
+                    streaming: dimension.streaming,
+                    output_tps: (stats.effective_speed_samples(now) > 0.0)
+                        .then_some(round4(stats.output_tps)),
+                    cache_hit_rate: (stats.cache_samples > 0).then_some(stats.cache_hit),
+                    cache_samples: stats.cache_samples,
+                },
                 total: round4(score.total),
                 multiplier: round4(score.multiplier),
                 reliability: round4(score.reliability),
@@ -5613,9 +5645,11 @@ fn model_scores(
                 samples: stats.samples,
                 effective_samples: round4(stats.effective_samples(now)),
                 effective_perf_samples: round4(stats.effective_perf_samples(now)),
+                effective_speed_samples: round4(stats.effective_speed_samples(now)),
                 warm_threshold: crate::routing::score::MIN_SAMPLES as f64,
                 warm: stats.is_warm(now),
                 perf_warm: stats.is_perf_warm(now),
+                speed_warm: stats.is_speed_warm(now),
                 first_token_dev_ms: (stats.first_token_ms > 0.0 && stats.first_token_dev_ms > 0.0)
                     .then(|| round4(stats.first_token_dev_ms)),
                 total_dev_ms: (stats.total_ms > 0.0 && stats.total_dev_ms > 0.0)

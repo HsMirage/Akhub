@@ -51,6 +51,8 @@ const RELIABILITY_GATE_POWER: f64 = 1.5;
 /// 有效样本量低于此值时性能各维使用保守中性分（§9.4 的冷启动规则）。
 pub const MIN_SAMPLES: u64 = 10;
 
+/// 启动和定期清理时的快照有效期。测速也须单独检查此期限。
+pub(crate) const SNAPSHOT_HORIZON_SECS: i64 = 24 * 3600;
 /// 样本权重的半衰期（秒）。
 const SAMPLE_HALF_LIFE_SECS: f64 = 24.0 * 3600.0;
 /// 冷启动与缺失数据时的保守中性分。
@@ -93,19 +95,18 @@ const PAID_VS_FREE_FACTOR: f64 = 0.85;
 /// 单次观测输出速度的物理上限（token/s），挡住上游虚报巨额 output_tokens 的离群值。
 pub(crate) const MAX_OBSERVABLE_TPS: f64 = 500.0;
 /// 流式扣除首字延迟计算解码吞吐的最小生成窗口与最小输出 Token 数：
-/// 避免缓冲型上游尾部几百毫秒集中吐块产生 400+ tps 脉冲，短窗退回端到端速度。
+/// 避免缓冲型上游尾部几百毫秒集中吐块，或把等待首字的时间重复计入速度。
 const MIN_DECODE_WINDOW: Duration = Duration::from_millis(1_000);
 const MIN_DECODE_TOKENS: u64 = 32;
 
-/// 评分和流量报告共用持续输出的有效口径。样本太短时报告留空，
-/// 调度评分仍可用端到端时长估算。
-pub(crate) fn decode_window(
-    tokens: u64,
-    total: Duration,
-    first: Option<Duration>,
-) -> Option<Duration> {
-    let span = total.checked_sub(first?)?;
-    (tokens >= MIN_DECODE_TOKENS && span >= MIN_DECODE_WINDOW).then_some(span)
+/// 流式调度和流量报告共用同一口径。没有可靠的持续窗口时，保留其它观测。
+pub(crate) fn stream_tps(tokens: u64, total: Duration, first: Duration) -> Option<f64> {
+    let span = total.checked_sub(first)?;
+    if tokens < MIN_DECODE_TOKENS || span < MIN_DECODE_WINDOW {
+        return None;
+    }
+    let tps = tokens as f64 / span.as_secs_f64();
+    (tps <= MAX_OBSERVABLE_TPS).then_some(tps)
 }
 /// 健康参照系候选数 ≥ 2 时的抗离群倍数封顶（相对次优值），防止单个脉冲压垮对手。
 const OUTLIER_TPS_RATIO: f64 = 3.0;
@@ -181,6 +182,8 @@ pub struct Stats {
     /// 必须与 `weight` 分离：否则持续失败的账号靠失败请求不断刷新 `weight`，
     /// 永远保持“温态”并用陈旧/畸形的性能指标霸占全组参照系。
     pub perf_weight: f64,
+    /// 带时间衰减的有效输出速度样本量。只由通过速度口径校验的成功请求刷新。
+    pub speed_weight: f64,
     pub success_rate: f64,
     pub first_token_ms: f64,
     /// 首字延迟一阶绝对偏差 EWMA（毫秒），衡量流式抖动与上尾延迟。
@@ -202,6 +205,8 @@ pub struct Stats {
     pub last_sample_at: i64,
     /// 最近一次**成功**采样时刻（Unix 秒）。0 表示从未成功采样过。
     pub last_success_at: i64,
+    /// 最近一次有效输出速度采样时刻。短流或缺失用量不会刷新它。
+    pub last_speed_at: i64,
     /// 仅由 `Rated`（计入可靠性）观测累积的可衰减权重；`None` 表示尚未单独跟踪（兼容旧快照与手工构造）。
     pub rated_weight: Option<f64>,
     /// 最近一次 `Rated` 采样时刻（Unix 秒）。0 表示从未有过 `Rated` 观测。
@@ -222,6 +227,7 @@ impl Default for Stats {
             samples: 0,
             weight: 0.0,
             perf_weight: 0.0,
+            speed_weight: 0.0,
             // 无观测时评分使用中性先验，第一条实际结果覆盖这个占位值。
             success_rate: 1.0,
             first_token_ms: 0.0,
@@ -233,6 +239,7 @@ impl Default for Stats {
             cache_samples: 0,
             last_sample_at: 0,
             last_success_at: 0,
+            last_speed_at: 0,
             rated_weight: None,
             last_rated_at: 0,
         }
@@ -289,6 +296,20 @@ impl Stats {
         self.effective_perf_samples(now) >= MIN_SAMPLES as f64
     }
 
+    /// 到 `now` 为止有效速度观测的衰减样本量。
+    pub fn effective_speed_samples(&self, now: i64) -> f64 {
+        let age = now.saturating_sub(self.last_speed_at);
+        if self.last_speed_at <= 0 || age > SNAPSHOT_HORIZON_SECS || self.speed_weight <= 0.0 {
+            return 0.0;
+        }
+        self.speed_weight * decay_factor(age as f64)
+    }
+
+    /// 有效速度样本是否足以参与速度评分和速度参照系。
+    pub fn is_speed_warm(&self, now: i64) -> bool {
+        self.effective_speed_samples(now) >= MIN_SAMPLES as f64
+    }
+
     /// 含上尾抖动惩罚的有效首字延迟（`mean + 0.5 * dev`），近似 P75-P85。
     pub fn effective_first_token_ms(&self) -> f64 {
         if self.first_token_ms > 0.0 {
@@ -336,7 +357,7 @@ impl Stats {
             self.rated_weight = Some(0.0);
         }
 
-        // 失败请求的延迟没有意义，且绝不刷新 perf_weight / last_success_at。
+        // 失败请求的延迟没有意义，且绝不刷新成功性能样本。
         if !sample.success {
             return;
         }
@@ -359,13 +380,25 @@ impl Stats {
             total_ms,
             alpha_perf,
         );
-        if let Some(tokens) = sample.output_tokens
-            && sample.total > Duration::ZERO
-        {
-            let decode_duration =
-                decode_window(tokens, sample.total, sample.first_token).unwrap_or(sample.total);
-            let tps = (tokens as f64 / decode_duration.as_secs_f64()).min(MAX_OBSERVABLE_TPS);
-            self.output_tps = ewma_or_seed_with(self.output_tps, tps, alpha_perf);
+        if let Some(tokens) = sample.output_tokens.filter(|&tokens| tokens > 0) {
+            let speed = match sample.first_token {
+                Some(first) => stream_tps(tokens, sample.total, first),
+                None if !sample.total.is_zero() => {
+                    Some((tokens as f64 / sample.total.as_secs_f64()).min(MAX_OBSERVABLE_TPS))
+                }
+                None => None,
+            };
+            if let Some(tps) = speed {
+                let previous_speed = self.effective_speed_samples(now);
+                let alpha_speed = adaptive_alpha(self.last_speed_at, now);
+                self.output_tps = if previous_speed <= 0.0 {
+                    tps
+                } else {
+                    ewma_or_seed_with(self.output_tps, tps, alpha_speed)
+                };
+                self.speed_weight = previous_speed + 1.0;
+                self.last_speed_at = now;
+            }
         }
         // 缓存命中去粘性混杂：无粘性首轮冷前缀命中率为 0 是正常现象，用低学习率
         // 避免新探索账号被几条首轮冷请求冤枉成“不缓存”；粘性命中或真实正命中则全权重更新。
@@ -488,14 +521,14 @@ impl Registry {
     pub fn observe(&self, target_id: &str, dimension: Dimension, sample: &Sample, now: i64) {
         let entry = self.entry(target_id);
         let mut stats = crate::sync::lock(&entry);
-        let normalized = if !dimension.streaming && sample.first_token.is_some() {
-            Sample {
-                first_token: None,
-                ..*sample
-            }
-        } else {
-            *sample
-        };
+        let mut normalized = *sample;
+        if !dimension.streaming {
+            normalized.first_token = None;
+        } else if sample.first_token.is_none() {
+            // 流式首字缺失时没有可计算的解码窗口。只忽略这一次速度观测，
+            // 请求记录和结算仍然使用真实输出量。
+            normalized.output_tokens = None;
+        }
         let tracked = stats.entry(dimension).or_default();
         tracked.stats.observe(&normalized, now);
         tracked.rev = self.alloc_rev();
@@ -649,6 +682,17 @@ impl Registry {
             } else {
                 (0.0, 0)
             };
+            // 旧快照没有独立测速证据，不能把短流混入的历史 output_tps 当成有效速度。
+            let (speed_weight, last_speed_at) = if row.speed_weight.is_finite()
+                && row.speed_weight > 0.0
+                && row.last_speed_at > 0
+                && row.output_tps > 0.0
+                && row.output_tps <= MAX_OBSERVABLE_TPS
+            {
+                (row.speed_weight, row.last_speed_at)
+            } else {
+                (0.0, 0)
+            };
             // 清理旧版（v1.1.58 及更早）遗留在非流式维度上的 `first_token_ms`，
             // 确保非流式维度始终以 `total_ms` 作为延迟基准。
             let (first_token_ms, first_token_dev_ms) = if row.streaming {
@@ -666,6 +710,7 @@ impl Registry {
                         samples: row.samples.max(0) as u64,
                         weight,
                         perf_weight,
+                        speed_weight,
                         // 即使历史平均值偏高，从未有过成功且已有可靠性样本时也不能凭空算出成功。
                         success_rate: if last_success_at == 0
                             && perf_weight == 0.0
@@ -680,9 +725,8 @@ impl Registry {
                         first_token_dev_ms,
                         total_ms: row.total_ms,
                         total_dev_ms: row.total_dev_ms,
-                        // 清理历史快照中因上游虚报巨额 output_tokens 遗留的超物理上限 TPS。
-                        output_tps: if row.output_tps.is_finite() {
-                            row.output_tps.clamp(0.0, MAX_OBSERVABLE_TPS)
+                        output_tps: if speed_weight > 0.0 {
+                            row.output_tps
                         } else {
                             0.0
                         },
@@ -690,6 +734,7 @@ impl Registry {
                         cache_samples: row.cache_samples.max(0) as u64,
                         last_sample_at: row.last_sample_at,
                         last_success_at,
+                        last_speed_at,
                         rated_weight: row.rated_weight,
                         last_rated_at: row.last_rated_at,
                     },
@@ -739,6 +784,7 @@ fn perf_snapshot_row(
         samples: value.samples as i64,
         weight: value.weight,
         perf_weight: value.perf_weight,
+        speed_weight: value.speed_weight,
         success_rate: value.success_rate,
         first_token_ms: value.first_token_ms,
         first_token_dev_ms: value.first_token_dev_ms,
@@ -749,6 +795,7 @@ fn perf_snapshot_row(
         cache_samples: value.cache_samples as i64,
         last_sample_at: value.last_sample_at,
         last_success_at: value.last_success_at,
+        last_speed_at: value.last_speed_at,
         rated_weight: value.rated_weight,
         last_rated_at: value.last_rated_at,
         updated_at: now,
@@ -758,17 +805,20 @@ fn perf_snapshot_row(
 /// 将单目标的多维度快照按折扣先验融合到 `dimension` 上（纯函数，调度器与管理台共用）。
 ///
 /// 规则：
-/// - 主维度本身已具备充足总样本与成功性能样本时，直接原样返回；
+/// - 当前维度的可靠性、成功性能与速度样本都充足时，直接返回自己的观测；
 /// - 否则在同目标其余维度中寻找证据最强的 donor，以 `CROSS_DIM_DISCOUNT (0.5)` 补齐
 ///   缺口（上限补到 `MIN_SAMPLES`，绝不喧宾夺主）；
-/// - `first_token_ms` 只在**同为流式**的维度间借用，绝不跨流式/非流式混用。
+/// - 首字只在流式维度间借用。流式持续速度和非流式全程平均分别借用。
 pub fn blend_dimension_stats(
     map: &HashMap<Dimension, Stats>,
     dimension: Dimension,
     now: i64,
 ) -> Stats {
     let primary = map.get(&dimension).copied().unwrap_or_default();
-    if primary.effective_rated_samples(now) >= MIN_SAMPLES as f64 && primary.is_perf_warm(now) {
+    if primary.effective_rated_samples(now) >= MIN_SAMPLES as f64
+        && primary.is_perf_warm(now)
+        && primary.is_speed_warm(now)
+    {
         return primary;
     }
     if map.len() <= 1 && (map.is_empty() || map.contains_key(&dimension)) {
@@ -805,7 +855,7 @@ pub fn blend_dimension_stats(
         }
     }
 
-    // 2. 性能指标先验（吞吐与缓存可跨协议借用；首字延迟严格只采信有效流式证据）。
+    // 2. 总耗时和缓存可跨协议借用。
     let perf_p = primary.effective_perf_samples(now);
     let perf_gap = (MIN_SAMPLES as f64 - perf_p).max(0.0);
     if perf_gap > 0.0
@@ -819,13 +869,6 @@ pub fn blend_dimension_stats(
         let eff_pd = (donor_perf * CROSS_DIM_DISCOUNT).min(perf_gap);
         if eff_pd > 0.0 {
             let total_perf = perf_p + eff_pd;
-            if donor.output_tps > 0.0 {
-                blended.output_tps = if primary.output_tps > 0.0 && perf_p > 0.0 {
-                    (primary.output_tps * perf_p + donor.output_tps * eff_pd) / total_perf
-                } else {
-                    donor.output_tps
-                };
-            }
             if primary.cache_samples == 0 && donor.cache_samples > 0 {
                 blended.cache_hit = donor.cache_hit;
                 blended.cache_samples = donor.cache_samples;
@@ -837,6 +880,24 @@ pub fn blend_dimension_stats(
             blended.perf_weight = total_perf;
             blended.last_success_at = now;
         }
+    }
+
+    // 仅借用同模式的速度证据。总性能样本可以跨模式补充，但不能因此把
+    // 单条、过期或缺失的同模式测速提升为可信参照。
+    let own_weight = primary.effective_speed_samples(now);
+    let gap = (MIN_SAMPLES as f64 - own_weight).max(0.0);
+    if gap > 0.0
+        && let Some((speed, _)) = map
+            .iter()
+            .filter(|(d, _)| **d != dimension && d.streaming == dimension.streaming)
+            .map(|(_, s)| (s.output_tps, s.effective_speed_samples(now)))
+            .filter(|(v, n)| *v > 0.0 && n * CROSS_DIM_DISCOUNT >= gap)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        // 只在折扣后能补齐缺口时采用。只改本次评分的临时副本，真实时间与权重不回写。
+        blended.speed_weight = MIN_SAMPLES as f64;
+        blended.last_speed_at = now;
+        blended.output_tps = (primary.output_tps * own_weight + speed * gap) / blended.speed_weight;
     }
 
     // 3. 流式首字延迟：只依据同为流式的维度证据（如 Responses ↔ Chat/Messages），
@@ -1141,14 +1202,15 @@ impl Reference {
 
         let mut tpss: Vec<f64> = warm
             .iter()
+            .filter(|c| c.stats.is_speed_warm(now))
             .map(|c| c.stats.output_tps)
             .filter(|v| *v > 0.0)
             .collect();
         tpss.sort_by(|a, b| b.total_cmp(a));
         let highest_tps = match tpss.as_slice() {
-            [] => 0.0,
-            [only] => *only,
             [first, second, ..] => first.min(*second * OUTLIER_TPS_RATIO),
+            // 只有一份速度证据时没有可比较的对象，其他维度按原权重比例分配。
+            _ => 0.0,
         };
 
         Self {
@@ -1523,7 +1585,10 @@ fn score_one(
             }
             LatencyMode::None => fallback_perf,
         };
-        let throughput = if candidate.stats.output_tps > 0.0 && reference.highest_tps > 0.0 {
+        let throughput = if candidate.stats.is_speed_warm(now)
+            && candidate.stats.output_tps > 0.0
+            && reference.highest_tps > 0.0
+        {
             (candidate.stats.output_tps / reference.highest_tps).clamp(0.0, 1.0)
         } else {
             fallback_perf
@@ -1750,6 +1815,7 @@ mod tests {
                 // "采样时刻未知"，等价于完全过期，不能拿来当"刚采过"。
                 weight: MIN_SAMPLES as f64,
                 perf_weight: MIN_SAMPLES as f64,
+                speed_weight: if tps > 0.0 { MIN_SAMPLES as f64 } else { 0.0 },
                 success_rate: success,
                 first_token_ms,
                 first_token_dev_ms: 0.0,
@@ -1763,6 +1829,7 @@ mod tests {
                 cache_samples: MIN_SAMPLES,
                 last_sample_at: NOW,
                 last_success_at: NOW,
+                last_speed_at: if tps > 0.0 { NOW } else { 0 },
                 rated_weight: None,
                 last_rated_at: 0,
             },
@@ -1980,6 +2047,7 @@ mod tests {
                 samples: 300,
                 weight: 300.0,
                 perf_weight: 300.0,
+                speed_weight: 300.0,
                 success_rate: 1.0,
                 first_token_ms: 200.0,
                 first_token_dev_ms: 0.0,
@@ -1991,6 +2059,7 @@ mod tests {
                 // 一周前采样过。
                 last_sample_at: NOW - week,
                 last_success_at: NOW - week,
+                last_speed_at: NOW - week,
                 rated_weight: None,
                 last_rated_at: 0,
             },
@@ -2004,6 +2073,7 @@ mod tests {
                 samples: 300,
                 weight: 300.0,
                 perf_weight: 300.0,
+                speed_weight: 300.0,
                 success_rate: 1.0,
                 first_token_ms: first_ms,
                 first_token_dev_ms: 0.0,
@@ -2014,6 +2084,7 @@ mod tests {
                 cache_samples: 300,
                 last_sample_at: NOW,
                 last_success_at: NOW,
+                last_speed_at: NOW,
                 rated_weight: None,
                 last_rated_at: 0,
             },
@@ -2116,6 +2187,7 @@ mod tests {
             samples: 300,
             weight: 300.0,
             perf_weight: 300.0,
+            speed_weight: 300.0,
             success_rate: 1.0,
             first_token_ms: 200.0,
             first_token_dev_ms: 0.0,
@@ -2126,6 +2198,7 @@ mod tests {
             cache_samples: 300,
             last_sample_at: NOW - week,
             last_success_at: NOW - week,
+            last_speed_at: NOW - week,
             rated_weight: None,
             last_rated_at: 0,
         };
@@ -2185,6 +2258,7 @@ mod tests {
             samples: 500,
             weight: 500.0,
             perf_weight: 500.0,
+            speed_weight: 500.0,
             success_rate: 1.0,
             first_token_ms: 100.0,
             first_token_dev_ms: 0.0,
@@ -2195,6 +2269,7 @@ mod tests {
             cache_samples: 500,
             last_sample_at: 0,
             last_success_at: 0,
+            last_speed_at: 0,
             rated_weight: None,
             last_rated_at: 0,
         };
@@ -2224,6 +2299,7 @@ mod tests {
             // 老库没有 weight 列，兜底用累计条数。
             weight: 0.0,
             perf_weight: 0.0,
+            speed_weight: 0.0,
             success_rate: 1.0,
             first_token_ms: 100.0,
             first_token_dev_ms: 0.0,
@@ -2235,6 +2311,7 @@ mod tests {
             // 老库也没有"真正的采样时刻"。
             last_sample_at: 0,
             last_success_at: 0,
+            last_speed_at: 0,
             rated_weight: None,
             last_rated_at: 0,
             updated_at: 1_000_000,
@@ -3376,7 +3453,7 @@ mod tests {
         assert!(scores[1].total < scores[0].total);
     }
 
-    /// 跨维度融合：本维度冷启动时可借用同目标其它维度的可靠性与吞吐，
+    /// 本维度冷启动时可借同目标的可靠性。速度只向相同流式模式的其他协议借用，
     /// 但绝不把非流式的延迟混进流式首字，也不把流式首字混进非流式。
     #[test]
     fn cross_dimension_blending_shares_reliability_without_mixing_streaming_ttft() {
@@ -3423,7 +3500,7 @@ mod tests {
             borrowed_non_stream.first_token_ms, 0.0,
             "非流式绝不能借用流式的首字延迟"
         );
-        assert!(borrowed_non_stream.output_tps > 0.0);
+        assert_eq!(borrowed_non_stream.output_tps, 0.0);
     }
 
     /// **v2 回归**：时间感知自适应 EWMA——闲置/冷却 20 分钟后恢复的目标只需 1~2 次
@@ -3756,6 +3833,7 @@ mod tests {
             samples: 50,
             weight: 50.0,
             perf_weight: 50.0,
+            speed_weight: 50.0,
             success_rate: 1.0,
             first_token_ms: 28_090.0,
             first_token_dev_ms: 0.0,
@@ -3766,6 +3844,7 @@ mod tests {
             cache_samples: 50,
             last_sample_at: NOW,
             last_success_at: NOW,
+            last_speed_at: NOW,
             rated_weight: Some(50.0),
             last_rated_at: NOW,
             updated_at: NOW,
@@ -3792,9 +3871,251 @@ mod tests {
         assert!(scores[0].first_token > scores[1].first_token);
     }
 
-    /// **线上回归（v1.1.60）**：短解码脉冲窗（< 1s）退回端到端 TPS，且 2 候选即启用 3× 抗离群封顶。
     #[test]
-    fn short_decode_window_falls_back_to_total_tps_and_two_candidates_cap_outliers() {
+    fn short_streams_keep_cache_and_latency_without_replacing_sustained_speed() {
+        let registry = Registry::new();
+        let dim = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let sample = Sample {
+            kind: SampleKind::Rated,
+            success: true,
+            first_token: Some(Duration::from_millis(1000)),
+            total: Duration::from_millis(3000),
+            output_tokens: Some(200),
+            cache_hit: Some(0.75),
+            sticky_kept: true,
+        };
+        registry.observe("s", dim, &sample, NOW);
+        for (i, (first, ms, tokens)) in [
+            (Some(6648), 7193, 260),
+            (Some(1000), 5000, 31),
+            (Some(800), 1799, 200),
+            (Some(3000), 2000, 100),
+            (Some(1000), 2000, 501),
+            (Some(0), 2000, 0),
+            (None, 9000, 200),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = Sample {
+                first_token: first.map(Duration::from_millis),
+                total: Duration::from_millis(ms),
+                output_tokens: Some(tokens),
+                cache_hit: Some(0.9),
+                ..sample
+            };
+            registry.observe("s", dim, &next, NOW + 1 + i as i64);
+            let stats = registry.stats("s", dim);
+            assert_eq!(stats.output_tps, 100., "{i}");
+            assert_eq!(stats.samples, 2 + i as u64);
+            assert!(stats.cache_hit > 0.75);
+            assert_eq!(stats.success_rate, 1.0);
+        }
+        let stats = registry.stats("s", dim);
+        assert_ne!(stats.total_ms, 3000.);
+        assert_ne!(stats.first_token_ms, 1000.);
+        assert_eq!(stats.speed_weight, 1.0);
+        assert_eq!(stats.last_speed_at, NOW);
+        let timed = Sample {
+            kind: SampleKind::TimingOnly,
+            output_tokens: Some(1000),
+            ..sample
+        };
+        registry.observe("s", dim, &timed, NOW + 12);
+        assert!(registry.stats("s", dim).output_tps > 100.);
+    }
+
+    #[test]
+    fn short_streams_cannot_refresh_or_warm_old_speed_evidence() {
+        let registry = Registry::new();
+        let dim = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let measured = Sample {
+            kind: SampleKind::Rated,
+            success: true,
+            first_token: Some(Duration::from_secs(1)),
+            total: Duration::from_secs(2),
+            output_tokens: Some(100),
+            cache_hit: None,
+            sticky_kept: false,
+        };
+        for i in 0..20 {
+            registry.observe("stale-speed", dim, &measured, NOW + i);
+        }
+        let last_measured_at = NOW + 19;
+        let later = last_measured_at + 2 * 24 * 3600;
+        let short = Sample {
+            first_token: Some(Duration::from_millis(100)),
+            total: Duration::from_millis(500),
+            output_tokens: Some(20),
+            cache_hit: Some(0.8),
+            ..measured
+        };
+        for i in 0..20 {
+            registry.observe("stale-speed", dim, &short, later + i * 60);
+        }
+
+        let stats = registry.stats("stale-speed", dim);
+        let now = later + 19 * 60;
+        assert!(stats.is_perf_warm(now), "短流仍是成功性能/缓存样本");
+        assert!(!stats.is_speed_warm(now), "短流不能让两天前的测速重新变热");
+        assert_eq!(stats.last_speed_at, last_measured_at);
+        assert_eq!(stats.output_tps, 100.0, "短流不覆盖速度数值");
+        assert_eq!(stats.cache_hit, 0.8);
+
+        assert_eq!(stats.effective_speed_samples(now), 0.0);
+        let mut fresh = warm("0.5", 1.0, 800.0, 40.0);
+        fresh.stats.last_sample_at = now;
+        fresh.stats.last_success_at = now;
+        fresh.stats.last_speed_at = now;
+        assert!(fresh.stats.is_speed_warm(now) && fresh.stats.is_perf_warm(now));
+        let candidates = [
+            Candidate {
+                target_id: "stale-speed".into(),
+                multiplier: multiplier("0.5"),
+                call_price: None,
+                multiplier_stale: false,
+                stats,
+            },
+            fresh,
+        ];
+        let frame = frame_summary(&candidates, None, now);
+        assert!(
+            !frame.has_throughput_dim,
+            "陈旧速度加一份新速度不能独自定义组内速度参照"
+        );
+        let mut warmed = candidates.to_vec();
+        warmed.push(warmed[1].clone());
+        warmed[2].stats.output_tps = 80.0;
+        let scores = score_all(&warmed, SchedulingWeights::default(), None, now);
+        assert_eq!(scores[0].throughput, NEUTRAL);
+        assert_eq!(scores[1].throughput, 0.5);
+        assert_eq!(scores[2].throughput, 1.0);
+        let restored = Registry::new();
+        restored.restore(&registry.export(now));
+        assert_eq!(
+            restored.stats("stale-speed", dim).last_speed_at,
+            last_measured_at
+        );
+        restored.observe(
+            "stale-speed",
+            dim,
+            &Sample {
+                output_tokens: Some(43),
+                ..measured
+            },
+            now,
+        );
+        let current = restored.stats("stale-speed", dim);
+        assert_eq!((current.output_tps, current.speed_weight), (43.0, 1.0));
+        assert!(current.is_perf_warm(now) && !current.is_speed_warm(now));
+    }
+
+    #[test]
+    fn valid_speed_evidence_ages_even_when_other_measurements_are_fresh() {
+        let chat = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let responses = Dimension {
+            protocol: Protocol::OpenAiResponses,
+            ..chat
+        };
+        let mut local = warm("0.5", 1.0, 200.0, 50.0).stats;
+        local.speed_weight = 2.0;
+        let mut donor = warm("0.5", 1.0, 200.0, 100.0).stats;
+        donor.speed_weight = 16.0;
+        let mut map = HashMap::from([(chat, local), (responses, donor)]);
+        let blended = blend_dimension_stats(&map, chat, NOW);
+        assert!(blended.is_speed_warm(NOW));
+        assert_eq!(blended.output_tps, 90.0);
+        assert_eq!(blended.cache_samples, local.cache_samples);
+        assert_eq!(map[&chat].speed_weight, 2.0);
+        let later = NOW + 3600;
+        local.perf_weight = 200.0;
+        local.last_success_at = later;
+        donor.perf_weight = 200.0;
+        donor.last_success_at = later;
+        map.insert(chat, local);
+        map.insert(responses, donor);
+        let cold = blend_dimension_stats(&map, chat, later);
+        assert!(cold.is_perf_warm(later) && !cold.is_speed_warm(later));
+        assert_eq!(cold.output_tps, local.output_tps);
+        assert_eq!(cold.last_speed_at, NOW);
+        donor.speed_weight = 500.0;
+        let expire = NOW + SNAPSHOT_HORIZON_SECS;
+        assert!(donor.is_speed_warm(expire));
+        assert_eq!(donor.effective_speed_samples(expire + 1), 0.0);
+    }
+
+    #[test]
+    fn streaming_speed_is_not_borrowed_from_non_streaming() {
+        let registry = Registry::new();
+        let stream = Dimension {
+            protocol: Protocol::OpenAiChat,
+            streaming: true,
+        };
+        let other = Dimension {
+            streaming: false,
+            ..stream
+        };
+        for i in 0..30 {
+            let sample = Sample {
+                kind: SampleKind::Rated,
+                success: true,
+                first_token: None,
+                total: Duration::from_secs(2),
+                output_tokens: Some(160),
+                cache_hit: Some(0.8),
+                sticky_kept: true,
+            };
+            registry.observe("s", other, &sample, NOW + i);
+        }
+        assert_eq!(registry.stats("s", other).output_tps, 80.);
+        let stats = registry.effective_stats("s", stream, NOW + 31);
+        assert_eq!(stats.output_tps, 0.);
+        assert!((stats.cache_hit - 0.8).abs() < 1e-6);
+
+        // 非流式成功足够多，一条其它流式协议的样本仍不能成为测速参照。
+        let same_mode = Dimension {
+            protocol: Protocol::OpenAiResponses,
+            streaming: true,
+        };
+        let sample = Sample {
+            kind: SampleKind::Rated,
+            success: true,
+            first_token: Some(Duration::from_secs(1)),
+            total: Duration::from_secs(2),
+            output_tokens: Some(175),
+            cache_hit: None,
+            sticky_kept: false,
+        };
+        registry.observe("s", same_mode, &sample, NOW + 31);
+        assert_eq!(
+            registry.effective_stats("s", stream, NOW + 31).output_tps,
+            0.0
+        );
+        for _ in 0..20 {
+            registry.observe("s", same_mode, &sample, NOW + 31);
+        }
+        assert_eq!(
+            registry.effective_stats("s", stream, NOW + 31).output_tps,
+            175.0
+        );
+        assert_eq!(
+            registry.effective_stats("s", other, NOW + 31).output_tps,
+            80.0
+        );
+    }
+
+    /// 过短的解码窗口不参与持续测速，两个有效测速候选仍使用抗离群上限。
+    #[test]
+    fn short_decode_window_has_no_speed_and_two_measured_candidates_cap_outliers() {
         let mut stats = Stats::default();
         stats.observe(
             &Sample {
@@ -3808,11 +4129,18 @@ mod tests {
             },
             NOW,
         );
-        assert!(
-            stats.output_tps < 50.0,
-            "545ms 短解码脉冲必须退回端到端 TPS（~36），不得拉到 477：{}",
-            stats.output_tps
-        );
+        assert_eq!(stats.output_tps, 0.0);
+        assert_eq!(stats.samples, 1);
+        assert_eq!(stats.first_token_ms, 6648.0);
+        assert_eq!(stats.total_ms, 7193.0);
+
+        let single = [
+            warm("0.5", 1.0, 1_000.0, 120.0),
+            warm("0.5", 1.0, 1_000.0, 0.0),
+        ];
+        assert!(!frame_summary(&single, None, NOW).has_throughput_dim);
+        let same = score_all(&single, SchedulingWeights::default(), None, NOW);
+        assert_eq!(same[0].total, same[1].total);
 
         let bursty = warm("0.5", 1.0, 1_000.0, 487.4);
         let normal = warm("0.5", 1.0, 1_000.0, 30.0);
@@ -3824,9 +4152,9 @@ mod tests {
         );
     }
 
-    /// **线上回归（v1.1.61）**：启动恢复历史快照时，超物理上限的异常 TPS 必须夹逼到 `MAX_OBSERVABLE_TPS`。
+    /// 速度异常的快照不能因为有大量样本就被当作组内最快。
     #[test]
-    fn restore_clamps_poisoned_legacy_output_tps() {
+    fn restore_rejects_impossible_output_tps() {
         let registry = Registry::new();
         registry.restore(&[PerfSnapshotRow {
             target_id: "t1".into(),
@@ -3835,6 +4163,7 @@ mod tests {
             samples: 415,
             weight: 20.0,
             perf_weight: 20.0,
+            speed_weight: 20.0,
             success_rate: 1.0,
             first_token_ms: 1_500.0,
             first_token_dev_ms: 100.0,
@@ -3845,6 +4174,7 @@ mod tests {
             cache_samples: 0,
             last_sample_at: NOW,
             last_success_at: NOW,
+            last_speed_at: NOW,
             rated_weight: Some(20.0),
             last_rated_at: NOW,
             updated_at: NOW,
@@ -3856,7 +4186,8 @@ mod tests {
                 streaming: true,
             },
         );
-        assert_eq!(stats.output_tps, MAX_OBSERVABLE_TPS);
+        assert_eq!(stats.output_tps, 0.0);
+        assert_eq!(stats.effective_speed_samples(NOW), 0.0);
     }
 
     #[test]
@@ -3874,6 +4205,7 @@ mod tests {
             samples: 10,
             weight: 10.0,
             perf_weight: 10.0,
+            speed_weight: 10.0,
             success_rate: 1.0,
             first_token_ms: 800.0,
             first_token_dev_ms: 50.0,
@@ -3884,6 +4216,7 @@ mod tests {
             cache_samples: 5,
             last_sample_at: NOW,
             last_success_at: NOW,
+            last_speed_at: NOW,
             rated_weight: Some(10.0),
             last_rated_at: NOW,
             updated_at: NOW,

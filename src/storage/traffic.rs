@@ -140,14 +140,12 @@ impl Measurements {
 
 /// 只统计首字之后有足够输出的流。极短流或异常时间无可靠的持续速度。
 fn stream_tps_milli(first: Option<i64>, duration: i64, output: Option<i64>) -> Option<i64> {
-    use crate::routing::score::{MAX_OBSERVABLE_TPS, decode_window};
+    use crate::routing::score::stream_tps;
     use std::time::Duration;
     let tokens = u64::try_from(output?).ok()?;
     let first = Duration::from_millis(u64::try_from(first?).ok()?);
     let total = Duration::from_millis(u64::try_from(duration).ok()?);
-    let span = decode_window(tokens, total, Some(first))?;
-    let tps = tokens as f64 / span.as_secs_f64();
-    (tps <= MAX_OBSERVABLE_TPS).then_some((tps * 1000.0).round() as i64)
+    stream_tps(tokens, total, first).map(|tps| (tps * 1000.0).round() as i64)
 }
 
 /// 模型汇总和单条请求使用同一组有效输入。没有明确的缓存读取量时不推测命中率。

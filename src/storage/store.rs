@@ -2467,6 +2467,21 @@ impl Store {
             .bind(row.updated_at)
             .execute(&mut *tx)
             .await?;
+            // REPLACE 级联移除该维度的旧证据。新值和主快照在同一事务提交。
+            if row.speed_weight > 0.0 && row.last_speed_at > 0 {
+                sqlx::query(
+                    "INSERT INTO target_speed_evidence
+                    (target_id, protocol, streaming, speed_weight, last_speed_at)
+                    VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(&row.target_id)
+                .bind(row.protocol.as_str())
+                .bind(row.streaming)
+                .bind(row.speed_weight)
+                .bind(row.last_speed_at)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -2475,9 +2490,12 @@ impl Store {
     /// 读取仍然新鲜的性能快照。超过 24 小时的快照由调用方通过 `not_before` 丢弃。
     pub async fn load_perf_snapshots(&self, not_before: i64) -> Result<Vec<PerfSnapshotRow>> {
         let rows = sqlx::query(
-            "SELECT * FROM target_perf_snapshot
-              WHERE updated_at >= ?
-                AND target_id IN (SELECT id FROM dispatch_targets)",
+            "SELECT p.*, COALESCE(s.speed_weight, 0.0) AS speed_weight,
+                         COALESCE(s.last_speed_at, 0) AS last_speed_at
+               FROM target_perf_snapshot p
+               LEFT JOIN target_speed_evidence s USING (target_id, protocol, streaming)
+              WHERE p.updated_at >= ?
+                AND p.target_id IN (SELECT id FROM dispatch_targets)",
         )
         .bind(not_before)
         .fetch_all(&self.pool)
@@ -2493,6 +2511,7 @@ impl Store {
                     samples: row.try_get("samples")?,
                     weight: row.try_get("weight")?,
                     perf_weight: row.try_get("perf_weight")?,
+                    speed_weight: row.try_get("speed_weight")?,
                     success_rate: row.try_get("success_rate")?,
                     first_token_ms: row.try_get("first_token_ms")?,
                     first_token_dev_ms: row.try_get("first_token_dev_ms")?,
@@ -2503,6 +2522,7 @@ impl Store {
                     cache_samples: row.try_get("cache_samples")?,
                     last_sample_at: row.try_get("last_sample_at")?,
                     last_success_at: row.try_get("last_success_at")?,
+                    last_speed_at: row.try_get("last_speed_at")?,
                     rated_weight: row.try_get("rated_weight")?,
                     last_rated_at: row.try_get("last_rated_at")?,
                     updated_at: row.try_get("updated_at")?,
@@ -3063,6 +3083,8 @@ pub struct PerfSnapshotRow {
     pub weight: f64,
     /// 带时间衰减的**成功**样本权重：仅由成功观测推进，避免失败样本续命性能参照系。
     pub perf_weight: f64,
+    /// 带时间衰减的有效输出速度样本权重。
+    pub speed_weight: f64,
     pub success_rate: f64,
     pub first_token_ms: f64,
     /// 首字延迟一阶偏差 EWMA（毫秒），衡量尾延迟与抖动。
@@ -3085,6 +3107,8 @@ pub struct PerfSnapshotRow {
     pub last_sample_at: i64,
     /// 最近一次成功采样时刻，用于衰减 `perf_weight`。
     pub last_success_at: i64,
+    /// 最近一次有效输出速度采样时刻。
+    pub last_speed_at: i64,
     /// 仅由 `Rated` 观测累积的可靠性权重（`None` 表示旧快照兼容回退，`Some(0.0)` 表示仅有 `TimingOnly` 样本）。
     pub rated_weight: Option<f64>,
     /// 最近一次 `Rated` 采样时刻，用于衰减 `rated_weight`。
@@ -3687,6 +3711,7 @@ mod tests {
             samples: 30,
             weight: 28.5,
             perf_weight: 27.0,
+            speed_weight: 26.0,
             success_rate: 0.98,
             first_token_ms: 900.0,
             first_token_dev_ms: 120.0,
@@ -3697,6 +3722,7 @@ mod tests {
             cache_samples: 12,
             last_sample_at: 9_990,
             last_success_at: 9_980,
+            last_speed_at: 9_970,
             rated_weight: Some(25.0),
             last_rated_at: 9_970,
             updated_at: 10_000,
@@ -3716,13 +3742,58 @@ mod tests {
         // updated_at 冒充采样时刻会让陈旧目标在重启后假装新鲜。
         assert!((loaded[0].weight - 28.5).abs() < 1e-9);
         assert!((loaded[0].perf_weight - 27.0).abs() < 1e-9);
+        assert!((loaded[0].speed_weight - 26.0).abs() < 1e-9);
         assert_eq!(loaded[0].last_sample_at, 9_990);
         assert_eq!(loaded[0].last_success_at, 9_980);
+        assert_eq!(loaded[0].last_speed_at, 9_970);
         // 命中率与它的样本数也必须往返：只存命中率的话，重启后 0 分不清
         // 「真没命中」和「上游从不报」（§9.4）。
         assert!((loaded[0].cache_hit - 0.62).abs() < 1e-9);
         assert_eq!(loaded[0].cache_samples, 12);
         assert_eq!(store.prune_perf_snapshots(1_000).await.unwrap(), 1);
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM target_speed_evidence")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(count().await, 1, "清理快照同时清理同维度测速");
+        store.save_perf_snapshots(&loaded).await.unwrap();
+        assert_eq!(count().await, 1, "反复保存不产生重复样本");
+        // 没有测速证据的快照仍可保留原有缓存、可靠性、耗时，旧速度不能沿用。
+        sqlx::query(
+            "INSERT OR REPLACE INTO target_perf_snapshot SELECT * FROM target_perf_snapshot",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count().await, 0);
+        let historical = store.load_perf_snapshots(1_000).await.unwrap();
+        assert_eq!(historical.len(), 1);
+        let registry = crate::routing::score::Registry::new();
+        registry.restore(&historical);
+        let stats = registry.stats(
+            &target.id,
+            crate::routing::score::Dimension {
+                protocol: Protocol::OpenAiChat,
+                streaming: true,
+            },
+        );
+        assert_eq!(
+            (stats.speed_weight, stats.last_speed_at, stats.output_tps),
+            (0., 0, 0.)
+        );
+        assert_eq!(
+            (stats.cache_samples, stats.cache_hit, stats.total_ms),
+            (12, 0.62, 4_000.)
+        );
+        store.save_perf_snapshots(&loaded).await.unwrap();
+        assert_eq!(count().await, 1);
+        store
+            .delete_perf_snapshots_for_target(&target.id)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 0, "重置目标同步清理测速");
     }
 
     #[tokio::test]

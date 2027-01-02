@@ -227,6 +227,19 @@ CREATE TABLE IF NOT EXISTS target_perf_snapshot (
     PRIMARY KEY (target_id, protocol, streaming)
 );
 
+-- 独立的测速证据。短流也能更新成功快照，但不会推进速度采样时间。
+-- 与同一维度的快照一起写入和清理，缺少本行时不采信 output_tps。
+CREATE TABLE IF NOT EXISTS target_speed_evidence (
+    target_id     TEXT NOT NULL,
+    protocol      TEXT NOT NULL,
+    streaming     INTEGER NOT NULL,
+    speed_weight  REAL NOT NULL,
+    last_speed_at INTEGER NOT NULL,
+    PRIMARY KEY (target_id, protocol, streaming),
+    FOREIGN KEY (target_id, protocol, streaming)
+        REFERENCES target_perf_snapshot(target_id, protocol, streaming) ON DELETE CASCADE
+) WITHOUT ROWID;
+
 -- 不含正文的请求元数据（§24.1）。
 CREATE TABLE IF NOT EXISTS request_records (
     request_id       TEXT PRIMARY KEY,

@@ -199,3 +199,40 @@ async fn a_fresh_database_matches_the_baseline() {
     pool.close().await;
     open(dir.path()).await.unwrap().close().await;
 }
+
+#[tokio::test]
+async fn opening_an_existing_database_adds_the_missing_speed_table_without_rewriting_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = open(dir.path()).await.unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE target_speed_evidence;
+        INSERT INTO target_perf_snapshot
+        (target_id, protocol, streaming, samples, success_rate, first_token_ms, total_ms,
+         output_tps, cache_hit, cache_samples, updated_at)
+        VALUES ('target', 'openai_chat', 1, 123, 1.0, 100, 2000, 100, 0.82, 53, 2000);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    for _ in 0..2 {
+        let pool = open(dir.path()).await.unwrap();
+        let row: (i64, i64, f64, Option<i64>) = sqlx::query_as(
+            "SELECT samples, cache_samples, cache_hit, last_speed_at
+             FROM target_perf_snapshot LEFT JOIN target_speed_evidence
+             USING(target_id, protocol, streaming)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (123, 53, 0.82, None));
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        pool.close().await;
+    }
+}

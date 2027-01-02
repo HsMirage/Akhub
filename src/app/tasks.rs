@@ -26,8 +26,6 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const MODEL_SYNC_TICK: Duration = Duration::from_secs(30);
 /// 一轮模型自动同步同时请求上游的并发上限（单站点仍严格 ≤ 1）。
 pub(crate) const MAX_CONCURRENT_MODEL_SYNCS: usize = 6;
-/// 性能快照的保鲜期：超过就宁可丢弃（§20.1）。
-const SNAPSHOT_HORIZON: i64 = 24 * 3600;
 /// 单次清理的删除批量，避免长事务阻塞写入。
 const PRUNE_BATCH: i64 = 5_000;
 /// 每轮清理最多归还多少个空闲页（4 KiB 一页，约 40 MB）。
@@ -831,7 +829,10 @@ pub(crate) async fn cleanup_once(state: &AppState, now: i64) -> bool {
     if let Err(error) = store.prune_sticky_bindings(sticky_cutoff).await {
         tracing::warn!(%error, "清理粘性绑定失败");
     }
-    if let Err(error) = store.prune_perf_snapshots(now - SNAPSHOT_HORIZON).await {
+    if let Err(error) = store
+        .prune_perf_snapshots(now - crate::routing::score::SNAPSHOT_HORIZON_SECS)
+        .await
+    {
         tracing::warn!(%error, "清理性能快照失败");
     }
     // 审计日志保留 90 天，防止 admin_audit_log 无限增长。

@@ -125,6 +125,17 @@ try {
   }
   for (const route of Object.keys(ready)) {
     await openRoute(route);
+    if (route === "targets") {
+      const filter = page.getByLabel("按模型状态筛选");
+      await filter.selectOption("single");
+      await page.locator(".routing-model-head").getByText("单账号", { exact: true }).first().waitFor();
+      for (const state of ["no_route", "backup_only"]) {
+        await filter.selectOption(state);
+        await page.getByText("没有符合条件的模型", { exact: true }).waitFor();
+      }
+      await filter.selectOption("all");
+      await page.locator(".routing-model-head").first().waitFor();
+    }
     if (route === "requests") {
       const toggle = page.locator(".request-row .request-expand-button").first();
       await toggle.click();
@@ -363,6 +374,13 @@ try {
   await page.locator(".routing-model-block").first().click();
   await page.locator(".routing-table tbody tr").first().waitFor();
   await page.screenshot({ path: join(directory, "scores-expanded.png"), fullPage: true, animations: "disabled" });
+  await page.getByRole("button", { name: /^评分明细/ }).first().click();
+  const scoreTip = page.getByRole("tooltip");
+  await scoreTip.getByText(/非流式评分/).waitFor();
+  assert.match(await scoreTip.innerText(), /全程平均/);
+  assert.match(await scoreTip.innerText(), /缓存读占比/);
+  await page.keyboard.press("Escape");
+  await scoreTip.waitFor({ state: "hidden" });
   await page.locator("button.routing-account-name").first().click();
   await manager.waitFor();
   await page.keyboard.press("Escape");
