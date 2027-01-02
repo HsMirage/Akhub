@@ -97,14 +97,14 @@ pub fn keep_alive_until_ready<F>(
     elapsed_before: Duration,
 ) -> axum::body::Body
 where
-    F: std::future::Future<Output = Result<axum::body::Body, Bytes>> + Send + 'static,
+    F: std::future::Future<Output = Result<(axum::body::Body, bool), Bytes>> + Send + 'static,
 {
     let stream = async_stream::stream! {
         let started = tokio::time::Instant::now();
         let mut ready = std::pin::pin!(ready);
-        let body = loop {
+        let (body, is_semantic) = loop {
             match tokio::time::timeout(interval, ready.as_mut()).await {
-                Ok(Ok(body)) => break body,
+                Ok(Ok(ready)) => break ready,
                 Ok(Err(error_frame)) => {
                     yield Ok::<Bytes, axum::Error>(error_frame);
                     return;
@@ -112,7 +112,9 @@ where
                 Err(_) => yield Ok(keep_alive_frame()),
             }
         };
-        mark_first_content(&clock, elapsed_before + started.elapsed());
+        if is_semantic {
+            mark_first_content(&clock, elapsed_before + started.elapsed());
+        }
         let mut inner = body.into_data_stream();
         while let Some(item) = inner.next().await {
             yield item;
@@ -142,6 +144,8 @@ pub struct Sniffer {
     last_error_data: Option<Vec<u8>>,
     /// 原生 Responses 的错误可能先于首个文本增量到达，已经产生的用量仍需结算。
     response_started: bool,
+    /// 最近一次 `Verdict::Error` 是否来自明确错误事件（区分空 `response.completed` 与 `[DONE]`）。
+    last_error_explicit: bool,
 }
 
 impl Sniffer {
@@ -152,6 +156,7 @@ impl Sniffer {
             scanned: 0,
             last_error_data: None,
             response_started: false,
+            last_error_explicit: false,
         }
     }
 
@@ -162,6 +167,23 @@ impl Sniffer {
 
     pub(super) fn response_started(&self) -> bool {
         self.response_started
+    }
+
+    pub(super) fn last_error_is_explicit(&self) -> bool {
+        self.last_error_explicit
+    }
+
+    /// EOF 时解析缓冲区中尚未以空行结尾的残留帧，避免漏判已计量失败或伪终态。
+    pub(super) fn finish(&mut self) -> Verdict {
+        if self.scanned >= self.buffer.len() {
+            return Verdict::Pending;
+        }
+        let tail = String::from_utf8_lossy(&self.buffer[self.scanned..]).into_owned();
+        self.scanned = self.buffer.len();
+        if tail.trim().is_empty() {
+            return Verdict::Pending;
+        }
+        self.classify(&tail)
     }
 
     /// 喂入一块字节。
@@ -248,6 +270,7 @@ impl Sniffer {
             // 整条流已经到达 `[DONE]` 仍未产出任何语义内容：属于伪 200 空完结流，
             // 立即判错触发切号或在不泄露空完结帧的前提下按流内错误收尾。
             self.last_error_data = None;
+            self.last_error_explicit = false;
             return Verdict::Error("上游流式响应在产生内容前就结束".into());
         }
         let payload: Option<serde_json::Value> = if data.is_empty() {
@@ -264,14 +287,20 @@ impl Sniffer {
         }
         if let Some(message) = error_message(event.as_deref(), payload.as_ref()) {
             self.last_error_data = (!data.is_empty()).then(|| data.into_bytes());
+            self.last_error_explicit = true;
             return Verdict::Error(message);
         }
-        match self.protocol {
+        let verdict = match self.protocol {
             Protocol::AnthropicMessages => anthropic(event.as_deref(), payload.as_ref()),
             Protocol::OpenAiChat => openai_chat(payload.as_ref()),
             Protocol::OpenAiResponses => openai_responses(event.as_deref(), payload.as_ref()),
             Protocol::Gemini => gemini_verdict(payload.as_ref()),
+        };
+        if matches!(verdict, Verdict::Error(_)) {
+            self.last_error_data = None;
+            self.last_error_explicit = false;
         }
+        verdict
     }
 }
 

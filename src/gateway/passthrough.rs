@@ -1045,7 +1045,7 @@ where
     let ready = async move {
         let response = walk.as_mut().await;
         if response.status().is_success() && is_event_stream(&response) {
-            return Ok(response.into_body());
+            return Ok((response.into_body(), true));
         }
         Err(early_error_frame(response, protocol, &owned_request_id).await)
     };
@@ -2810,6 +2810,29 @@ impl Walk<'_> {
                 );
                 self.telemetry.upstream_status = upstream_status;
                 self.note_attempt(candidate, started, "failed", Some(code), true);
+                let counts_for_perf = !matches!(
+                    code,
+                    ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::ContextLengthExceeded
+                        | ErrorCode::SessionUnroutable
+                );
+                if counts_for_perf && !self.forward.chain.meta.model_less {
+                    self.forward.state.runtime.perf.observe(
+                        &candidate.target.target.id,
+                        dimension,
+                        &score::Sample {
+                            kind: score::SampleKind::Rated,
+                            success: false,
+                            first_token: None,
+                            total: target_started.elapsed(),
+                            output_tokens: None,
+                            cache_hit: None,
+                            sticky_kept: false,
+                        },
+                        self.now_unix,
+                    );
+                }
                 let response = error.into_response();
                 let client_status = response.status();
                 Attempted::Done(Flow::Done(self.finish(
@@ -5632,7 +5655,7 @@ async fn commit_stream(
                     let ready = async move {
                         committing
                             .await
-                            .map(|committed| committed.body)
+                            .map(|committed| (committed.body, committed.first_token.is_some()))
                             .map_err(|failure| {
                                 crate::protocol::stream_error(
                                     downstream,
@@ -5727,17 +5750,16 @@ async fn commit_stream(
                         credential,
                         responses::Durability::MemoryOnly,
                     );
-                    let rewritten = translate::rewrite_responses_prefix(&prefix, &gateway);
-                    let error_frame = crate::protocol::stream_error(
-                        Protocol::OpenAiResponses,
+                    let sanitized = translate::sanitize_metered_responses_error_prefix(
+                        &prefix,
+                        &gateway,
+                        forward.request_id.as_str(),
                         code,
                         message,
-                        Some(forward.request_id.as_str()),
                     );
-                    let body = Body::from_stream(futures::stream::iter([
-                        Ok::<axum::body::Bytes, std::io::Error>(rewritten),
-                        Ok(error_frame),
-                    ]));
+                    let body = Body::from_stream(futures::stream::once(async move {
+                        Ok::<axum::body::Bytes, std::io::Error>(sanitized)
+                    }));
                     let body = crate::gateway::error::private_stream(
                         body,
                         downstream,
@@ -5864,7 +5886,18 @@ async fn commit_stream(
                         }
                         // 即使尚未吐字，已有实际用量或输出项的失败也要原路结算，
                         // 避免重复投递和重复收费。错误到达时间不能冒充首字时间。
+                        // 空输出 `response.completed` / `[DONE]` 等伪成功终态必须剥离并改为错误事件。
                         verdict => {
+                            if let stream::Verdict::Error(message) = &verdict
+                                && !sniffer.last_error_is_explicit()
+                            {
+                                return commit_metered_responses_error(
+                                    sniffer,
+                                    upstream_id,
+                                    ErrorCode::UpstreamProtocolError,
+                                    message,
+                                );
+                            }
                             let first_token = match verdict {
                                 stream::Verdict::Semantic => first_token_of(started.elapsed()),
                                 _ => None,
@@ -5929,13 +5962,85 @@ async fn commit_stream(
                     }
                 }
                 Ok(None) => {
+                    // EOF 前先解析未以空行结尾的残留末帧，避免漏判已计量失败或丢用量。
+                    let tail_verdict = sniffer.finish();
                     if sniffer.response_started() {
+                        if let stream::Verdict::Error(_) = &tail_verdict
+                            && sniffer.last_error_is_explicit()
+                        {
+                            let prefix = sniffer.take_buffer();
+                            if upstream_id.is_none() {
+                                upstream_id = stream::first_response_id(&prefix);
+                            }
+                            let gateway = responses::gateway_id();
+                            record_response_state(
+                                forward,
+                                target,
+                                prepared,
+                                &gateway,
+                                upstream_id
+                                    .as_deref()
+                                    .map(|id| serde_json::json!({"id": id}))
+                                    .as_ref()
+                                    .unwrap_or(&serde_json::Value::Null),
+                                None,
+                                upstream_protocol,
+                                credential,
+                                responses::Durability::MemoryOnly,
+                            );
+                            let rewritten = translate::rewrite_responses_prefix(&prefix, &gateway);
+                            let body = Body::from_stream(futures::stream::once(async move {
+                                Ok::<axum::body::Bytes, std::io::Error>(rewritten)
+                            }));
+                            let body = crate::gateway::error::private_stream(
+                                body,
+                                downstream,
+                                forward.request_id.as_str(),
+                                redactor.clone(),
+                            );
+                            return Ok(Success {
+                                status,
+                                streamed: true,
+                                raw_streamed: false,
+                                response: build_response(forward, status, &headers, prepared, body),
+                                first_token: None,
+                                first_byte: None,
+                                first_content: None,
+                                output_tokens: None,
+                                usage_tokens: None,
+                                usage_parts: (None, None),
+                                usage_detail: None,
+                                stream_state: Some(StreamStateSeed {
+                                    gateway_id: gateway,
+                                    upstream_id,
+                                    delayed_upstream_id: None,
+                                    endpoint: prepared.endpoint.as_str().to_string(),
+                                }),
+                                upstream_activity: None,
+                                translation_report: None,
+                            });
+                        }
+                        let msg = match &tail_verdict {
+                            stream::Verdict::Error(m) => m.as_str(),
+                            _ => "上游流式响应在产生内容前就结束",
+                        };
                         return commit_metered_responses_error(
                             sniffer,
                             upstream_id,
                             ErrorCode::UpstreamProtocolError,
-                            "上游流式响应在产生内容前就结束",
+                            msg,
                         );
+                    }
+                    if let stream::Verdict::Error(message) = tail_verdict {
+                        return Err(classify_pre_commit_stream_error(
+                            forward,
+                            target,
+                            prepared,
+                            status,
+                            &redactor,
+                            sniffer.last_error_data(),
+                            &message,
+                        ));
                     }
                     return Err(AttemptFailure::switchable(
                         ErrorCode::UpstreamProtocolError,
@@ -6172,7 +6277,7 @@ async fn responses_ready(
     request_id: String,
     activity: Arc<settle::UpstreamActivity>,
     delayed_upstream_id: Arc<std::sync::Mutex<Option<String>>>,
-) -> Result<Body, axum::body::Bytes> {
+) -> Result<(Body, bool), axum::body::Bytes> {
     let failed = |code: ErrorCode, message: &str| {
         crate::protocol::stream_error(Protocol::OpenAiResponses, code, message, Some(&request_id))
     };
@@ -6196,18 +6301,38 @@ async fn responses_ready(
                     stream::Verdict::Semantic => {
                         let prefix = sniffer.take_buffer();
                         capture_id(&prefix);
-                        return Ok(translate::passthrough_responses_stream(
-                            prefix,
-                            response,
-                            &gateway,
-                            &request_id,
+                        return Ok((
+                            translate::passthrough_responses_stream(
+                                prefix,
+                                response,
+                                &gateway,
+                                &request_id,
+                            ),
+                            true,
                         ));
                     }
                     stream::Verdict::Error(message) => {
                         if sniffer.response_started() {
                             let prefix = sniffer.take_buffer();
                             capture_id(&prefix);
-                            return Err(translate::rewrite_responses_prefix(&prefix, &gateway));
+                            if sniffer.last_error_is_explicit() {
+                                return Ok((
+                                    translate::passthrough_responses_stream(
+                                        prefix,
+                                        response,
+                                        &gateway,
+                                        &request_id,
+                                    ),
+                                    false,
+                                ));
+                            }
+                            return Err(translate::sanitize_metered_responses_error_prefix(
+                                &prefix,
+                                &gateway,
+                                &request_id,
+                                ErrorCode::UpstreamProtocolError,
+                                &message,
+                            ));
                         }
                         let payload = sniffer
                             .last_error_data()
@@ -6221,31 +6346,53 @@ async fn responses_ready(
                 }
             }
             Ok(None) => {
-                let err_frame = failed(
+                let tail_verdict = sniffer.finish();
+                if sniffer.response_started() {
+                    let prefix = sniffer.take_buffer();
+                    capture_id(&prefix);
+                    if let stream::Verdict::Error(_) = &tail_verdict
+                        && sniffer.last_error_is_explicit()
+                    {
+                        return Err(translate::rewrite_responses_prefix(&prefix, &gateway));
+                    }
+                    let msg = match &tail_verdict {
+                        stream::Verdict::Error(m) => m.as_str(),
+                        _ => "上游流式响应在产生内容前就结束",
+                    };
+                    return Err(translate::sanitize_metered_responses_error_prefix(
+                        &prefix,
+                        &gateway,
+                        &request_id,
+                        ErrorCode::UpstreamProtocolError,
+                        msg,
+                    ));
+                }
+                if let stream::Verdict::Error(message) = tail_verdict {
+                    let payload = sniffer
+                        .last_error_data()
+                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+                    let code =
+                        crate::gateway::error::classify_stream_error(payload.as_ref(), &message);
+                    return Err(failed(code, &format!("上游流式响应报错：{message}")));
+                }
+                return Err(failed(
                     ErrorCode::UpstreamProtocolError,
                     "上游流式响应在产生内容前就结束",
-                );
-                if sniffer.response_started() {
-                    let prefix = sniffer.take_buffer();
-                    capture_id(&prefix);
-                    let mut combined =
-                        translate::rewrite_responses_prefix(&prefix, &gateway).to_vec();
-                    combined.extend_from_slice(&err_frame);
-                    return Err(axum::body::Bytes::from(combined));
-                }
-                return Err(err_frame);
+                ));
             }
             Err(_) => {
-                let err_frame = failed(ErrorCode::UpstreamExhausted, "上游流式响应中断");
                 if sniffer.response_started() {
                     let prefix = sniffer.take_buffer();
                     capture_id(&prefix);
-                    let mut combined =
-                        translate::rewrite_responses_prefix(&prefix, &gateway).to_vec();
-                    combined.extend_from_slice(&err_frame);
-                    return Err(axum::body::Bytes::from(combined));
+                    return Err(translate::sanitize_metered_responses_error_prefix(
+                        &prefix,
+                        &gateway,
+                        &request_id,
+                        ErrorCode::UpstreamExhausted,
+                        "上游流式响应中断",
+                    ));
                 }
-                return Err(err_frame);
+                return Err(failed(ErrorCode::UpstreamExhausted, "上游流式响应中断"));
             }
         }
     }

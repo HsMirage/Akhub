@@ -1882,7 +1882,36 @@ async fn cross_protocol_chat_to_responses_settles_metered_failure_once() {
         let body = reply.text().await.unwrap();
         assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(b.requests(), 0);
-        assert!(body.contains("error") && !body.contains("[DONE]\"content\""));
+        let frames = parse_sse_frames(&body);
+        let err_idx = frames
+            .iter()
+            .position(|(ev, data)| {
+                ev.as_deref() == Some("error")
+                    || serde_json::from_str::<Value>(data)
+                        .ok()
+                        .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+            })
+            .expect("expected error frame in SSE stream");
+        for (_, data) in &frames[..err_idx] {
+            assert_ne!(data, "[DONE]", "saw [DONE] before error frame");
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(choices) = v.get("choices").and_then(Value::as_array) {
+                    for choice in choices {
+                        assert!(
+                            !matches!(
+                                choice.get("finish_reason").and_then(Value::as_str),
+                                Some("stop" | "tool_calls" | "length")
+                            ),
+                            "saw success finish_reason before error frame: {v}"
+                        );
+                    }
+                }
+                assert_ne!(
+                    v.get("type").and_then(Value::as_str),
+                    Some("response.completed")
+                );
+            }
+        }
         hub.state.recorder.flush().await;
         let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -1950,7 +1979,7 @@ async fn nonstreaming_responses_200_failure_guards_usage_and_classifies_tools() 
     let hub = spawn_akhub().await;
     let a = FakeUpstream::spawn().await;
     let b = FakeUpstream::spawn().await;
-    wire_target(
+    let target_a = wire_target(
         &hub,
         TargetSpec::new("route-a", &a.base_url, RESPONSES, MODEL, MODEL, 90),
     )
@@ -1969,6 +1998,15 @@ async fn nonstreaming_responses_200_failure_guards_usage_and_classifies_tools() 
     let reply = common::responses(&hub, nonstream.clone()).await;
     assert_ne!(reply.status(), 200);
     assert_eq!((a.requests(), b.requests()), (1, 0));
+    let perf = hub.state.runtime.perf.stats(
+        &target_a.target_id,
+        akhub::routing::score::Dimension {
+            protocol: RESPONSES,
+            streaming: false,
+        },
+    );
+    assert_eq!(perf.samples, 1);
+    assert_eq!(perf.success_rate, 0.0);
     hub.state.recorder.flush().await;
     let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -2061,4 +2099,388 @@ async fn responses_ready_after_keepalive_preserves_metered_failure_without_fake_
         (Some(240), Some(200), Some(8))
     );
     assert!(row.first_token_ms.is_none());
+}
+
+fn parse_sse_frames(body: &str) -> Vec<(Option<String>, String)> {
+    body.split("\n\n")
+        .filter_map(|raw| {
+            let mut event = None;
+            let mut data = Vec::new();
+            for line in raw.lines() {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data.push(v.trim().to_string());
+                }
+            }
+            (!data.is_empty() || event.is_some()).then(|| (event, data.join("\n")))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn cross_protocol_keepalive_and_trailing_usage_after_metered_failure() {
+    use akhub::app::Settings;
+    let hub = common::spawn_akhub_with(
+        Settings {
+            first_content_grace: std::time::Duration::from_millis(120),
+            keep_alive_interval: std::time::Duration::from_millis(80),
+            ..Settings::default()
+        },
+        |_| {},
+    )
+    .await;
+    let created = format!(
+        "event: response.created\ndata: {}\n\n",
+        json!({"type":"response.created","response":{"id":"resp_xp_ka","status":"in_progress"}})
+    );
+    let failure = format!(
+        "event: response.failed\ndata: {}\n\n",
+        json!({"type":"response.failed","response":{"id":"resp_xp_ka","status":"failed","error":{"message":RESPONSES_TOOLS},"usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200}}}})
+    );
+    let trailing = format!(
+        "event: response.in_progress\ndata: {}\n\n",
+        json!({"type":"response.in_progress","response":{"id":"resp_xp_ka","status":"in_progress","usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200},"output_tokens":8}}})
+    );
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
+        (0, created.into_bytes()),
+        (260, failure.into_bytes()),
+        (80, trailing.into_bytes()),
+    ])
+    .await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let chat_req = json!({
+        "model": MODEL,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+    });
+    let reply = common::chat(&hub, chat_req).await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    assert!(body.contains(": keep-alive"));
+    assert!(parse_sse_frames(&body).iter().any(|(ev, data)| {
+        ev.as_deref() == Some("error")
+            || serde_json::from_str::<Value>(data)
+                .ok()
+                .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+    }));
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.error_code.is_some());
+    assert_eq!(
+        (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+        (Some(240), Some(200), Some(8))
+    );
+    assert!(row.first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn empty_completed_responses_with_usage_becomes_error_without_retry() {
+    use akhub::app::Settings;
+    for delay_ms in [0u64, 260u64] {
+        let hub = common::spawn_akhub_with(
+            Settings {
+                first_content_grace: std::time::Duration::from_millis(120),
+                keep_alive_interval: std::time::Duration::from_millis(80),
+                ..Settings::default()
+            },
+            |_| {},
+        )
+        .await;
+        let created = format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({"type":"response.created","response":{"id":"resp_empty_ok","status":"in_progress"}})
+        );
+        let empty_done = format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({"type":"response.completed","response":{"id":"resp_empty_ok","status":"completed","output":[],"usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200},"output_tokens":8}}})
+        );
+        let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
+            (0, created.into_bytes()),
+            (delay_ms, empty_done.into_bytes()),
+        ])
+        .await;
+        let b = FakeUpstream::spawn().await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+        )
+        .await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+        )
+        .await;
+        let reply = common::responses(&hub, with_tools()).await;
+        let body = reply.text().await.unwrap();
+        assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.requests(), 0);
+        let frames = parse_sse_frames(&body);
+        assert!(
+            !frames.iter().any(|(ev, data)| {
+                ev.as_deref() == Some("response.completed")
+                    || serde_json::from_str::<Value>(data).ok().is_some_and(|v| {
+                        v.get("type").and_then(Value::as_str) == Some("response.completed")
+                    })
+            }),
+            "empty response.completed must not leak downstream (delay={delay_ms}): {body}"
+        );
+        assert!(
+            frames.iter().any(|(ev, data)| {
+                ev.as_deref() == Some("error")
+                    || ev.as_deref() == Some("response.failed")
+                    || serde_json::from_str::<Value>(data)
+                        .ok()
+                        .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+            }),
+            "expected explicit error frame (delay={delay_ms}): {body}"
+        );
+        assert!(!body.contains("resp_empty_ok"));
+        hub.state.recorder.flush().await;
+        let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.error_code.as_deref(), Some("upstream_protocol_error"));
+        assert_eq!(
+            (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+            (Some(240), Some(200), Some(8))
+        );
+        assert!(row.first_token_ms.is_none());
+    }
+}
+
+#[tokio::test]
+async fn eof_without_blank_line_after_metered_failure_is_settled_once() {
+    let no_blank_tail = format!(
+        "event: response.failed\ndata: {}",
+        json!({"type":"response.failed","response":{"id":"resp_eof_noblank","status":"failed","error":{"message":RESPONSES_TOOLS},"usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200},"output_tokens":8}}})
+    );
+    for is_chat in [false, true] {
+        let hub = spawn_akhub().await;
+        let (a_url, a_hits) =
+            spawn_chunked_responses_upstream(vec![(0, no_blank_tail.clone().into_bytes())]).await;
+        let b = FakeUpstream::spawn().await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+        )
+        .await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+        )
+        .await;
+        let reply = if is_chat {
+            common::chat(
+                &hub,
+                json!({
+                    "model": MODEL,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+                }),
+            )
+            .await
+        } else {
+            common::responses(&hub, with_tools()).await
+        };
+        let body = reply.text().await.unwrap();
+        assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.requests(), 0, "is_chat={is_chat}");
+        assert!(!body.contains("resp_eof_noblank"));
+        hub.state.recorder.flush().await;
+        let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(row.error_code.is_some());
+        assert_eq!(
+            (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+            (Some(240), Some(200), Some(8))
+        );
+        assert!(row.first_token_ms.is_none());
+    }
+}
+
+#[tokio::test]
+async fn cross_protocol_null_nested_usage_falls_back_to_top_level_usage() {
+    for nested in [json!(null), json!({})] {
+        let payload = json!({
+            "type": "response.failed",
+            "usage": {"input_tokens": 240, "output_tokens": 8},
+            "response": {
+                "id": "resp_null_usage",
+                "status": "failed",
+                "usage": nested,
+                "error": {"message": RESPONSES_TOOLS}
+            }
+        });
+        let frame = format!("event: response.failed\ndata: {payload}\n\n");
+        let hub = spawn_akhub().await;
+        let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![(0, frame.into_bytes())]).await;
+        let b = FakeUpstream::spawn().await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+        )
+        .await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+        )
+        .await;
+        let reply = common::chat(
+            &hub,
+            json!({
+                "model": MODEL,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+            }),
+        )
+        .await;
+        let _ = reply.text().await.unwrap();
+        assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.requests(), 0);
+        hub.state.recorder.flush().await;
+        let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].input_tokens, rows[0].output_tokens),
+            (Some(240), Some(8))
+        );
+        assert!(rows[0].error_code.is_some());
+    }
+}
+
+#[tokio::test]
+async fn truncated_tail_frame_does_not_corrupt_appended_error_frame() {
+    let progress = format!(
+        "event: response.in_progress\ndata: {}\n\n",
+        json!({"type":"response.in_progress","response":{"id":"resp_trunc","status":"in_progress","usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200},"output_tokens":0}}})
+    );
+    let truncated =
+        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"del";
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) =
+        spawn_chunked_responses_upstream(vec![(0, progress.into_bytes()), (5, truncated.to_vec())])
+            .await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::responses(&hub, with_tools()).await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    let frames = parse_sse_frames(&body);
+    for (_, data) in &frames {
+        serde_json::from_str::<Value>(data).expect("every SSE frame must remain valid JSON");
+    }
+    assert!(frames.iter().any(|(ev, _)| ev.as_deref() == Some("error")));
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("upstream_protocol_error")
+    );
+    assert_eq!(
+        (
+            rows[0].input_tokens,
+            rows[0].cache_read_tokens,
+            rows[0].output_tokens
+        ),
+        (Some(240), Some(200), Some(0))
+    );
+}
+
+#[tokio::test]
+async fn cross_protocol_anthropic_metered_failure_emits_single_message_start() {
+    let created = format!(
+        "event: response.created\ndata: {}\n\n",
+        json!({"type":"response.created","response":{"id":"resp_ant","status":"in_progress"}})
+    );
+    let failure = format!(
+        "event: response.failed\ndata: {}\n\n",
+        json!({"type":"response.failed","response":{"id":"resp_ant","status":"failed","error":{"message":RESPONSES_TOOLS},"usage":{"input_tokens":240,"input_tokens_details":{"cached_tokens":200},"output_tokens":8}}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![
+        (0, created.into_bytes()),
+        (5, failure.into_bytes()),
+    ])
+    .await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::messages(
+        &hub,
+        json!({
+            "model": MODEL,
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "test_fn", "input_schema": {"type": "object", "properties": {}}}]
+        }),
+    )
+    .await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    let frames = parse_sse_frames(&body);
+    let start_count = frames
+        .iter()
+        .filter(|(ev, _)| ev.as_deref() == Some("message_start"))
+        .count();
+    assert_eq!(
+        start_count, 1,
+        "must emit exactly one message_start: {body}"
+    );
+    assert!(frames.iter().any(|(ev, _)| ev.as_deref() == Some("error")));
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].input_tokens,
+            rows[0].cache_read_tokens,
+            rows[0].output_tokens
+        ),
+        (Some(240), Some(200), Some(8))
+    );
+    assert!(rows[0].error_code.is_some());
+    assert!(rows[0].first_token_ms.is_none());
 }

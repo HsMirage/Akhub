@@ -617,6 +617,7 @@ pub(crate) fn usage_detail_frames(
     protocol: Protocol,
     usage: &canonical::Usage,
     responses_id: Option<&str>,
+    anthropic_started: bool,
 ) -> Vec<axum::body::Bytes> {
     if usage.is_empty() {
         return Vec::new();
@@ -634,6 +635,9 @@ pub(crate) fn usage_detail_frames(
             vec![sse::format_frame(None, &value.to_string())]
         }
         Protocol::AnthropicMessages => {
+            if anthropic_started {
+                return vec![anthropic::usage_update(usage)];
+            }
             let mut frames = Vec::new();
             let start = serde_json::json!({
                 "type": "message_start",
