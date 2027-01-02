@@ -110,6 +110,7 @@ fn base_record(
         effective_call_price: None,
         cheapest_call_price: None,
         dearest_call_price: None,
+        cost_quote: None,
         attempts: 1,
         queued_ms: 0,
         sticky_hit: false,

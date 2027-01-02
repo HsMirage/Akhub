@@ -14,7 +14,7 @@
 //!
 //!   任一条件越线立即返回拒绝原因，由路由层跳过该上游目标或停止调用。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ pub const SETTINGS_KEY: &str = "downstream_pricing";
 /// `app_settings` 中已密封的下游管理员令牌键（与本机主密钥绑定，不随备份导出）。
 pub const TOKEN_KEY: &str = "downstream_pricing_token";
 
-/// 下游广场响应体上限（8 MiB）。
+/// 下游接口响应体上限（8 MiB）。
 const MAX_DOWNSTREAM_BODY: usize = 8 * 1024 * 1024;
 /// 拉取超时（秒）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -379,6 +379,36 @@ impl RequestPricingHint {
 
     /// 从推理/生图/视频请求体提取档位候选键（按精确优先顺序去重）。
     pub fn from_request_body(body: &serde_json::Value) -> Self {
+        Self::from_tier_fields(body, None, None)
+    }
+
+    /// 在最终投递的 JSON 中，Imagen 和 Veo 的档位可能位于 parameters 内。
+    /// 只补充结算所需的信息，不改变入口的路由与价格门控。
+    pub(crate) fn from_delivery(body: &serde_json::Value) -> Self {
+        let image_config = body
+            .get("generationConfig")
+            .or_else(|| body.get("generation_config"))
+            .and_then(|g| g.get("imageConfig").or_else(|| g.get("image_config")));
+        let image_size = [image_config, body.get("parameters"), Some(body)]
+            .into_iter()
+            .flatten()
+            .find_map(|config| {
+                config
+                    .get("imageSize")
+                    .or_else(|| config.get("image_size"))
+                    .and_then(serde_json::Value::as_str)
+            });
+        let resolution = body
+            .pointer("/parameters/resolution")
+            .and_then(serde_json::Value::as_str);
+        Self::from_tier_fields(body, image_size, resolution)
+    }
+
+    fn from_tier_fields(
+        body: &serde_json::Value,
+        image_size: Option<&str>,
+        resolution: Option<&str>,
+    ) -> Self {
         let mut img_call_tiers = Vec::new();
         let mut per_req_tiers = Vec::new();
         let mut video_tiers = Vec::new();
@@ -391,6 +421,7 @@ impl RequestPricingHint {
 
         // Gemini 生图分辨率：`generationConfig.imageConfig.imageSize` 或顶层 `imageConfig.imageSize`
         for img_size in [
+            image_size,
             body.get("generationConfig")
                 .and_then(|g| g.get("imageConfig"))
                 .and_then(|c| c.get("imageSize"))
@@ -440,23 +471,29 @@ impl RequestPricingHint {
         // `resolution` 优先于 `size`，避免显式分辨率（如 `1.5K` / `4K`）被比例型或默认 `size` 覆盖。
         // 图片模型优先匹配 `size_to_image_tier`（如 `1920x1080` → `2k`）；
         // 按次视频优先匹配 `size_to_video_tier`（如 `1920x1080` → `1080p`）。
-        for field in ["resolution", "size"] {
-            if let Some(raw) = body.get(field).and_then(serde_json::Value::as_str) {
-                push_unique(&mut img_call_tiers, raw.to_string());
-                push_unique(&mut per_req_tiers, raw.to_string());
-                if let Some(img_tier) = size_to_image_tier(raw) {
-                    push_unique(&mut img_call_tiers, img_tier.to_string());
-                }
-                if let Some(vid_tier) = size_to_video_tier(raw) {
-                    push_unique(&mut img_call_tiers, vid_tier.to_string());
-                    push_unique(&mut per_req_tiers, vid_tier.to_string());
-                    push_unique(&mut video_tiers, vid_tier.to_string());
-                }
-                if let Some(img_tier) = size_to_image_tier(raw) {
-                    push_unique(&mut per_req_tiers, img_tier.to_string());
-                }
-                push_unique(&mut video_tiers, raw.to_string());
+        for raw in [
+            body.get("resolution")
+                .and_then(serde_json::Value::as_str)
+                .or(resolution),
+            body.get("size").and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_unique(&mut img_call_tiers, raw.to_string());
+            push_unique(&mut per_req_tiers, raw.to_string());
+            if let Some(img_tier) = size_to_image_tier(raw) {
+                push_unique(&mut img_call_tiers, img_tier.to_string());
             }
+            if let Some(vid_tier) = size_to_video_tier(raw) {
+                push_unique(&mut img_call_tiers, vid_tier.to_string());
+                push_unique(&mut per_req_tiers, vid_tier.to_string());
+                push_unique(&mut video_tiers, vid_tier.to_string());
+            }
+            if let Some(img_tier) = size_to_image_tier(raw) {
+                push_unique(&mut per_req_tiers, img_tier.to_string());
+            }
+            push_unique(&mut video_tiers, raw.to_string());
         }
 
         Self {
@@ -551,6 +588,8 @@ pub struct Snapshot {
     pub groups: Vec<DownstreamGroup>,
     by_id: HashMap<i64, usize>,
     by_name: HashMap<String, usize>,
+    // 定价门控保留既有匹配顺序，收支核算则不能将同名组的成本归给第一个。
+    duplicate_names: HashSet<String>,
     pub refreshed_at: Option<i64>,
     pub last_error: Option<String>,
 }
@@ -574,13 +613,19 @@ impl Snapshot {
     fn from_groups(cfg: &Config, groups: Vec<DownstreamGroup>, refreshed_at: i64) -> Self {
         let mut by_id = HashMap::with_capacity(groups.len());
         let mut by_name = HashMap::with_capacity(groups.len());
+        let mut duplicate_names = HashSet::new();
         for (idx, g) in groups.iter().enumerate() {
             if g.id > 0 {
                 by_id.insert(g.id, idx);
             }
             let norm = g.name.trim().to_ascii_lowercase();
             if !norm.is_empty() {
-                by_name.entry(norm).or_insert(idx);
+                by_name
+                    .entry(norm.clone())
+                    .and_modify(|_| {
+                        duplicate_names.insert(norm);
+                    })
+                    .or_insert(idx);
             }
         }
         Self {
@@ -594,6 +639,7 @@ impl Snapshot {
             groups,
             by_id,
             by_name,
+            duplicate_names,
             refreshed_at: Some(refreshed_at),
             last_error: None,
         }
@@ -611,6 +657,7 @@ impl Snapshot {
             groups: Vec::new(),
             by_id: HashMap::new(),
             by_name: HashMap::new(),
+            duplicate_names: HashSet::new(),
             refreshed_at: None,
             last_error: None,
         }
@@ -628,6 +675,13 @@ impl Snapshot {
 
     pub fn has_peak_groups(&self) -> bool {
         self.groups.iter().any(|g| g.peak.is_some())
+    }
+
+    pub(crate) fn name_is_ambiguous(&self, name: &str) -> bool {
+        !self.duplicate_names.is_empty()
+            && self
+                .duplicate_names
+                .contains(&name.trim().to_ascii_lowercase())
     }
 
     /// 将 Akhub 分组匹配到下游 Sub2API 分组：
@@ -1641,7 +1695,7 @@ fn target_has_any_upstream_price(target: &TargetView) -> bool {
         || target.upstream_price.has_any_video_price()
 }
 
-fn effective_upstream_billing_mode(target: &TargetView) -> PriceBillingMode {
+pub(crate) fn effective_upstream_billing_mode(target: &TargetView) -> PriceBillingMode {
     if target.manual_call_price.is_some() {
         return PriceBillingMode::PerRequest;
     }
@@ -2412,19 +2466,35 @@ pub async fn fetch_downstream_groups(
     cfg: &Config,
     admin_token: Option<&str>,
 ) -> Result<Vec<DownstreamGroup>> {
-    let base = cfg.base_url.trim().trim_end_matches('/');
-    let base = base
-        .strip_suffix("/v1")
-        .unwrap_or(base)
-        .trim_end_matches('/');
     let token = admin_token.map(str::trim).filter(|s| !s.is_empty());
-    ensure_transport_safe_for_token(cfg, token.is_some())?;
     let path = if token.is_some() {
         "api/v1/admin/model-plaza"
     } else {
         "api/v1/model-plaza"
     };
-    let url = reqwest::Url::parse(&format!("{base}/{path}")).context("下游 Sub2API 地址非法")?;
+    let bytes = fetch_sub2api(client, cfg, token, path, &[]).await?;
+    parse_sub2api_downstream_plaza(&bytes)
+}
+
+/// 只允许代码指定路径。模型广场和经营报表共用令牌来源、传输限制、鉴权与响应上限。
+pub(crate) async fn fetch_sub2api(
+    client: &UpstreamClient,
+    cfg: &Config,
+    token: Option<&str>,
+    path: &'static str,
+    query: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    ensure_transport_safe_for_token(cfg, token.is_some())?;
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1")
+        .unwrap_or(base)
+        .trim_end_matches('/');
+    let mut url =
+        reqwest::Url::parse(&format!("{base}/{path}")).context("下游 Sub2API 地址非法")?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
     url_guard::assert_resolvable(&url, cfg.allow_private_network).await?;
 
     let auth_modes: Vec<Option<bool>> = match token {
@@ -2454,31 +2524,30 @@ pub async fn fetch_downstream_groups(
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("{}", crate::security::redact::text(&e.to_string())))
-            .context("请求下游 Sub2API 模型广场失败")?;
+            .context("请求下游 Sub2API 失败")?;
         let status = resp.status();
         if matches!(status.as_u16(), 401 | 403) && idx + 1 < auth_modes.len() {
             last_err = Some(anyhow::anyhow!("下游 Sub2API 返回 HTTP {status}"));
             continue;
         }
         if !status.is_success() {
-            bail!("下游 Sub2API 模型广场返回 HTTP {status}");
+            bail!("下游 Sub2API 返回 HTTP {status}");
         }
         if let Some(len) = resp.content_length()
             && len as usize > MAX_DOWNSTREAM_BODY
         {
-            bail!("下游 Sub2API 模型广场响应体超过上限");
+            bail!("下游 Sub2API 响应体超过上限");
         }
-        let bytes = read_body_capped(resp, MAX_DOWNSTREAM_BODY).await?;
-        return parse_sub2api_downstream_plaza(&bytes);
+        return read_body_capped(resp, MAX_DOWNSTREAM_BODY).await;
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("请求下游 Sub2API 模型广场失败")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("请求下游 Sub2API 失败")))
 }
 
 async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.context("读取下游 Sub2API 响应流失败")? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("下游 Sub2API 模型广场响应体超过上限");
+            bail!("下游 Sub2API 响应体超过上限");
         }
         buf.extend_from_slice(&chunk);
     }

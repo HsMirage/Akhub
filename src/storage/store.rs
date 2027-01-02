@@ -922,6 +922,26 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
             }
+            if let Some(quote) = &record.cost_quote
+                && record.error_code.is_none()
+                && record.attempts > 0
+                && record.selected_layer.is_some()
+            {
+                sqlx::query(
+                    "INSERT INTO request_costs (request_id, downstream_group_id, observed_group_id,
+                         group_name, ambiguous_name, requested_alias, cost_nanos)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&record.request_id)
+                .bind(quote.group_id)
+                .bind(quote.observed_group_id)
+                .bind(&quote.group_name)
+                .bind(quote.ambiguous_name)
+                .bind(&quote.requested_alias)
+                .bind(quote.cost_nanos(record))
+                .execute(&mut *tx)
+                .await?;
+            }
             for attempt in &record.attempts_detail {
                 sqlx::query(
                     "INSERT INTO request_attempts (request_id, seq, target_id, account_id,
@@ -2598,6 +2618,8 @@ pub struct RequestRecord {
     pub effective_call_price: Option<Multiplier>,
     pub cheapest_call_price: Option<Multiplier>,
     pub dearest_call_price: Option<Multiplier>,
+    /// 仅随写入队列传递。流结束取得用量后只持久化本次成本和分组归属。
+    pub cost_quote: Option<std::sync::Arc<crate::earnings::CostQuote>>,
     pub attempts: i64,
     pub queued_ms: i64,
     pub sticky_hit: bool,
@@ -2669,6 +2691,7 @@ impl RequestRecord {
         self.effective_multiplier = None;
         self.cheapest_multiplier = None;
         self.dearest_multiplier = None;
+        self.cost_quote = None;
         self.effective_call_price = None;
         self.cheapest_call_price = None;
         self.dearest_call_price = None;
@@ -3258,6 +3281,7 @@ fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<RequestRecord> {
         dearest_call_price: row
             .try_get::<Option<i64>, _>("dearest_call_price")?
             .map(Multiplier::from_raw),
+        cost_quote: None,
         attempts: row.try_get("attempts")?,
         queued_ms: row.try_get("queued_ms")?,
         sticky_hit: row.try_get("sticky_hit")?,
@@ -3481,6 +3505,7 @@ mod tests {
                 effective_call_price: None,
                 cheapest_call_price: None,
                 dearest_call_price: None,
+                cost_quote: None,
                 attempts: 1,
                 first_token_ms: None,
                 input_tokens: None,
@@ -3596,6 +3621,7 @@ mod tests {
                 effective_call_price: None,
                 cheapest_call_price: None,
                 dearest_call_price: None,
+                cost_quote: None,
                 attempts: 1,
                 first_token_ms: None,
                 input_tokens: Some(10),
@@ -3819,6 +3845,7 @@ mod tests {
             effective_call_price: None,
             cheapest_call_price: None,
             dearest_call_price: None,
+            cost_quote: None,
             attempts: 1,
             first_token_ms: Some(120),
             input_tokens: None,

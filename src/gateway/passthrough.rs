@@ -453,6 +453,7 @@ pub struct Forward {
     /// 可选的原始请求体（目前用于 multipart 图片编辑）。
     pub raw: Option<RawBody>,
     pub logical_model: String,
+    pub requested_alias: Option<String>,
     pub request_bytes: usize,
     pub started_at: Instant,
     /// 请求进入网关时的 Unix 秒，用于请求记录按真实开始时间归档。
@@ -674,6 +675,8 @@ struct Telemetry {
     cheapest_call_price: Option<Multiplier>,
     dearest_call_price: Option<Multiplier>,
     effective_call_price: Option<Multiplier>,
+    /// 只记录成功投递的最终形态，拒绝和换线不会多算。
+    cost_quote: Option<Arc<crate::earnings::CostQuote>>,
     /// 实际使用的上游端点。
     endpoint: Option<Endpoint>,
     /// 本次为了完成请求丢弃的白名单能力（§14.8）。
@@ -715,6 +718,8 @@ struct Walk<'a> {
     forward: &'a Forward,
     /// 本次请求解析出的按次/视频分辨率档位提示（供复核与结算复用）。
     pricing_hint: crate::downstream::RequestPricingHint,
+    /// 最后一次通过投递终检的分组和汇率。收到上游响应时不能重新读取实时配置。
+    dispatch_pricing: crate::downstream::View,
     /// 三个协议的转换缓存。同协议目标不碰它（§14.1）。
     translation: &'a Translation<'a>,
     telemetry: Telemetry,
@@ -849,6 +854,28 @@ struct Prepared {
     /// 跨协议视频适配时待落库的资源定位元数据。
     video_meta: Option<media::VideoResourceMeta>,
     degraded: Vec<String>,
+}
+
+impl Prepared {
+    /// 原生 JSON 与适配后的 JSON 都以实际投递正文为准。原生表单使用首遍扫描的摘要，
+    /// 适配器合成的 OpenAI 视频表单使用与写入 seconds、size 相同的元数据。
+    fn pricing_body<'a>(
+        &'a self,
+        raw: Option<&'a RawBody>,
+    ) -> std::borrow::Cow<'a, serde_json::Value> {
+        use std::borrow::Cow;
+        if self.multipart_model.is_some()
+            && let Some(raw) = raw
+        {
+            return Cow::Borrowed(&raw.summary.pricing_fields);
+        }
+        if self.adapted_multipart.is_some()
+            && let Some(meta) = &self.video_meta
+        {
+            return Cow::Owned(serde_json::json!({"seconds": meta.seconds, "size": meta.size}));
+        }
+        Cow::Borrowed(&self.body)
+    }
 }
 
 /// 强绑定的目标不在计划的最高层里、但只是"忙"时，返回这一轮要等多久。
@@ -1204,6 +1231,7 @@ async fn forward_inner(
     let mut walk = Walk {
         forward: &forward,
         pricing_hint: pricing_hint.clone(),
+        dispatch_pricing: downstream.clone(),
         translation: &translation,
         telemetry: Telemetry::default(),
         streaming,
@@ -3411,6 +3439,20 @@ impl Walk<'_> {
                 )
                 .await
                 {
+                    Ok(success) => {
+                        if success.status.is_success() && !self.forward.logical_model.is_empty() {
+                            self.telemetry.cost_quote =
+                                Some(Arc::new(crate::earnings::CostQuote::capture(
+                                    &self.forward.group.group,
+                                    self.dispatch_pricing.snapshot(),
+                                    candidate,
+                                    &prepared.pricing_body(self.forward.raw.as_ref()),
+                                    self.forward.requested_alias.clone(),
+                                    success.usage_detail.is_some_and(|u| u.non_token_input),
+                                )));
+                        }
+                        return Ok(success);
+                    }
                     Err(AttemptFailure::EffortRejected {
                         rejected,
                         status,
@@ -4402,7 +4444,7 @@ impl Walk<'_> {
 
     /// 真正发出请求前的倍率与下游售价门控终检（§11.5、§13.1）。
     fn recheck_multiplier(
-        &self,
+        &mut self,
         candidate: &routing::Candidate,
     ) -> Result<Multiplier, (ErrorCode, String)> {
         let now = crate::storage::now_unix();
@@ -4458,6 +4500,7 @@ impl Walk<'_> {
         ) {
             return Err((ErrorCode::MultiplierExceeded, decision.reason));
         }
+        self.dispatch_pricing = downstream;
         Ok(effective.value)
     }
 
@@ -4615,6 +4658,7 @@ impl Walk<'_> {
                 .or(self.telemetry.effective_call_price),
             cheapest_call_price: self.telemetry.cheapest_call_price,
             dearest_call_price: self.telemetry.dearest_call_price,
+            cost_quote: self.telemetry.cost_quote.clone(),
             attempts: self.telemetry.attempts,
             queued_ms: self.telemetry.queued.as_millis() as i64,
             sticky_hit: self.telemetry.sticky_hit,
@@ -8315,6 +8359,7 @@ impl Drop for PreWalkRecordGuard {
             effective_call_price: None,
             cheapest_call_price: None,
             dearest_call_price: None,
+            cost_quote: None,
             attempts: 0,
             queued_ms: 0,
             sticky_hit: false,

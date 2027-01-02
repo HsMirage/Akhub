@@ -2738,3 +2738,130 @@ async fn video_download_keeps_upstream_status_on_invalid_media_url() {
         Some("minimax_file_retrieve")
     );
 }
+
+/// 成本按投递后的张数、时长和档位核算。原生文件表单不应重复扫描或把文件当数量。
+#[tokio::test]
+async fn earnings_uses_native_multipart_fields_and_the_converted_imagen_count() {
+    use akhub::domain::Multiplier;
+    use akhub::multiplier::probe::{ModelPriceQuote, PriceBillingMode};
+    use akhub::storage::store::AccountModelRow;
+
+    let png = base64::engine::general_purpose::STANDARD.encode(tiny_png_bytes());
+    let (up, seen) = MockUpstream::spawn(move |req| {
+        let response = match req.path.as_str() {
+            "/v1/images/edits" => json!({"data":[{"b64_json":png}]}),
+            "/v1/videos" => json!({"id":"video_demo","status":"queued","object":"video"}),
+            "/v1beta/models/imagen:predict" => {
+                json!({"predictions":[{"bytesBase64Encoded":png,"mimeType":"image/png"}]})
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        axum::Json(response).into_response()
+    })
+    .await;
+    let hub = spawn_akhub().await;
+    for (model, protocol, cap) in [
+        (
+            "native",
+            Protocol::OpenAiChat,
+            MediaCapability::NativeImages,
+        ),
+        ("video", Protocol::OpenAiChat, MediaCapability::OpenAiVideos),
+        ("imagen", Protocol::Gemini, MediaCapability::GeminiImagen),
+    ] {
+        let target = wire_target(
+            &hub,
+            TargetSpec::new(model, &up, protocol, model, model, 10).media_capabilities([cap]),
+        )
+        .await;
+        let unit = Multiplier::from_raw(100_000);
+        let quote = if model == "video" {
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Video,
+                video_per_sec: Some(unit),
+                video_price_tiers: [("1080p".into(), Multiplier::from_raw(300_000))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }
+        } else {
+            ModelPriceQuote {
+                billing_mode: PriceBillingMode::Image,
+                call_price: Some(unit),
+                call_price_tiers: [("2k".into(), Multiplier::from_raw(200_000))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        hub.state
+            .store
+            .upsert_account_model(
+                &target.account_id,
+                &AccountModelRow {
+                    upstream_model: model.into(),
+                    public_name: model.into(),
+                    selected: true,
+                    excluded: false,
+                    missing: false,
+                    discovered_at: akhub::storage::now_unix(),
+                    upstream_call_price: quote.call_price,
+                    manual_call_price: None,
+                    manual_token_prices: Default::default(),
+                    media_capabilities: None,
+                    upstream_price: quote,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    hub.state.reload_config().await.unwrap();
+    for (path, model, fields) in [
+        ("images/edits", "native", [("n", "2"), ("resolution", "2k")]),
+        ("videos", "video", [("seconds", "5"), ("size", "1920x1080")]),
+    ] {
+        let mut form = Vec::new();
+        let boundary = "pricing-boundary";
+        push_mp_field(&mut form, boundary, "model", model);
+        push_mp_file(&mut form, boundary, "n", "n.txt", "text/plain", b"99");
+        for (key, value) in fields {
+            push_mp_field(&mut form, boundary, key, value);
+        }
+        finish_mp(&mut form, boundary);
+        let res = client()
+            .post(format!("{}/v1/{path}", hub.base_url))
+            .bearer_auth(&hub.key)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{path}");
+    }
+    let res = client()
+        .post(format!("{}/v1/images/generations", hub.base_url))
+        .bearer_auth(&hub.key)
+        .json(&json!({"model":"imagen","prompt":"snow","n":8,"resolution":"2k"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let submitted = seen.lock().unwrap().last().unwrap().json();
+    assert_eq!(submitted["parameters"]["sampleCount"], 4);
+    assert_eq!(submitted["parameters"]["imageSize"], "2K");
+    hub.state.recorder.flush().await;
+    let costs:Vec<(String,Option<i64>)>=sqlx::query_as(
+        "SELECT r.logical_model,c.cost_nanos FROM request_costs c JOIN request_records r USING(request_id) ORDER BY r.logical_model"
+    ).fetch_all(hub.state.store.pool()).await.unwrap();
+    assert_eq!(
+        costs,
+        [
+            ("imagen".into(), Some(800_000_000)),
+            ("native".into(), Some(400_000_000)),
+            ("video".into(), Some(1_500_000_000))
+        ]
+    );
+}

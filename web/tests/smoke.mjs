@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { chromium } from "playwright-core";
 import { checkPriceGuard, checkReporting } from "./reporting.mjs";
+import { checkEarnings } from "./earnings.mjs";
 import { checkMcp } from "./mcp.mjs";
 import { checkCatalogSync } from "./model-sync.mjs";
 import { adminWriter, setupAdmin } from "./setup.mjs";
@@ -101,11 +102,13 @@ try {
   });
   assert.equal(inference.status(), 200, "测试模型必须能通过真实网关调用");
   await page.reload();
+  await checkEarnings(page, base, directory);
   await checkReporting(page, base, directory);
   // 不以骨架屏消失代替加载完成。等待实际内容，覆盖分块加载和二次请求。
   const ready = {
     overview: ".overview-list-grid",
     profit: ".profit-head",
+    earnings: ".earn-page .earn-notice",
     groups: 'input[aria-label="搜索分组"]',
     accounts: "tr[data-account-id]",
     targets: ".routing-model-block",
@@ -533,7 +536,7 @@ try {
     page, context, base, post, site, modelPaths, upstream: `http://127.0.0.1:${upstream.address().port}`,
   });
   assert.deepEqual(errors, [], "页面不得出现 JavaScript 错误");
-  console.log(`通过首次设置、模拟上游调用、503 诊断、八页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
+  console.log(`通过首次设置、模拟上游调用、503 诊断、九页桌面与手机、深色主题、调度跳转、嵌套弹窗和草稿保护。截图目录 ${directory}`);
 } finally {
   await browser?.close();
   child.kill("SIGTERM");

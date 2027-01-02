@@ -44,6 +44,8 @@ pub struct MultipartSummary {
     pub streaming: bool,
     /// 首个非空、非文件 `name="response_format"` part 的值（两端去空白）。
     pub response_format: Option<String>,
+    /// 仅限非文件的媒体计价字段，不保存提示词或文件内容。复用原有单遍扫描和长度上限。
+    pub(crate) pricing_fields: serde_json::Value,
     /// 所有非文件 part 的值字节总数（用于 TPM 估算，排除文件本体）。
     pub non_file_text_bytes: usize,
     /// 全部非文件 `name="model"` part 的值字节区间 `(start, end)`（有序、不重叠）。
@@ -474,7 +476,8 @@ pub fn scan_multipart_slice(body: &[u8], content_type: Option<&str>) -> Multipar
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlField {
+enum ControlField<'a> {
+    Pricing(&'a str),
     Model,
     Stream,
     ResponseFormat,
@@ -605,6 +608,10 @@ fn scan_multipart_reader<R: io::Read>(
                 Some("model") => Some(ControlField::Model),
                 Some("stream") => Some(ControlField::Stream),
                 Some("response_format") => Some(ControlField::ResponseFormat),
+                Some(
+                    name @ ("n" | "seconds" | "duration" | "size" | "resolution" | "quality"
+                    | "mode"),
+                ) => Some(ControlField::Pricing(name)),
                 _ => None,
             }
         };
@@ -662,6 +669,16 @@ fn scan_multipart_reader<R: io::Read>(
                         {
                             summary.streaming = true;
                         }
+                    }
+                    ControlField::Pricing(name) => {
+                        // 非法或重复的数量字段不能默认为一张。
+                        let value = value_text.map(str::trim).map(serde_json::Value::from);
+                        summary.pricing_fields[name] = if summary.pricing_fields.get(name).is_some()
+                        {
+                            serde_json::Value::Null
+                        } else {
+                            value.unwrap_or(serde_json::Value::Null)
+                        };
                     }
                     ControlField::ResponseFormat => {
                         if summary.response_format.is_none()

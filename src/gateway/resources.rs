@@ -3537,6 +3537,7 @@ fn record_resource_call_raw_code(
         effective_call_price: None,
         cheapest_call_price: None,
         dearest_call_price: None,
+        cost_quote: None,
         attempts: i64::from(!trace.steps.is_empty()),
         queued_ms: 0,
         sticky_hit: false,

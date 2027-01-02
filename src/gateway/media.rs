@@ -4060,7 +4060,7 @@ fn ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
-fn parse_i64_or_string(val: Option<&Value>) -> Option<i64> {
+pub(crate) fn parse_i64_or_string(val: Option<&Value>) -> Option<i64> {
     let val = val?;
     val.as_i64()
         .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
