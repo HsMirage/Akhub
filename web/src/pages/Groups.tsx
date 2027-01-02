@@ -711,7 +711,7 @@ function GroupDrawer({
 
         <FormSection
           title="调度权重"
-          description="五项之和须为 100，保存后生效。首字延迟衡量等到回答开始的时间，输出速度衡量之后的生成速度。"
+          description="五项之和须为 100，保存后生效。缓存读取会影响费用。流式按首字后的持续速度比较，非流式按全程平均速度比较。"
         >
           <Field label="五个维度的相对权重" error={weightsError ?? undefined}>
             {() => (

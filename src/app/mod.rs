@@ -657,7 +657,7 @@ impl AppState {
 async fn restore(store: &Store, runtime: &Runtime, cipher: &Cipher) -> Result<()> {
     let now = crate::storage::now_unix();
     // 超过 24 小时的快照宁可丢弃：拿一天前的延迟数据打分还不如中性分。
-    let horizon = now - 24 * 3600;
+    let horizon = now - crate::routing::score::SNAPSHOT_HORIZON_SECS;
 
     let bindings = store
         .load_sticky_bindings(now - sticky::TTL.as_secs() as i64)

@@ -229,7 +229,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Model>(
             "akhub_routing",
-            "查看指定模型的线路状态、评分、延迟和预计层内份额。实际流量还受会话绑定影响。",
+            "查看指定模型的线路状态、评分、延迟和预计层内份额。score_signals 是评分模式下的缓存和速度观测，speed_samples 与 speed_warm 只统计有效测速。active_dimensions 标明维度是否启用。流式按持续速度，非流式按全程平均。实际流量还受会话绑定影响。",
             true,
             false,
         ),
@@ -614,6 +614,12 @@ impl Handler {
                     "enabled":t.enabled,"status":t.status,"paused":t.pause_reason.is_some(),
                     "cooldown_secs":t.cooldown_secs,"inflight":t.inflight,"layer_share":t.share,
                     "score":t.score.as_ref().map(|s|s.total),"samples":t.score.as_ref().map(|s|s.effective_samples),
+                    "score_signals":t.score.as_ref().map(|s|s.signals),
+                    "active_dimensions":t.score.as_ref().map(|s|s.active_dimensions),
+                    "perf_warm":t.score.as_ref().map(|s|s.perf_warm),
+                    "speed_samples":t.score.as_ref().map(|s|s.effective_speed_samples),
+                    "speed_warm":t.score.as_ref().map(|s|s.speed_warm),
+                    "stats_protocol":t.stats.map(|s|s.protocol),"stats_streaming":t.stats.map(|s|s.streaming),
                     "cache_hit":t.cache_hit_rate,"first_token_ms":t.first_token_ms,"output_tps":t.output_tps,
                     "last_error_code":t.last_error_code,"price_blocked":t.price_block_reason.is_some()
                 })

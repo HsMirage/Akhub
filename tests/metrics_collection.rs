@@ -184,10 +184,11 @@ async fn the_gateway_asks_for_usage_even_when_the_client_did_not() {
     };
     let stats = akhub.state.runtime.perf.stats(&wired.target_id, dimension);
     assert_eq!(stats.samples, 1);
-    assert!(
-        stats.output_tps > 0.0,
-        "拿到 usage 后输出速度维必须有真实测量值：{stats:?}"
-    );
+    assert_eq!(stats.output_tps, 0.0, "短回复不能用全程平均值更新持续速度");
+    akhub.state.recorder.flush().await;
+    let row = &akhub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(row.output_tokens, Some(11));
+    assert!(row.output_tps.is_some_and(|speed| speed > 0.0));
 }
 
 /// 下游没要 usage 时，网关**不得**把这个额外的收尾块塞给客户端。

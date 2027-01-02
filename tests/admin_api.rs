@@ -1156,9 +1156,9 @@ async fn the_score_frame_ignores_targets_that_cannot_be_scheduled() {
     let mut targets = Vec::new();
     let mut accounts = Vec::new();
     for (name, first_token_ms, output_tokens) in [
-        ("快但停用", 100u64, 100u64),
-        ("在用A", 2000, 10),
-        ("在用B", 4000, 5),
+        ("快但停用", 100u64, 240u64),
+        ("在用A", 2000, 80),
+        ("在用B", 4000, 40),
     ] {
         let account: Value = write(
             &client,
@@ -1240,7 +1240,7 @@ async fn the_score_frame_ignores_targets_that_cannot_be_scheduled() {
         "{live}"
     );
     assert_eq!(live["score"]["total"], 0.875, "{live}");
-    // B 的比值必须相对**在用**的那一个算：2000/4000 与 5/10。
+    // B 的比值必须相对**在用**的那一个算：2000/4000 与 40/80。
     assert_eq!(slower["score"]["first_token"], 0.5, "{slower}");
     assert_eq!(slower["score"]["throughput"], 0.5, "{slower}");
     // 停用行照常给一个参考分（重新启用大概什么水平），只是不参与参照系。
@@ -1725,7 +1725,7 @@ async fn configuration_lists_page_with_a_stable_total() {
 
 /// 直接喂性能样本，把某个目标在指定维度上喂热（同 tests/routing_e2e.rs 的做法）。
 ///
-/// 总耗时固定 1 秒，所以 `output_tokens` 就是 tok/s。
+/// 首字后的生成窗口固定为 1 秒，`output_tokens` 即持续输出速度。
 #[allow(clippy::too_many_arguments)]
 fn prime_target(
     state: &Arc<AppState>,
@@ -1748,7 +1748,7 @@ fn prime_target(
                 kind: akhub::routing::score::SampleKind::Rated,
                 success: true,
                 first_token: Some(Duration::from_millis(first_token_ms)),
-                total: Duration::from_secs(1),
+                total: Duration::from_millis(first_token_ms) + Duration::from_secs(1),
                 output_tokens: Some(output_tokens),
                 cache_hit: None,
                 sticky_kept: false,
@@ -1856,9 +1856,16 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
     let (a, b) = (row(&targets[0]), row(&targets[1]));
 
     // 两个账号都有样本，两行都必须显示出数字——这正是原先只显示一个账号的地方。
-    // 这里的样本 total = 1000ms，扣除首字后解码窗口分别为 100ms / 700ms，
-    // 均短于 MIN_DECODE_WINDOW（1000ms），为避免末尾脉冲造成 TPS 虚高，
-    // 统一退回端到端速度（40 / 1.0 = 40 tps、80 / 1.0 = 80 tps）。
+    // 首字后各生成一秒，持续速度与全程平均分开。
+    assert_eq!(a["score"]["signals"]["protocol"], "openai_chat");
+    assert_eq!(b["score"]["signals"]["protocol"], "openai_chat");
+    assert_eq!(a["score"]["signals"]["streaming"], true);
+    assert_eq!(a["score"]["signals"]["output_tps"], 40.0);
+    assert_eq!(a["score"]["speed_warm"], true);
+    assert!(a["score"]["effective_speed_samples"].as_f64().unwrap() >= 10.0);
+    assert_eq!(b["score"]["signals"]["output_tps"], 80.0);
+    assert_eq!(b["score"]["signals"]["cache_samples"], 0);
+    assert!(b["score"]["signals"]["cache_hit_rate"].is_null());
     assert_eq!(a["first_token_ms"], 900.0, "{a}");
     assert!(
         (a["output_tps"].as_f64().unwrap() - 40.0).abs() < 1e-6,
@@ -1870,7 +1877,7 @@ async fn target_ewma_columns_are_per_target_not_per_model() {
     );
     assert!(
         (b["output_tps"].as_f64().unwrap() - 80.0).abs() < 1e-6,
-        "另一个维度的账号也必须显示端到端速度：{b}"
+        "另一个维度的账号也必须显示持续输出速度：{b}"
     );
 
     // 数字来自哪一批请求要说清楚，否则没人知道它和评分是不是一个口径。

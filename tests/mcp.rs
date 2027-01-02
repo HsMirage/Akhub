@@ -296,7 +296,14 @@ async fn mcp_management_has_exact_scope_preview_conflict_protection_and_audit() 
             assert_eq!(y["total"], 1)
         }
         if name == "akhub_routing" {
-            assert_eq!(y["items"][0]["account_id"], target.account_id)
+            let item = &y["items"][0];
+            assert_eq!(item["account_id"], target.account_id);
+            assert!(item["score_signals"]["protocol"].is_string());
+            assert!(item["score_signals"]["streaming"].is_boolean());
+            assert_eq!(item["active_dimensions"]["throughput"], false);
+            assert_eq!(item["perf_warm"], false);
+            assert_eq!(item["speed_samples"], 0.0);
+            assert_eq!(item["speed_warm"], false);
         }
     }
     for name in [

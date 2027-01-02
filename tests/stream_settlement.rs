@@ -1134,7 +1134,11 @@ async fn a_client_disconnect_still_drains_the_upstream_for_real_usage() {
         stats.perf_weight > 0.0,
         "性能成功样本权重必须推进：{stats:?}"
     );
-    assert!(stats.output_tps > 0.0, "必须记入真实输出速度：{stats:?}");
+    assert_eq!(
+        stats.output_tps, 0.0,
+        "断开后收到的 20 个输出 Token 仍不足以测得持续速度"
+    );
+    assert_eq!(record.output_tokens, Some(20));
     assert_eq!(stats.success_rate, 1.0, "客户端断开不得扣减可靠性");
 }
 
