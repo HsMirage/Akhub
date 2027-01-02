@@ -109,10 +109,12 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
     let metered_responses_id = responses_id.clone();
     let mut emitter = protocol::StreamEmitter::new(downstream, include_usage, responses_id);
     let mut prefix: Vec<Bytes> = Vec::new();
+    let mut deferred_non_semantic: Vec<Bytes> = Vec::new();
     let mut buffered = 0usize;
     let mut response_started = false;
     let mut anthropic_started = false;
     let mut seen_usage = protocol::canonical::Usage::default();
+    let mut seen_total: Option<u64> = None;
     let owned_request_id = request_id.to_string();
 
     loop {
@@ -129,6 +131,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             response_started = true;
                         }
                         merge_responses_usage(&mut seen_usage, &value);
+                        seen_total = extract_responses_total_tokens(&value).or(seen_total);
                     }
                     if let Some((code, message)) = frame_error_classified(&last) {
                         if response_started {
@@ -140,6 +143,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                                     anthropic_started,
                                     prefix,
                                     seen_usage,
+                                    seen_total,
                                     code,
                                     message: format!("上游流式响应报错：{message}"),
                                     request_id: owned_request_id,
@@ -165,6 +169,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             anthropic_started,
                             prefix,
                             seen_usage,
+                            seen_total,
                             code: ErrorCode::UpstreamProtocolError,
                             message: "上游流式响应在产生内容前就结束".into(),
                             request_id: owned_request_id,
@@ -189,6 +194,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             anthropic_started,
                             prefix,
                             seen_usage,
+                            seen_total,
                             code,
                             message: format!("上游流式响应{reason}"),
                             request_id: owned_request_id,
@@ -215,6 +221,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                         anthropic_started,
                         prefix,
                         seen_usage,
+                        seen_total,
                         code: ErrorCode::UpstreamProtocolError,
                         message: reason.to_string(),
                         request_id: owned_request_id,
@@ -234,6 +241,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     response_started = true;
                 }
                 merge_responses_usage(&mut seen_usage, &value);
+                seen_total = extract_responses_total_tokens(&value).or(seen_total);
             }
             if let Some((code, message)) = frame_error_classified(&frame) {
                 if response_started {
@@ -246,6 +254,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             anthropic_started,
                             prefix,
                             seen_usage,
+                            seen_total,
                             code,
                             message: format!("上游流式响应报错：{message}"),
                             request_id: owned_request_id,
@@ -261,16 +270,46 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 });
             }
             let mut committed = false;
+            let mut saw_done = false;
             for event in parse_recorded(&mut parser, &frame, &report) {
-                committed |= event.is_semantic();
+                if event.is_semantic()
+                    || matches!(
+                        event,
+                        protocol::canonical::Event::Finish {
+                            stop: protocol::canonical::StopReason::Refusal
+                                | protocol::canonical::StopReason::MaxTokens,
+                            ..
+                        }
+                    )
+                {
+                    committed = true;
+                }
+                if matches!(event, protocol::canonical::Event::Done) {
+                    saw_done = true;
+                }
+                // 未确认语义提交前暂存 Usage/Finish/Done，防止空完成响应把成功终态放进失败前缀。
+                let defer = !committed
+                    && matches!(
+                        event,
+                        protocol::canonical::Event::Usage(_)
+                            | protocol::canonical::Event::Finish { .. }
+                            | protocol::canonical::Event::Done
+                    );
                 for emitted in emitter.push(&event) {
-                    if emitted.starts_with(b"event: message_start") {
-                        anthropic_started = true;
+                    if defer {
+                        deferred_non_semantic.push(emitted);
+                    } else {
+                        if emitted.starts_with(b"event: message_start") {
+                            anthropic_started = true;
+                        }
+                        prefix.push(emitted);
                     }
-                    prefix.push(emitted);
                 }
             }
             if committed {
+                for emitted in deferred_non_semantic.drain(..) {
+                    prefix.push(emitted);
+                }
                 // 同一块里还没处理的帧必须一起交出去，否则它们连同上游已经
                 // 生成的内容一起消失。
                 let pending: Vec<sse::Frame> = frames.collect();
@@ -291,9 +330,35 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     }),
                 });
             }
+            if saw_done {
+                if response_started {
+                    return Ok(Committed {
+                        first_token: None,
+                        body: metered_failure_body(MeteredFailureStream {
+                            downstream,
+                            responses_id: metered_responses_id,
+                            anthropic_started,
+                            prefix,
+                            seen_usage,
+                            seen_total,
+                            code: ErrorCode::UpstreamProtocolError,
+                            message: "上游流式响应在产生内容前就结束".into(),
+                            request_id: owned_request_id,
+                            trailing: None,
+                        }),
+                    });
+                }
+                return Err(Failure::new(
+                    ErrorCode::UpstreamProtocolError,
+                    format!("账号「{account}」的流式响应在产生内容前就结束"),
+                ));
+            }
         }
 
         if buffered >= MAX_BUFFER_BYTES {
+            for emitted in deferred_non_semantic.drain(..) {
+                prefix.push(emitted);
+            }
             return Ok(Committed {
                 first_token: Some(started.elapsed()),
                 body: continue_stream(StreamPlumbing {
@@ -320,6 +385,7 @@ struct MeteredFailureStream {
     anthropic_started: bool,
     prefix: Vec<Bytes>,
     seen_usage: protocol::canonical::Usage,
+    seen_total: Option<u64>,
     code: ErrorCode,
     message: String,
     request_id: String,
@@ -353,6 +419,51 @@ fn merge_responses_usage(target: &mut protocol::canonical::Usage, value: &serde_
     }
 }
 
+/// 按下游协议构造仅含 `total_tokens` 的用量帧，绝不据此推算输入或输出分项。
+fn total_tokens_only_frame(downstream: Protocol, total: u64, responses_id: Option<&str>) -> Bytes {
+    match downstream {
+        Protocol::OpenAiChat => {
+            let value = serde_json::json!({
+                "id": "",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "",
+                "choices": [],
+                "usage": { "total_tokens": total },
+            });
+            sse::format_frame(None, &value.to_string())
+        }
+        Protocol::AnthropicMessages => {
+            let value = serde_json::json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": null, "stop_sequence": null },
+                "usage": { "total_tokens": total },
+            });
+            sse::format_frame(Some("message_delta"), &value.to_string())
+        }
+        Protocol::OpenAiResponses => {
+            let value = serde_json::json!({
+                "type": "response.in_progress",
+                "response": {
+                    "id": responses_id.unwrap_or_default(),
+                    "object": "response",
+                    "status": "in_progress",
+                    "output": [],
+                    "usage": { "total_tokens": total },
+                },
+            });
+            sse::format_frame(Some("response.in_progress"), &value.to_string())
+        }
+        Protocol::Gemini => {
+            let value = serde_json::json!({
+                "candidates": [],
+                "usageMetadata": { "totalTokenCount": total },
+            });
+            sse::format_frame(None, &value.to_string())
+        }
+    }
+}
+
 /// 跨协议转换提交前上游已计量或已产生成本时，限时读取尾随用量再输出用量明细与错误帧。
 fn metered_failure_body(state: MeteredFailureStream) -> Body {
     let MeteredFailureStream {
@@ -361,6 +472,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
         mut anthropic_started,
         prefix,
         mut seen_usage,
+        mut seen_total,
         code,
         message,
         request_id,
@@ -371,12 +483,14 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
             yield Ok::<Bytes, std::io::Error>(chunk);
         }
         let mut emitted_usage = protocol::canonical::Usage::default();
+        let mut emitted_total: Option<u64> = None;
         if let Some((mut reader, mut resp, pending)) = trailing {
             for frame in pending {
                 if !frame.data.is_empty()
                     && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data)
                 {
                     merge_responses_usage(&mut seen_usage, &value);
+                    seen_total = extract_responses_total_tokens(&value).or(seen_total);
                 }
             }
             // 在进入尾随用量等待前先下发已知用量，避免客户端在窗口内断开时结算器丢失计数。
@@ -393,6 +507,17 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                     yield Ok(frame);
                 }
                 emitted_usage = seen_usage;
+            }
+            let has_emitted_total = seen_usage.input.is_some() && seen_usage.output.is_some();
+            if let Some(total) = seen_total
+                && !has_emitted_total
+            {
+                yield Ok(total_tokens_only_frame(
+                    downstream,
+                    total,
+                    responses_id.as_deref(),
+                ));
+                emitted_total = Some(total);
             }
             let deadline = tokio::time::Instant::now() + stream::TRAILING_USAGE_WAIT;
             while !(seen_usage.input.is_some() && seen_usage.output.is_some()) {
@@ -411,6 +536,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                                     serde_json::from_str::<serde_json::Value>(&frame.data)
                             {
                                 merge_responses_usage(&mut seen_usage, &value);
+                                seen_total = extract_responses_total_tokens(&value).or(seen_total);
                             }
                         }
                     }
@@ -421,6 +547,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                                 serde_json::from_str::<serde_json::Value>(&frame.data)
                         {
                             merge_responses_usage(&mut seen_usage, &value);
+                            seen_total = extract_responses_total_tokens(&value).or(seen_total);
                         }
                         break;
                     }
@@ -437,6 +564,17 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
             ) {
                 yield Ok(frame);
             }
+        }
+        let has_emitted_total = seen_usage.input.is_some() && seen_usage.output.is_some();
+        if let Some(total) = seen_total
+            && !has_emitted_total
+            && emitted_total != Some(total)
+        {
+            yield Ok(total_tokens_only_frame(
+                downstream,
+                total,
+                responses_id.as_deref(),
+            ));
         }
         yield Ok(protocol::stream_error(
             downstream,
@@ -1108,19 +1246,10 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
     if let Some(total) = hidden_total
         && !has_emitted_total
     {
-        let value = serde_json::json!({
-            "type": "response.in_progress",
-            "response": {
-                "id": gateway_id,
-                "object": "response",
-                "status": "in_progress",
-                "output": [],
-                "usage": { "total_tokens": total },
-            },
-        });
-        out.extend_from_slice(&sse::format_frame(
-            Some("response.in_progress"),
-            &value.to_string(),
+        out.extend_from_slice(&total_tokens_only_frame(
+            Protocol::OpenAiResponses,
+            total,
+            Some(gateway_id),
         ));
     }
     let err_frame = protocol::stream_error(
