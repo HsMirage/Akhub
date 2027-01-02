@@ -561,16 +561,18 @@ fn merge_responses_usage(target: &mut protocol::canonical::Usage, value: &serde_
             continue;
         }
         let parsed = protocol::openai_chat::parse_usage(Some(candidate));
+        let reports_cache = protocol::reports_cache_read(candidate);
         if parsed.input.is_none()
             && parsed.output.is_none()
             && parsed.cache_read.is_none()
             && parsed.reasoning.is_none()
+            && !reports_cache
         {
             continue;
         }
         target.input = parsed.input.or(target.input);
         target.output = parsed.output.or(target.output);
-        if protocol::reports_cache_read(candidate) {
+        if reports_cache {
             target.cache_read = parsed.cache_read;
         }
         target.cache_read = protocol::checked_cache_read(target.input, target.cache_read);
@@ -686,6 +688,7 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                     &seen_usage,
                     responses_id.as_deref(),
                     anthropic_started,
+                    false,
                 ) {
                     if downstream == Protocol::AnthropicMessages {
                         anthropic_started = true;
@@ -744,12 +747,15 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                 }
             }
         }
-        if !seen_usage.is_empty() && seen_usage != emitted_usage {
+        let revoke_cache_read =
+            emitted_usage.cache_read.is_some() && seen_usage.cache_read.is_none();
+        if (!seen_usage.is_empty() || revoke_cache_read) && seen_usage != emitted_usage {
             for frame in protocol::usage_detail_frames(
                 downstream,
                 &seen_usage,
                 responses_id.as_deref(),
                 anthropic_started,
+                revoke_cache_read,
             ) {
                 if downstream == Protocol::AnthropicMessages {
                     anthropic_started = true;
@@ -1428,8 +1434,10 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
     fallback_message: &str,
 ) -> Bytes {
     let mut out = Vec::with_capacity(prefix.len() + 128);
+    let mut prefix_usage = protocol::canonical::Usage::default();
     let mut hidden_usage = protocol::canonical::Usage::default();
     let mut hidden_total: Option<u64> = None;
+    let mut saw_stripped_usage = false;
     for raw in complete_sse_frames(prefix) {
         if let Ok(text) = std::str::from_utf8(raw) {
             let parsed = sse::parse_frame(text);
@@ -1442,22 +1450,30 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
                     .as_deref()
                     .or_else(|| value.get("type").and_then(serde_json::Value::as_str));
                 if kind == Some("response.completed") {
+                    let before = hidden_usage;
                     merge_responses_usage(&mut hidden_usage, &value);
+                    if hidden_usage != before {
+                        saw_stripped_usage = true;
+                    }
                     hidden_total = extract_responses_total_tokens(&value).or(hidden_total);
                     continue;
                 }
+                merge_responses_usage(&mut prefix_usage, &value);
+                merge_responses_usage(&mut hidden_usage, &value);
             }
         }
         let rewritten = rewrite_frame(raw, gateway_id);
         push_framed(&mut out, &rewritten);
     }
+    let revoke_cache_read = prefix_usage.cache_read.is_some() && hidden_usage.cache_read.is_none();
     let has_emitted_total = hidden_usage.input.is_some() && hidden_usage.output.is_some();
-    if !hidden_usage.is_empty() {
+    if saw_stripped_usage && (!hidden_usage.is_empty() || revoke_cache_read) {
         for frame in protocol::usage_detail_frames(
             Protocol::OpenAiResponses,
             &hidden_usage,
             Some(gateway_id),
             false,
+            revoke_cache_read,
         ) {
             out.extend_from_slice(&frame);
         }

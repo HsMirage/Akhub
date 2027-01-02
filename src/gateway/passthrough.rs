@@ -6612,6 +6612,22 @@ async fn commit_body(
     if !spec.non_idempotent_paid_create
         && let Some(reason) = stream::empty_completion_body_reason(prepared.endpoint, &parsed)
     {
+        if prepared.endpoint == Endpoint::Responses && stream::response_frame_has_progress(&parsed)
+        {
+            let error = GatewayError::new(
+                ErrorCode::UpstreamProtocolError,
+                format!("账号「{}」的响应异常：{reason}", target.account.name),
+            )
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str());
+            return Err(AttemptFailure::MeteredFailure(Box::new(MeteredFailure {
+                error,
+                upstream_status: Some(status),
+                usage_tokens: stream::usage_tokens(&parsed),
+                usage_parts: stream::usage_parts(&parsed),
+                usage_detail: Some(stream::usage_breakdown(&parsed)),
+            })));
+        }
         return Err(AttemptFailure::switchable(
             ErrorCode::UpstreamProtocolError,
             format!("账号「{}」的响应异常：{reason}", target.account.name),

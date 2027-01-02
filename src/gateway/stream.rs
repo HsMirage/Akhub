@@ -850,8 +850,8 @@ impl GeminiRawUsage {
             self.thoughts = Some(v);
             component_updated = true;
         }
-        if let Some(v) = field("cachedContentTokenCount") {
-            self.cache_read = Some(v);
+        if meta.get("cachedContentTokenCount").is_some() {
+            self.cache_read = field("cachedContentTokenCount");
         }
         if let Some(v) = field("totalTokenCount") {
             self.total = Some(v);
@@ -1723,6 +1723,11 @@ impl StreamAccounting {
             self.usage.input = Some(input.saturating_add(cache));
             self.usage.cache_read = field("cache_read_input_tokens");
             self.usage.cache_write = field("cache_creation_input_tokens");
+        } else if usage
+            .get("cache_read_input_tokens")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            self.usage.cache_read = None;
         }
         // message_start 的 0/1 是开场占位，不是本轮的输出用量。
         // 中途断开仍保留真实输入，但输出未知，不能退款或计算虚假的速度。

@@ -829,6 +829,7 @@ fn field(value: Option<&Value>, name: &str) -> String {
 /// 这个状态机负责补齐中间格式里没有、但 Anthropic 必需的帧。
 #[derive(Debug, Default)]
 pub struct StreamEmitter {
+    started: bool,
     open_block: Option<usize>,
     pending: VecDeque<PendingBlock>,
     usage: Usage,
@@ -958,6 +959,11 @@ impl StreamEmitter {
     fn emit(&mut self, event: &Event) -> Vec<(String, Value)> {
         match event {
             Event::Start { id, model } => {
+                // 统一去重：前置补发 message_start 后，忽略非标准晚到的 response.in_progress。
+                if self.started {
+                    return Vec::new();
+                }
+                self.started = true;
                 vec![(
                     "message_start".into(),
                     json!({
