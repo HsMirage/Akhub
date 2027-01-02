@@ -17,6 +17,7 @@ let rejectChat = false;
 let emptyCatalog = false;
 let identifyBilling = false;
 const adminPaths = [];
+let autoGroup = "review";
 const management = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   adminPaths.push(path);
@@ -29,9 +30,9 @@ const management = createServer((req, res) => {
       } }],
     }] } }));
   } else if (path === "/api/user/self/groups") {
-    res.end(JSON.stringify({ success: true, data: { review: { ratio: 0.5 } } }));
+    res.end(JSON.stringify({ success: true, data: { [autoGroup]: { ratio: 0.5 } } }));
   } else {
-    res.end(JSON.stringify({ success: true, data: { group: "review" } }));
+    res.end(JSON.stringify({ success: true, data: { group: autoGroup } }));
   }
 });
 await new Promise((done) => management.listen(0, "127.0.0.1", done));
@@ -309,9 +310,18 @@ try {
   const refreshed = await post(`/accounts/${account.id}/refresh-multiplier`);
   assert.equal(refreshed.effective_multiplier, "0.5");
   await accountRow.getByTitle(`管理 · ${site}`, { exact: true }).waitFor();
+  // 账号列表已加载后，模拟另一个会话刷新倍率。重新打开编辑时应读取网关最新快照。
+  await page.reload();
+  await accountRow.waitFor();
+  autoGroup = "review-updated";
+  const latest = await post(`/accounts/${account.id}/refresh-multiplier`);
+  assert.equal(latest.effective_multiplier, "0.5");
+  const checked = page.waitForResponse(r => r.request().method() === "GET" &&
+    r.url().endsWith(`/accounts/${account.id}`));
   await edit();
   assert.equal(await address.inputValue(), site);
-  await form.getByText(/当前自动识别分组：「review」/).waitFor();
+  assert((await checked).ok());
+  await form.getByText(/当前自动识别分组：「review-updated」/).waitFor();
   assert(adminPaths.includes("/api/user/self/groups"));
   assert(!modelPaths.slice(beforeSplit).some((path) => path.startsWith("/api/")));
   assert(!adminPaths.some((path) => path.startsWith("/v1/")));
@@ -362,14 +372,23 @@ try {
   }
   assert.equal(modelPaths.slice(beforeReject).filter(path => path === "/v1/chat/completions").length, 3);
   // 请求记录异步入库，等本轮记录可读后再打开列表。
+  let outages = [];
   for (let i = 0; i < 50; i++) {
     const records = await context.request.get(`${base}/admin/api/requests?http_status=503`);
     assert(records.ok(), `读取请求记录失败 ${records.status()}`);
-    if ((await records.json()).total === 4) break;
+    outages = (await records.json()).data;
+    if (outages.length === 4) break;
     await new Promise(done => setTimeout(done, 100));
   }
+  assert.equal(outages.length, 4);
+  const held = outages.filter(row => row.attempts === 0);
+  assert.equal(held.length, 1);
+  assert.equal(held[0].probe_delay, "rejected_route");
+  assert.equal(held[0].upstream_status, null);
+  assert.equal(held[0].attempts_detail.length, 0);
+  assert.equal(outages.filter(row => row.upstream_status === 404 && row.probe_delay === null).length, 3);
   await page.goto(`${base}/admin#/requests`);
-  const blocked = page.locator(".request-row").filter({ hasText: "未尝试上游" });
+  const blocked = page.locator(".request-row").filter({ hasText: "接口重复拒绝" });
   const explanation = blocked.getByRole("button", { name: /^错误码说明/ });
   assert.equal(await blocked.getAttribute("aria-expanded"), "false");
   await explanation.click();
@@ -388,6 +407,28 @@ try {
   assert.equal(await refused.count(), 3);
   await refused.first().locator(".request-expand-button").click();
   await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
+  // 请求列表允许横向滚动，展开后的诊断必须始终完整可读，投递表自行滚动。
+  const diagnostic = page.locator(".request-details").filter({ hasText: /404 × 1.*接口路径/ }).first();
+  for (const width of [320, 390, 1024]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert(await diagnostic.evaluate(async detail => {
+      const list = detail.closest(".table-wrap");
+      const summary = detail.querySelector(".request-diagnostics");
+      const attempts = detail.querySelector(".table-wrap");
+      if (!list || !summary || !attempts) return false;
+      for (const left of [0, list.scrollWidth, 0]) {
+        list.scrollLeft = left;
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const bounds = list.getBoundingClientRect();
+        for (const item of [summary, attempts, ...summary.children]) {
+          const box = item.getBoundingClientRect();
+          if (box.left < bounds.left - 1 || box.right > bounds.right + 1) return false;
+        }
+        if (summary.scrollWidth > summary.clientWidth + 1) return false;
+      }
+      return true;
+    }), "横向滚动后排查建议与投递明细应仍在可视范围，宽度 " + width);
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   for (const route of Object.keys(ready)) {
     await openRoute(route);

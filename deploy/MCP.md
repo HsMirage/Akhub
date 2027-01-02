@@ -44,6 +44,18 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 管理工具不提供任意 API 代理、创建或删除账号、读取密钥、备份下载、修改价格红线、执行命令或升级程序。服务端对授权及维护动作记录审计。修改管理员密码或导入配置备份会撤销本机原有授权，配置备份不会导出授权令牌。
 
+## 区分本地暂缓和上游失败
+
+先看 `akhub_requests` 的 `attempts` 和 `upstream_status`。当网关返回 503、错误为 `upstream_exhausted` 且本次没有投递时，`probe_delay` 可能标明最早允许再次试探的线路正在等待什么。其他情形为 `null`。有真实投递时，查看 `include_attempts=true` 的逐次结果。
+
+| 分类 | 含义 |
+| --- | --- |
+| `model_outage` | 模型服务反复报告暂不可用。第二轮或更深冷却后仍允许首次兜底。如果再次失败，最多暂缓 5 秒，且不会延长本轮冷却。仅限同一路由、单凭据、无状态的非流式前台推理，排除按次计费 |
+| `rejected_route` | 同一路由在结构性冷却期间仍返回 404 或 405。核对型号与端点映射 |
+| `service_unavailable` | 上游此前返回 503 并指定等待时间 |
+
+这些分类解释记录产生时的状态。判断当前是否恢复，请用 `akhub_routing` 和后续请求核对。客户端以本次响应中的 `Retry-After` 为准。
+
 ## 排查价格保护
 
 `akhub_requests` 的 `price_filters` 只在本地拦截、没有实际投递且存在明确价格分类时返回候选数。否则为 null。分类可以并存。不要仅凭 `multiplier_exceeded` 建议提高分组上限。
@@ -64,6 +76,7 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 - `summary` 与每个账号都按最终成功记录统计。首投可能在另一个账号。核对 `cache_samples`、`stream_speed_samples` 和 `duration_samples` 之后再判断差异。没有上报用量的请求不算零命中。
 - `cache_hit` 是缓存读取量除以同一批上报的总输入量。`reused_cache_hit` 与 `unbound_cache_hit` 分别统计沿用原绑定、未命中绑定的成功请求。命中后改选只计入总体。两类请求的长度和内容可能不同。
+- Chat 或 Responses 优先使用标准的 `cached_tokens` 明细。只有直接上报的 `prompt_cache_hit_tokens` 和 `prompt_cache_miss_tokens` 都是非负整数且合计等于 `prompt_tokens` 时，才采用这组独立字段。多种明细不会重复相加。读写合计超过输入量时，不将本次缓存读比例记入评分。
 - `median_stream_tps` 使用最终成功投递的耗时减去同一次投递的首字等待，衡量持续输出的每秒 Token 数中位数。先前失败和网关排队只计入完整耗时。缺少同账号、同目标的末步成功记录时不估算持续速度。样本需至少输出 32 Token、持续至少 1 秒，排除超过每秒 500 Token 的异常速度。输出可能含推理量。`mean_output_tps` 是含首字等待的端到端速度均值。一起看 `median_duration_ms`、`p95_duration_ms` 了解整段耗时。
 - `cache_price` 以同步时刻 `refreshed_at` 的下游报价，按 `as_of` 时刻适用的基础售价折算。单价单位为每百万 Token 的美元。`estimated_read_savings_usd` 只对照读取。若这批读样本也有完整写入量，且发生写入时有对应单价，`estimated_net_savings_usd` 给出读写净差额。相对等量普通输入，正数表示少付，负数表示多付。缺字段、未确认价格或不满足条件时请保留未知状态。
 - 此处不计个人折扣、长上下文分档和额外费用。缓存价差不能作为历史账单，也不能当作切换预设后的节省金额。上游采购倍率请单独阅读 `akhub_cost`。调整之前先用 `akhub_preview_preset` 比较可选账号的首投变化。

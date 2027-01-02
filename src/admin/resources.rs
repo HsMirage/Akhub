@@ -8117,6 +8117,21 @@ fn trimmed_opt(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// 所有候选都被本地暂缓时才解释原因。实际投递记录以真实上游响应为准。
+pub(super) fn probe_delay(
+    record: &crate::storage::store::RequestRecord,
+) -> Option<crate::health::ProbeDelay> {
+    if record.http_status != 503
+        || record.error_code.as_deref() != Some("upstream_exhausted")
+        || record.attempts != 0
+        || record.upstream_status.is_some()
+        || !record.attempts_detail.is_empty()
+    {
+        return None;
+    }
+    crate::health::ProbeDelay::from_details(record.filter_details.as_deref()?)
+}
+
 /// 只投影网关自己的固定价格类别，后台和 MCP 复用同一份结果。
 /// 摘要还可能包含停用、限额或密钥标记。未命中的文字、用户提供的名字及原始说明均不返回。
 pub(super) fn price_filters(
@@ -8293,6 +8308,7 @@ pub async fn list_requests(
             });
             if let Some(map) = obj.as_object_mut() {
                 map.insert("price_filters".to_string(), json!(price_filters(record)));
+                map.insert("probe_delay".to_string(), json!(probe_delay(record)));
                 map.insert("key_id".to_string(), json!(record.key_id));
                 map.insert("key_label".to_string(), json!(record.key_label));
                 map.insert(

@@ -658,13 +658,34 @@ pub(crate) fn classify_stream_error(
     {
         return ErrorCode::UpstreamAccessDenied;
     }
-    if codes.iter().any(|c| c == "upstream_connection_aborted")
-        || has_reason(|reason| {
-            reason == "upstream http/2 stream failed"
-                || reason.starts_with("upstream stream interrupted, please resend the request")
+    if codes.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "upstream_connection_aborted"
+                | "upstream_stream_read_error"
+                | "upstream_stream_truncated"
+        )
+    }) || has_reason(|reason| {
+        reason == "upstream http/2 stream failed"
+            || reason.starts_with("upstream stream interrupted, please resend the request")
+    }) || reasons.clone().all(|reason| {
+        reason.eq_ignore_ascii_case("upstream response stream was interrupted")
+            || reason.eq_ignore_ascii_case("upstream response stream ended before completion")
+    }) {
+        return ErrorCode::UpstreamConnectionAborted;
+    }
+
+    // 有些上游在排队时已发送流式响应头，随后才报告并发已满。
+    // 明确的并发错误沿用限流处理，不从任意“请重试”或截断的展示文本推断。
+    if codes.iter().any(|code| code == "gateway_concurrency_limit")
+        || reasons.clone().all(|reason| {
+            reason.eq_ignore_ascii_case("Concurrency limit exceeded for user, please retry later")
+                || reason.eq_ignore_ascii_case(
+                    "Concurrency limit exceeded for account, please retry later",
+                )
         })
     {
-        return ErrorCode::UpstreamConnectionAborted;
+        return ErrorCode::RateLimited;
     }
 
     // 完整字段之间有矛盾时不按单条提示推断，保留未知错误分类。
@@ -1678,6 +1699,67 @@ mod tests {
             assert_eq!(expected.status(), StatusCode::BAD_GATEWAY);
             assert!(expected.is_retryable());
             assert!(!expected.public_message("sensitive").contains("sensitive"));
+        }
+    }
+
+    #[test]
+    fn concurrent_stream_capacity_is_not_a_protocol_error() {
+        let busy = "Concurrency limit exceeded for user, please retry later";
+        let exact = json!({"response":{"error":{"message":busy}}});
+        assert_eq!(
+            classify_stream_error(Some(&exact), "short"),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            classify_stream_error(
+                Some(&json!({"error":{"code":"gateway_concurrency_limit"}})),
+                ""
+            ),
+            ErrorCode::RateLimited
+        );
+        for body in [
+            json!({"error":{"message":format!("Example: {busy}")}}),
+            json!({"error":{"message":format!("{busy}{}Invalid argument"," ".repeat(220))}}),
+            json!({"error":{"message":busy},"message":"Unknown request"}),
+            json!({"error":{"message":busy,"code":"upstream_protocol_error"}}),
+        ] {
+            assert_eq!(
+                classify_stream_error(Some(&body), busy),
+                ErrorCode::UpstreamProtocolError
+            );
+        }
+    }
+
+    #[test]
+    fn responses_stream_disconnects_require_a_clear_signal() {
+        let interrupted = "Upstream response stream was interrupted";
+        let truncated = "Upstream response stream ended before completion";
+        for (message, code) in [
+            (interrupted, "upstream_stream_read_error"),
+            (truncated, "upstream_stream_truncated"),
+        ] {
+            for frame in [
+                json!({"type":"response.failed","response":{"error":{"message":message}}}),
+                json!({"error":{"code":code}}),
+                json!({"code":code,"message":"Stream read failed"}),
+            ] {
+                assert_eq!(
+                    classify_stream_error(Some(&frame), ""),
+                    ErrorCode::UpstreamConnectionAborted
+                );
+            }
+        }
+        for frame in [
+            json!({"error":{"message":"Upstream response stream was not interrupted"}}),
+            json!({"error":{"message":format!("Example: {interrupted}")}}),
+            json!({"error":{"message":format!("{interrupted}{}Unknown field"," ".repeat(220))}}),
+            json!({"error":{"message":interrupted},"message":"Malformed response"}),
+            json!({"error":{"message":interrupted,"code":"upstream_protocol_error"}}),
+        ] {
+            assert_eq!(
+                classify_stream_error(Some(&frame), interrupted),
+                ErrorCode::UpstreamProtocolError
+            );
         }
     }
 

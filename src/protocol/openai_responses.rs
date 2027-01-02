@@ -6,6 +6,8 @@
 //! 3. 工具定义是扁平的（`{type, name, parameters}`），没有 `function` 包装。
 //! 4. 思考是独立的 `reasoning` 项，带 `encrypted_content`。
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 use crate::domain::Protocol;
@@ -164,7 +166,11 @@ pub fn parse_request(body: &Value) -> Result<Request, Unsupported> {
         }
     }
     for field in INEXPRESSIBLE_FIELDS {
-        if object.get(*field).is_some_and(|v| !v.is_null()) {
+        // background=false 是普通前台调用。只忽略布尔 false，不丢弃非法类型。
+        if let Some(value) = object.get(*field)
+            && !value.is_null()
+            && !(*field == "background" && value == false)
+        {
             request.inexpressible.push(format!("Responses 的 {field}"));
         }
     }
@@ -1023,8 +1029,8 @@ pub struct StreamEmitter {
     model: String,
     sequence: u64,
     usage: Usage,
-    /// 当前打开的项：序号、种类、已累积的文本或参数。
-    open: Option<OpenItem>,
+    /// 以来源索引区分仍在接收增量的项，每个工具单独累积参数。
+    open: BTreeMap<usize, OpenItem>,
     output: Vec<Value>,
     stop: StopReason,
 }
@@ -1032,6 +1038,7 @@ pub struct StreamEmitter {
 #[derive(Debug, Clone)]
 struct OpenItem {
     index: usize,
+    id: String,
     kind: ItemKind,
     text: String,
 }
@@ -1071,57 +1078,79 @@ impl StreamEmitter {
                 ]
             }
             Event::ItemStart { index, kind } => {
-                let mut frames = self.close_open();
-                self.open = Some(OpenItem {
-                    index: *index,
-                    kind: kind.clone(),
-                    text: String::new(),
-                });
-                let item = self.item_shell(*index, kind);
-                frames.push(self.frame(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": item}),
-                ));
-                if matches!(kind, ItemKind::Text | ItemKind::Refusal) {
-                    frames.push(self.frame(
-                        "response.content_part.added",
-                        json!({
-                            "output_index": index,
-                            "content_index": 0,
-                            "part": {"type": "output_text", "text": ""},
-                        }),
-                    ));
+                if self.open.contains_key(index) {
+                    return Vec::new();
                 }
+                // 首次出现的顺序决定最终 output 的位置，不能按参数到齐的顺序排列。
+                let position = self.output.len();
+                let prefix = match kind {
+                    ItemKind::ToolCall { .. } => "fc",
+                    ItemKind::Thinking => "rs",
+                    ItemKind::Text | ItemKind::Refusal => "msg",
+                };
+                let id = format!("{prefix}_{}_{position}", self.id);
+                let item = Self::item_shell(&id, kind);
+                let mut frames = vec![self.frame(
+                    "response.output_item.added",
+                    json!({"output_index": position, "item": item}),
+                )];
+                match kind {
+                    ItemKind::Text | ItemKind::Refusal => frames.push(self.frame(
+                        "response.content_part.added",
+                        json!({"item_id":id,"output_index":position,"content_index":0,
+                            "part":{"type":"output_text","text":"","annotations":[]}}),
+                    )),
+                    ItemKind::Thinking => frames.push(self.frame(
+                        "response.reasoning_summary_part.added",
+                        json!({"item_id":id,"output_index":position,"summary_index":0,
+                            "part":{"type":"summary_text","text":""}}),
+                    )),
+                    ItemKind::ToolCall { .. } => {}
+                }
+                self.output.push(Value::Null);
+                self.open.insert(
+                    *index,
+                    OpenItem {
+                        index: position,
+                        id,
+                        kind: kind.clone(),
+                        text: String::new(),
+                    },
+                );
                 frames
             }
-            Event::TextDelta { index, text } => {
-                if let Some(open) = &mut self.open {
-                    open.text.push_str(text);
-                }
-                vec![self.frame(
-                    "response.output_text.delta",
-                    json!({"output_index": index, "content_index": 0, "delta": text}),
-                )]
+            Event::TextDelta { index, text }
+            | Event::ThinkingDelta { index, text }
+            | Event::ToolArgsDelta {
+                index,
+                fragment: text,
+            } => {
+                let Some(open) = self.open.get_mut(index) else {
+                    return Vec::new();
+                };
+                open.text.push_str(text);
+                let (name, data) = match open.kind {
+                    ItemKind::Text | ItemKind::Refusal => (
+                        "response.output_text.delta",
+                        json!({"item_id":open.id,"output_index":open.index,"content_index":0,"delta":text,"logprobs":[]}),
+                    ),
+                    ItemKind::Thinking => (
+                        "response.reasoning_summary_text.delta",
+                        json!({"item_id":open.id,"output_index":open.index,"summary_index":0,"delta":text}),
+                    ),
+                    ItemKind::ToolCall { .. } => (
+                        "response.function_call_arguments.delta",
+                        json!({"item_id":open.id,"output_index":open.index,"delta":text}),
+                    ),
+                };
+                vec![self.frame(name, data)]
             }
-            Event::ThinkingDelta { index, text } => {
-                if let Some(open) = &mut self.open {
-                    open.text.push_str(text);
-                }
-                vec![self.frame(
-                    "response.reasoning_summary_text.delta",
-                    json!({"output_index": index, "summary_index": 0, "delta": text}),
-                )]
+            Event::ItemEnd { index } => {
+                let Some(open) = self.open.remove(index) else {
+                    return Vec::new();
+                };
+                self.close_item(open)
             }
-            Event::ToolArgsDelta { index, fragment } => {
-                if let Some(open) = &mut self.open {
-                    open.text.push_str(fragment);
-                }
-                vec![self.frame(
-                    "response.function_call_arguments.delta",
-                    json!({"output_index": index, "delta": fragment}),
-                )]
-            }
-            Event::ItemEnd { .. } => self.close_open(),
             Event::Usage(usage) => {
                 self.usage.merge(*usage);
                 Vec::new()
@@ -1150,59 +1179,62 @@ impl StreamEmitter {
         }
     }
 
-    /// 关闭当前项，补齐 Responses 要求的收尾事件。
+    /// 结束全部尚未关闭的项，保证最终对象与已下发的增量一致。
     fn close_open(&mut self) -> Vec<(String, Value)> {
-        let Some(open) = self.open.take() else {
-            return Vec::new();
-        };
         let mut frames = Vec::new();
+        while let Some((_, item)) = self.open.pop_first() {
+            frames.extend(self.close_item(item));
+        }
+        frames
+    }
+
+    fn close_item(&mut self, open: OpenItem) -> Vec<(String, Value)> {
+        let mut frames = Vec::new();
+        let id = &open.id;
+        let index = open.index;
         match &open.kind {
             ItemKind::Text | ItemKind::Refusal => {
                 frames.push(self.frame(
                     "response.output_text.done",
-                    json!({
-                        "output_index": open.index,
-                        "content_index": 0,
-                        "text": open.text,
-                    }),
+                    json!({"item_id":id, "output_index":index, "content_index":0,
+                           "text":open.text,"logprobs":[]}),
                 ));
                 frames.push(self.frame(
                     "response.content_part.done",
-                    json!({
-                        "output_index": open.index,
-                        "content_index": 0,
-                        "part": {"type": "output_text", "text": open.text},
-                    }),
+                    json!({"item_id":id, "output_index":index, "content_index":0,
+                          "part":{"type":"output_text","text":open.text,"annotations":[]}}),
                 ));
             }
-            ItemKind::Thinking => frames.push(self.frame(
-                "response.reasoning_summary_text.done",
-                json!({
-                    "output_index": open.index,
-                    "summary_index": 0,
-                    "text": open.text,
-                }),
-            )),
+            ItemKind::Thinking => {
+                frames.push(self.frame(
+                    "response.reasoning_summary_text.done",
+                    json!({"item_id":id,"output_index":index,"summary_index":0,"text":open.text}),
+                ));
+                frames.push(self.frame(
+                    "response.reasoning_summary_part.done",
+                    json!({"item_id":id,"output_index":index,"summary_index":0,
+                        "part":{"type":"summary_text","text":open.text}}),
+                ));
+            }
             ItemKind::ToolCall { .. } => frames.push(self.frame(
                 "response.function_call_arguments.done",
-                json!({"output_index": open.index, "arguments": open.text}),
+                json!({"item_id":id,"output_index":index,"arguments":open.text}),
             )),
         }
-
-        let item = self.completed_item(&open);
-        self.output.push(item.clone());
+        let item = Self::completed_item(&open);
+        self.output[index] = item.clone();
         frames.push(self.frame(
             "response.output_item.done",
-            json!({"output_index": open.index, "item": item}),
+            json!({"output_index":index,"item":item}),
         ));
         frames
     }
 
-    fn item_shell(&self, index: usize, kind: &ItemKind) -> Value {
+    fn item_shell(item_id: &str, kind: &ItemKind) -> Value {
         match kind {
             ItemKind::ToolCall { id, name } => json!({
                 "type": "function_call",
-                "id": format!("fc_{}_{index}", self.id),
+                "id": item_id,
                 "call_id": id,
                 "name": name,
                 "arguments": "",
@@ -1210,12 +1242,12 @@ impl StreamEmitter {
             }),
             ItemKind::Thinking => json!({
                 "type": "reasoning",
-                "id": format!("rs_{}_{index}", self.id),
+                "id": item_id,
                 "summary": [],
             }),
             _ => json!({
                 "type": "message",
-                "id": format!("msg_{}_{index}", self.id),
+                "id": item_id,
                 "role": "assistant",
                 "content": [],
                 "status": "in_progress",
@@ -1223,11 +1255,11 @@ impl StreamEmitter {
         }
     }
 
-    fn completed_item(&self, open: &OpenItem) -> Value {
+    fn completed_item(open: &OpenItem) -> Value {
         match &open.kind {
             ItemKind::ToolCall { id, name } => json!({
                 "type": "function_call",
-                "id": format!("fc_{}_{}", self.id, open.index),
+                "id": open.id,
                 "call_id": id,
                 "name": name,
                 "arguments": open.text,
@@ -1235,12 +1267,12 @@ impl StreamEmitter {
             }),
             ItemKind::Thinking => json!({
                 "type": "reasoning",
-                "id": format!("rs_{}_{}", self.id, open.index),
+                "id": open.id,
                 "summary": summary_blocks(&open.text),
             }),
             _ => json!({
                 "type": "message",
-                "id": format!("msg_{}_{}", self.id, open.index),
+                "id": open.id,
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": open.text, "annotations": []}],
                 "status": "completed",
@@ -1326,6 +1358,30 @@ mod tests {
         assert_eq!(input[1]["type"], "function_call");
         assert_eq!(input[2]["type"], "function_call_output");
         assert_eq!(emitted.body["tools"][0]["name"], "weather");
+    }
+
+    #[test]
+    fn only_a_disabled_background_option_is_lossless_for_foreground_translation() {
+        for option in [json!(false), Value::Null] {
+            let body = json!({"model":"m","input":"hello","background":option});
+            assert!(parse_request(&body).unwrap().reject_inexpressible().is_ok());
+        }
+        for option in [json!(true), json!("false"), json!(0)] {
+            let body = json!({"model":"m","input":"hello","background":option});
+            assert!(
+                parse_request(&body)
+                    .unwrap()
+                    .reject_inexpressible()
+                    .is_err()
+            );
+        }
+        let chained = json!({"model":"m","input":"hello","background":false,"previous_response_id":"managed"});
+        assert!(
+            parse_request(&chained)
+                .unwrap()
+                .reject_inexpressible()
+                .is_err()
+        );
     }
 
     #[test]

@@ -776,6 +776,8 @@ export interface RequestRecord {
   filter_summary: string | null;
   /** 本地价格保护拦截的固定分类与候选数，无明确分类时为 null。 */
   price_filters: Record<string, number> | null;
+  /** 503 且没有实际投递时，最早可再次试探的候选为何被暂缓。 */
+  probe_delay: "rejected_route" | "model_outage" | "service_unavailable" | null;
   /** 候选过滤原因的**具体**说明：哪个账号、哪项能力、哪个端点（§24.1）。 */
   filter_details: string | null;
   /** 最终选中的层（优先级数字）（§24.1）。 */

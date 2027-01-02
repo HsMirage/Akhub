@@ -62,21 +62,41 @@ pub const CACHE_TOKEN_PARENTS: &[&str] = &["prompt_tokens_details", "input_token
 pub const REASONING_TOKEN_PARENTS: &[&str] =
     &["completion_tokens_details", "output_tokens_details"];
 
-/// 从一份 `usage` 对象里读出缓存读 Token，两种 OpenAI 形状都认（§11.6）。
-///
-/// 这是**唯一**一处定义：流式结算（`gateway::stream`）与非流式解析
-/// （`protocol::*::parse_usage`）都走它，避免两处字段名各自演化后分叉。
-///
-/// 历史上只有 Chat 的形状被认，于是整个 Responses 协议族的缓存读在请求记录里
-/// 恒为空：现场 2264 条 Responses 请求只有 50 条有缓存读（2.2%），而同期 Chat
-/// 的上报率是 61.9%。
+/// 流式结算、非流式解析和协议转换共享同一份缓存读取数。
+/// 优先采用标准明细。DeepSeek 还会在 usage 内给出命中、未命中两个计数，
+/// 两者之和必须等于该次 prompt_tokens。缺失或矛盾时不补零，不从差值反推。
 pub fn cache_read_tokens(usage: &Value) -> Option<u64> {
-    CACHE_TOKEN_PARENTS.iter().find_map(|parent| {
-        usage
-            .get(*parent)
-            .and_then(|details| details.get("cached_tokens"))
-            .and_then(Value::as_u64)
-    })
+    if let Some(read) = CACHE_TOKEN_PARENTS
+        .iter()
+        .find_map(|parent| usage.get(*parent)?.get("cached_tokens")?.as_u64())
+    {
+        let input = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64);
+        return checked_cache_read(input, Some(read));
+    }
+    let hit = usage.get("prompt_cache_hit_tokens")?.as_u64()?;
+    let miss = usage.get("prompt_cache_miss_tokens")?.as_u64()?;
+    let total = usage.get("prompt_tokens")?.as_u64()?;
+    (hit.checked_add(miss)? == total).then_some(hit)
+}
+
+/// 总输入与缓存读量可能分帧到达。每次合并后都要按当前总输入复核。
+pub(crate) fn checked_cache_read(input: Option<u64>, read: Option<u64>) -> Option<u64> {
+    read.filter(|&count| input.is_none_or(|total| count <= total))
+}
+
+/// 缺字段表示这帧没有更新缓存读量，显式给出的错误计数则必须撤销此前的读量。
+pub(crate) fn reports_cache_read(usage: &Value) -> bool {
+    usage.get("prompt_cache_hit_tokens").is_some()
+        || usage.get("prompt_cache_miss_tokens").is_some()
+        || CACHE_TOKEN_PARENTS.iter().any(|key| {
+            usage
+                .get(*key)
+                .and_then(|detail| detail.get("cached_tokens"))
+                .is_some()
+        })
 }
 
 /// 从一份 `usage` 对象里读出思考 Token，两种 OpenAI 形状都认（§11.6）。
@@ -175,6 +195,10 @@ pub fn convert_response(from: Protocol, to: Protocol, body: &Value) -> Result<Va
 #[derive(Debug)]
 pub struct StreamParser {
     inner: Inner,
+    /// Responses 的 queued、created、in_progress 可能连续到达，只能开启一条回答。
+    started: bool,
+    /// 首个文本或思考增量可直接标明内容类型。没有起始帧时也要建立内容项。
+    started_items: std::collections::BTreeSet<usize>,
     /// 是否已经见过 `Finish`。
     finished: bool,
     /// 是否已经发出 `Done`。之后的任何事件都不再放行。
@@ -203,6 +227,8 @@ impl StreamParser {
                 Protocol::AnthropicMessages => Inner::Anthropic,
                 Protocol::Gemini => Inner::Gemini,
             },
+            started: false,
+            started_items: std::collections::BTreeSet::new(),
             finished: false,
             done: false,
             degraded: Vec::new(),
@@ -212,6 +238,23 @@ impl StreamParser {
     /// 取走并清空解析阶段记录的能力降级，交给请求记录与响应头（§14.8）。
     pub fn take_degraded(&mut self) -> Vec<&'static str> {
         std::mem::take(&mut self.degraded)
+    }
+
+    /// 连接结束不代表工具参数已收齐。只有 Chat 需要单独核对停止原因。
+    pub(crate) fn has_unfinished_chat_tools(&self) -> bool {
+        matches!(&self.inner, Inner::Chat(parser) if parser.has_unfinished_tools())
+    }
+
+    pub(crate) fn awaiting_chat_usage(&self) -> bool {
+        matches!(&self.inner, Inner::Chat(parser) if !parser.final_usage)
+    }
+
+    /// 已收到 Chat 的停止原因时，允许结算器在转换尚未交付收尾帧前取回最新用量。
+    pub(crate) fn chat_finish_usage(&self) -> Option<canonical::Usage> {
+        match &self.inner {
+            Inner::Chat(parser) if !self.done => parser.finish_usage(),
+            _ => None,
+        }
     }
 
     /// 记一次"这个东西跨协议表达不了，只能丢"。
@@ -274,6 +317,25 @@ impl StreamParser {
         }
         let mut guarded = Vec::with_capacity(events.len() + 1);
         for event in events {
+            match &event {
+                Event::Start { .. } if self.started => continue,
+                Event::Start { .. } => self.started = true,
+                Event::ItemStart { index, .. } if !self.started_items.insert(*index) => continue,
+                Event::TextDelta { index, .. } | Event::ThinkingDelta { index, .. }
+                    if self.started_items.insert(*index) =>
+                {
+                    let kind = if matches!(event, Event::ThinkingDelta { .. }) {
+                        canonical::ItemKind::Thinking
+                    } else {
+                        canonical::ItemKind::Text
+                    };
+                    guarded.push(Event::ItemStart {
+                        index: *index,
+                        kind,
+                    });
+                }
+                _ => {}
+            }
             match event {
                 Event::Finish { .. } => {
                     self.finished = true;
@@ -372,6 +434,18 @@ impl StreamEmitter {
         }
     }
 
+    /// 交付因并行顺序而暂存的内容，不发出正常终止事件。
+    pub(crate) fn flush_interrupted(&mut self) -> Vec<axum::body::Bytes> {
+        let Self::Anthropic(emitter) = self else {
+            return Vec::new();
+        };
+        emitter
+            .flush_interrupted()
+            .into_iter()
+            .map(|(name, data)| sse::format_frame(Some(&name), &data.to_string()))
+            .collect()
+    }
+
     /// 流正常结束时的收尾字节。只有 Chat 需要 `[DONE]`。
     pub fn done(&self) -> Vec<axum::body::Bytes> {
         match self {
@@ -438,41 +512,25 @@ fn gemini_usage_metadata(usage: &canonical::Usage) -> Value {
     Value::Object(meta)
 }
 
-/// 流异常结束（EOF / 客户端断开）时补发的协议终止帧，携带结算用量。
-///
-/// 上游 newapi 在流没有正常收尾时仍会补一帧 usage 再 `[DONE]`（见
-/// `HandleFinalResponse`），下游据此记账。akhub 此前只发一个错误事件就断流，
-/// 下游（sub2api）拿不到终止帧与用量，整条调用被丢弃或按 95% 缓存读估算。这里
-/// 用与正常收尾相同的发射器补出终止帧：Chat 的 `finish_reason` + usage + `[DONE]`、
-/// Anthropic 的 `message_delta` + `message_stop`、Responses 的 `response.completed`、
-/// Gemini 的 `candidates[0].finishReason = "STOP"` + `usageMetadata`。
-/// 用量为空时不补帧——没有可计费的量，补一帧 0 用量反而是伪造。
-pub fn terminal_usage_frames(
-    protocol: Protocol,
-    usage: canonical::Usage,
-    responses_id: Option<String>,
-) -> Vec<axum::body::Bytes> {
-    if usage.is_empty() {
-        return Vec::new();
+/// 只补尚未交付的封尾标记。停止原因和用量不得重复。
+pub(crate) fn stream_trailer(protocol: Protocol, stopped: bool) -> Vec<axum::body::Bytes> {
+    match protocol {
+        Protocol::AnthropicMessages => vec![anthropic::message_stop_frame()],
+        Protocol::OpenAiChat => {
+            // Chat 下游的计费约定要求错误后仍收到 finish_reason 和 [DONE]。
+            let mut emitter = StreamEmitter::new(protocol, false, None);
+            if stopped {
+                return emitter.done();
+            }
+            let mut frames = emitter.push(&Event::Finish {
+                stop: canonical::StopReason::EndTurn,
+                stop_sequence: None,
+            });
+            frames.extend(emitter.done());
+            frames
+        }
+        Protocol::OpenAiResponses | Protocol::Gemini => Vec::new(),
     }
-    if protocol == Protocol::Gemini {
-        // Gemini 超时或提前 EOF 不能合成 `finishReason: "STOP"`（STOP 仅表示模型正常结束）；
-        // 先发出仅含用量的帧，由结算器紧随其后补发对应的 Gemini 错误帧。
-        let value = serde_json::json!({
-            "candidates": [],
-            "usageMetadata": gemini_usage_metadata(&usage),
-        });
-        return vec![sse::format_frame(None, &value.to_string())];
-    }
-    let mut emitter = StreamEmitter::new(protocol, true, responses_id);
-    let mut frames = emitter.push(&Event::Usage(usage));
-    frames.extend(emitter.push(&Event::Finish {
-        stop: canonical::StopReason::EndTurn,
-        stop_sequence: None,
-    }));
-    frames.extend(emitter.push(&Event::Done));
-    frames.extend(emitter.done());
-    frames
 }
 
 /// 错误帧之前补的一帧「只有 usage、没有终止信号」的用量帧。
@@ -690,6 +748,45 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn verified_prompt_cache_counter_survives_response_conversion_without_double_counting() {
+        let usage = json!({"prompt_tokens":4096,"prompt_cache_hit_tokens":3072,"prompt_cache_miss_tokens":1024,"completion_tokens":96});
+        let body = json!({"id":"chatcmpl-demo","model":"demo","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":usage});
+        let parsed = parse_response(Protocol::OpenAiChat, &body).unwrap();
+        assert_eq!(parsed.usage.input, Some(4096));
+        assert_eq!(parsed.usage.cache_read, Some(3072));
+        let converted = emit_response(Protocol::OpenAiResponses, &parsed).unwrap();
+        assert_eq!(converted["usage"]["input_tokens"], 4096);
+        assert_eq!(
+            converted["usage"]["input_tokens_details"]["cached_tokens"],
+            3072
+        );
+        let mut both = usage;
+        both["prompt_tokens_details"] = json!({"cached_tokens":3072});
+        assert_eq!(cache_read_tokens(&both), Some(3072));
+        // 已有标准明细时，显式零命中也有意义。不能再叠加另一份数值。
+        both["prompt_tokens_details"]["cached_tokens"] = json!(0);
+        assert_eq!(cache_read_tokens(&both), Some(0));
+    }
+
+    #[test]
+    fn verified_prompt_cache_counter_requires_consistent_unsigned_totals() {
+        let valid =
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8});
+        assert_eq!(cache_read_tokens(&valid), Some(0));
+        for bad in [
+            json!({"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":6}),
+            json!({"prompt_tokens":8,"prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":3}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":9,"prompt_cache_miss_tokens":-1}),
+            json!({"prompt_tokens":8,"prompt_cache_hit_tokens":"6","prompt_cache_miss_tokens":2}),
+            json!({"prompt_tokens":0,"prompt_cache_hit_tokens":u64::MAX,"prompt_cache_miss_tokens":1}),
+        ] {
+            assert_eq!(cache_read_tokens(&bad), None);
+        }
+    }
 
     const ALL: [Protocol; 3] = [
         Protocol::OpenAiChat,
@@ -937,6 +1034,249 @@ mod tests {
         out.iter()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .collect()
+    }
+
+    #[test]
+    fn inconsistent_cache_is_also_cleared_in_translated_replies() {
+        let raw = concat!(
+            "data: {\"id\":\"id\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":8,\"prompt_cache_hit_tokens\":8,\"prompt_cache_miss_tokens\":0}}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"prompt_cache_hit_tokens\":8,\"prompt_cache_miss_tokens\":1}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for target in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let text = pipe(Protocol::OpenAiChat, target, raw);
+            assert!(!text.contains("cached_tokens") && !text.contains("cache_read_input_tokens"));
+            assert!(text.contains(r#""input_tokens":8"#));
+            assert!(text.contains(r#""output_tokens":2"#));
+        }
+    }
+
+    #[test]
+    fn responses_lifecycle_updates_start_one_message_only() {
+        for kinds in [
+            &["response.created", "response.in_progress"][..],
+            &[
+                "response.queued",
+                "response.created",
+                "response.in_progress",
+            ],
+            &["response.in_progress", "response.in_progress"],
+        ] {
+            let mut parser = StreamParser::new(Protocol::OpenAiResponses);
+            let mut messages = anthropic::StreamEmitter::new();
+            let mut starts = 0;
+            for kind in kinds {
+                let data = json!({"type":kind,"response":{"id":"resp_a","model":"demo"}});
+                let frame = sse::parse_frame(&format!("event: {kind}\ndata: {data}\n\n"));
+                for e in parser.push(&frame) {
+                    starts += messages
+                        .push(&e)
+                        .iter()
+                        .filter(|(name, _)| name == "message_start")
+                        .count();
+                }
+            }
+            assert_eq!(starts, 1, "{kinds:?}");
+        }
+    }
+
+    #[test]
+    fn minimal_text_and_summary_deltas_open_their_item_exactly_once() {
+        for (protocol, frame, kind) in [
+            (
+                Protocol::AnthropicMessages,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                canonical::ItemKind::Text,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                canonical::ItemKind::Text,
+            ),
+            (
+                Protocol::OpenAiResponses,
+                json!({"type":"response.reasoning_summary_text.delta","delta":"hello"}),
+                canonical::ItemKind::Thinking,
+            ),
+        ] {
+            let mut parser = StreamParser::new(protocol);
+            let data = sse::parse_frame(&format!("data: {frame}\n\n"));
+            let first = parser.push(&data);
+            assert_eq!(first.len(), 2);
+            assert_eq!(first[0], Event::ItemStart { index: 0, kind });
+            assert_eq!(parser.push(&data), [first[1].clone()]);
+        }
+    }
+
+    fn interleaved_chat_events() -> Vec<canonical::Event> {
+        let mut chat = openai_chat::StreamParser::new();
+        let mut events = Vec::new();
+        for delta in [
+            json!({"role":"assistant","reasoning_content":"note"}),
+            json!({"content":"answer"}),
+            json!({"tool_calls":[
+                {"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"a\":"}},
+                {"index":1,"id":"call_b","function":{"name":"b","arguments":"{\"b\":"}}
+            ]}),
+            json!({"tool_calls":[
+                {"index":1,"function":{"arguments":"2"}},
+                {"index":0,"function":{"arguments":"1"}}
+            ]}),
+            json!({"tool_calls":[
+                {"index":0,"function":{"arguments":"}"}},
+                {"index":1,"function":{"arguments":"}"}}
+            ]}),
+        ] {
+            events.extend(
+                chat.push(&json!({"id":"first","model":"demo","choices":[{"delta":delta}]})),
+            );
+        }
+        events.extend(chat.push(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})));
+        events.extend(chat.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":4}}})));
+        events.extend(chat.finish());
+        events
+    }
+
+    #[test]
+    fn parallel_arguments_arrive_before_the_matching_item_ends() {
+        let mut open = std::collections::BTreeSet::new();
+        let mut seen = Vec::new();
+        for ev in interleaved_chat_events() {
+            match ev {
+                canonical::Event::ItemStart { index, .. } => assert!(open.insert(index)),
+                canonical::Event::ToolArgsDelta { index, .. } => {
+                    assert!(open.contains(&index), "关闭后的参数不应继续投递");
+                    seen.push(index);
+                }
+                canonical::Event::ItemEnd { index } => assert!(open.remove(&index)),
+                _ => {}
+            }
+        }
+        assert!(open.is_empty());
+        assert_eq!(seen, [2, 3, 3, 2, 2, 3]);
+    }
+
+    #[test]
+    fn responses_stream_ids_link_every_delta_to_the_final_item() {
+        let mut emitter = openai_responses::StreamEmitter::new(Some("resp_gateway".into()));
+        let frames: Vec<_> = interleaved_chat_events()
+            .iter()
+            .flat_map(|event| emitter.push(event))
+            .collect();
+        let result = &frames.last().unwrap().1["response"];
+        assert_eq!(result["usage"]["input_tokens_details"]["cached_tokens"], 4);
+        let mut open = std::collections::BTreeSet::new();
+        for (sequence, (name, data)) in frames.iter().enumerate() {
+            assert_eq!(data["sequence_number"], sequence);
+            let Some(index) = data["output_index"].as_u64() else {
+                continue;
+            };
+            let id = &result["output"][index as usize]["id"];
+            assert!(id.as_str().is_some_and(|s| !s.is_empty()));
+            match name.as_str() {
+                "response.output_item.added" => {
+                    assert!(open.insert(index));
+                    assert_eq!(&data["item"]["id"], id);
+                }
+                "response.output_item.done" => {
+                    assert!(open.remove(&index));
+                    assert_eq!(data["item"], result["output"][index as usize]);
+                }
+                _ => {
+                    assert!(open.contains(&index));
+                    assert_eq!(&data["item_id"], id, "{name}");
+                }
+            }
+        }
+        assert!(open.is_empty());
+        let output = &result["output"];
+        assert_eq!(output[0]["summary"][0]["text"], "note");
+        assert_eq!(output[1]["content"][0]["text"], "answer");
+        assert_eq!(output[2]["call_id"], "call_a");
+        assert_eq!(output[2]["arguments"], r#"{"a":1}"#);
+        assert_eq!(output[3]["call_id"], "call_b");
+        assert_eq!(output[3]["arguments"], r#"{"b":2}"#);
+        let kinds: Vec<_> = frames
+            .iter()
+            .filter(|(s, _)| s.starts_with("response.reasoning_"))
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done"
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_keep_parallel_call_fragments_within_one_block_per_tool() {
+        let mut emitter = anthropic::StreamEmitter::new();
+        let mut active = None;
+        let mut args = [String::new(), String::new()];
+        for event in interleaved_chat_events() {
+            for (name, data) in emitter.push(&event) {
+                let index = data["index"].as_u64();
+                match name.as_str() {
+                    "content_block_start" => {
+                        assert!(active.is_none());
+                        active = index;
+                    }
+                    "content_block_delta" => {
+                        assert_eq!(active, index);
+                        if let Some(s) = data["delta"]["partial_json"].as_str() {
+                            args[index.unwrap() as usize - 2].push_str(s);
+                        }
+                    }
+                    "content_block_stop" => assert_eq!(active.take(), index),
+                    "message_delta" => {
+                        assert!(active.is_none());
+                        assert_eq!(data["delta"]["stop_reason"], "tool_use");
+                        assert_eq!(data["usage"]["cache_read_input_tokens"], 4);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(args, [r#"{"a":1}"#, r#"{"b":2}"#]);
+    }
+
+    #[test]
+    fn chat_final_usage_reaches_messages_once_after_the_finish_reason() {
+        let head = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        );
+        let usage = json!({"prompt_tokens":4096,"prompt_tokens_details":{"cached_tokens":3072},"completion_tokens":96});
+        let tail = json!({"choices":[],"usage":usage});
+        for done in ["", "data: [DONE]\n\n", "data: [DONE]\n\ndata: [DONE]\n\n"] {
+            let wire = format!("{head}data: {tail}\n\n{done}");
+            let stream = pipe(Protocol::OpenAiChat, Protocol::AnthropicMessages, &wire);
+            let mut reader = sse::FrameReader::new();
+            let events = reader.push(stream.as_bytes());
+            let names: Vec<_> = events.iter().filter_map(|f| f.event.as_deref()).collect();
+            assert_eq!(
+                names,
+                [
+                    "message_start",
+                    "content_block_start",
+                    "content_block_delta",
+                    "content_block_stop",
+                    "message_delta",
+                    "message_stop"
+                ]
+            );
+            let delta: Value = serde_json::from_str(&events[4].data).unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(
+                delta["usage"],
+                json!({"input_tokens":1024,"cache_read_input_tokens":3072,"output_tokens":96})
+            );
+        }
     }
 
     #[test]
@@ -1215,10 +1555,9 @@ mod tests {
         assert!(parser.take_degraded().is_empty(), "没有丢东西就不该报降级");
     }
 
-    /// 异常结束补发的终止帧必须带用量、且是协议自己的终止信号——下游 sub2api /
-    /// newapi 正是靠它把这次调用记成"已完成"并计费，而不是当成可重放失败丢弃。
+    /// 异常补发帧必须保留用量。Responses 不能用完成事件掩盖失败。
     #[test]
-    fn terminal_usage_frames_carry_usage_and_a_stop_signal() {
+    fn failure_usage_frames_preserve_counts_without_a_false_responses_success() {
         let usage = canonical::Usage {
             input: Some(1000),
             output: Some(50),
@@ -1226,8 +1565,8 @@ mod tests {
             cache_write: None,
             reasoning: None,
         };
-        // Chat：finish_reason + usage 收尾块 + [DONE]。
-        let chat = terminal_usage_frames(Protocol::OpenAiChat, usage, None);
+        let mut chat = vec![usage_only_frame(Protocol::OpenAiChat, usage, None).unwrap()];
+        chat.extend(stream_trailer(Protocol::OpenAiChat, false));
         let chat_text: String = chat
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1247,14 +1586,17 @@ mod tests {
             "缓存细分不得下发：{chat_text}"
         );
 
-        // Anthropic：message_delta（带 stop_reason 与 usage）+ message_stop。
-        let anth = terminal_usage_frames(Protocol::AnthropicMessages, usage, None);
+        // Messages 尚无开场时只补含用量的开头，不能合成正常结束。
+        let anth = [usage_only_frame(Protocol::AnthropicMessages, usage, None).unwrap()];
         let anth_text: String = anth
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
-        assert!(anth_text.contains("message_delta"), "{anth_text}");
-        assert!(anth_text.contains("message_stop"), "{anth_text}");
+        assert!(anth_text.contains("message_start"), "{anth_text}");
+        assert!(
+            !anth_text.contains("message_stop") && !anth_text.contains("end_turn"),
+            "{anth_text}"
+        );
         assert!(anth_text.contains(r#""output_tokens":50"#), "{anth_text}");
         // Anthropic 口径输入不含缓存：缓存已清空，input_tokens 就是全部输入。
         assert!(anth_text.contains(r#""input_tokens":1000"#), "{anth_text}");
@@ -1263,17 +1605,19 @@ mod tests {
             "{anth_text}"
         );
 
-        // Responses：response.completed 带网关 ID 与 usage。
-        let resp = terminal_usage_frames(
+        // Responses 只补带网关 ID 的用量，随后以错误结束。
+        let resp = [usage_only_frame(
             Protocol::OpenAiResponses,
             usage,
             Some("resp_akh_test".into()),
-        );
+        )
+        .unwrap()];
         let resp_text: String = resp
             .iter()
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
-        assert!(resp_text.contains("response.completed"), "{resp_text}");
+        assert!(resp_text.contains("response.in_progress"), "{resp_text}");
+        assert!(!resp_text.contains("response.completed"), "{resp_text}");
         assert!(resp_text.contains("resp_akh_test"), "{resp_text}");
         assert!(resp_text.contains(r#""input_tokens":1000"#), "{resp_text}");
         assert!(!resp_text.contains("cached_tokens"), "{resp_text}");
@@ -1337,13 +1681,26 @@ mod tests {
             usage_only_frame(Protocol::OpenAiChat, canonical::Usage::default(), None).is_none()
         );
     }
-    /// 没有可计费的用量时不补帧——补一帧 0 用量是伪造，不如让下游按失败处理。
+
     #[test]
-    fn terminal_usage_frames_skip_empty_usage() {
-        assert!(
-            terminal_usage_frames(Protocol::OpenAiChat, canonical::Usage::default(), None)
-                .is_empty()
-        );
+    fn failure_trailers_never_repeat_usage_or_a_messages_success() {
+        for protocol in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::AnthropicMessages,
+            Protocol::Gemini,
+        ] {
+            let tail = stream_trailer(protocol, false);
+            let text: String = tail.iter().map(|b| String::from_utf8_lossy(b)).collect();
+            assert!(!text.contains("usage") && !text.contains("end_turn"));
+            match protocol {
+                Protocol::OpenAiChat => assert!(text.ends_with("data: [DONE]\n\n")),
+                Protocol::AnthropicMessages => {
+                    assert_eq!(text.matches("event: message_stop").count(), 1)
+                }
+                _ => assert!(tail.is_empty()),
+            }
+        }
     }
 
     /// `"error": null` 不是错误帧，跨协议流式解析也不得因它丢弃正常内容。
@@ -1403,8 +1760,8 @@ mod tests {
         assert_eq!(only_json["usageMetadata"]["thoughtsTokenCount"], 20);
         assert_eq!(only_json["usageMetadata"]["totalTokenCount"], 150);
 
-        // 3) Gemini terminal_usage_frames: usage-only (never synthetic finishReason: STOP).
-        let term = terminal_usage_frames(Protocol::Gemini, usage, None);
+        // Gemini 错误前只补用量，不得发送正常结束信号。
+        let term = [usage_only_frame(Protocol::Gemini, usage, None).unwrap()];
         assert_eq!(term.len(), 1);
         let term_text = String::from_utf8_lossy(&term[0]);
         assert!(!term_text.contains("finishReason"), "{term_text}");
@@ -1423,7 +1780,7 @@ mod tests {
             cache_write: None,
             reasoning: None,
         };
-        let partial_term = terminal_usage_frames(Protocol::Gemini, partial_usage, None);
+        let partial_term = [usage_only_frame(Protocol::Gemini, partial_usage, None).unwrap()];
         assert_eq!(partial_term.len(), 1);
         let partial_json: Value = serde_json::from_str(
             &sse::parse_frame(&String::from_utf8_lossy(&partial_term[0])).data,

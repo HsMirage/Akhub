@@ -14,6 +14,9 @@ use futures::{Stream, StreamExt as _};
 
 use crate::domain::Protocol;
 
+/// 结束标记先于停止原因或用量到达时，允许上游短暂补发尾帧。
+pub(super) const TRAILING_USAGE_WAIT: Duration = Duration::from_millis(500);
+
 /// 在放弃嗅探前最多缓冲多少字节。
 ///
 /// 正常上游几百字节内就会给出第一个语义事件；缓冲上限存在只是为了防止某个
@@ -1072,6 +1075,12 @@ pub struct StreamAccounting {
     /// 三个协议的终止信号形状不同，但语义一致：Chat 的 `finish_reason`、
     /// Anthropic 的 `stop_reason`、Responses 的 `response.completed`。
     stop_signalled: bool,
+    /// Messages 的 message_stop 可能晚于 stop_reason。
+    message_stop: bool,
+    /// 只认出错前已经随停止原因或独立尾帧交付的完整用量。
+    final_message_usage: bool,
+    /// Messages 已有开场时，异常用量也只能更新，不能重新开始一条消息。
+    message_started: bool,
     /// 流中是否已经观察到至少一帧实质内容（用于兜底识别伪 200 空完结流）。
     saw_semantic_content: bool,
     /// 流中是否出现合法的内容审查/安全拒绝（允许无正文内容正常结束）。
@@ -1189,7 +1198,12 @@ pub fn usage_breakdown(body: &serde_json::Value) -> UsageBreakdown {
 pub fn cache_hit_rate(usage: UsageBreakdown) -> Option<f64> {
     let read = usage.cache_read?;
     let input = usage.input?;
-    (input > 0).then(|| (read as f64 / input as f64).clamp(0.0, 1.0))
+    // 不把异常读写量截成满命中。写入未知时只检查读取上限。
+    let counted = read.checked_add(usage.cache_write.unwrap_or(0))?;
+    if input == 0 || counted > input {
+        return None;
+    }
+    Some(read as f64 / input as f64)
 }
 
 /// 异常结束（EOF / 客户端断开）时下发给下游计费的用量。
@@ -1234,6 +1248,9 @@ impl StreamAccounting {
             total_tokens: None,
             finished: None,
             stop_signalled: false,
+            message_stop: false,
+            final_message_usage: false,
+            message_started: false,
             saw_semantic_content: false,
             saw_policy_refusal: false,
         }
@@ -1294,6 +1311,18 @@ impl StreamAccounting {
         })
     }
 
+    /// Chat 转 Messages 或 Responses 时，用量可能已经到达，但没有收到正常结束信号。
+    /// 仅补齐尚未交付的计数，不把中断改为成功，也不改变是否已经输出的判定。
+    pub(super) fn recover_chat_finish_usage(&mut self, usage: crate::protocol::canonical::Usage) {
+        self.usage = UsageBreakdown {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            reasoning: usage.reasoning,
+        };
+    }
+
     /// 输出 Token，供吞吐评分使用。
     /// 完整的 Token 细分，写进请求记录（§11.6）。
     pub fn usage_breakdown(&self) -> UsageBreakdown {
@@ -1326,6 +1355,31 @@ impl StreamAccounting {
         self.stop_signalled
     }
 
+    pub(super) fn has_message_stop(&self) -> bool {
+        self.message_stop
+    }
+
+    pub(super) fn has_final_message_usage(&self) -> bool {
+        self.final_message_usage
+    }
+
+    /// 客户端断开后仍需等最终用量。停止前的中间计数不能结束读取或参与测速。
+    pub(super) fn settled_usage(&self) -> bool {
+        match self.protocol {
+            Protocol::OpenAiChat | Protocol::AnthropicMessages => self.final_message_usage,
+            // Responses 有时只在终态给出输出量。断开后可据此测速，不必等输入量。
+            Protocol::OpenAiResponses => self
+                .finished_response()
+                .and_then(|r| r.pointer("/usage/output_tokens"))
+                .is_some_and(serde_json::Value::is_u64),
+            Protocol::Gemini => self.answer_completed() && self.output_tokens().is_some(),
+        }
+    }
+
+    pub(super) fn message_started(&self) -> bool {
+        self.message_started
+    }
+
     /// 兜底识别伪 200 空完结流：收到了终止信号且上游显式上报 `output_tokens == 0`，
     /// 但整条流未产生任何语义内容、也不是合法策略拒绝。
     pub fn is_empty_completion(&self) -> bool {
@@ -1335,7 +1389,20 @@ impl StreamAccounting {
             && self.usage.output == Some(0)
     }
 
-    /// Responses：`response.completed` / `incomplete` / `failed` 里的最终对象。
+    /// 仅看终态自身携带的用量。较早事件里的累计数字可能只是中间值。
+    pub(super) fn has_final_response_usage(&self) -> bool {
+        let Some(usage) = self.finished_response().and_then(|r| r.get("usage")) else {
+            return false;
+        };
+        ["input_tokens", "output_tokens"].into_iter().all(|field| {
+            usage
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0)
+        })
+    }
+
+    /// Responses 的已完成或未完成对象。失败事件不能作为成功续聊的依据。
     pub fn finished_response(&self) -> Option<&serde_json::Value> {
         self.finished.as_ref()
     }
@@ -1353,6 +1420,7 @@ impl StreamAccounting {
             name.starts_with("response.")
                 || name.starts_with("interaction.")
                 || name == "error"
+                || name == "message_start"
                 || name == "message_stop"
                 || name == "image_generation.completed"
                 || name == "image_edit.completed"
@@ -1365,6 +1433,10 @@ impl StreamAccounting {
             || has(raw, b"finishReason")
             || has(raw, b"promptFeedback")
             || has(raw, b"stop_reason")
+            || (self.protocol == Protocol::AnthropicMessages
+                && event.is_none()
+                && (has(raw, b"message_stop")
+                    || (!self.message_started && has(raw, b"message_start"))))
             || has(raw, b"response.completed")
             || has(raw, b"response.incomplete")
             || has(raw, b"response.failed")
@@ -1434,12 +1506,24 @@ impl StreamAccounting {
         // 写完，但若同帧自带 usage 仍应吸收，避免结算退回估算。
         if !failed && answers_stop_signal(self.protocol, kind, &value) {
             self.stop_signalled = true;
+            if self.protocol == Protocol::AnthropicMessages && kind == Some("message_stop") {
+                self.message_stop = true;
+            }
         }
+        // 判断是否可以提前结束时只看当前帧上报的数值。已累计的输入、输出
+        // 可能来自更早的进度帧，不能因为刚看到停止原因就升级为最终用量。
+        let after_stop = self.stop_signalled && self.error.is_none();
         match self.protocol {
-            Protocol::OpenAiChat => self.absorb_usage(&value),
+            Protocol::OpenAiChat => {
+                let complete = self.absorb_usage(&value);
+                self.final_message_usage |= after_stop && complete;
+            }
             Protocol::AnthropicMessages => {
                 // Anthropic 的输入用量在 `message_start.message.usage`，输出用量
                 // 在收尾的 `message_delta.usage`。
+                if kind == Some("message_start") {
+                    self.message_started = true;
+                }
                 let usage = match kind {
                     Some("message_start") => value
                         .get("message")
@@ -1449,6 +1533,10 @@ impl StreamAccounting {
                 };
                 if let Some(usage) = usage {
                     self.absorb_anthropic_usage(usage, kind != Some("message_start"));
+                    self.final_message_usage |= after_stop
+                        && kind != Some("message_start")
+                        && self.usage.input.is_some_and(|n| n > 0)
+                        && usage.get("output_tokens").is_some_and(|v| v.is_u64());
                 }
             }
             Protocol::OpenAiResponses => {
@@ -1486,38 +1574,26 @@ impl StreamAccounting {
         self.total_tokens = total;
     }
 
-    /// OpenAI 形状的 usage（Chat 收尾块与 Responses 共用字段名）。
-    fn absorb_usage(&mut self, container: &serde_json::Value) {
+    /// 合并 OpenAI 用量，并返回当前帧本身是否同时给出了输入与输出。
+    fn absorb_usage(&mut self, container: &serde_json::Value) -> bool {
         let usage = container.get("usage").unwrap_or(container);
-        if let Some(total) = usage
+        let total = usage
             .get("total_tokens")
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.total_tokens = Some(total);
+            .and_then(serde_json::Value::as_u64);
+        let counts = crate::protocol::openai_chat::parse_usage(Some(usage));
+        // 更新了分项却没给新合计时，不能继续用进度帧的旧合计归还额度。
+        if total.is_some() || counts.input.is_some() || counts.output.is_some() {
+            self.total_tokens = total;
         }
-        if let Some(input) = usage
-            .get("prompt_tokens")
-            .or_else(|| usage.get("input_tokens"))
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.usage.input = Some(input);
+        self.usage.input = counts.input.or(self.usage.input);
+        self.usage.output = counts.output.or(self.usage.output);
+        if crate::protocol::reports_cache_read(usage) {
+            self.usage.cache_read = counts.cache_read;
         }
-        if let Some(output) = usage
-            .get("completion_tokens")
-            .or_else(|| usage.get("output_tokens"))
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.usage.output = Some(output);
-        }
-        // 缓存与思考在 OpenAI 侧藏在 details 子对象里（§11.6）。Chat 与
-        // Responses 用的父字段名不同，两种都要认，否则流式记录里会整片丢失
-        // （见 protocol::cache_read_tokens 的说明）。
-        if let Some(cached) = crate::protocol::cache_read_tokens(usage) {
-            self.usage.cache_read = Some(cached);
-        }
-        if let Some(reasoning) = crate::protocol::reasoning_tokens(usage) {
-            self.usage.reasoning = Some(reasoning);
-        }
+        self.usage.cache_read =
+            crate::protocol::checked_cache_read(self.usage.input, self.usage.cache_read);
+        self.usage.reasoning = counts.reasoning.or(self.usage.reasoning);
+        counts.input.is_some_and(|n| n > 0) && counts.output.is_some()
     }
 
     /// Anthropic 的 `usage`：缓存读写单独上报，必须并入输入侧。
@@ -2069,6 +2145,133 @@ mod tests {
         assert_eq!(cache_hit_rate(chat), Some(0.64), "640/1000");
     }
 
+    #[test]
+    fn chat_progress_does_not_close_the_stream_or_freeze_the_token_total() {
+        let mut accounting = StreamAccounting::new(Protocol::OpenAiChat);
+        accounting.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1,\"total_tokens\":101}}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
+        assert!(accounting.answer_completed());
+        assert!(!accounting.settled_usage());
+        assert_eq!(accounting.usage_tokens(), Some(101));
+        accounting.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n");
+        assert!(accounting.settled_usage());
+        assert_eq!(accounting.usage_tokens(), Some(120));
+        assert_eq!(accounting.usage_breakdown().cache_read, Some(64));
+    }
+
+    #[test]
+    fn only_counts_in_the_responses_terminal_allow_an_early_close() {
+        use serde_json::json;
+        for (kind, totals, ready) in [
+            (
+                "response.completed",
+                json!({"input_tokens":8,"output_tokens":2}),
+                true,
+            ),
+            (
+                "response.incomplete",
+                json!({"input_tokens":8,"output_tokens":2}),
+                true,
+            ),
+            ("response.completed", json!({"input_tokens":8}), false),
+            (
+                "response.completed",
+                json!({"input_tokens":0,"output_tokens":0}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"input_tokens":8,"output_tokens":2}),
+                false,
+            ),
+        ] {
+            let mut accounting = StreamAccounting::new(Protocol::OpenAiResponses);
+            let initial = json!({"type":"response.in_progress","response":{"usage":{"input_tokens":8,"output_tokens":1}}});
+            accounting.push(format!("data: {initial}\n\n").as_bytes());
+            assert!(!accounting.has_final_response_usage());
+            let end = json!({"type":kind,"response":{"usage":totals}});
+            accounting.push(format!("data: {end}\n\n").as_bytes());
+            assert_eq!(accounting.has_final_response_usage(), ready, "{end}");
+        }
+    }
+
+    #[test]
+    fn invalid_cache_updates_clear_previous_hits_but_missing_counters_do_not() {
+        let initial = serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":8,"prompt_cache_miss_tokens":0});
+        for (counter, expected) in [
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":9}}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":8,"prompt_cache_miss_tokens":1}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_miss_tokens":1}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":"invalid"}}),
+                None,
+            ),
+            (serde_json::json!({"completion_tokens":20}), Some(8)),
+            (serde_json::json!({"prompt_tokens":4}), None),
+            (
+                serde_json::json!({"prompt_tokens_details":{"cached_tokens":10}}),
+                None,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8}),
+                Some(0),
+            ),
+        ] {
+            let mut accounting = StreamAccounting::new(Protocol::OpenAiChat);
+            let pair = [&initial, &counter].map(|usage| {
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices":[],"usage":usage})
+                )
+            });
+            feed_all(&mut accounting, &[&pair[0], &pair[1], "data: [DONE]\n\n"]);
+            let observed = accounting.usage_breakdown();
+            assert_eq!(observed.cache_read, expected);
+            assert_eq!(cache_hit_rate(observed), expected.map(|v| v as f64 / 8.0));
+        }
+    }
+
+    #[test]
+    fn verified_prompt_cache_counter_matches_stream_and_nonstream_usage() {
+        let value = serde_json::json!({"choices":[],"usage":{"prompt_tokens":4096,"prompt_cache_hit_tokens":3072,"prompt_cache_miss_tokens":1024,"completion_tokens":96}});
+        let usage = usage_breakdown(&value);
+        assert_eq!(usage.input, Some(4096));
+        assert_eq!(usage.cache_read, Some(3072));
+        assert_eq!(cache_hit_rate(usage), Some(0.75));
+        let mut stream = StreamAccounting::new(Protocol::OpenAiChat);
+        feed_all(
+            &mut stream,
+            &[&format!("data: {value}\n\ndata: [DONE]\n\n")],
+        );
+        assert_eq!(stream.usage_breakdown(), usage);
+    }
+
+    #[test]
+    fn verified_prompt_cache_counters_outside_input_never_score_as_full_hits() {
+        let rate = |input, read, write| {
+            cache_hit_rate(UsageBreakdown {
+                input: Some(input),
+                cache_read: Some(read),
+                cache_write: Some(write),
+                ..Default::default()
+            })
+        };
+        assert_eq!(rate(0, 0, 0), None);
+        assert_eq!(rate(4096, 4097, 0), None);
+        assert_eq!(rate(4096, 4096, 1), None);
+        assert_eq!(rate(u64::MAX, u64::MAX, 1), None);
+        assert_eq!(rate(4096, 4096, 0), Some(1.0));
+        assert_eq!(rate(4096, 0, 4096), Some(0.0));
+    }
+
     /// 缓存命中率的**分母口径必须与分子一致**（§9.4 第五维）。
     ///
     /// 三个协议对 `input` 的定义本来就不一样：
@@ -2077,8 +2280,7 @@ mod tests {
     ///   `absorb_anthropic_usage` 会把它加回来。
     ///
     /// 所以非流式的 `usage_breakdown` 也必须加，否则非流式 Anthropic 的
-    /// 命中率会是 `cache_read / 不含缓存的输入`——分母偏小，命中率被 clamp
-    /// 到 1.0，一个只命中三成的账号看起来像全命中。
+    /// 命中率分母偏小，可能高估缓存效果，甚至导致有效样本被错误排除。
     #[test]
     fn anthropic_cache_hit_uses_the_same_denominator_on_both_paths() {
         // 真实 Anthropic 形状：输入 100（不含缓存），缓存读 300、写 600。

@@ -925,6 +925,10 @@ async fn a_responses_cyber_failure_keeps_its_code_and_bills_usage_first() {
         usage_at.is_some() && failed_at.is_some() && usage_at < failed_at,
         "用量帧必须排在 response.failed 之前：{text}"
     );
+    assert!(
+        !text.contains("event: response.completed"),
+        "错误后不能再报完成"
+    );
     let failed = &text[failed_at.unwrap()..];
     assert!(
         failed.contains(r#""code":"cyber_policy""#),
@@ -1246,6 +1250,10 @@ async fn stream_error_fallback_excludes_max_tokens_and_keeps_trailing_real_usage
     let failed_pos = body2
         .find("event: response.failed")
         .expect("必须下发 response.failed");
+    assert!(
+        !body2.contains("event: response.completed"),
+        "已失败的流不能生成成功终态"
+    );
     let before_failed = &body2[..failed_pos];
     assert!(
         before_failed.contains("\"input_tokens\":12345")
@@ -1926,4 +1934,149 @@ async fn wait_for_record(
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
     panic!("请求记录没有在预期时间内落库");
+}
+
+#[tokio::test]
+async fn chat_stop_and_usage_then_error_preserve_real_usage_without_early_completion() {
+    let usage = json!({"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":64}});
+    let stop = json!([{"delta":{},"finish_reason":"length"}]);
+    let together = json!({"choices":stop,"usage":usage});
+    let final_choice = json!({"choices":stop});
+    let counts = json!({"choices":[],"usage":usage});
+    for frames in [
+        vec![&together],
+        vec![&final_choice, &counts],
+        vec![&counts, &final_choice],
+    ] {
+        for end in ["\n\n", ""] {
+            let mut stream =
+                vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".into()];
+            stream.extend(frames.iter().map(|v| format!("data: {v}\n\n")));
+            stream.push(
+                [
+                    "data: {\"error\":{\"message\":\"Upstream response stream was interrupted\"}}",
+                    end,
+                ]
+                .concat(),
+            );
+            check_interrupted_chat_usage(stream.clone(), Protocol::OpenAiResponses).await;
+            check_interrupted_chat_usage(stream, Protocol::AnthropicMessages).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_error_updates_usage_without_restarting_or_counting_the_opening_cache_twice() {
+    let upstream = FakeUpstream::spawn().await;
+    upstream.fallback(Behavior::RawSse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":25,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}\n\n".into(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"sample\"}}\n\n".into(),
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Upstream response stream was interrupted\"}}\n\n".into(),
+    ]));
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "source",
+            &upstream.base_url,
+            Protocol::AnthropicMessages,
+            "claude-sonnet-4-5",
+            "demo",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let response = client()
+        .post(format!("{}/v1/messages", hub.base_url))
+        .header("x-api-key", &hub.key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&chat_request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let (before, _) = body.split_once("event: error").unwrap();
+    assert_eq!(body.matches("event: message_start").count(), 1);
+    assert!(!before.contains("message_stop"));
+    let patch = before
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok())
+        .find(|v| v["type"] == "message_delta")
+        .unwrap();
+    assert!(patch["delta"]["stop_reason"].is_null());
+    assert_eq!(patch["usage"]["input_tokens"], 40);
+    assert_eq!(patch["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(patch["usage"]["cache_creation_input_tokens"], 0);
+    let record = wait_for_record(&hub, 1).await;
+    assert_eq!(
+        (
+            record.input_tokens,
+            record.cache_read_tokens,
+            record.cache_write_tokens
+        ),
+        (Some(40), Some(25), Some(5))
+    );
+    assert_eq!(upstream.requests(), 1);
+}
+
+async fn check_interrupted_chat_usage(stream: Vec<String>, downstream: Protocol) {
+    let upstream = FakeUpstream::spawn().await;
+    upstream.fallback(Behavior::RawSse(stream));
+    let hub = spawn_akhub().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "source",
+            &upstream.base_url,
+            Protocol::OpenAiChat,
+            "claude-sonnet-4-5",
+            "demo",
+            50,
+        )
+        .pinned(),
+    )
+    .await;
+    let request = match downstream {
+        Protocol::OpenAiResponses => client()
+            .post(format!("{}/v1/responses", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"claude-sonnet-4-5","input":"你好","stream":true})),
+        Protocol::AnthropicMessages => client()
+            .post(format!("{}/v1/messages", hub.base_url))
+            .header("x-api-key", &hub.key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&chat_request()),
+        _ => unreachable!(),
+    };
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let before = body.split_once("event: error").expect("收到真实错误").0;
+    if downstream == Protocol::OpenAiResponses {
+        assert_eq!(body.matches("event: error").count(), 1);
+        assert_eq!(body.matches(r#""input_tokens":100"#).count(), 1);
+        assert!(!body.contains("response.completed") && !body.contains("response.incomplete"));
+    } else {
+        assert_eq!(body.matches("event: message_start").count(), 1);
+        assert_eq!(before.matches("event: message_delta").count(), 1);
+    }
+    assert!(!before.contains("message_stop") && !before.contains("max_tokens"));
+    assert!(before.contains(r#""input_tokens":100"#) && before.contains(r#""output_tokens":20"#));
+    let record = wait_for_record(&hub, 1).await;
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("upstream_connection_aborted")
+    );
+    assert_eq!(
+        (
+            record.input_tokens,
+            record.output_tokens,
+            record.cache_read_tokens
+        ),
+        (Some(100), Some(20), Some(64))
+    );
+    assert_eq!(upstream.requests(), 1);
 }

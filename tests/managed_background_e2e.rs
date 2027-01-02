@@ -923,3 +923,64 @@ async fn failed_job_returns_a_stable_code_instead_of_the_provider_message() {
     assert!(!result.to_string().contains("fixture marker"));
     assert_eq!(up.requests(), 1);
 }
+
+#[tokio::test]
+async fn foreground_model_outage_delay_does_not_reject_a_managed_task() {
+    let (hub, up, _) = managed_setup(true).await;
+    up.fallback(common::Behavior::Json(
+        400,
+        json!({"error":{"message":"模型服务暂时异常，请稍后重试。"}}),
+    ));
+    let submit = |background: bool| {
+        client()
+            .post(format!("{}/v1/responses", hub.base_url))
+            .bearer_auth(&hub.key)
+            .json(&json!({"model":"gpt-5","input":"hello","background":background}))
+            .send()
+    };
+    for _ in 0..6 {
+        assert_eq!(submit(false).await.unwrap().status(), 503);
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    for _ in 0..3 {
+        assert_eq!(submit(false).await.unwrap().status(), 503);
+    }
+    assert_eq!(up.requests(), 8);
+
+    // 托管任务执行时已去除 background，仍不能被前台的短暂退避误拦。
+    up.fallback(common::Behavior::Ok);
+    let created: Value = submit(true)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert!(background::is_managed(id));
+    for _ in 0..80 {
+        let result: Value = client()
+            .get(format!("{}/v1/responses/{id}", hub.base_url))
+            .bearer_auth(&hub.key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        match result["status"].as_str() {
+            Some("completed") => {
+                assert_eq!(up.requests(), 9);
+                return;
+            }
+            Some("failed") => panic!("托管任务误用前台等待窗口"),
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    panic!("托管任务未完成");
+}

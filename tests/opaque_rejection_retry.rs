@@ -1219,11 +1219,229 @@ async fn named_unavailability_does_not_retry_per_call_models() {
         .bind(&primary.account_id).execute(hub.state.store.pool()).await.unwrap();
     assert_eq!(updated.rows_affected(), 1);
     hub.state.reload_config().await.unwrap();
+    for message in [UNAVAILABLE, "当前分组不支持非流式请求"] {
+        a.fallback(Behavior::Json(400, json!({"error":{"message":message}})));
+        let response = named_model_chat(&hub).await;
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!((a.requests(), b.requests()), (2, 0));
+}
+
+async fn advance_outage_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn cooled_model_outage() -> (common::Akhub, FakeUpstream, FakeUpstream) {
+    let (hub, a, b, primary) = model_unavailable_lab().await;
     a.fallback(Behavior::Json(
         400,
         json!({"error":{"message":UNAVAILABLE}}),
     ));
-    let response = named_model_chat(&hub).await;
-    assert_eq!(response.status(), 400);
-    assert_eq!((a.requests(), b.requests()), (1, 0));
+    b.fallback(transient_service_error_400());
+    let health = &hub.state.runtime.health;
+    // 首轮连续故障之后，仍给短暂故障立即恢复的机会。
+    for _ in 0..6 {
+        assert_eq!(named_model_chat(&hub).await.status(), 503);
+    }
+    assert_eq!((a.requests(), b.requests()), (6, 6));
+    assert_eq!(
+        health
+            .target(&primary.target_id)
+            .diagnostics()
+            .cooldown_level,
+        1
+    );
+    advance_outage_clock(11).await;
+    // 半开再失败后，保留第一次兜底。只有兜底也明确报告服务不可用才限频。
+    for _ in 0..2 {
+        assert_eq!(named_model_chat(&hub).await.status(), 503);
+    }
+    assert_eq!(
+        health
+            .target(&primary.target_id)
+            .diagnostics()
+            .cooldown_level,
+        2
+    );
+    assert_eq!((a.requests(), b.requests()), (8, 8));
+    (hub, a, b)
+}
+
+#[tokio::test]
+async fn repeated_model_outage_in_a_second_cooldown_delays_only_redundant_probes() {
+    let (hub, a, b) = cooled_model_outage().await;
+    let blocked = named_model_chat(&hub).await;
+    assert_eq!(blocked.status(), 503);
+    assert_eq!((a.requests(), b.requests()), (8, 8));
+    let wait = blocked.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=5).contains(&wait));
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(1, 0).await.unwrap();
+    assert!(rows[0].attempts_detail.is_empty());
+    assert!(rows[0].upstream_status.is_none());
+    assert!(
+        rows[0]
+            .filter_details
+            .as_deref()
+            .unwrap_or_default()
+            .contains("模型服务")
+    );
+    a.fallback(Behavior::Ok);
+    b.fallback(Behavior::Ok);
+    advance_outage_clock(5).await;
+    let recovered = named_model_chat(&hub).await;
+    assert_eq!(recovered.status(), 200);
+    assert!(!recovered.headers().contains_key("retry-after"));
+    assert_eq!(a.requests() + b.requests(), 17);
+}
+
+#[tokio::test]
+async fn nonstreaming_model_outage_does_not_block_streams_or_a_new_healthy_alternative() {
+    let (hub, a, b) = cooled_model_outage().await;
+    a.fallback(Behavior::Ok);
+    b.fallback(Behavior::Ok);
+    let response = common::chat(
+        &hub,
+        json!({"model":MODEL,"stream":true,"messages":[{"role":"user","content":"hello"}]}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("[DONE]"));
+    assert_eq!(a.requests() + b.requests(), 17);
+    assert_eq!(named_model_chat(&hub).await.status(), 200);
+
+    let (hub, a, b) = cooled_model_outage().await;
+    let c = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new(
+            "new",
+            &c.base_url,
+            Protocol::OpenAiChat,
+            MODEL,
+            "demo-alias",
+            1,
+        ),
+    )
+    .await;
+    let reply = named_model_chat(&hub).await;
+    assert_eq!(reply.status(), 200);
+    assert!(!reply.headers().contains_key("retry-after"));
+    assert_eq!((a.requests(), b.requests(), c.requests()), (8, 8, 1));
+}
+
+#[tokio::test]
+async fn stream_only_target_keeps_nonstreaming_requests_on_the_same_model_and_mode() {
+    let hub = spawn_akhub().await;
+    let a = FakeUpstream::spawn().await;
+    let b = FakeUpstream::spawn().await;
+    let first = wire_target(
+        &hub,
+        TargetSpec::new("first", &a.base_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("second", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reject = Behavior::Json(
+        400,
+        json!({"error":{"message":"当前分组不支持非流式请求","type":"invalid_request_error"}}),
+    );
+    a.fallback(reject.clone());
+    assert_eq!(send_responses(&hub, None, "one").await.status(), 200);
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    for site in [&a, &b] {
+        let seen = site.seen.lock().unwrap();
+        assert_eq!(seen[0].body["model"], MODEL);
+        assert_ne!(seen[0].body["stream"], true);
+    }
+    assert_eq!(
+        hub.state
+            .runtime
+            .health
+            .target(&first.target_id)
+            .diagnostics()
+            .consecutive_failures,
+        0
+    );
+    b.fallback(reject);
+    assert_eq!(send_responses(&hub, None, "two").await.status(), 400);
+    assert_eq!((a.requests(), b.requests()), (2, 2));
+}
+
+#[tokio::test]
+async fn stream_only_notice_never_replays_unrelated_or_metered_rejections() {
+    let text = "当前分组不支持非流式请求";
+    let (hub, a, b, _) = model_unavailable_lab().await;
+    for (body, extra) in [
+        (json!({"error":{"message":text}}), json!({"stream":true})),
+        (
+            json!({"error":{"message":text}}),
+            json!({"background":true}),
+        ),
+        (
+            json!({"error":{"message":text,"param":"stream"}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text,"type":"permission_error"}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text},"usage":{"prompt_tokens":42}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":text,"usage":{"total_tokens":42}}}),
+            json!({}),
+        ),
+        (
+            json!({"error":{"message":format!("{text}{}invalid parameter"," ".repeat(480))}}),
+            json!({}),
+        ),
+    ] {
+        a.fallback(Behavior::Json(400, body));
+        let mut request = json!({"model":MODEL,"messages":[{"role":"user","content":"test"}]});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(common::chat(&hub, request).await.status(), 400);
+    }
+    assert_eq!((a.requests(), b.requests()), (7, 0));
+}
+
+#[tokio::test]
+async fn explicit_parameters_and_limits_do_not_arm_model_outage_holds() {
+    for body in [
+        json!({"error":{"message":"模型服务暂时异常","code":"invalid_parameter","param":"temperature"}}),
+        json!({"error":{"message":"模型服务暂时异常","type":"rate_limit_error"}}),
+        json!({"error":{"message":"模型服务暂时异常","code":"rate_limit_exceeded"}}),
+        json!({"error":{"message":UNAVAILABLE,"code":"gateway_concurrency_limit"}}),
+    ] {
+        let (hub, a, b, _) = model_unavailable_lab().await;
+        let reject = Behavior::Json(400, body);
+        a.fallback(reject.clone());
+        b.fallback(reject);
+        for _ in 0..6 {
+            assert_eq!(named_model_chat(&hub).await.status(), 503);
+        }
+        advance_outage_clock(11).await;
+        for _ in 0..2 {
+            assert_eq!(named_model_chat(&hub).await.status(), 503);
+        }
+        assert_eq!((a.requests(), b.requests()), (8, 8));
+        a.fallback(Behavior::Ok);
+        b.fallback(Behavior::Ok);
+        assert_eq!(named_model_chat(&hub).await.status(), 200);
+        assert_eq!(a.requests() + b.requests(), 17);
+    }
 }

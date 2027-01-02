@@ -1756,6 +1756,41 @@ function MultiplierCell({
   );
 }
 
+/** 只核对已保存的分组提示。打开表单后不能用读取结果覆盖草稿或换掉并发编辑基线。 */
+function NewApiGroupHint({ account }: { account: Account | null }) {
+  const [result, setResult] = useState<{ base: Account; text: string } | null>(null);
+  useEffect(() => {
+    if (account?.multiplier_mode !== "new_api") return;
+    let active = true;
+    // 单账号 GET 读取网关内的倍率快照，不触发上游探测。
+    void api.account(account.id).then((fresh) => {
+      if (!active) return;
+      if (fresh.id !== account.id || fresh.multiplier_mode !== "new_api") {
+        setResult({ base: account, text: "账号的倍率来源已更改，请重新加载后再编辑。" });
+        return;
+      }
+      const source = fresh.multiplier_group_source === "token" ? "Key 绑定分组"
+        : fresh.multiplier_group_source === "user" ? "用户默认分组"
+        : fresh.multiplier_group_source === "highest_fallback" ? "未识别到具体分组，按最高档保守估算"
+        : "自动识别";
+      setResult({
+        base: account,
+        text: fresh.multiplier_group
+          ? `当前自动识别分组：「${fresh.multiplier_group}」（${source}）。这里显示已保存账号的识别结果。`
+          : "已保存账号暂无分组识别结果，可在账号列表刷新倍率后重新查看。",
+      });
+    }).catch(() => {
+      if (active) setResult({ base: account, text: "暂时无法核对已保存的分组，稍后重新打开即可再查。" });
+    });
+    return () => { active = false; };
+  }, [account]);
+
+  if (account?.multiplier_mode !== "new_api") {
+    return <>保存后将按当前 Key 自动识别所属 New API 分组与倍率，并随定时刷新自动更新（与 Sub2API 一致）。</>;
+  }
+  return <>{result?.base === account ? result.text : "正在核对已保存账号的分组…"}</>;
+}
+
 function AccountDrawer({
   data,
   account,
@@ -2534,18 +2569,8 @@ function AccountDrawer({
                 )}
               </Field>
             </div>
-            <p className="text-faint" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
-              {liveAccount?.multiplier_mode === "new_api" && liveAccount.multiplier_group
-                ? `当前自动识别分组：「${liveAccount.multiplier_group}」（${
-                    liveAccount.multiplier_group_source === "token"
-                      ? "Key 绑定分组"
-                      : liveAccount.multiplier_group_source === "user"
-                        ? "用户默认分组"
-                        : liveAccount.multiplier_group_source === "highest_fallback"
-                          ? "未识别到具体分组，按最高档保守估算"
-                          : "自动识别"
-                  }）；修改 Key 或定时刷新时会自动更新。`
-                : "保存后将按当前 Key 自动识别所属 New API 分组与倍率，并随定时刷新自动更新（与 Sub2API 一致）。"}
+            <p className="text-faint" role="status" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
+              <NewApiGroupHint account={liveAccount} />
             </p>
           </>
         )}

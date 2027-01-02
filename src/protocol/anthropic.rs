@@ -7,6 +7,8 @@
 //!
 //! 三处都必须在这里吸收掉，中间格式才不会被某一个协议的形状污染。
 
+use std::collections::VecDeque;
+
 use serde_json::{Map, Value, json};
 
 use crate::domain::Protocol;
@@ -698,6 +700,16 @@ fn emit_stop(stop: StopReason) -> &'static str {
     }
 }
 
+/// 向已开始的消息补交累计用量。保留空停止原因，紧随其后的错误才能正常送达。
+pub(crate) fn usage_update(usage: &Usage) -> axum::body::Bytes {
+    let data = json!({
+        "type":"message_delta",
+        "delta":{"stop_reason":null,"stop_sequence":null},
+        "usage":emit_usage(usage),
+    });
+    super::sse::format_frame(Some("message_delta"), &data.to_string())
+}
+
 pub(crate) fn emit_usage(usage: &Usage) -> Value {
     let mut object = Map::new();
     // 缺失的项不写 0：伪造数字比留空更糟（§14.6）。
@@ -817,10 +829,39 @@ fn field(value: Option<&Value>, name: &str) -> String {
 /// 这个状态机负责补齐中间格式里没有、但 Anthropic 必需的帧。
 #[derive(Debug, Default)]
 pub struct StreamEmitter {
-    started: bool,
     open_block: Option<usize>,
-    model: String,
+    pending: VecDeque<PendingBlock>,
     usage: Usage,
+}
+
+#[derive(Debug)]
+struct PendingBlock {
+    index: usize,
+    kind: ItemKind,
+    text: String,
+    ended: bool,
+}
+
+/// JSON 控制字符最多膨胀到原来六倍，额外留出事件头、索引和字段名的空间。
+/// 在字符边界分段，保证每帧独立可解码，拼接后内容不变。
+fn block_deltas(index: usize, kind: &str, field: &str, mut text: &str) -> Vec<(String, Value)> {
+    const LIMIT: usize = super::sse::MAX_FRAME_BYTES / 8;
+    let mut frames = Vec::with_capacity(text.len().div_ceil(LIMIT).max(1));
+    loop {
+        let (chunk, remaining) = text.split_at(text.floor_char_boundary(LIMIT));
+        frames.push((
+            "content_block_delta".into(),
+            json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": kind, (field): chunk},
+            }),
+        ));
+        if remaining.is_empty() {
+            return frames;
+        }
+        text = remaining;
+    }
 }
 
 impl StreamEmitter {
@@ -828,12 +869,95 @@ impl StreamEmitter {
         Self::default()
     }
 
-    /// 把一个中间事件翻译成零到多帧 `(event, data)`。
+    /// Messages 必须逐块结束。第一项照常实时下发，后来并行到达的项按自己的编号
+    /// 合并增量，轮到该项时立即交付已收到的内容，不把每个小片段都留在内存里。
     pub fn push(&mut self, event: &Event) -> Vec<(String, Value)> {
         match event {
+            Event::ItemStart { index, kind } if self.open_block.is_some() => {
+                self.pending.push_back(PendingBlock {
+                    index: *index,
+                    kind: kind.clone(),
+                    text: String::new(),
+                    ended: false,
+                });
+                Vec::new()
+            }
+            Event::ToolArgsDelta {
+                index,
+                fragment: text,
+            }
+            | Event::TextDelta { index, text }
+            | Event::ThinkingDelta { index, text }
+                if self.open_block != Some(*index) =>
+            {
+                if let Some(block) = self
+                    .pending
+                    .iter_mut()
+                    .find(|b| b.index == *index && !b.ended)
+                {
+                    block.text.push_str(text);
+                }
+                Vec::new()
+            }
+            Event::ItemEnd { index } if self.open_block != Some(*index) => {
+                if let Some(block) = self.pending.iter_mut().find(|b| b.index == *index) {
+                    block.ended = true;
+                }
+                Vec::new()
+            }
+            Event::ItemEnd { .. } => {
+                let mut frames = self.close_open_block();
+                frames.extend(self.release_pending(false));
+                frames
+            }
+            Event::Finish { .. } => {
+                let mut frames = self.release_pending(true);
+                frames.extend(self.emit(event));
+                frames
+            }
+            _ => self.emit(event),
+        }
+    }
+
+    /// 已收到的调用编号和参数仍有意义。最后一个块可以不完整，由错误事件结束整条消息。
+    pub(super) fn flush_interrupted(&mut self) -> Vec<(String, Value)> {
+        self.release_pending(true)
+    }
+
+    fn release_pending(&mut self, finish: bool) -> Vec<(String, Value)> {
+        let mut frames = Vec::new();
+        while (finish || self.open_block.is_none())
+            && let Some(block) = self.pending.pop_front()
+        {
+            let PendingBlock {
+                index,
+                kind,
+                text,
+                ended,
+            } = block;
+            let has_content = !text.is_empty();
+            let delta = match kind {
+                ItemKind::Thinking => Event::ThinkingDelta { index, text },
+                ItemKind::ToolCall { .. } => Event::ToolArgsDelta {
+                    index,
+                    fragment: text,
+                },
+                _ => Event::TextDelta { index, text },
+            };
+            frames.extend(self.emit(&Event::ItemStart { index, kind }));
+            if has_content {
+                frames.extend(self.emit(&delta));
+            }
+            if ended {
+                frames.extend(self.close_open_block());
+            }
+        }
+        frames
+    }
+
+    fn emit(&mut self, event: &Event) -> Vec<(String, Value)> {
+        match event {
             Event::Start { id, model } => {
-                self.started = true;
-                self.model = model.clone();
                 vec![(
                     "message_start".into(),
                     json!({
@@ -870,37 +994,14 @@ impl StreamEmitter {
                 ));
                 frames
             }
-            Event::TextDelta { index, text } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": text},
-                }),
-            )],
-            Event::ThinkingDelta { index, text } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "thinking_delta", "thinking": text},
-                }),
-            )],
-            Event::ToolArgsDelta { index, fragment } => vec![(
-                "content_block_delta".into(),
-                json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "input_json_delta", "partial_json": fragment},
-                }),
-            )],
-            Event::ItemEnd { index } => {
-                self.open_block = None;
-                vec![(
-                    "content_block_stop".into(),
-                    json!({"type": "content_block_stop", "index": index}),
-                )]
+            Event::TextDelta { index, text } => block_deltas(*index, "text_delta", "text", text),
+            Event::ThinkingDelta { index, text } => {
+                block_deltas(*index, "thinking_delta", "thinking", text)
             }
+            Event::ToolArgsDelta { index, fragment } => {
+                block_deltas(*index, "input_json_delta", "partial_json", fragment)
+            }
+            Event::ItemEnd { .. } => self.close_open_block(),
             // usage 先记下来，等 Finish 时随 message_delta 一起发。
             Event::Usage(usage) => {
                 self.usage.merge(*usage);
@@ -924,7 +1025,7 @@ impl StreamEmitter {
                 ));
                 frames
             }
-            Event::Done => vec![("message_stop".into(), json!({"type": "message_stop"}))],
+            Event::Done => vec![message_stop()],
         }
     }
 
@@ -938,6 +1039,16 @@ impl StreamEmitter {
             None => Vec::new(),
         }
     }
+}
+
+fn message_stop() -> (String, Value) {
+    ("message_stop".into(), json!({"type":"message_stop"}))
+}
+
+/// 只关闭消息，不生成结束原因或第二份结算用量。
+pub(crate) fn message_stop_frame() -> axum::body::Bytes {
+    let (event, data) = message_stop();
+    super::sse::format_frame(Some(&event), &data.to_string())
 }
 
 /// 流中途出错时的错误帧（§18.2）。
@@ -1433,6 +1544,71 @@ mod tests {
         let emitted = emit_request(&request).unwrap();
         assert_eq!(emitted.body["top_k"], 40);
         assert!(emitted.is_lossless());
+    }
+
+    #[test]
+    fn queued_tool_chunks_fit_the_wire_limit_and_reassemble_exactly() {
+        use crate::protocol::sse;
+        for interrupted in [false, true] {
+            let mut emitter = StreamEmitter::new();
+            let kind = |index| ItemKind::ToolCall {
+                id: format!("tool_{index}"),
+                name: "demo".to_owned(),
+            };
+            emitter.push(&Event::ItemStart {
+                index: 0,
+                kind: kind(0),
+            });
+            emitter.push(&Event::ToolArgsDelta {
+                index: 0,
+                fragment: "{}".into(),
+            });
+            assert!(
+                emitter
+                    .push(&Event::ItemStart {
+                        index: 1,
+                        kind: kind(1)
+                    })
+                    .is_empty()
+            );
+            // 多个小帧合并后远超单帧上限。覆盖跨边界的中文、四字节字符及 JSON 转义。
+            let part = "窗🌿\"\\\u{1}".repeat(6553);
+            let mut source = String::new();
+            for _ in 0..34 {
+                assert!(
+                    emitter
+                        .push(&Event::ToolArgsDelta {
+                            index: 1,
+                            fragment: part.clone()
+                        })
+                        .is_empty()
+                );
+                source.push_str(&part);
+            }
+            let emitted = if interrupted {
+                emitter.flush_interrupted()
+            } else {
+                emitter.push(&Event::ItemEnd { index: 0 })
+            };
+            let mut text = String::new();
+            let mut reader = sse::FrameReader::new();
+            let mut chunks = 0;
+            for (name, event) in emitted {
+                let raw = sse::format_frame(Some(&name), &event.to_string());
+                assert!(raw.len() <= sse::MAX_FRAME_BYTES, "{}", raw.len());
+                for frame in reader.push(&raw) {
+                    let d: Value = serde_json::from_str(&frame.data).unwrap();
+                    if d["type"] == "content_block_delta" {
+                        assert_eq!(d["index"], 1);
+                        text.push_str(d["delta"]["partial_json"].as_str().unwrap());
+                        chunks += 1;
+                    }
+                }
+            }
+            assert!(reader.overflow().is_none() && chunks > 1);
+            assert_eq!(text.len(), source.len());
+            assert!(text == source);
+        }
     }
 
     #[test]

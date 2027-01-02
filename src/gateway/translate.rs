@@ -57,6 +57,35 @@ impl Failure {
     }
 }
 
+/// 按真实上游字节计时。协议转换可能暂存并行参数，不能用下游多久没有
+/// 收到转换结果判断空闲。空字节和网关合成的保活均不能重置期限。
+async fn read_upstream_chunk(
+    response: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
+) -> Result<Option<Bytes>, ErrorCode> {
+    let read = async {
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) if bytes.is_empty() => continue,
+                result => return result,
+            }
+        }
+    };
+    let next = match idle_timeout {
+        Some(idle) => tokio::time::timeout(idle, read)
+            .await
+            .map_err(|_| ErrorCode::UpstreamTimeout)?,
+        None => read.await,
+    };
+    next.map_err(|e| {
+        if e.is_timeout() {
+            ErrorCode::UpstreamTimeout
+        } else {
+            ErrorCode::UpstreamExhausted
+        }
+    })
+}
+
 /// 读取上游流，转换成下游协议后提交。
 ///
 /// 在第一个语义事件之前返回 `Err` 表示"还没花钱，可以换目标"；一旦提交，
@@ -70,7 +99,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         mut response,
         responses_id,
         request_id,
-        degraded,
+        report,
         redactor,
         idle_timeout,
     } = request;
@@ -82,35 +111,23 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
     let mut buffered = 0usize;
 
     loop {
-        let next = match idle_timeout {
-            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
-                Ok(next) => next,
-                Err(_elapsed) => {
-                    return Err(Failure::new(
-                        ErrorCode::UpstreamTimeout,
-                        format!("账号「{account}」的流式响应在首个语义内容前空闲超时"),
-                    ));
-                }
-            },
-            None => response.chunk().await,
-        };
-        let chunk = match next {
+        let chunk = match read_upstream_chunk(&mut response, idle_timeout).await {
             Ok(Some(chunk)) => chunk,
-            // 一个语义事件都没有就结束：这是损坏响应，允许换目标（§13.2）。
             Ok(None) => {
                 return Err(Failure::new(
                     ErrorCode::UpstreamProtocolError,
                     format!("账号「{account}」的流式响应在产生内容前就结束"),
                 ));
             }
-            Err(error) => {
+            Err(code) => {
+                let reason = if code == ErrorCode::UpstreamTimeout {
+                    "在首个语义内容前空闲超时"
+                } else {
+                    "中断"
+                };
                 return Err(Failure::new(
-                    if error.is_timeout() {
-                        ErrorCode::UpstreamTimeout
-                    } else {
-                        ErrorCode::UpstreamExhausted
-                    },
-                    format!("账号「{account}」的流式响应中断"),
+                    code,
+                    format!("账号「{account}」的流式响应{reason}"),
                 ));
             }
         };
@@ -131,12 +148,10 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 });
             }
             let mut committed = false;
-            for event in parser.push(&frame) {
+            for event in parse_recorded(&mut parser, &frame, &report) {
                 committed |= event.is_semantic();
                 prefix.extend(emitter.push(&event));
             }
-            // 解析阶段丢掉的东西要立刻收进 sink，不能等流结束（§14.8）。
-            drain_degraded(&mut parser, &degraded);
             if committed {
                 // 同一块里还没处理的帧必须一起交出去，否则它们连同上游已经
                 // 生成的内容一起消失。
@@ -145,8 +160,9 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     first_token: started.elapsed(),
                     body: continue_stream(StreamPlumbing {
                         prefix,
-                        degraded,
+                        report,
                         pending,
+                        idle_timeout,
                         reader,
                         parser,
                         emitter,
@@ -164,8 +180,9 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 first_token: started.elapsed(),
                 body: continue_stream(StreamPlumbing {
                     prefix,
-                    degraded,
+                    report,
                     pending: Vec::new(),
+                    idle_timeout,
                     reader,
                     parser,
                     emitter,
@@ -186,9 +203,10 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
 struct StreamPlumbing<'a> {
     redactor: crate::security::redact::ErrorRedactor,
     prefix: Vec<Bytes>,
-    degraded: DegradationSink,
+    report: TranslationReport,
     /// 提交那一刻还留在同一块字节里、尚未处理的帧。
     pending: Vec<sse::Frame>,
+    idle_timeout: Option<Duration>,
     reader: sse::FrameReader,
     parser: protocol::StreamParser,
     emitter: protocol::StreamEmitter,
@@ -217,22 +235,20 @@ pub struct StreamRequest<'a> {
     pub responses_id: Option<String>,
     /// 网关请求 ID，写进流内错误帧（§18.2）。
     pub request_id: &'a str,
-    /// 解析阶段的能力降级收集器（§14.8）。
-    pub degraded: DegradationSink,
-    /// 首字前单块上游读取的空闲超时；超时返回可切换的 `UpstreamTimeout`。
+    /// 将转换期间的降级及停止帧用量交给结算。
+    pub report: TranslationReport,
+    /// 逐块读取上游的空闲期限。提交前超时可以换线，交付内容后只发错误。
     pub idle_timeout: Option<Duration>,
 }
 
-/// 共享的"这次流丢了什么能力"收集器（§14.8）。
-///
-/// 解析器在流的中途才会发现丢东西（例如 Anthropic 的签名增量出现在思考块
-/// 末尾），而请求记录要到流结束才写，两边必须共享同一个位置。
-pub type DegradationSink = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
-
-/// 新建一个收集器。
-pub fn degradation_sink() -> DegradationSink {
-    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+/// 转换与结算共享的少量元数据，不保存响应正文。
+#[derive(Debug, Default)]
+pub struct StreamNotes {
+    pub(super) degraded: Vec<String>,
+    pub(super) chat_finish_usage: Option<protocol::canonical::Usage>,
 }
+
+pub type TranslationReport = std::sync::Arc<std::sync::Mutex<StreamNotes>>;
 
 /// 从跨协议转换帧里识别错误（含通用 error 事件与 Responses `response.failed` /
 /// `response.error` / `response.status == "failed"`），并按完整 JSON payload 分类错误码。
@@ -268,28 +284,41 @@ fn frame_error_classified(frame: &sse::Frame) -> Option<(ErrorCode, String)> {
     Some((code, message))
 }
 
-/// 把解析器刚记下的降级搬进共享收集器。
-fn drain_degraded(parser: &mut protocol::StreamParser, sink: &DegradationSink) {
+/// 在向下游交付内容前保存结算依据，避免中途断开时丢失已解析的元数据。
+/// 只有发生降级或 Chat 正文已停止时才加锁。
+fn parse_recorded(
+    parser: &mut protocol::StreamParser,
+    frame: &sse::Frame,
+    report: &TranslationReport,
+) -> Vec<protocol::canonical::Event> {
+    let events = parser.push(frame);
     let taken = parser.take_degraded();
-    if taken.is_empty() {
-        return;
+    let usage = parser.chat_finish_usage();
+    if taken.is_empty() && usage.is_none() {
+        return events;
     }
-    if let Ok(mut sink) = sink.lock() {
+    if let Ok(mut notes) = report.lock() {
         for capability in taken {
             let name = capability.to_string();
-            if !sink.contains(&name) {
-                sink.push(name);
+            if !notes.degraded.contains(&name) {
+                notes.degraded.push(name);
             }
         }
+        if let Some(actual) = usage {
+            // 允许后来的无效计数撤销旧值。未上报用量时继续使用原来的结算依据。
+            notes.chat_finish_usage = (!actual.is_empty()).then_some(actual);
+        }
     }
+    events
 }
 
 /// 提交之后继续消费上游，把剩余事件转换给下游。
 fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
     let StreamPlumbing {
         prefix,
-        degraded,
+        report,
         pending,
+        idle_timeout,
         mut reader,
         mut parser,
         mut emitter,
@@ -300,87 +329,106 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
     } = plumbing;
     let account = account.to_string();
     let request_id = request_id.to_string();
+    let mut response = response;
     let stream = async_stream::stream! {
         for bytes in prefix {
             yield Ok::<Bytes, std::io::Error>(bytes);
         }
-        for frame in pending {
-            if let Some((code, message)) = frame_error_classified(&frame) {
-                yield Ok(emitter.error_public(
-                    code,
-                    &redactor.message(&message),
-                    Some(&request_id),
-                ));
-                return;
-            }
-            for event in parser.push(&frame) {
-                for bytes in emitter.push(&event) {
-                    yield Ok(bytes);
+        let mut frames = pending;
+        let mut eof = false;
+        let mut chat_done_deadline = None;
+        let failure = 'read: loop {
+            for frame in frames {
+                // [DONE] 和连接正常关闭都表示传输结束，不能替代工具调用的停止原因。
+                if frame.is_done_marker() {
+                    if parser.awaiting_chat_usage() {
+                        chat_done_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + stream::TRAILING_USAGE_WAIT
+                        });
+                        continue;
+                    }
+                    break 'read None;
                 }
-            }
-            drain_degraded(&mut parser, &degraded);
-        }
-
-        let mut upstream = response.bytes_stream();
-        let mut broken = false;
-        while let Some(item) = upstream.next().await {
-            let chunk = match item {
-                Ok(chunk) => chunk,
-                Err(_) => {
-                    broken = true;
-                    break;
-                }
-            };
-            for frame in reader.push(&chunk) {
                 if let Some((code, message)) = frame_error_classified(&frame) {
-                    // 已经提交，只能在流内报错（§18.2）；绝不伪造正常完成。
-                    yield Ok(emitter.error_public(
+                    break 'read Some(emitter.error_public(
                         code,
                         &redactor.message(&message),
                         Some(&request_id),
                     ));
-                    return;
                 }
-                for event in parser.push(&frame) {
+                for event in parse_recorded(&mut parser, &frame, &report) {
                     for bytes in emitter.push(&event) {
                         yield Ok(bytes);
                     }
+                    // 终态一旦交付，不能因为对端保持连接而补发第二个结局。
+                    if matches!(event, protocol::canonical::Event::Done) {
+                        for bytes in emitter.done() {
+                            yield Ok(bytes);
+                        }
+                        return;
+                    }
                 }
-                drain_degraded(&mut parser, &degraded);
             }
-            // 单帧超限：已经提交，同样只能在流内报错。不报的话下游会收到一个
-            // 突然断掉的流，无从判断是正常结束还是上游坏了（§14.8、§19.4）。
             if let Some(reason) = reader.overflow() {
-                yield Ok(emitter.error(
+                break Some(emitter.error(
                     ErrorCode::UpstreamProtocolError,
                     reason,
                     Some(&request_id),
                 ));
-                return;
             }
-        }
-
-        if broken {
-            yield Ok(emitter.error(
-                ErrorCode::UpstreamExhausted,
-                &format!("账号「{account}」的上游流式响应中断"),
-                Some(&request_id),
-            ));
-            return;
-        }
-        // 上游正常结束：补齐下游协议要求的收尾事件。
-        if let Some(frame) = reader.finish() {
-            for event in parser.push(&frame) {
+            // 先检查本批剩余的错误帧。若提前到达的 [DONE] 已等到最终用量，
+            // 不再读取下一块，避免把回答结束后的连接故障算到本次请求上。
+            if eof || (chat_done_deadline.is_some() && !parser.awaiting_chat_usage()) {
+                break None;
+            }
+            // 与原生 Chat 共用同一结束规则。重复的标记和心跳不能延长期限。
+            let read = read_upstream_chunk(&mut response, idle_timeout);
+            let next = if let Some(deadline) = chat_done_deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(next) => next,
+                    Err(_) => break None,
+                }
+            } else {
+                read.await
+            };
+            match next {
+                Ok(Some(chunk)) => frames = reader.push(&chunk),
+                Ok(None) => {
+                    // 末帧可以没有空行，错误识别与普通帧一致。
+                    eof = true;
+                    frames = reader.finish().into_iter().collect();
+                }
+                Err(code) => {
+                    break Some(emitter.error(
+                        code,
+                        &format!("账号「{account}」的上游流式响应中断"),
+                        Some(&request_id),
+                    ));
+                }
+            }
+        };
+        let unfinished_tools = parser.has_unfinished_chat_tools();
+        if failure.is_none() && !unfinished_tools {
+            for event in parser.finish() {
                 for bytes in emitter.push(&event) {
                     yield Ok(bytes);
                 }
             }
-            drain_degraded(&mut parser, &degraded);
         }
-        for event in parser.finish() {
-            for bytes in emitter.push(&event) {
+        // 显式错误、连接异常或结束时仍有暂存的并行参数，均先交付已收到的内容。
+        // 只要还有暂存块，就不能把没有终态的响应视为正常结束。
+        let interrupted = emitter.flush_interrupted();
+        if failure.is_some() || unfinished_tools || !interrupted.is_empty() {
+            for bytes in interrupted {
                 yield Ok(bytes);
             }
+            yield Ok(failure.unwrap_or_else(|| emitter.error(
+                ErrorCode::UpstreamExhausted, "上游流式响应中断", Some(&request_id),
+            )));
+            return;
         }
         for bytes in emitter.done() {
             yield Ok(bytes);
@@ -981,7 +1029,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1010,7 +1058,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1033,7 +1081,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await
@@ -1061,7 +1109,7 @@ mod tests {
             response,
             responses_id: None,
             request_id: "req_test",
-            degraded: degradation_sink(),
+            report: Default::default(),
             idle_timeout: None,
         })
         .await

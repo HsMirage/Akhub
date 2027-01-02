@@ -437,7 +437,7 @@ fn parse_finish(reason: &str, parts: &[Part]) -> StopReason {
     }
 }
 
-fn parse_usage(usage: Option<&Value>) -> Usage {
+pub(crate) fn parse_usage(usage: Option<&Value>) -> Usage {
     let Some(usage) = usage else {
         return Usage::default();
     };
@@ -827,26 +827,28 @@ pub(crate) fn emit_usage(usage: &Usage) -> Value {
 /// Chat 的流式解析需要状态：`index` 是 `tool_calls` 数组下标，而中间格式的
 /// `index` 是内容项序号，两者不同；同一个工具调用的名字只在第一帧出现。
 ///
-/// Chat 把思考、正文与工具调用混在同一串 delta 里，中间格式却要求它们是各自
-/// 独立的内容项。所以同一时刻只有一个"当前项"：种类一变（思考 → 正文、
-/// 工具 → 正文……）就先关掉当前项、再开新项，正文绝不会落在思考或工具的序号上。
+/// 思考和正文切换时结束前一段。多个工具的参数可以交错到达，各自保持打开，
+/// 直到上游给出停止原因或流结束，再按首次出现的次序关闭。
 #[derive(Debug, Default)]
 pub struct StreamParser {
     started: bool,
-    /// 当前打开的内容项：种类与序号。
+    /// 当前打开的思考或正文段。
     current: Option<(Segment, usize)>,
     /// tool_calls 下标 → 中间格式的内容项序号。
     tools: Vec<(u64, usize)>,
     next_index: usize,
-    finished: bool,
+    /// 正文和内容块照常发出。结束原因后可能还有用量补充，收尾时交付最终计数。
+    stop: Option<StopReason>,
+    usage: Usage,
+    /// 只有停止帧或其后的用量块能确认最终计数。
+    pub(super) final_usage: bool,
 }
 
-/// 流式内容项的种类。工具调用带着它的 tool_calls 下标。
+/// 互斥的文本段。工具调用按自己的下标独立累计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Segment {
     Thinking,
     Text,
-    Tool(u64),
 }
 
 impl StreamParser {
@@ -876,13 +878,24 @@ impl StreamParser {
             });
         }
 
-        let usage = parse_usage(data.get("usage"));
+        let raw = data.get("usage");
+        let usage = parse_usage(raw);
+        if let Some(raw) = raw {
+            self.usage.merge(usage);
+            if usage.cache_read.is_none() && super::reports_cache_read(raw) {
+                self.usage.cache_read = None;
+            }
+            self.usage.cache_read =
+                super::checked_cache_read(self.usage.input, self.usage.cache_read);
+        }
         let choice = data
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|choices| choices.first());
 
-        if let Some(choice) = choice {
+        if self.stop.is_none()
+            && let Some(choice) = choice
+        {
             let delta = choice.get("delta");
             if let Some(text) = delta
                 .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
@@ -920,23 +933,23 @@ impl StreamParser {
                 .filter(|reason| !reason.is_empty())
             {
                 self.close_all(&mut events);
-                if !usage.is_empty() {
-                    events.push(Event::Usage(usage));
-                }
-                self.finished = true;
-                events.push(Event::Finish {
-                    stop: parse_finish(reason, &[]),
-                    stop_sequence: None,
-                });
-                return events;
+                self.stop = Some(parse_finish(reason, &[]));
             }
         }
-
-        // `include_usage` 的收尾块没有 choices，只带 usage。
-        if !usage.is_empty() {
-            events.push(Event::Usage(usage));
+        if self.stop.is_some() && usage.input.is_some_and(|n| n > 0) && usage.output.is_some() {
+            self.final_usage = true;
         }
         events
+    }
+
+    pub(super) fn has_unfinished_tools(&self) -> bool {
+        self.stop.is_none() && !self.tools.is_empty()
+    }
+
+    pub(super) fn finish_usage(&self) -> Option<Usage> {
+        // 正文停止前的计数可能仍在变化。停止后要保留至今收到的整份用量，
+        // 包括独立尾帧的更新，不能要求它和 finish_reason 同帧到达。
+        self.stop.map(|_| self.usage)
     }
 
     /// 流结束（`[DONE]` 或连接正常关闭）。
@@ -945,13 +958,15 @@ impl StreamParser {
         if !self.started {
             return events;
         }
-        if !self.finished {
-            self.close_all(&mut events);
-            events.push(Event::Finish {
-                stop: StopReason::EndTurn,
-                stop_sequence: None,
-            });
+        // Messages 在 Finish 时一并发送用量，因此要在收齐尾块后再交出结束原因。
+        self.close_all(&mut events);
+        if !self.usage.is_empty() {
+            events.push(Event::Usage(self.usage));
         }
+        events.push(Event::Finish {
+            stop: self.stop.unwrap_or(StopReason::EndTurn),
+            stop_sequence: None,
+        });
         events.push(Event::Done);
         events
     }
@@ -980,6 +995,7 @@ impl StreamParser {
     }
 
     fn push_tool_call(&mut self, call: &Value, events: &mut Vec<Event>) {
+        self.close_current(events);
         let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
         let function = call.get("function");
         let index = match self.tools.iter().find(|(s, _)| *s == slot) {
@@ -998,7 +1014,9 @@ impl StreamParser {
                         .unwrap_or_default()
                         .to_string(),
                 };
-                let index = self.open(Segment::Tool(slot), kind, events);
+                let index = self.next_index;
+                self.next_index += 1;
+                events.push(Event::ItemStart { index, kind });
                 self.tools.push((slot, index));
                 index
             }
@@ -1023,7 +1041,11 @@ impl StreamParser {
 
     fn close_all(&mut self, events: &mut Vec<Event>) {
         self.close_current(events);
-        self.tools.clear();
+        events.extend(
+            self.tools
+                .drain(..)
+                .map(|(_, index)| Event::ItemEnd { index }),
+        );
     }
 }
 
@@ -1336,6 +1358,85 @@ mod tests {
             }
         )));
         assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn chat_final_usage_precedes_the_single_finish_without_delaying_text() {
+        let mut parser = StreamParser::new();
+        let first =
+            parser.push(&json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}));
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e,Event::TextDelta{text,..}if text=="hello"))
+        );
+        assert!(first.iter().any(|e| matches!(e, Event::ItemEnd { .. })));
+        assert!(!first.iter().any(|e| matches!(e, Event::Finish { .. })));
+        let last=parser.push(&json!({"choices":[],"usage":{"prompt_tokens":8,"prompt_cache_hit_tokens":6,"prompt_cache_miss_tokens":2,"completion_tokens":2}}));
+        assert!(last.is_empty());
+        let totals = parser.finish_usage().expect("已停止且已收到独立用量");
+        assert_eq!(
+            (totals.input, totals.output, totals.cache_read),
+            (Some(8), Some(2), Some(6))
+        );
+        assert!(matches!(
+            parser.finish().as_slice(),
+            [
+                Event::Usage(Usage {
+                    input: Some(8),
+                    cache_read: Some(6),
+                    output: Some(2),
+                    ..
+                }),
+                Event::Finish {
+                    stop: StopReason::EndTurn,
+                    ..
+                },
+                Event::Done
+            ]
+        ));
+    }
+
+    #[test]
+    fn chat_split_counts_never_report_more_cached_tokens_than_the_final_input() {
+        for (first, second) in [
+            (
+                json!({"prompt_tokens":8,"prompt_tokens_details":{"cached_tokens":6}}),
+                json!({"prompt_tokens":4}),
+            ),
+            (
+                json!({"prompt_tokens":4}),
+                json!({"prompt_tokens_details":{"cached_tokens":6}}),
+            ),
+        ] {
+            let mut parser = StreamParser::new();
+            parser.push(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":first}));
+            parser.push(&json!({"choices":[],"usage":second}));
+            let revised = parser.finish_usage().unwrap();
+            assert_eq!((revised.input, revised.cache_read), (Some(4), None));
+            parser
+                .push(&json!({"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":3}}}));
+            assert_eq!(parser.finish_usage().unwrap().cache_read, Some(3));
+        }
+    }
+
+    #[test]
+    fn chat_usage_before_stop_is_not_final_until_the_choice_has_stopped() {
+        let mut parser = StreamParser::new();
+        parser.push(&json!({"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":12}}}));
+        assert!(parser.finish_usage().is_none());
+        parser.push(&json!({"choices":[{"delta":{},"finish_reason":"length"}]}));
+        let reported = parser.finish_usage().expect("停止时保留已知用量");
+        assert_eq!(
+            (reported.input, reported.output, reported.cache_read),
+            (Some(16), Some(5), Some(12))
+        );
+        parser.push(&json!({"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":6,"prompt_cache_hit_tokens":12,"prompt_cache_miss_tokens":8}}));
+        let revised = parser.finish_usage().unwrap();
+        assert_eq!(
+            (revised.input, revised.output, revised.cache_read),
+            (Some(16), Some(6), None)
+        );
     }
 
     #[test]

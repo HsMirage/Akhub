@@ -77,6 +77,7 @@ export function routingFailure(record: Pick<RequestRecord, "http_status" | "erro
   attempts_detail: Pick<AttemptRecord, "upstream_status">[];
   filter_summary?: string | null;
   price_filters?: RequestRecord["price_filters"];
+  probe_delay?: RequestRecord["probe_delay"];
 }): { label: string; detail: string } | null {
   if (record.http_status === 403 && record.attempts === 0 && !record.attempts_detail.length &&
     record.upstream_status === null && record.price_filters &&
@@ -105,6 +106,16 @@ export function routingFailure(record: Pick<RequestRecord, "http_status" | "erro
       return { label: `末次上游 ${record.upstream_status}`, detail: "仅记录了最后一次上游状态，缺少逐次明细。" };
     }
     if (record.attempts !== 0) return null;
+    if (record.error_code === "upstream_exhausted") {
+      switch (record.probe_delay) {
+        case "model_outage":
+          return { label: "模型暂不可用", detail: "同一模型线路反复报告服务故障，本次未投递。该线路最多暂缓 5 秒，请按响应中的 Retry-After 等待后再试。" };
+        case "rejected_route":
+          return { label: "接口重复拒绝", detail: "该线路反复返回 404 或 405，本次未投递。请核对可用的上游接口和模型映射。" };
+        case "service_unavailable":
+          return { label: "等待上游恢复", detail: "上游此前返回 503 并指定了重试时间。本次未投递，请按响应中的 Retry-After 等待后再试。" };
+      }
+    }
     const allDisabled = /^已停用×([1-9]\d*)$/.exec(record.filter_summary ?? "");
     if (record.error_code === "no_eligible_target" && allDisabled) {
       return { label: "候选均已停用", detail: `该型号的 ${allDisabled[1]} 条候选都已停用，请核对分组和型号，或联系管理员确认账号状态。` };

@@ -113,7 +113,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   upstream_connection_aborted: {
     label: "上游连接中断",
-    hint: "与上游的连接在完成前断开。可重试；若持续出现，检查网络或上游稳定性。",
+    hint: "上游未能完整返回回答。若已收到部分内容，请先核对请求记录和用量，避免重复提交。持续出现时请检查网络或上游服务状态。",
     retryable: true,
   },
   missing_endpoint: {
@@ -133,7 +133,7 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   rate_limited: {
     label: "触发限流",
-    hint: "命中账号或目标的 RPM / TPM / 并发限制。可重试，或调整限制配置。",
+    hint: "请求频率、用量或同时处理的请求数达到限制。先核对上游额度与在途请求，按提示等待后再试。",
     retryable: true,
   },
   gateway_restart: {
