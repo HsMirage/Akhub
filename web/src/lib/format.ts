@@ -72,9 +72,23 @@ const PRICE_FILTER_LABELS = new Map([
   ["unmatched_group", "下游分组未匹配"],
 ]);
 
+const ACCESS_DENIED = {
+  label: "上游拒绝访问",
+  hint: "仅凭 403 无法确认密钥失效，请核对上游账号权限和服务状态。",
+};
+const REFUSAL_REASONS = new Map([
+  ["access_denied", ACCESS_DENIED],
+  ["credential_denied", { label: "上游凭据被拒", hint: "请在供应商后台核对密钥是否启用或已过期。" }],
+  ["group_denied", { label: "上游分组拒绝访问", hint: "请核对账号绑定的分组是否存在、启用且已授权。" }],
+  ["model_denied", { label: "上游型号未授权", hint: "请核对当前分组是否有权使用该型号。" }],
+  ["region_denied", { label: "上游地区限制", hint: "请核对供应商开放的服务地区。" }],
+  ["quota_exhausted", { label: "上游额度不足", hint: "请核对上游余额及剩余配额。" }],
+  ["rate_limited", { label: "上游限流", hint: "请核对上游限额和重试时间。" }],
+]);
+
 /** 价格保护看投递前的过滤分类，503 看实际尝试过的上游。 */
 export function routingFailure(record: Pick<RequestRecord, "http_status" | "error_code" | "attempts" | "upstream_status"> & {
-  attempts_detail: Pick<AttemptRecord, "upstream_status">[];
+  attempts_detail: Pick<AttemptRecord, "upstream_status" | "outcome">[];
   filter_summary?: string | null;
   price_filters?: RequestRecord["price_filters"];
   probe_delay?: RequestRecord["probe_delay"];
@@ -129,6 +143,13 @@ export function routingFailure(record: Pick<RequestRecord, "http_status" | "erro
   }
   const summary = Array.from(counts, ([status, n]) => `${status ?? "无状态码"} × ${n}`).join("、");
   const [status] = counts.keys();
+  if (counts.size === 1 && status === 403) {
+    const reasons = [...new Set(attempts.map(step => REFUSAL_REASONS.get(step.outcome) ?? ACCESS_DENIED))];
+    const single = reasons.length === 1 ? reasons[0] : undefined;
+    const label = single?.label ?? "多种上游拒绝原因";
+    const hint = single?.hint ?? `${reasons.map(r => r.label).join("、")}。请逐条核对尝试明细。`;
+    return { label, detail: `已记录的上游状态为 ${summary}。${hint}` };
+  }
   const label = counts.size > 1 ? "多种上游结果" : status == null ? "无上游状态码" : `上游 ${status}`;
   let hint = "请逐条核对下方尝试明细。";
   if (Array.from(counts.keys()).every((code) => code === 404 || code === 405)) {
@@ -376,7 +397,28 @@ export function csvCell(value: unknown): string {
   return `"${text.replace(/"/g, '""')}"`;
 }
 
+export function formatDeliveryPath(steps: Pick<AttemptRecord, "upstream_status" | "outcome">[]): string {
+  return steps.map(step =>
+    `${step.upstream_status ?? "无状态码"} ${formatAttemptOutcome(step.outcome)}`,
+  ).join(" → ");
+}
+
+/** 避免把接近边界的读量显示成完全命中或完全未命中。 */
+export function formatCacheShare(share: number | null): string {
+  if (share == null) return "—";
+  if (share > 0 && share < 0.001) return "<0.1%";
+  if (share > 0.999 && share < 1) return ">99.9%";
+  return `${Number((share * 100).toFixed(1))}%`;
+}
+
+export function formatTokenSpeed(tps: number | null): string {
+  if (tps == null) return "—";
+  return `${tps > 0 && tps < 0.1 ? "<0.1" : tps.toFixed(1)} tok/s`;
+}
+
 export function formatAttemptOutcome(outcome: string): string {
+  const reason = REFUSAL_REASONS.get(outcome);
+  if (reason) return reason.label;
   const labels: Record<string, string> = {
     ok: "成功",
     failed: "失败",
@@ -385,6 +427,10 @@ export function formatAttemptOutcome(outcome: string): string {
     // 换渠道重试后的三种收手原因（§13.3、§13.7）：都说明"这个目标拒绝了，
     // 但不是请求本身的问题"，与网关自己判定的失败区分开。
     opaque_rejection: "无法归因的 400",
+    history_rejected: "历史状态校验失败",
+    history_unreadable: "上游无法处理消息历史",
+    stream_required: "上游要求流式请求",
+    modality_rejected: "上游不支持该输入类型",
     content_filtered: "内容审核拒绝",
     session_unroutable: "会话不可路由",
     effort_exhausted: "思考档位被拒",

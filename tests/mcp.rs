@@ -573,6 +573,7 @@ async fn mcp_recovered_includes_endpoint_changes_without_inflating_dispatches() 
         let r = &records["items"][0];
         assert_eq!(r["attempts"], 1);
         assert_eq!(r["effort_retries"], 0);
+        assert_eq!(r["recovered"], true);
         assert_eq!(r["attempts_detail"].as_array().unwrap().len(), 2);
         let steps = &r["attempts_detail"];
         assert_eq!(steps[0]["upstream_status"], 404);
@@ -596,6 +597,113 @@ async fn mcp_recovered_includes_endpoint_changes_without_inflating_dispatches() 
             cost["result"]["structuredContent"]["items"][0]["requests"],
             1
         );
+    }
+}
+
+#[tokio::test]
+async fn recovered_attempts_keep_only_the_confirmed_refusal_category() {
+    for (status, payload, outcome) in [
+        (
+            403,
+            json!({"error":{"code":"GROUP_DISABLED","message":"internal detail"}}),
+            "group_denied",
+        ),
+        (
+            403,
+            json!({"code":"MODEL_NOT_ALLOWED","message":"internal detail"}),
+            "model_denied",
+        ),
+        (
+            403,
+            json!({"error":{"message":"internal detail GROUP_DISABLED"}}),
+            "access_denied",
+        ),
+        (
+            403,
+            json!({"error":{"code":"unknown","message":"internal detail"}}),
+            "access_denied",
+        ),
+        (
+            403,
+            json!({"error":{"code":"insufficient_quota"}}),
+            "quota_exhausted",
+        ),
+        (
+            403,
+            json!({"error":{"code":"rate_limit_exceeded"}}),
+            "rate_limited",
+        ),
+        (
+            403,
+            json!({"code":"GROUP_DISABLED", "error":{"type":"insufficient_quota"}}),
+            "access_denied",
+        ),
+        (
+            400,
+            json!({"error":{"message":"The request could not be processed. Please check the message history."}}),
+            "history_unreadable",
+        ),
+        (
+            422,
+            json!({"error":{"message":"Audio input is not supported by this model."}}),
+            "modality_rejected",
+        ),
+        (
+            400,
+            json!({"error":{"message":"invalid signature in thinking block: internal detail"}}),
+            "history_rejected",
+        ),
+    ] {
+        let lab = Lab::new().await;
+        let first = FakeUpstream::spawn().await;
+        let next = FakeUpstream::spawn().await;
+        first.fallback(common::Behavior::Json(status, payload));
+        for (name, service, priority) in [("front", &first, 50), ("second", &next, 10)] {
+            wire_target(
+                &lab.hub,
+                TargetSpec::new(
+                    name,
+                    &service.base_url,
+                    Protocol::OpenAiChat,
+                    "demo",
+                    "m",
+                    priority,
+                ),
+            )
+            .await;
+        }
+        let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+        let token = grant["token"].as_str().unwrap();
+        let response = common::chat(
+            &lab.hub,
+            json!({"model":"demo","messages":[{"role":"user","content":"private prompt"}]}),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!((first.requests(), next.requests()), (1, 1));
+        lab.hub.state.recorder.flush().await;
+        let details = lab
+            .call(
+                token,
+                "akhub_requests",
+                json!({"status":"recovered","include_attempts":true}),
+            )
+            .await;
+        let steps = &details["result"]["structuredContent"]["items"][0]["attempts_detail"];
+        assert_eq!(steps[0]["outcome"], outcome);
+        assert_eq!(steps[0]["upstream_status"], status);
+        assert_eq!(steps[1]["outcome"], "ok");
+        let serialized = details.to_string();
+        for private in [
+            "private prompt",
+            "internal detail",
+            "GROUP_DISABLED",
+            "MODEL_NOT_ALLOWED",
+            first.base_url.as_str(),
+            token,
+        ] {
+            assert!(!serialized.contains(private));
+        }
     }
 }
 
@@ -649,6 +757,7 @@ async fn mcp_attempts_are_opt_in_ordered_and_omit_private_data() {
     let row = &basic["result"]["structuredContent"]["items"][0];
     assert_eq!(row["attempts"], 2);
     assert!(row.get("attempts_detail").is_none());
+    assert_eq!(row["recovered"], true);
     let detail = lab
         .call(
             token,
@@ -1637,6 +1746,36 @@ async fn traffic_cache_reference_and_sustained_speed_agree_with_admin_even_when_
     assert_eq!(data["summary"]["cache_hit"], 0.8);
     assert_eq!(data["summary"]["median_stream_tps"], 80.0);
     assert_eq!(data["summary"]["mean_output_tps"], 32.0);
+    let detail: Value = lab
+        .admin(reqwest::Method::GET, "requests?logical_model=sample")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let requests = lab
+        .call(
+            token,
+            "akhub_requests",
+            json!({"model":"sample","status":"ok"}),
+        )
+        .await;
+    for row in [
+        &detail["data"][0],
+        &requests["result"]["structuredContent"]["items"][0],
+    ] {
+        assert_eq!(row["recovered"], false);
+        assert_eq!(row["cache_hit"], data["summary"]["cache_hit"]);
+        assert_eq!(row["stream_tps"], data["summary"]["median_stream_tps"]);
+        assert_eq!(row["output_tps"], 32.0);
+        assert_eq!(row["input_tokens"], 100000);
+        assert_eq!(row["output_tokens"], 160);
+        assert_eq!(row["cache_read_tokens"], 80000);
+        assert_eq!(row["cache_write_tokens"], 500);
+    }
     assert_eq!(admin["accounts"][0]["median_duration_ms"], 5000);
     assert_eq!(data["summary"]["p95_duration_ms"], 5000);
     for report in [&admin, data] {

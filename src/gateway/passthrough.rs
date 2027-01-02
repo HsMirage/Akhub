@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt as _;
+use serde_json::Value;
 
 use crate::app::SharedState;
 use crate::config::{GroupView, TargetView};
@@ -203,6 +204,19 @@ fn auth_proves_key_invalid(status: StatusCode, body: &[u8]) -> bool {
     false
 }
 
+const QUOTA_EXHAUSTED_CODES: [&str; 10] = [
+    "insufficient_quota",
+    "insufficient_balance",
+    "insufficient_user_quota",
+    "insufficient_credit",
+    "insufficient_credits",
+    "quota_exhausted",
+    "billing_hard_limit_reached",
+    "credit_balance_exhausted",
+    "account_balance_exhausted",
+    "out_of_credits",
+];
+
 /// 判据只作用于 `403` / `429`（`402` 已有独立的额度耗尽分支并保留其 `Retry-After`）。
 /// 匹配前严格避开普通 RPM/TPM/并发限流文案，避免把瞬态限流误判成长冷却的欠费。
 fn is_quota_or_balance_exhausted(status: StatusCode, body: &[u8]) -> bool {
@@ -221,18 +235,6 @@ fn is_quota_or_balance_exhausted_body(body: &[u8]) -> bool {
             .as_array()
             .and_then(|arr| arr.first())
             .unwrap_or(&parsed);
-        const STRONG_CODES: [&str; 10] = [
-            "insufficient_quota",
-            "insufficient_balance",
-            "insufficient_user_quota",
-            "insufficient_credit",
-            "insufficient_credits",
-            "quota_exhausted",
-            "billing_hard_limit_reached",
-            "credit_balance_exhausted",
-            "account_balance_exhausted",
-            "out_of_credits",
-        ];
         for path in [
             "/error/code",
             "/error/type",
@@ -243,7 +245,7 @@ fn is_quota_or_balance_exhausted_body(body: &[u8]) -> bool {
         ] {
             if let Some(value) = root.pointer(path).and_then(serde_json::Value::as_str) {
                 let lower = value.trim().to_ascii_lowercase();
-                if STRONG_CODES.contains(&lower.as_str()) {
+                if QUOTA_EXHAUSTED_CODES.contains(&lower.as_str()) {
                     return true;
                 }
             }
@@ -365,6 +367,62 @@ fn credential_outcome(
         None if auth_proves_key_invalid(status, body) => health::Outcome::KeyInvalid,
         None => health::Outcome::StructuralFault,
     }
+}
+
+/// 只用于尝试明细，不改变凭据、熔断和重试决策。上游可能在 message 中
+/// 回显请求，所以只识别固定的结构化代码。缺失、未知或相互矛盾时不推断原因。
+fn forbidden_outcome(payload: Option<&Value>) -> &'static str {
+    let Some(value) = payload else {
+        return "access_denied";
+    };
+    let root = match value.as_array() {
+        Some(items) if items.len() == 1 => &items[0],
+        Some(_) => return "access_denied",
+        None => value,
+    };
+    let codes = [
+        Some(root),
+        root.get("error"),
+        root.pointer("/response/error"),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|error| {
+        [error.get("code"), error.get("type")]
+            .into_iter()
+            .flatten()
+            .chain(
+                error
+                    .get("details")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("reason")),
+            )
+    });
+    let mut result = None;
+    for code in codes
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|c| c.len() <= 64)
+    {
+        let category = match code.to_ascii_lowercase().as_str() {
+            "group_deleted" | "group_disabled" | "group_not_allowed" => "group_denied",
+            "model_not_allowed" | "model_access_denied" => "model_denied",
+            "user_location_not_supported" => "region_denied",
+            "api_key_invalid" | "invalid_api_key" | "api_key_expired" | "api_key_disabled" => {
+                "credential_denied"
+            }
+            "rate_limit_exceeded" | "rate_limited" => "rate_limited",
+            quota if QUOTA_EXHAUSTED_CODES.contains(&quota) => "quota_exhausted",
+            _ => continue,
+        };
+        if result.is_some_and(|previous| previous != category) {
+            return "access_denied";
+        }
+        result = Some(category);
+    }
+    result.unwrap_or("access_denied")
 }
 
 /// 需要原样（或流式改写 `model` 字段后）发送的 multipart 请求正文。
@@ -494,6 +552,8 @@ enum AttemptFailure {
     /// 带原料而不是 `Response`：`Response` 的 body 不是 `Sync`，放进
     /// `AttemptFailure` 会让 `Walk` 失去 `Sync`，而后台任务要求它跨线程。
     OpaqueRejection {
+        /// 发生拒绝时记录固定的分类，不再从截短的显示文案推断。
+        outcome: &'static str,
         status: StatusCode,
         upstream_status: StatusCode,
         message: String,
@@ -2863,6 +2923,7 @@ impl Walk<'_> {
             // 上游此刻抽了，**不能**把账算到目标头上——若是客户端的问题，连累
             // 三个健康目标一起降分正是 §12.3 要避免的那类误判。
             Err(AttemptFailure::OpaqueRejection {
+                outcome,
                 status,
                 upstream_status,
                 message,
@@ -2870,7 +2931,7 @@ impl Walk<'_> {
             }) => {
                 admission.settle(health::Outcome::Neutral, None);
                 self.telemetry.upstream_status = Some(upstream_status);
-                self.note_attempt(candidate, started, "opaque_rejection", None, true);
+                self.note_attempt(candidate, started, outcome, None, true);
                 // 无论还有没有重试预算，都先记下这一次：它是候选耗尽时的兜底说法。
                 self.last = Some((
                     ErrorCode::UnsupportedParameter,
@@ -2898,7 +2959,8 @@ impl Walk<'_> {
                         account = candidate.target.account.name,
                         retries = self.opaque_rejection_retries,
                         upstream_status = upstream_status.as_u16(),
-                        "换渠道重试后仍是无法归因的 400，如实返回"
+                        outcome,
+                        "换渠道重试后上游仍拒绝请求，如实返回"
                     );
                     let response = self.opaque_response();
                     let client_status = response.status();
@@ -3087,13 +3149,18 @@ impl Walk<'_> {
                     &candidate.target.account.base_url,
                     key,
                 );
-                self.last_public = Some(
-                    upstream_body
-                        .as_deref()
-                        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                        .map(|value| redactor.payload(&value))
-                        .unwrap_or_else(|| redactor.message(&message)),
-                );
+                let payload = upstream_body
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
+                let attempt_outcome = if upstream_status == Some(StatusCode::FORBIDDEN) {
+                    forbidden_outcome(payload.as_ref())
+                } else {
+                    "failed"
+                };
+                self.last_public = Some(match payload {
+                    Some(ref value) => redactor.payload(value),
+                    None => redactor.message(&message),
+                });
                 let mut outcome = classify_outcome(
                     code,
                     upstream_status,
@@ -3167,7 +3234,7 @@ impl Walk<'_> {
                     self.last_opaque = None;
                     self.last = Some((code, message));
                     self.telemetry.upstream_status = upstream_status;
-                    self.note_attempt(candidate, started, "failed", Some(code), false);
+                    self.note_attempt(candidate, started, attempt_outcome, Some(code), false);
                     tracing::warn!(
                         request_id = self.forward.request_id,
                         target = candidate.target.target.id,
@@ -3190,7 +3257,7 @@ impl Walk<'_> {
                 // 不计入尝试预算（§13.1）。
                 let cheap = upstream_status.is_none() && code == ErrorCode::UpstreamExhausted;
                 self.telemetry.upstream_status = upstream_status;
-                self.note_attempt(candidate, started, "failed", Some(code), !cheap);
+                self.note_attempt(candidate, started, attempt_outcome, Some(code), !cheap);
                 // 慢到超时不熔断，但可靠性得分必须反映它（§12.1）。
                 let counts_for_perf = !matches!(outcome, health::Outcome::Neutral)
                     || code == ErrorCode::UpstreamTimeout;
@@ -6852,7 +6919,6 @@ async fn classify_upstream_error(
             account = target.account.name,
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
-            detail = %message,
             stream_only,
             "上游拒绝请求模式或输入模态，换渠道重试"
         );
@@ -6863,6 +6929,11 @@ async fn classify_upstream_error(
         )
         .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
+            outcome: if stream_only {
+                "stream_required"
+            } else {
+                "modality_rejected"
+            },
             status,
             upstream_status: status,
             message,
@@ -6882,8 +6953,8 @@ async fn classify_upstream_error(
             account = target.account.name,
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
-            detail = %message,
-            "上游认不出历史思考块上的签名，换渠道重试"
+            reason = "history_rejected",
+            "上游无法校验历史状态，换渠道重试"
         );
         let public = crate::security::redact::ErrorRedactor::new(
             &target.account.name,
@@ -6892,6 +6963,7 @@ async fn classify_upstream_error(
         )
         .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
+            outcome: "history_rejected",
             status,
             upstream_status: status,
             message,
@@ -6920,17 +6992,16 @@ async fn classify_upstream_error(
     //
     // 这句"检查你的消息历史"也要换：现场（2026-11-22，cursor 反代）它说的是历史里
     // 带着别的渠道的状态，同一份请求体换一个账号就 200。与上面两句共用同一个
-    // 重试预算（首包 + 最多 2 次换渠道），不是无界重试。
-    let opaque =
-        is_opaque_rejection(status, &message) || is_foreign_history_replay(status, &message);
-    if opaque {
+    // 重试预算，不是无界重试。
+    let history = is_foreign_history_replay(status, &message);
+    if history || is_opaque_rejection(status, &message) {
         tracing::warn!(
             request_id = forward.request_id,
             account = target.account.name,
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
-            detail = %message,
-            "上游返回无法归因的 400，换渠道重试"
+            history,
+            "上游返回 400，换渠道重试"
         );
         let public = crate::security::redact::ErrorRedactor::new(
             &target.account.name,
@@ -6939,6 +7010,11 @@ async fn classify_upstream_error(
         )
         .payload(&error_payload);
         return Err(AttemptFailure::OpaqueRejection {
+            outcome: if history {
+                "history_unreadable"
+            } else {
+                "opaque_rejection"
+            },
             status,
             upstream_status: status,
             message,
@@ -7006,10 +7082,10 @@ fn classify_pre_commit_stream_error(
             account = target.account.name,
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
-            detail = %display_message,
             "上游流式响应拒绝该音频/模态输入，换渠道重试"
         );
         return AttemptFailure::OpaqueRejection {
+            outcome: "modality_rejected",
             status: StatusCode::BAD_REQUEST,
             upstream_status: status,
             message: display_message,
@@ -10516,6 +10592,58 @@ mod tests {
                 "{code} 不应当切换"
             );
         }
+    }
+
+    #[test]
+    fn forbidden_attempt_categories_require_structured_evidence() {
+        use serde_json::json;
+        for (value, category) in [
+            (
+                json!({"error":{"code":"api_key_expired"}}),
+                "credential_denied",
+            ),
+            (
+                json!({"response":{"error":{"type":"MODEL_ACCESS_DENIED"}}}),
+                "model_denied",
+            ),
+            (
+                json!([{"error":{"details":[{"reason":"USER_LOCATION_NOT_SUPPORTED"}]}}]),
+                "region_denied",
+            ),
+            (
+                json!({"error":{"message":"API_KEY_INVALID","raw":{"code":"GROUP_DISABLED"}}}),
+                "access_denied",
+            ),
+            (
+                json!({"error":{"code":"GROUP_DISABLED","type":"API_KEY_DISABLED"}}),
+                "access_denied",
+            ),
+            (
+                json!({"code":"MODEL_NOT_ALLOWED extra text"}),
+                "access_denied",
+            ),
+            (json!({"code":403}), "access_denied"),
+            (json!({"type":"insufficient_quota"}), "quota_exhausted"),
+            (
+                json!({"error":{"code":"rate_limit_exceeded"}}),
+                "rate_limited",
+            ),
+            (
+                json!({"error":{"code":"group_deleted"}, "response":{"error":{"type":"invalid_api_key"}}}),
+                "access_denied",
+            ),
+            (
+                json!({"error":{"code":"group_deleted"}, "type":"quota_exhausted"}),
+                "access_denied",
+            ),
+            (
+                json!([{"code":"group_deleted"}, {"code":"api_key_disabled"}]),
+                "access_denied",
+            ),
+        ] {
+            assert_eq!(forbidden_outcome(Some(&value)), category);
+        }
+        assert_eq!(forbidden_outcome(None), "access_denied");
     }
 
     /// 401 与 403 不是一个结论：403 只有正文点名凭据才算失效（§12.3）。

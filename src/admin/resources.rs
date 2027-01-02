@@ -8307,6 +8307,9 @@ pub async fn list_requests(
                 "attempts_detail": attempts_detail,
             });
             if let Some(map) = obj.as_object_mut() {
+                map.insert("stream_tps".to_string(), json!(record.stream_tps()));
+                map.insert("cache_hit".to_string(), json!(record.cache_hit()));
+                map.insert("recovered".to_string(), json!(record.recovered()));
                 map.insert("price_filters".to_string(), json!(price_filters(record)));
                 map.insert("probe_delay".to_string(), json!(probe_delay(record)));
                 map.insert("key_id".to_string(), json!(record.key_id));

@@ -56,6 +56,35 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 这些分类解释记录产生时的状态。判断当前是否恢复，请用 `akhub_routing` 和后续请求核对。客户端以本次响应中的 `Retry-After` 为准。
 
+## 核对单次请求的速度和缓存
+
+`akhub_requests` 的 `recovered` 对应筛选项 `status=recovered`。一次目标内切换接口也可能重试后成功。按 `duration_ms` 查看完整耗时，用以下字段区分等待和生成。
+
+| 字段 | 含义 |
+|---|---|
+| `output_tps` | 全程平均输出速度，单位为 Token/秒。完整耗时包含排队、之前的投递和首字等待 |
+| `stream_tps` | 末次成功投递的输出量除以首字后的持续时间，单位为 Token/秒。与模型流量汇总使用相同范围，少于 32 Token、少于 1 秒、超过 500 Token/秒或明细不可信时为空 |
+| `cache_hit` | 缓存读取占总输入的比例，0 到 1。0 是明确未命中。缺少读取量、总输入为零或缓存读写量有冲突时为空 |
+| `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens` | 请求记录的输入、输出、缓存读写量。缓存属于输入的一部分，不重复累加。异常中断的用量可能包含结算估算 |
+
+`stream_tps` 和 `cache_hit` 只统计参与调度并成功的请求。比较多条请求时用 `akhub_traffic` 查看持续速度中位数、总读取量占总输入的比例和各项有效样本数。费用还取决于具体读写价格、计费方式与折扣。
+
+## 区分上游拒绝的原因
+
+用 `akhub_requests` 传入 `include_attempts=true`，按 `attempts_detail` 的顺序核对 `upstream_status` 和 `outcome`。筛选 `status=recovered` 还能看到换线成功前的拒绝。客户端收到的最终状态和某次投递的状态可能不同。
+
+| 尝试结果 | 核对重点 |
+|---|---|
+| `access_denied` | 上游返回 403，具体原因未确认。单凭状态码不能认定密钥失效 |
+| `group_denied`、`model_denied` | 上游明确指出分组或型号的权限问题。检查该账号绑定的分组和型号范围 |
+| `region_denied`、`credential_denied` | 上游明确指出地区或凭据问题，分别核对服务范围和凭据状态 |
+| `quota_exhausted`、`rate_limited` | 核对剩余额度或限流等待时间 |
+| `history_rejected` | 上游无法校验历史状态，例如换线后无法识别原有思考块的签名。先核对历史来源，避免重复提交长对话 |
+| `history_unreadable` | 上游明确提示无法处理消息历史，未确认签名问题 |
+| `stream_required`、`modality_rejected` | 上游只支持流式请求或拒绝了该输入类型。流内拒收时可能已经收到 HTTP 200 |
+
+403 的细分只来自能辨认的结构化代码。没有代码或不同代码相互冲突时标为 `access_denied`。请求尚未投递就被本地价格保护拦截时，请查看 `price_filters`。
+
 ## 排查价格保护
 
 `akhub_requests` 的 `price_filters` 只在本地拦截、没有实际投递且存在明确价格分类时返回候选数。否则为 null。分类可以并存。不要仅凭 `multiplier_exceeded` 建议提高分组上限。

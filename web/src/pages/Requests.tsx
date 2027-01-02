@@ -16,6 +16,9 @@ import {
 import {
   csvCell,
   formatAttemptOutcome,
+  formatCacheShare,
+  formatDeliveryPath,
+  formatTokenSpeed,
   formatBytes,
   formatDuration,
   formatTime,
@@ -141,10 +144,21 @@ function attemptOutcomeTone(
     case "ok":
       return "success";
     case "failed":
+    case "access_denied":
+    case "credential_denied":
+    case "group_denied":
+    case "model_denied":
+    case "region_denied":
+    case "quota_exhausted":
       return "danger";
     // 上游拒了但责任不在请求上：这不是"网关失败"，用 warn 区分（§13.7）。
     case "client_gone":
     case "opaque_rejection":
+    case "history_rejected":
+    case "history_unreadable":
+    case "stream_required":
+    case "modality_rejected":
+    case "rate_limited":
     case "content_filtered":
     case "session_unroutable":
     case "effort_exhausted":
@@ -451,6 +465,10 @@ export function Requests({
       // 上游未上报时留空，并在错误码列同时出现 client_gone 之类的结局标识（§18.1）。
       "首字ms",
       "耗时ms",
+      "缓存读取占比(0-1)",
+      "持续输出(Token/秒)",
+      "全程平均(Token/秒)",
+      "重试后成功",
       "有效倍率",
       "有效按次单价",
       "状态码",
@@ -462,6 +480,7 @@ export function Requests({
       "档位重发次数",
       "上游状态码",
       "最后尝试结果",
+      "逐次投递结果",
       "命中会话绑定",
       "沿用绑定账号",
       "原绑定失效后重选",
@@ -483,6 +502,10 @@ export function Requests({
       record.cache_write_tokens ?? "",
       record.first_token_ms ?? "",
       record.duration_ms,
+      record.cache_hit ?? "",
+      record.stream_tps ?? "",
+      record.output_tps ?? "",
+      record.recovered ? "是" : "否",
       record.effective_multiplier ?? "",
       record.effective_call_price ?? "",
       record.http_status,
@@ -494,6 +517,7 @@ export function Requests({
       record.effort_retries,
       record.upstream_status ?? "",
       record.attempts_detail.at(-1)?.outcome ?? "",
+      formatDeliveryPath(record.attempts_detail),
       record.sticky_hit ? "是" : "否",
       record.sticky_kept == null ? "" : record.sticky_kept ? "是" : "否",
       record.attempts === 0 || record.selected_layer == null ? "" : !record.sticky_hit && record.sticky_freshness != null ? "是" : "否",
@@ -825,7 +849,7 @@ export function Requests({
                 <th>实际目标</th>
                 <th>体积</th>
                 <th title="输入 / 输出；下面一行是缓存读 / 写（上游没上报就留空）">Token</th>
-                <th title="流式请求的首字节延迟；非流式没有首字，记为「非流」；流式但一个字节都没发出记为「未到达」">首字</th>
+                <th title="末次投递到首个有效内容的时间。非流式没有首字，流式未收到内容时显示「未到达」。">首字</th>
                 <th aria-sort={sort.key === "duration_ms" ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
                   <button type="button" className="th-sort" onClick={() => toggleSort("duration_ms")}>
                     耗时 {sort.key === "duration_ms" ? (sort.dir === "asc" ? "↑" : "↓") : ""}
@@ -917,6 +941,9 @@ export function Requests({
                         <Badge tone={statusTone(record.http_status, record.error_code)}>
                           {record.http_status}
                         </Badge>
+                        {record.recovered && (
+                          <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>重试后成功</div>
+                        )}
                         {record.error_code && (
                           <div
                             className="text-faint row" title={record.error_code}
@@ -1007,8 +1034,7 @@ export function Requests({
                             {outputUsageNote(record.output_tokens, record.streaming, record.error_code)}
                           </div>
                         )}
-                        {/* 缓存读写单独一行：它既不属于输入也不属于输出，混进
-                            输入里会让"这次到底花了多少钱"完全看不出来（§11.6）。 */}
+                        {/* 缓存是总输入中的计费细分，另列读写量，不重复累加（§11.6）。 */}
                         {cacheTokens && (
                           <div className="text-faint" style={{ fontSize: 12, fontWeight: 400 }}>
                             {cacheTokens}
@@ -1111,6 +1137,35 @@ export function Requests({
                                   <b>排查建议</b>{" "}{failure.detail}
                                 </span>
                               )}
+                              {(record.recovered || record.http_status >= 400 || record.error_code) && record.attempts_detail.length > 0 && (
+                                <span className="request-diagnostics-filter">
+                                  <b>{record.recovered ? "重试经过" : "投递结果"}</b>{" "}{formatDeliveryPath(record.attempts_detail)}
+                                </span>
+                              )}
+                              {!notDispatched && (
+                                <>
+                                  <span title="成功投递时，缓存读取量占总输入的比例。未上报或用量不一致时不计算。">
+                                    <b>缓存读取占比</b>{" "}
+                                    <span className="mono">{formatCacheShare(record.cache_hit)}</span>
+                                  </span>
+                                  {record.streaming && (
+                                    <span>
+                                      <b>持续输出</b>{" "}
+                                      <span className="mono">{formatTokenSpeed(record.stream_tps)}</span>{" "}
+                                      <InfoTip label="持续输出说明">
+                                        只计算末次成功投递从首字到结束的速度。输出不足 32 Token、持续不足 1 秒、速度超过 500 Token/秒或缺少可靠数据时不显示。
+                                      </InfoTip>
+                                    </span>
+                                  )}
+                                  <span title="输出量除以完整请求耗时，包括排队、重试和首字等待。">
+                                    <b>全程平均</b>{" "}
+                                    <span className="mono">{formatTokenSpeed(record.output_tps)}</span>
+                                  </span>
+                                  <span>
+                                    <b>完整耗时</b>{" "}<span className="mono">{formatDuration(record.duration_ms)}</span>
+                                  </span>
+                                </>
+                              )}
                               <span>
                                 {record.error_code && <><b>错误码</b> <span className="mono">{record.error_code}</span> · </>}
                                 <b>选中层</b>{" "}
@@ -1121,14 +1176,6 @@ export function Requests({
                               <span>
                                 <b>额度状态</b>{" "}
                                 <span className="mono">{statusLabel(record.quota_status)}</span>
-                              </span>
-                              <span>
-                                <b>输出速度</b>{" "}
-                                <span className="mono">
-                                  {record.output_tps == null
-                                    ? "—"
-                                    : record.output_tps.toFixed(1) + " tok/s"}
-                                </span>
                               </span>
                               <span>
                                 <b>使用 Key</b>{" "}

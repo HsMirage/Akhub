@@ -2689,8 +2689,8 @@ pub struct AttemptRecord {
     pub endpoint: Option<String>,
     pub started_at: i64,
     pub duration_ms: i64,
-    /// `ok` / `failed` / `client_gone` / `missing_endpoint` / `opaque_rejection` /
-    /// `content_filtered` / `effort_exhausted` / `effort_retry`。
+    /// 本次投递的结果，如 `ok`、`failed`、`client_gone`。权限、历史状态和
+    /// 输入能力等拒绝原因使用固定类别，不包含上游原文。
     pub outcome: String,
     pub error_code: Option<String>,
     /// 这一次尝试真正从上游拿到的状态码；网关自己判定的失败是 `None`。

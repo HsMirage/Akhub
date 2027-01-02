@@ -5,7 +5,7 @@ use anyhow::Result;
 use futures::TryStreamExt;
 use serde::Serialize;
 
-use super::Store;
+use super::{Store, store::RequestRecord};
 
 const MAX_RECORDS: i64 = 20_000;
 
@@ -150,6 +150,68 @@ fn stream_tps_milli(first: Option<i64>, duration: i64, output: Option<i64>) -> O
     (tps <= MAX_OBSERVABLE_TPS).then_some((tps * 1000.0).round() as i64)
 }
 
+/// 模型汇总和单条请求使用同一组有效输入。没有明确的缓存读取量时不推测命中率。
+fn cache_counts(input: Option<i64>, read: Option<i64>, write: Option<i64>) -> Option<(i64, i64)> {
+    let (input, read) = input.zip(read)?;
+    (input > 0
+        && (0..=input).contains(&read)
+        && write.is_none_or(|w| (0..=input - read).contains(&w)))
+    .then_some((input, read))
+}
+
+impl RequestRecord {
+    fn completed(&self) -> bool {
+        (200..300).contains(&self.http_status) && self.error_code.is_none()
+    }
+
+    /// 与列表的 recovered 筛选一致。协议切换即使没换账号，也有第二次投递。
+    pub(crate) fn recovered(&self) -> bool {
+        self.completed()
+            && (self.attempts > 1
+                || self.effort_retries > 0
+                || (self.attempts == 1
+                    && self.selected_layer.is_some()
+                    && self.attempts_detail.iter().any(|a| a.seq == 2)))
+    }
+
+    fn contributes_to_traffic(&self) -> bool {
+        self.completed()
+            && self.attempts > 0
+            && self.selected_layer.is_some()
+            && self.account_id.is_some()
+    }
+
+    pub(crate) fn cache_hit(&self) -> Option<f64> {
+        if !self.contributes_to_traffic() {
+            return None;
+        }
+        let (input, read) = cache_counts(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        )?;
+        Some(read as f64 / input as f64)
+    }
+
+    /// 明细已按 seq 排序。首字计时只针对最后一次投递，不能从完整耗时直接扣除。
+    pub(crate) fn stream_tps(&self) -> Option<f64> {
+        if !self.streaming || !self.contributes_to_traffic() {
+            return None;
+        }
+        let last = self.attempts_detail.last()?;
+        if last.outcome != "ok"
+            || last.error_code.is_some()
+            || last.account_id != self.account_id
+            || last.target_id != self.target_id
+            || !(0..=self.duration_ms).contains(&last.duration_ms)
+        {
+            return None;
+        }
+        stream_tps_milli(self.first_token_ms, last.duration_ms, self.output_tokens)
+            .map(|v| v as f64 / 1000.0)
+    }
+}
+
 /// 由 SQLite 合并首投账号、成功账号和绑定状态相同的请求，避免逐行传递重复列。
 #[derive(sqlx::FromRow)]
 struct TrafficBatch {
@@ -192,10 +254,7 @@ impl Sample {
             .final_attempt_ms
             .and_then(|ms| stream_tps_milli(first, ms, self.output_tokens));
         let write = self.cache_write_tokens;
-        if let Some((input, read)) = self.input_tokens.zip(self.cache_read_tokens)
-            && input > 0
-            && (0..=input).contains(&read)
-            && write.is_none_or(|w| (0..=input - read).contains(&w))
+        if let Some((input, read)) = cache_counts(self.input_tokens, self.cache_read_tokens, write)
         {
             summary.cache.add(input, read, write);
             account.cache.add(input, read, write);
@@ -372,6 +431,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_cache_requires_a_valid_success_and_distinguishes_zero_from_missing() {
+        let mut r = record("usage");
+        r.account_id = Some("a".into());
+        r.selected_layer = Some(1);
+        r.input_tokens = Some(100);
+        assert_eq!(r.cache_hit(), None);
+        r.cache_read_tokens = Some(0);
+        assert_eq!(r.cache_hit(), Some(0.0));
+        r.cache_read_tokens = Some(80);
+        assert_eq!(r.cache_hit(), Some(0.8));
+        r.cache_write_tokens = Some(20);
+        assert_eq!(r.cache_hit(), Some(0.8));
+        for (input, read, write) in [
+            (0, 0, 0),
+            (100, 101, 0),
+            (100, 80, 21),
+            (100, -1, 0),
+            (100, 80, -1),
+            (i64::MAX, i64::MAX, 1),
+        ] {
+            assert_eq!(cache_counts(Some(input), Some(read), Some(write)), None);
+        }
+        r.attempts = 2;
+        assert!(r.recovered());
+        r.error_code = Some("client_gone".into());
+        assert!(!r.recovered());
+        assert_eq!(r.cache_hit(), None);
+        r.error_code = None;
+        r.http_status = 503;
+        assert_eq!(r.cache_hit(), None);
+        assert!(!r.recovered());
+        r.http_status = 200;
+        r.attempts = 1;
+        r.selected_layer = None;
+        assert_eq!(r.cache_hit(), None);
+        assert!(!r.recovered());
+    }
+
     #[tokio::test]
     async fn sustained_speed_uses_the_last_successful_delivery_not_the_wait_or_retry() {
         let store = Store::new(crate::storage::open_in_memory().await.unwrap());
@@ -421,6 +519,22 @@ mod tests {
                 key_label: None,
             },
         ];
+        assert_eq!(r.stream_tps(), Some(100.));
+        assert!(r.recovered());
+        let mut other = r.clone();
+        other.streaming = false;
+        assert_eq!(other.stream_tps(), None);
+        other.streaming = true;
+        other.attempts = 1;
+        assert_eq!(other.stream_tps(), Some(100.));
+        assert!(other.recovered());
+        other.selected_layer = None;
+        assert!(!other.recovered());
+        assert_eq!(other.stream_tps(), None);
+        other.selected_layer = Some(1);
+        other.error_code = Some("upstream_exhausted".into());
+        assert!(!other.recovered());
+        assert_eq!(other.stream_tps(), None);
         store.insert_request_records(&[r]).await.unwrap();
         let result = store
             .model_traffic("g", "glm-4.6", 950, 1050)
@@ -464,6 +578,8 @@ mod tests {
                 .model_traffic("g", "glm-4.6", 950, 1050)
                 .await
                 .unwrap();
+            let records = store.list_request_records(10, 0).await.unwrap();
+            assert_eq!(records[0].stream_tps(), None, "{statement}");
             assert_eq!(report.summary.stream_speed_samples, 0, "{statement}");
             assert!(report.summary.median_stream_tps.is_none());
             assert_eq!(report.summary.median_duration_ms, Some(23000));
