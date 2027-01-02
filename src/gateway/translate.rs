@@ -277,7 +277,8 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                         event,
                         protocol::canonical::Event::Finish {
                             stop: protocol::canonical::StopReason::Refusal
-                                | protocol::canonical::StopReason::MaxTokens,
+                                | protocol::canonical::StopReason::MaxTokens
+                                | protocol::canonical::StopReason::ContentFilter,
                             ..
                         }
                     )
@@ -319,6 +320,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                         prefix,
                         report,
                         pending,
+                        already_done: saw_done,
                         idle_timeout,
                         reader,
                         parser,
@@ -331,6 +333,20 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 });
             }
             if saw_done {
+                if upstream == Protocol::OpenAiResponses {
+                    // 返回前先扫描同块剩余帧，防止非标准顺序补报的正用量被当成未计量失败重试。
+                    for tail in frames {
+                        if !tail.data.is_empty()
+                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&tail.data)
+                        {
+                            if stream::response_frame_has_progress(&value) {
+                                response_started = true;
+                            }
+                            merge_responses_usage(&mut seen_usage, &value);
+                            seen_total = extract_responses_total_tokens(&value).or(seen_total);
+                        }
+                    }
+                }
                 if response_started {
                     return Ok(Committed {
                         first_token: None,
@@ -365,6 +381,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                     prefix,
                     report,
                     pending: Vec::new(),
+                    already_done: false,
                     idle_timeout,
                     reader,
                     parser,
@@ -420,7 +437,13 @@ fn merge_responses_usage(target: &mut protocol::canonical::Usage, value: &serde_
 }
 
 /// 按下游协议构造仅含 `total_tokens` 的用量帧，绝不据此推算输入或输出分项。
-fn total_tokens_only_frame(downstream: Protocol, total: u64, responses_id: Option<&str>) -> Bytes {
+/// Messages 下游尚未开始时先补发最小 `message_start`（`usage: {}`），确保事件顺序合法。
+fn total_tokens_only_frames(
+    downstream: Protocol,
+    total: u64,
+    responses_id: Option<&str>,
+    anthropic_started: &mut bool,
+) -> Vec<Bytes> {
     match downstream {
         Protocol::OpenAiChat => {
             let value = serde_json::json!({
@@ -431,15 +454,33 @@ fn total_tokens_only_frame(downstream: Protocol, total: u64, responses_id: Optio
                 "choices": [],
                 "usage": { "total_tokens": total },
             });
-            sse::format_frame(None, &value.to_string())
+            vec![sse::format_frame(None, &value.to_string())]
         }
         Protocol::AnthropicMessages => {
-            let value = serde_json::json!({
+            let mut frames = Vec::new();
+            if !*anthropic_started {
+                let start = serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "",
+                        "content": [],
+                        "stop_reason": serde_json::Value::Null,
+                        "usage": {},
+                    },
+                });
+                frames.push(sse::format_frame(Some("message_start"), &start.to_string()));
+                *anthropic_started = true;
+            }
+            let delta = serde_json::json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": null, "stop_sequence": null },
                 "usage": { "total_tokens": total },
             });
-            sse::format_frame(Some("message_delta"), &value.to_string())
+            frames.push(sse::format_frame(Some("message_delta"), &delta.to_string()));
+            frames
         }
         Protocol::OpenAiResponses => {
             let value = serde_json::json!({
@@ -452,14 +493,17 @@ fn total_tokens_only_frame(downstream: Protocol, total: u64, responses_id: Optio
                     "usage": { "total_tokens": total },
                 },
             });
-            sse::format_frame(Some("response.in_progress"), &value.to_string())
+            vec![sse::format_frame(
+                Some("response.in_progress"),
+                &value.to_string(),
+            )]
         }
         Protocol::Gemini => {
             let value = serde_json::json!({
                 "candidates": [],
                 "usageMetadata": { "totalTokenCount": total },
             });
-            sse::format_frame(None, &value.to_string())
+            vec![sse::format_frame(None, &value.to_string())]
         }
     }
 }
@@ -512,11 +556,14 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
             if let Some(total) = seen_total
                 && !has_emitted_total
             {
-                yield Ok(total_tokens_only_frame(
+                for frame in total_tokens_only_frames(
                     downstream,
                     total,
                     responses_id.as_deref(),
-                ));
+                    &mut anthropic_started,
+                ) {
+                    yield Ok(frame);
+                }
                 emitted_total = Some(total);
             }
             let deadline = tokio::time::Instant::now() + stream::TRAILING_USAGE_WAIT;
@@ -562,6 +609,9 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
                 responses_id.as_deref(),
                 anthropic_started,
             ) {
+                if downstream == Protocol::AnthropicMessages {
+                    anthropic_started = true;
+                }
                 yield Ok(frame);
             }
         }
@@ -570,11 +620,14 @@ fn metered_failure_body(state: MeteredFailureStream) -> Body {
             && !has_emitted_total
             && emitted_total != Some(total)
         {
-            yield Ok(total_tokens_only_frame(
+            for frame in total_tokens_only_frames(
                 downstream,
                 total,
                 responses_id.as_deref(),
-            ));
+                &mut anthropic_started,
+            ) {
+                yield Ok(frame);
+            }
         }
         yield Ok(protocol::stream_error(
             downstream,
@@ -596,6 +649,8 @@ struct StreamPlumbing<'a> {
     report: TranslationReport,
     /// 提交那一刻还留在同一块字节里、尚未处理的帧。
     pending: Vec<sse::Frame>,
+    /// 提交帧本身是否已消费终止信号，避免续流继续等待对端关闭或超时。
+    already_done: bool,
     idle_timeout: Option<Duration>,
     reader: sse::FrameReader,
     parser: protocol::StreamParser,
@@ -708,6 +763,7 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         prefix,
         report,
         pending,
+        already_done,
         idle_timeout,
         mut reader,
         mut parser,
@@ -723,6 +779,12 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
     let stream = async_stream::stream! {
         for bytes in prefix {
             yield Ok::<Bytes, std::io::Error>(bytes);
+        }
+        if already_done {
+            for bytes in emitter.done() {
+                yield Ok(bytes);
+            }
+            return;
         }
         let mut frames = pending;
         let mut eof = false;
@@ -1246,11 +1308,15 @@ pub(crate) fn sanitize_metered_responses_error_prefix(
     if let Some(total) = hidden_total
         && !has_emitted_total
     {
-        out.extend_from_slice(&total_tokens_only_frame(
+        let mut unused_started = false;
+        for frame in total_tokens_only_frames(
             Protocol::OpenAiResponses,
             total,
             Some(gateway_id),
-        ));
+            &mut unused_started,
+        ) {
+            out.extend_from_slice(&frame);
+        }
     }
     let err_frame = protocol::stream_error(
         Protocol::OpenAiResponses,

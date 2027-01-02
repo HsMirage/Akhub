@@ -183,6 +183,16 @@ impl Sniffer {
         if tail.trim().is_empty() {
             return Verdict::Pending;
         }
+        // EOF 残留尾帧没有空行收尾；除显式 error 事件外，data 缺失或 JSON 截断时
+        // 不能仅凭 event 行误判为 Semantic，避免后续清理截断尾帧后丢掉错误终态。
+        let parsed = crate::protocol::sse::parse_frame(&tail);
+        if parsed.event.as_deref() != Some("error")
+            && !parsed.is_done_marker()
+            && (parsed.data.is_empty()
+                || serde_json::from_str::<serde_json::Value>(&parsed.data).is_err())
+        {
+            return Verdict::Pending;
+        }
         self.classify(&tail)
     }
 

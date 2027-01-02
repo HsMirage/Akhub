@@ -5964,6 +5964,60 @@ async fn commit_stream(
                 Ok(None) => {
                     // EOF 前先解析未以空行结尾的残留末帧，避免漏判已计量失败或丢用量。
                     let tail_verdict = sniffer.finish();
+                    if matches!(tail_verdict, stream::Verdict::Semantic) {
+                        let prefix = sniffer.take_buffer();
+                        if upstream_id.is_none() {
+                            upstream_id = stream::first_response_id(&prefix);
+                        }
+                        let gateway = responses::gateway_id();
+                        record_response_state(
+                            forward,
+                            target,
+                            prepared,
+                            &gateway,
+                            upstream_id
+                                .as_deref()
+                                .map(|id| serde_json::json!({"id": id}))
+                                .as_ref()
+                                .unwrap_or(&serde_json::Value::Null),
+                            None,
+                            upstream_protocol,
+                            credential,
+                            responses::Durability::MemoryOnly,
+                        );
+                        let rewritten = translate::rewrite_responses_prefix(&prefix, &gateway);
+                        let body = Body::from_stream(futures::stream::once(async move {
+                            Ok::<axum::body::Bytes, std::io::Error>(rewritten)
+                        }));
+                        let body = crate::gateway::error::private_stream(
+                            body,
+                            downstream,
+                            forward.request_id.as_str(),
+                            redactor.clone(),
+                        );
+                        let first_token = first_token_of(started.elapsed());
+                        return Ok(Success {
+                            status,
+                            streamed: true,
+                            raw_streamed: false,
+                            response: build_response(forward, status, &headers, prepared, body),
+                            first_token,
+                            first_byte: first_token.map(|elapsed| headers_wait + elapsed),
+                            first_content: None,
+                            output_tokens: None,
+                            usage_tokens: None,
+                            usage_parts: (None, None),
+                            usage_detail: None,
+                            stream_state: Some(StreamStateSeed {
+                                gateway_id: gateway,
+                                upstream_id,
+                                delayed_upstream_id: None,
+                                endpoint: prepared.endpoint.as_str().to_string(),
+                            }),
+                            upstream_activity: None,
+                            translation_report: None,
+                        });
+                    }
                     if sniffer.response_started() {
                         if let stream::Verdict::Error(_) = &tail_verdict
                             && sniffer.last_error_is_explicit()
@@ -6347,6 +6401,17 @@ async fn responses_ready(
             }
             Ok(None) => {
                 let tail_verdict = sniffer.finish();
+                if matches!(tail_verdict, stream::Verdict::Semantic) {
+                    let prefix = sniffer.take_buffer();
+                    capture_id(&prefix);
+                    let rewritten = translate::rewrite_responses_prefix(&prefix, &gateway);
+                    return Ok((
+                        Body::from_stream(futures::stream::once(async move {
+                            Ok::<axum::body::Bytes, std::io::Error>(rewritten)
+                        })),
+                        true,
+                    ));
+                }
                 if sniffer.response_started() {
                     let prefix = sniffer.take_buffer();
                     capture_id(&prefix);
@@ -7883,6 +7948,29 @@ fn can_switch_mode_route(forward: &Forward, target: &TargetView, prepared: &Prep
 }
 
 fn plain_tool_event(payload: &serde_json::Value) -> bool {
+    // 标准 Responses 顶层 error 事件无嵌套 error 对象，直接按同口径校验顶层字段。
+    if payload.get("type").and_then(serde_json::Value::as_str) == Some("error")
+        && payload.get("response").is_none()
+        && payload.get("error").is_none()
+    {
+        let Some(obj) = payload.as_object() else {
+            return false;
+        };
+        if !obj.iter().all(|(k, v)| match k.as_str() {
+            "type" | "message" => true,
+            "param" => v.is_null() || v == "",
+            "code" => v.is_null() || v == "" || v == "invalid_request_error" || v == "bad_request",
+            "sequence_number" => v.is_null() || v.is_u64(),
+            _ => false,
+        }) {
+            return false;
+        }
+        return obj
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .is_some_and(requires_responses_tools);
+    }
     let event = payload.get("response").unwrap_or(payload);
     let error = event.get("error").and_then(plain_error_message);
     error.is_some_and(requires_responses_tools)
