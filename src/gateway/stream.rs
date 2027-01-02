@@ -1072,8 +1072,8 @@ pub struct StreamAccounting {
     /// 三个协议的终止信号形状不同，但语义一致：Chat 的 `finish_reason`、
     /// Anthropic 的 `stop_reason`、Responses 的 `response.completed`。
     stop_signalled: bool,
-    /// Chat 的 [DONE] 和 Messages 的 message_stop 才真正关闭流。
-    end_marker: bool,
+    /// Messages 的 message_stop 可能晚于 stop_reason。
+    message_stop: bool,
     /// 只认出错前已经随停止原因或独立尾帧交付的完整用量。
     final_message_usage: bool,
     /// Messages 已有开场时，异常用量也只能更新，不能重新开始一条消息。
@@ -1245,7 +1245,7 @@ impl StreamAccounting {
             total_tokens: None,
             finished: None,
             stop_signalled: false,
-            end_marker: false,
+            message_stop: false,
             final_message_usage: false,
             message_started: false,
             saw_semantic_content: false,
@@ -1352,8 +1352,8 @@ impl StreamAccounting {
         self.stop_signalled
     }
 
-    pub(super) fn has_end_marker(&self) -> bool {
-        self.end_marker
+    pub(super) fn has_message_stop(&self) -> bool {
+        self.message_stop
     }
 
     pub(super) fn has_final_message_usage(&self) -> bool {
@@ -1392,14 +1392,7 @@ impl StreamAccounting {
     }
 
     fn observe(&mut self, frame: &crate::protocol::sse::Frame) {
-        if frame.is_done_marker() {
-            // 只有带停止原因的 Chat 才会转发 [DONE]。其他情况先交付中断错误。
-            if self.protocol == Protocol::OpenAiChat && self.stop_signalled {
-                self.end_marker = true;
-            }
-            return;
-        }
-        if frame.data.is_empty() {
+        if frame.is_done_marker() || frame.data.is_empty() {
             return;
         }
         let raw = frame.data.as_bytes();
@@ -1498,7 +1491,7 @@ impl StreamAccounting {
         if !failed && answers_stop_signal(self.protocol, kind, &value) {
             self.stop_signalled = true;
             if self.protocol == Protocol::AnthropicMessages && kind == Some("message_stop") {
-                self.end_marker = true;
+                self.message_stop = true;
             }
         }
         match self.protocol {

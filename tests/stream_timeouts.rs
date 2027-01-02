@@ -834,6 +834,93 @@ async fn native_stop_before_an_error_only_adds_the_missing_marker() {
 }
 
 #[tokio::test]
+async fn chat_done_follows_the_stop_and_usage_even_when_early_or_repeated() {
+    let content = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n";
+    let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n";
+    let done = "data: [DONE]\n\n";
+    let protocol = Protocol::OpenAiChat;
+    for frames in [
+        vec![format!("{content}{done}{stop}{usage}")],
+        vec![format!("{content}{stop}{done}{usage}{done}{done}")],
+        vec![
+            format!("{content}data: [DO"),
+            format!("NE]\n\n{stop}"),
+            usage.into(),
+        ],
+        vec![
+            format!("{content}{stop}{done}"),
+            format!("{usage}data: [DONE]"),
+        ],
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = scripted(Script {
+            frames,
+            delay: Duration::from_millis(15),
+            hang: false,
+            hits: hits.clone(),
+        })
+        .await;
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        wire(&hub, &url, protocol).await;
+        let mut payload = body(protocol, true);
+        payload["stream_options"] = json!({"include_usage":true});
+        let reply = request(&hub, protocol, payload).await;
+        assert_eq!(reply.status(), 200);
+        let text = reply.text().await.unwrap();
+        assert_eq!(text, format!("{content}{stop}{usage}{done}"));
+        let row = record(&hub).await;
+        assert_eq!(row.error_code, None);
+        assert_eq!(
+            (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+            (Some(120), Some(20), Some(12))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn chat_done_without_usage_does_not_wait_for_an_open_connection() {
+    let protocol = Protocol::OpenAiChat;
+    for stopped in [true, false] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = if stopped {
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        } else {
+            ""
+        };
+        let url = scripted(Script {
+            frames: vec![format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"answer\"}}}}]}}\n\n{stop}data: [DONE]\n\n"
+            )],
+            delay: Duration::ZERO,
+            hang: true,
+            hits: hits.clone(),
+        })
+        .await;
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        wire(&hub, &url, protocol).await;
+        let reply = request(&hub, protocol, body(protocol, true)).await;
+        assert_eq!(reply.status(), 200);
+        let text = tokio::time::timeout(Duration::from_secs(3), reply.text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        assert_eq!(text.matches("[DONE]").count(), 1);
+        assert_eq!(text.matches("finish_reason").count(), 1);
+        assert_eq!(text.contains(r#""error":"#), !stopped);
+        let row = record(&hub).await;
+        assert_eq!(
+            row.error_code.as_deref(),
+            (!stopped).then_some("upstream_exhausted")
+        );
+        assert_eq!(row.cache_read_tokens, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn pre_stream_and_non_stream_waits_still_have_a_total_deadline() {
     for streaming in [true, false] {
         let upstream = FakeUpstream::spawn().await;

@@ -309,12 +309,12 @@ struct UpstreamPump {
     pending_resource: Option<PendingStreamResource>,
 }
 
-/// 收到上游错误帧但尚未拿到真实用量时，短暂等待上游补发尾帧 `usage` 的上限。
+/// 收到错误或提前到达的 Chat [DONE] 后，短暂等待迟到的停止原因与用量。
 ///
 /// 正常上游发完错误帧立刻关连接（0ms 结束）；若上游在紧随其后的 TCP 分块里补发真实
 /// `usage`，这段短暂窗口能让「错误帧之前注入的用量帧」拿到真实用量而非估算，消除结果对
 /// TCP 分块边界的依赖。超时后立刻按纯输入估算下发错误并收尾，绝不长期占用准入名额。
-const POST_ERROR_USAGE_WAIT: Duration = Duration::from_millis(500);
+const TRAILING_USAGE_WAIT: Duration = Duration::from_millis(500);
 
 /// 跑完整条上游流：边读边转发、边累计用量，读完后按结局结算（§26.3）。
 async fn pump_upstream(pump: UpstreamPump) {
@@ -332,6 +332,14 @@ async fn pump_upstream(pump: UpstreamPump) {
     } = pump;
     let mut bytes_read = 0usize;
     let mut saw_error_frame = false;
+    // Chat 的 [DONE] 只由 settle 在最后发送一次。上游标记可能早于停止原因
+    // 或用量，甚至重复出现。不要把音视频等共用协议的接口当作对话处理。
+    let chat = guard
+        .settlement
+        .as_ref()
+        .and_then(|s| s.billing.as_ref())
+        .is_some_and(|ctx| ctx.endpoint == crate::upstream::Endpoint::ChatCompletions);
+    let mut chat_done_deadline: Option<tokio::time::Instant> = None;
 
     let mut usage_injected = false;
     let mut mid_oversized_frame = false;
@@ -357,12 +365,12 @@ async fn pump_upstream(pump: UpstreamPump) {
         }
         // 等待上限按阶段计算：
         //  * drain 阶段——断开后的剩余墙钟预算（默认 60 秒）；
-        //  * 错误帧暂存等待尾帧 usage 阶段——最多等 POST_ERROR_USAGE_WAIT（500ms）；
+        //  * 错误或 Chat 结束标记之后——最多等 TRAILING_USAGE_WAIT（500ms）；
         //  * 正常阶段——从"上次收到真实上游字节"起算的空闲超时（合成 `: keep-alive`
         //    心跳帧不刷新该时钟，彻底消除心跳抵消空闲超时造成的僵尸流）；
         //  * 图片流（idle_timeout == None）——客户端在线时不按 drain_budget 强切，
         //    防止 client_gone_drain=0 时首块即超时。
-        let limit = match gone_at {
+        let mut limit = match gone_at {
             Some(start) => Some(drain_budget.saturating_sub(start.elapsed())),
             None => match pending_error.as_ref() {
                 Some((_, deadline)) => {
@@ -377,6 +385,17 @@ async fn pump_upstream(pump: UpstreamPump) {
                 }),
             },
         };
+        // 若标记之后又报错，错误帧仍然享有完整的尾帧用量等待时间。
+        if gone_at.is_none()
+            && !saw_error_frame
+            && let Some(deadline) = chat_done_deadline
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            limit = Some(limit.map_or(remaining, |wait| wait.min(remaining)));
+        }
         // 首字前的早提交心跳阶段仍由上游包装流（`keep_alive_until_ready` /
         // `passthrough_stream_with_keepalive`）自行发送 `: keep-alive\n\n`；
         // 避免两个相同间隔的定时器竞争发出重复心跳。一旦首个语义事件到达
@@ -443,7 +462,9 @@ async fn pump_upstream(pump: UpstreamPump) {
                     // 已有明确的成功或失败结果时，连接迟迟不关不能改判超时。
                     // 仍在短暂等待尾帧用量的错误也由下方统一收尾。
                     if gone_at.is_none()
-                        && (saw_error_frame || guard.accounting.answer_completed())
+                        && (saw_error_frame
+                            || chat_done_deadline.is_some()
+                            || guard.accounting.answer_completed())
                     {
                         break 'pump;
                     }
@@ -540,6 +561,12 @@ async fn pump_upstream(pump: UpstreamPump) {
                         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
                         let parsed =
                             crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
+                        if chat && parsed.is_done_marker() {
+                            chat_done_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + TRAILING_USAGE_WAIT
+                            });
+                            continue;
+                        }
                         if terminal_hides_failure(protocol, &guard.accounting, &parsed) {
                             // 不能让客户端在读取真实错误之前就停止解析。
                             break 'pump;
@@ -562,7 +589,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                             if !usage_injected && !has_real_input {
                                 pending_error = Some((
                                     raw_frame,
-                                    tokio::time::Instant::now() + POST_ERROR_USAGE_WAIT,
+                                    tokio::time::Instant::now() + TRAILING_USAGE_WAIT,
                                 ));
                                 continue;
                             }
@@ -624,7 +651,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     && !mid_oversized_frame
                     && frame_buf.is_empty()
                     && (guard.accounting.has_final_response_usage()
-                        || (guard.accounting.has_end_marker()
+                        || ((chat_done_deadline.is_some() || guard.accounting.has_message_stop())
                             && guard.accounting.has_final_message_usage()))
                 {
                     break 'pump;
@@ -645,7 +672,8 @@ async fn pump_upstream(pump: UpstreamPump) {
         frame_buf.push(b'\n');
         let raw_frame = axum::body::Bytes::from(std::mem::take(&mut frame_buf));
         let parsed = crate::protocol::sse::parse_frame(&String::from_utf8_lossy(&raw_frame));
-        let hidden = terminal_hides_failure(protocol, &guard.accounting, &parsed);
+        let hidden = (chat && parsed.is_done_marker())
+            || terminal_hides_failure(protocol, &guard.accounting, &parsed);
         if pending_error.is_some() {
             if !hidden {
                 pending_after_error.push(raw_frame);
@@ -788,16 +816,12 @@ fn settled_usage(accounting: &StreamAccounting) -> bool {
     accounting.answer_completed() && accounting.output_tokens().is_some()
 }
 
-/// 只拦截会提前结束读取的那一帧。Chat 若尚未收到停止原因，
-/// [DONE] 须留到错误之后再交付，避免截断的工具参数被当成完整调用。
+/// 拦截空回答的成功事件，避免客户端在错误之前停止读取。
 fn terminal_hides_failure(
     protocol: Protocol,
     accounting: &StreamAccounting,
     frame: &crate::protocol::sse::Frame,
 ) -> bool {
-    if protocol == Protocol::OpenAiChat && frame.is_done_marker() {
-        return !accounting.answer_completed();
-    }
     if protocol != Protocol::OpenAiResponses || !accounting.is_empty_completion() {
         return false;
     }
@@ -1055,7 +1079,7 @@ impl SettlementGuard {
         }
         // 同属 OpenAiChat 协议的图片、音视频等接口没有对话封尾。
         if !matches!(ending, Ending::Aborted)
-            && !self.accounting.has_end_marker()
+            && !self.accounting.has_message_stop()
             && settlement.billing.as_ref().is_some_and(|ctx| {
                 matches!(
                     ctx.endpoint,
