@@ -762,8 +762,14 @@ export interface RequestRecord {
   sticky_wait_ms: number | null;
   /** 这次粘性等待用的缓存新鲜度系数（§10.3 的三档）。 */
   sticky_freshness: number | null;
-  /** 输出速度（token/秒）。上游没上报 Token 时为 null。 */
+  /** 全程平均速度，包含排队、失败尝试和首字等待。 */
   output_tps: number | null;
+  /** 最后一次成功投递在首字之后的持续速度。样本不足时为 null。 */
+  stream_tps: number | null;
+  /** 参与调度且成功的请求，已读缓存占总输入的比例（0 到 1）。 */
+  cache_hit: number | null;
+  /** 重试后成功，与 recovered 筛选一致。 */
+  recovered: boolean;
   /** Token 细分（§11.6）：缓存读/写与思考。上游没上报就是 null，不估算。 */
   cache_read_tokens: number | null;
   cache_write_tokens: number | null;
@@ -826,7 +832,7 @@ export interface AttemptRecord {
   endpoint: string | null;
   started_at: number;
   duration_ms: number;
-  /** ok / failed / client_gone / missing_endpoint / opaque_rejection / content_filtered / effort_exhausted / effort_retry。 */
+  /** 本次投递的结果类别。权限拒绝和历史校验失败只含固定的原因标记。 */
   outcome: string;
   error_code: string | null;
   /** 这一次尝试真正从上游拿到的状态码；网关自己判定的失败是 null（§6.6）。 */

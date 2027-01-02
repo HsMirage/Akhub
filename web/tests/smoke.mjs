@@ -125,6 +125,15 @@ try {
   }
   for (const route of Object.keys(ready)) {
     await openRoute(route);
+    if (route === "requests") {
+      const toggle = page.locator(".request-row .request-expand-button").first();
+      await toggle.click();
+      const details = await page.locator(".request-diagnostics").first().innerText();
+      assert.match(details, /缓存读取占比\s*—/, "未上报的读量不能显示成零命中");
+      assert.match(details, /全程平均/);
+      assert.doesNotMatch(details, /持续输出|重试经过/, "非流式单次成功没有持续速度和重试");
+      await toggle.click();
+    }
     await page.screenshot({ path: join(directory, `${route}.png`), fullPage: true, animations: "disabled" });
     assert((await page.locator("body").innerText()).length > 100, `${route} 页面为空`);
   }
@@ -409,6 +418,7 @@ try {
   await page.locator(".request-details").getByText(/404 × 1.*接口路径/).waitFor();
   // 请求列表允许横向滚动，展开后的诊断必须始终完整可读，投递表自行滚动。
   const diagnostic = page.locator(".request-details").filter({ hasText: /404 × 1.*接口路径/ }).first();
+  await diagnostic.getByText(/404 端点不存在|404 失败/).waitFor();
   for (const width of [320, 390, 1024]) {
     await page.setViewportSize({ width, height: 844 });
     assert(await diagnostic.evaluate(async detail => {

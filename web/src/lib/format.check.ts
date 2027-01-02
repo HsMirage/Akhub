@@ -3,6 +3,9 @@ import {
   computeEffectiveCallPrice,
   csvCell,
   formatAttemptOutcome,
+  formatCacheShare,
+  formatDeliveryPath,
+  formatTokenSpeed,
   formatTokenPair,
   modelSyncProblem,
   modelSyncRetry,
@@ -16,6 +19,25 @@ import {
 function equal(actual: unknown, expected: unknown) {
   if (actual !== expected) throw new Error(`expected ${expected}, got ${actual}`);
 }
+
+equal(formatCacheShare(null), "—");
+equal(formatCacheShare(0), "0%");
+equal(formatCacheShare(1), "100%");
+equal(formatCacheShare(0.0001), "<0.1%");
+equal(formatCacheShare(0.9999), ">99.9%");
+equal(formatCacheShare(0.7243), "72.4%");
+equal(formatTokenSpeed(null), "—");
+equal(formatTokenSpeed(0.01), "<0.1 tok/s");
+equal(formatTokenSpeed(200 / 23), "8.7 tok/s");
+equal(formatDeliveryPath([]), "");
+equal(formatAttemptOutcome("modality_rejected"), "上游不支持该输入类型");
+equal(formatAttemptOutcome("history_unreadable"), "上游无法处理消息历史");
+equal(formatAttemptOutcome("stream_required"), "上游要求流式请求");
+equal(formatDeliveryPath([
+  { upstream_status: 403, outcome: "group_denied" },
+  { upstream_status: null, outcome: "failed" },
+  { upstream_status: 200, outcome: "ok" },
+]), "403 上游分组拒绝访问 → 无状态码 失败 → 200 成功");
 
 const badKey = {enabled: true, status: "key_invalid"};
 const available = {
@@ -59,7 +81,7 @@ equal(multiplierProblem("GET https://test.invalid/timeout/").label, "倍率刷�
 equal(multiplierProblem("operation timed out").label, "计费接口超时");
 const failed = {
   http_status: 503, error_code: "upstream_exhausted", attempts: 2, upstream_status: 503,
-  attempts_detail: [{ upstream_status: 404 }, { upstream_status: 503 }],
+  attempts_detail: [{ upstream_status: 404, outcome: "failed" }, { upstream_status: 503, outcome: "failed" }],
 };
 const protectedRequest = {
   http_status: 403, error_code: "multiplier_exceeded", attempts: 0, upstream_status: null, attempts_detail: [],
@@ -84,7 +106,7 @@ equal(routingFailure({ ...failed, attempts_detail: [] })?.label, "末次上游 5
 equal(routingFailure({ ...failed, attempts_detail: [], upstream_status: null }), null);
 equal(routingFailure({ ...failed, attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
 equal(routingFailure({ ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null })?.label, "未尝试上游");
-equal(routingFailure({ ...failed, attempts: 1, upstream_status: null, attempts_detail: [{ upstream_status: null }] })?.label, "无上游状态码");
+equal(routingFailure({ ...failed, attempts: 1, upstream_status: null, attempts_detail: [{ upstream_status: null, outcome: "failed" }] })?.label, "无上游状态码");
 const stopped = { ...failed, error_code: "no_eligible_target", attempts: 0, attempts_detail: [], upstream_status: null };
 equal(routingFailure({ ...stopped, filter_summary: "已停用×2" })?.label, "候选均已停用");
 equal(routingFailure({ ...stopped, filter_summary: "已停用×2,冷却中×1" })?.label, "未尝试上游");
@@ -96,7 +118,7 @@ equal(routingFailure({ ...held, probe_delay: "model_outage", attempts: 1 }), nul
 equal(routingFailure({ ...held, probe_delay: "model_outage", upstream_status: 502 })?.label, "末次上游 502");
 equal(routingFailure({ ...held, probe_delay: "model_outage", error_code: "no_eligible_target" })?.label, "未尝试上游");
 equal(routingFailure({ ...failed, probe_delay: "model_outage" })?.label, "多种上游结果");
-const rejected = routingFailure({ ...failed, upstream_status: 404, attempts_detail: [{ upstream_status: 404 }, { upstream_status: 404 }] });
+const rejected = routingFailure({ ...failed, upstream_status: 404, attempts_detail: [{ upstream_status: 404, outcome: "failed" }, { upstream_status: 404, outcome: "failed" }] });
 equal(rejected?.label, "上游 404");
 equal(rejected?.detail.includes("404 × 2"), true);
 equal(rejected?.detail.includes("接口路径"), true);
@@ -116,6 +138,15 @@ equal(validateOptionalCallPrice(""), null);
 equal(validateOptionalCallPrice("0.00075"), null);
 equal(validateOptionalCallPrice("-0.1"), "只能填写非负十进制数");
 equal(formatAttemptOutcome("client_gone"), "客户端断开");
+equal(formatAttemptOutcome("history_rejected"), "历史状态校验失败");
+equal(formatAttemptOutcome("group_denied"), "上游分组拒绝访问");
+equal(formatAttemptOutcome("model_denied"), "上游型号未授权");
+equal(formatAttemptOutcome("access_denied"), "上游拒绝访问");
+const accessRefused = { ...failed, upstream_status: 403, attempts_detail: [{ upstream_status: 403, outcome: "group_denied" }] };
+equal(routingFailure(accessRefused)?.label, "上游分组拒绝访问");
+equal(routingFailure({ ...accessRefused, attempts_detail: [{ upstream_status: 403, outcome: "failed" }] })?.detail.includes("无法确认密钥失效"), true);
+equal(routingFailure({ ...accessRefused, attempts_detail: [...accessRefused.attempts_detail,{ upstream_status:403, outcome:"model_denied" }] })?.label, "多种上游拒绝原因");
+equal(routingFailure({ ...accessRefused, http_status: 200, error_code:null }), null);
 equal(csvCell('模型, "预览"'), '"模型, ""预览"""');
 equal(csvCell(null), '""');
 equal(csvCell(-1), '"-1"');

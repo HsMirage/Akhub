@@ -5332,6 +5332,8 @@ table.data tbody tr:focus-within {
   .overview-metrics .stat-arrow { display: none; }
   .overview-scale-pills .scale-pill { padding: 3px 6px; }
   .request-page .section-desc { display: none; }
+  /* 给状态和重试标签留出空间。复制按钮仍使用完整 ID。 */
+  .request-id { max-width: 72px; }
   .request-filters .field:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .request-filters .table-filter-actions { justify-content: flex-end; }
   .request-page .table-toolbar { flex-wrap: wrap; }

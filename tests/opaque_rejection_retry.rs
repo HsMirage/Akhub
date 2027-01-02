@@ -742,6 +742,7 @@ async fn all_candidates_sse_audio_unsupported_returns_400_and_records_upstream_2
     );
     assert_eq!(record.attempts_detail.len(), 2);
     for attempt in &record.attempts_detail {
+        assert_eq!(attempt.outcome, "modality_rejected");
         assert_eq!(
             attempt.upstream_status,
             Some(200),
@@ -1358,6 +1359,10 @@ async fn stream_only_target_keeps_nonstreaming_requests_on_the_same_model_and_mo
     a.fallback(reject.clone());
     assert_eq!(send_responses(&hub, None, "one").await.status(), 200);
     assert_eq!((a.requests(), b.requests()), (1, 1));
+    hub.state.recorder.flush().await;
+    let record = &hub.state.store.list_request_records(1, 0).await.unwrap()[0];
+    assert_eq!(record.attempts_detail[0].outcome, "stream_required");
+    assert_eq!(record.attempts_detail[1].outcome, "ok");
     for site in [&a, &b] {
         let seen = site.seen.lock().unwrap();
         assert_eq!(seen[0].body["model"], MODEL);
