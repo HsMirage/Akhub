@@ -755,7 +755,7 @@ async fn pump_upstream(pump: UpstreamPump) {
         Ending::Failed(stream_code)
     } else if gone_at.is_some() {
         Ending::Aborted
-    } else if guard.accounting.error().is_some() || guard.accounting.is_empty_completion() {
+    } else if guard.accounting.error().is_some() || guard.is_empty_completion() {
         Ending::Failed(stream_code)
     } else if guard.accounting.answer_completed() {
         Ending::Completed
@@ -915,6 +915,20 @@ struct SettlementGuard {
 }
 
 impl SettlementGuard {
+    /// 结合跨协议转换记录判断是否为真正的空完结异常，避免把翻译为 `end_turn` 的 `content_filter` 误判失败。
+    fn is_empty_completion(&self) -> bool {
+        if !self.accounting.is_empty_completion() {
+            return false;
+        }
+        let legitimate = self
+            .settlement
+            .as_ref()
+            .and_then(|s| s.translation_report.as_ref())
+            .and_then(|r| r.lock().ok())
+            .is_some_and(|notes| notes.legitimate_empty_stop);
+        !legitimate
+    }
+
     fn recover_chat_finish_usage(&mut self) {
         let Some(settlement) = self.settlement.as_ref() else {
             return;
@@ -984,19 +998,17 @@ impl SettlementGuard {
     fn settle(&mut self, ending: Ending, error_sent: bool) -> Vec<axum::body::Bytes> {
         self.accounting.finish();
         // 用量更新依赖消息开头和转换记录，必须在取走结算上下文之前生成。
-        let update = if matches!(ending, Ending::Failed(_))
-            && !error_sent
-            && !self.accounting.is_empty_completion()
-        {
-            self.usage_only_frame()
-        } else {
-            self.recover_chat_finish_usage();
-            None
-        };
+        let update =
+            if matches!(ending, Ending::Failed(_)) && !error_sent && !self.is_empty_completion() {
+                self.usage_only_frame()
+            } else {
+                self.recover_chat_finish_usage();
+                None
+            };
+        let empty_completion = self.is_empty_completion();
         let Some(settlement) = self.settlement.take() else {
             return Vec::new();
         };
-        let empty_completion = self.accounting.is_empty_completion();
         let stream_code = self
             .accounting
             .error_code()

@@ -121,17 +121,15 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         let chunk = match read_upstream_chunk(&mut response, idle_timeout).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
-                // EOF 前先解析未以空行结尾的残留末帧，避免漏判已计量失败或丢用量。
+                // EOF 前先解析未以空行结尾的残留末帧，避免漏判已计量失败或丢掉合法终态。
                 if let Some(last) = reader.finish() {
-                    if upstream == Protocol::OpenAiResponses
-                        && !last.data.is_empty()
-                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&last.data)
-                    {
-                        if stream::response_frame_has_progress(&value) {
-                            response_started = true;
-                        }
-                        merge_responses_usage(&mut seen_usage, &value);
-                        seen_total = extract_responses_total_tokens(&value).or(seen_total);
+                    if upstream == Protocol::OpenAiResponses {
+                        observe_responses_frame(
+                            &last,
+                            &mut response_started,
+                            &mut seen_usage,
+                            &mut seen_total,
+                        );
                     }
                     if let Some((code, message)) = frame_error_classified(&last) {
                         if response_started {
@@ -157,6 +155,60 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             raw_error_data: (!last.data.is_empty()).then(|| last.data.into_bytes()),
                             raw_message: Some(message),
                         });
+                    }
+                    if !last.is_done_marker() {
+                        let mut committed = false;
+                        let mut saw_done = false;
+                        for event in parse_recorded(&mut parser, &last, &report) {
+                            if !committed && is_commit_event(&event) {
+                                committed = true;
+                                for emitted in deferred_non_semantic.drain(..) {
+                                    if emitted.starts_with(b"event: message_start") {
+                                        anthropic_started = true;
+                                    }
+                                    prefix.push(emitted);
+                                }
+                            }
+                            if matches!(event, protocol::canonical::Event::Done) {
+                                saw_done = true;
+                            }
+                            let defer = !committed
+                                && matches!(
+                                    event,
+                                    protocol::canonical::Event::Usage(_)
+                                        | protocol::canonical::Event::Finish { .. }
+                                        | protocol::canonical::Event::Done
+                                );
+                            for emitted in emitter.push(&event) {
+                                if defer {
+                                    deferred_non_semantic.push(emitted);
+                                } else {
+                                    if emitted.starts_with(b"event: message_start") {
+                                        anthropic_started = true;
+                                    }
+                                    prefix.push(emitted);
+                                }
+                            }
+                        }
+                        if committed {
+                            return Ok(Committed {
+                                first_token: Some(started.elapsed()),
+                                body: continue_stream(StreamPlumbing {
+                                    prefix,
+                                    report,
+                                    pending: Vec::new(),
+                                    already_done: saw_done,
+                                    idle_timeout,
+                                    reader,
+                                    parser,
+                                    emitter,
+                                    response,
+                                    account,
+                                    request_id,
+                                    redactor,
+                                }),
+                            });
+                        }
                     }
                 }
                 let message = format!("账号「{account}」的流式响应在产生内容前就结束");
@@ -233,19 +285,32 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         }
         let mut frames = reader.push(&chunk).into_iter();
         while let Some(frame) = frames.next() {
-            if upstream == Protocol::OpenAiResponses
-                && !frame.data.is_empty()
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data)
-            {
-                if stream::response_frame_has_progress(&value) {
-                    response_started = true;
-                }
-                merge_responses_usage(&mut seen_usage, &value);
-                seen_total = extract_responses_total_tokens(&value).or(seen_total);
+            if upstream == Protocol::OpenAiResponses {
+                observe_responses_frame(
+                    &frame,
+                    &mut response_started,
+                    &mut seen_usage,
+                    &mut seen_total,
+                );
             }
             if let Some((code, message)) = frame_error_classified(&frame) {
+                let pending: Vec<sse::Frame> = frames.collect();
+                if upstream == Protocol::OpenAiResponses {
+                    for tail in &pending {
+                        observe_responses_frame(
+                            tail,
+                            &mut response_started,
+                            &mut seen_usage,
+                            &mut seen_total,
+                        );
+                    }
+                }
                 if response_started {
-                    let pending: Vec<sse::Frame> = frames.collect();
+                    let trailing_pending = if upstream == Protocol::OpenAiResponses {
+                        Vec::new()
+                    } else {
+                        pending
+                    };
                     return Ok(Committed {
                         first_token: None,
                         body: metered_failure_body(MeteredFailureStream {
@@ -258,7 +323,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             code,
                             message: format!("上游流式响应报错：{message}"),
                             request_id: owned_request_id,
-                            trailing: Some((reader, response, pending)),
+                            trailing: Some((reader, response, trailing_pending)),
                         }),
                     });
                 }
@@ -272,18 +337,15 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
             let mut committed = false;
             let mut saw_done = false;
             for event in parse_recorded(&mut parser, &frame, &report) {
-                if event.is_semantic()
-                    || matches!(
-                        event,
-                        protocol::canonical::Event::Finish {
-                            stop: protocol::canonical::StopReason::Refusal
-                                | protocol::canonical::StopReason::MaxTokens
-                                | protocol::canonical::StopReason::ContentFilter,
-                            ..
-                        }
-                    )
-                {
+                if !committed && is_commit_event(&event) {
                     committed = true;
+                    // 在发射提交事件之前先排空已暂存的开场/用量帧，保持事件顺序合法。
+                    for emitted in deferred_non_semantic.drain(..) {
+                        if emitted.starts_with(b"event: message_start") {
+                            anthropic_started = true;
+                        }
+                        prefix.push(emitted);
+                    }
                 }
                 if matches!(event, protocol::canonical::Event::Done) {
                     saw_done = true;
@@ -308,9 +370,6 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 }
             }
             if committed {
-                for emitted in deferred_non_semantic.drain(..) {
-                    prefix.push(emitted);
-                }
                 // 同一块里还没处理的帧必须一起交出去，否则它们连同上游已经
                 // 生成的内容一起消失。
                 let pending: Vec<sse::Frame> = frames.collect();
@@ -336,15 +395,12 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 if upstream == Protocol::OpenAiResponses {
                     // 返回前先扫描同块剩余帧，防止非标准顺序补报的正用量被当成未计量失败重试。
                     for tail in frames {
-                        if !tail.data.is_empty()
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&tail.data)
-                        {
-                            if stream::response_frame_has_progress(&value) {
-                                response_started = true;
-                            }
-                            merge_responses_usage(&mut seen_usage, &value);
-                            seen_total = extract_responses_total_tokens(&value).or(seen_total);
-                        }
+                        observe_responses_frame(
+                            &tail,
+                            &mut response_started,
+                            &mut seen_usage,
+                            &mut seen_total,
+                        );
                     }
                 }
                 if response_started {
@@ -407,6 +463,37 @@ struct MeteredFailureStream {
     message: String,
     request_id: String,
     trailing: Option<(sse::FrameReader, reqwest::Response, Vec<sse::Frame>)>,
+}
+
+/// 语义内容或合法空终态均可直接向客户端提交，避免被误判为损坏流或换线重试。
+fn is_commit_event(event: &protocol::canonical::Event) -> bool {
+    event.is_semantic()
+        || matches!(
+            event,
+            protocol::canonical::Event::Finish {
+                stop: protocol::canonical::StopReason::Refusal
+                    | protocol::canonical::StopReason::MaxTokens
+                    | protocol::canonical::StopReason::ContentFilter,
+                ..
+            }
+        )
+}
+
+fn observe_responses_frame(
+    frame: &sse::Frame,
+    response_started: &mut bool,
+    seen_usage: &mut protocol::canonical::Usage,
+    seen_total: &mut Option<u64>,
+) {
+    if !frame.data.is_empty()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data)
+    {
+        if stream::response_frame_has_progress(&value) {
+            *response_started = true;
+        }
+        merge_responses_usage(seen_usage, &value);
+        *seen_total = extract_responses_total_tokens(&value).or(*seen_total);
+    }
 }
 
 /// 按顶层 → 嵌套非空顺序合并 Responses 用量，跳过 `null` / `{}` / 无有效计数占位。
@@ -691,6 +778,7 @@ pub struct StreamRequest<'a> {
 pub struct StreamNotes {
     pub(super) degraded: Vec<String>,
     pub(super) chat_finish_usage: Option<protocol::canonical::Usage>,
+    pub(super) legitimate_empty_stop: bool,
 }
 
 pub type TranslationReport = std::sync::Arc<std::sync::Mutex<StreamNotes>>;
@@ -730,7 +818,7 @@ fn frame_error_classified(frame: &sse::Frame) -> Option<(ErrorCode, String)> {
 }
 
 /// 在向下游交付内容前保存结算依据，避免中途断开时丢失已解析的元数据。
-/// 只有发生降级或 Chat 正文已停止时才加锁。
+/// 只有发生降级、Chat 正文已停止或出现合法空终态时才加锁。
 fn parse_recorded(
     parser: &mut protocol::StreamParser,
     frame: &sse::Frame,
@@ -739,7 +827,18 @@ fn parse_recorded(
     let events = parser.push(frame);
     let taken = parser.take_degraded();
     let usage = parser.chat_finish_usage();
-    if taken.is_empty() && usage.is_none() {
+    let legitimate_stop = events.iter().any(|event| {
+        matches!(
+            event,
+            protocol::canonical::Event::Finish {
+                stop: protocol::canonical::StopReason::Refusal
+                    | protocol::canonical::StopReason::MaxTokens
+                    | protocol::canonical::StopReason::ContentFilter,
+                ..
+            }
+        )
+    });
+    if taken.is_empty() && usage.is_none() && !legitimate_stop {
         return events;
     }
     if let Ok(mut notes) = report.lock() {
@@ -752,6 +851,9 @@ fn parse_recorded(
         if let Some(actual) = usage {
             // 允许后来的无效计数撤销旧值。未上报用量时继续使用原来的结算依据。
             notes.chat_finish_usage = (!actual.is_empty()).then_some(actual);
+        }
+        if legitimate_stop {
+            notes.legitimate_empty_stop = true;
         }
     }
     events

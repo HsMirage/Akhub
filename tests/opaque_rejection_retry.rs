@@ -3209,3 +3209,199 @@ async fn cross_protocol_anthropic_metered_failure_with_only_total_tokens_starts_
     assert_ne!(rows[0].input_tokens, Some(248));
     assert!(rows[0].first_token_ms.is_none());
 }
+
+#[tokio::test]
+async fn same_chunk_error_before_usage_prevents_retry_native_responses() {
+    let chunk = format!(
+        "event: error\ndata: {}\n\nevent: response.in_progress\ndata: {}\n\n",
+        json!({"type":"error","code":null,"message":RESPONSES_TOOLS,"param":null}),
+        json!({"type":"response.in_progress","response":{"id":"resp_err_then_use","status":"in_progress","usage":{"input_tokens":240}}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![(0, chunk.into_bytes())]).await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::responses(&hub, with_tools()).await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    assert!(
+        body.contains("event: error") || body.contains("\"error\""),
+        "{body}"
+    );
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].error_code.is_some());
+    assert_eq!(rows[0].input_tokens, Some(240));
+    assert!(rows[0].first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn same_chunk_error_before_usage_prevents_retry_cross_protocol() {
+    let chunk = format!(
+        "event: error\ndata: {}\n\nevent: response.in_progress\ndata: {}\n\n",
+        json!({"type":"error","code":null,"message":RESPONSES_TOOLS,"param":null}),
+        json!({"type":"response.in_progress","response":{"id":"resp_xp_err_use","status":"in_progress","usage":{"input_tokens":240,"output_tokens":8}}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![(0, chunk.into_bytes())]).await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::chat(
+        &hub,
+        json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+        }),
+    )
+    .await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    assert!(body.contains("\"error\""), "{body}");
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].error_code.is_some());
+    assert_eq!(
+        (rows[0].input_tokens, rows[0].output_tokens),
+        (Some(240), Some(8))
+    );
+    assert!(rows[0].first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn cross_protocol_eof_incomplete_without_trailing_blank_line_preserves_stop_reason_and_usage()
+{
+    for (is_anthropic, reason, chat_stop, anth_stop) in [
+        (false, "max_output_tokens", "length", "max_tokens"),
+        (false, "content_filter", "content_filter", "end_turn"),
+        (true, "max_output_tokens", "length", "max_tokens"),
+        (true, "content_filter", "content_filter", "end_turn"),
+    ] {
+        let incomplete_no_blank = format!(
+            "event: response.incomplete\ndata: {}",
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_eof_inc",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": reason},
+                    "output": [],
+                    "usage": {"input_tokens": 100, "output_tokens": 0}
+                }
+            })
+        );
+        let hub = spawn_akhub().await;
+        let (a_url, a_hits) =
+            spawn_chunked_responses_upstream(vec![(0, incomplete_no_blank.into_bytes())]).await;
+        let b = FakeUpstream::spawn().await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+        )
+        .await;
+        wire_target(
+            &hub,
+            TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+        )
+        .await;
+        let reply = if is_anthropic {
+            common::messages(
+                &hub,
+                json!({
+                    "model": MODEL,
+                    "max_tokens": 256,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+            )
+            .await
+        } else {
+            common::chat(
+                &hub,
+                json!({
+                    "model": MODEL,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+            )
+            .await
+        };
+        let body = reply.text().await.unwrap();
+        assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            b.requests(),
+            0,
+            "is_anthropic={is_anthropic} reason={reason}"
+        );
+        assert!(!body.contains("\"error\""), "unexpected error: {body}");
+        let frames = parse_sse_frames(&body);
+        if is_anthropic {
+            let start_idx = frames
+                .iter()
+                .position(|(ev, _)| ev.as_deref() == Some("message_start"));
+            let delta_idx = frames.iter().position(|(ev, data)| {
+                ev.as_deref() == Some("message_delta")
+                    && serde_json::from_str::<Value>(data).ok().is_some_and(|v| {
+                        v.pointer("/delta/stop_reason").and_then(Value::as_str) == Some(anth_stop)
+                    })
+            });
+            let stop_idx = frames
+                .iter()
+                .position(|(ev, _)| ev.as_deref() == Some("message_stop"));
+            let (Some(d), Some(s)) = (delta_idx, stop_idx) else {
+                panic!("missing message_delta({anth_stop})/message_stop: {body}");
+            };
+            if let Some(st) = start_idx {
+                assert!(st < d, "message_start must precede message_delta: {body}");
+            }
+            assert!(d < s, "message_delta must precede message_stop: {body}");
+        } else {
+            assert!(
+                frames.iter().any(|(_, data)| {
+                    serde_json::from_str::<Value>(data).ok().is_some_and(|v| {
+                        v.pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            == Some(chat_stop)
+                    })
+                }),
+                "missing finish_reason={chat_stop}: {body}"
+            );
+            assert!(
+                frames.iter().any(|(_, data)| data == "[DONE]"),
+                "missing [DONE]: {body}"
+            );
+        }
+        hub.state.recorder.flush().await;
+        let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].error_code, None,
+            "is_anthropic={is_anthropic} reason={reason}"
+        );
+        assert_eq!(rows[0].input_tokens, Some(100));
+    }
+}

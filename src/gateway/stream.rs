@@ -196,6 +196,35 @@ impl Sniffer {
         self.classify(&tail)
     }
 
+    /// 命中错误帧后继续探测同缓冲区的后续帧是否已携带进度/正用量，
+    /// 避免把"错误帧在前、用量帧在后"的同块响应误判为未计量可重试请求。
+    /// 不推进 `self.scanned`，也不改动首个错误的负载与显式标记。
+    fn scan_trailing_responses_progress(&mut self) {
+        let mut cursor = self.scanned;
+        while let Some(end) = find_frame_end(&self.buffer, cursor) {
+            let frame = String::from_utf8_lossy(&self.buffer[cursor..end]);
+            cursor = end;
+            let parsed = crate::protocol::sse::parse_frame(&frame);
+            if !parsed.data.is_empty()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&parsed.data)
+                && response_frame_has_progress(&value)
+            {
+                self.response_started = true;
+                return;
+            }
+        }
+        if cursor < self.buffer.len() {
+            let tail = String::from_utf8_lossy(&self.buffer[cursor..]);
+            let parsed = crate::protocol::sse::parse_frame(&tail);
+            if !parsed.data.is_empty()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&parsed.data)
+                && response_frame_has_progress(&value)
+            {
+                self.response_started = true;
+            }
+        }
+    }
+
     /// 喂入一块字节。
     pub fn push(&mut self, chunk: &[u8]) -> Verdict {
         self.buffer.extend_from_slice(chunk);
@@ -209,6 +238,12 @@ impl Sniffer {
             self.scanned = end;
             match self.classify(&frame) {
                 Verdict::Pending => continue,
+                verdict @ Verdict::Error(_) => {
+                    if self.protocol == Protocol::OpenAiResponses && !self.response_started {
+                        self.scan_trailing_responses_progress();
+                    }
+                    return verdict;
+                }
                 verdict => return verdict,
             }
         }
