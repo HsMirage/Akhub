@@ -97,14 +97,14 @@ pub fn keep_alive_until_ready<F>(
     elapsed_before: Duration,
 ) -> axum::body::Body
 where
-    F: std::future::Future<Output = Result<axum::body::Body, Bytes>> + Send + 'static,
+    F: std::future::Future<Output = Result<(axum::body::Body, bool), Bytes>> + Send + 'static,
 {
     let stream = async_stream::stream! {
         let started = tokio::time::Instant::now();
         let mut ready = std::pin::pin!(ready);
-        let body = loop {
+        let (body, is_semantic) = loop {
             match tokio::time::timeout(interval, ready.as_mut()).await {
-                Ok(Ok(body)) => break body,
+                Ok(Ok(ready)) => break ready,
                 Ok(Err(error_frame)) => {
                     yield Ok::<Bytes, axum::Error>(error_frame);
                     return;
@@ -112,7 +112,9 @@ where
                 Err(_) => yield Ok(keep_alive_frame()),
             }
         };
-        mark_first_content(&clock, elapsed_before + started.elapsed());
+        if is_semantic {
+            mark_first_content(&clock, elapsed_before + started.elapsed());
+        }
         let mut inner = body.into_data_stream();
         while let Some(item) = inner.next().await {
             yield item;
@@ -140,6 +142,10 @@ pub struct Sniffer {
     scanned: usize,
     /// 最近一次判为 `Verdict::Error` 的 SSE 帧 `data` 原文（供外层识别结构化错误码）。
     last_error_data: Option<Vec<u8>>,
+    /// 原生 Responses 的错误可能先于首个文本增量到达，已经产生的用量仍需结算。
+    response_started: bool,
+    /// 最近一次 `Verdict::Error` 是否来自明确错误事件（区分空 `response.completed` 与 `[DONE]`）。
+    last_error_explicit: bool,
 }
 
 impl Sniffer {
@@ -149,12 +155,74 @@ impl Sniffer {
             buffer: Vec::with_capacity(4096),
             scanned: 0,
             last_error_data: None,
+            response_started: false,
+            last_error_explicit: false,
         }
     }
 
     /// 最近一次错误事件帧的原始 JSON/文本负载（仅在 `push` 返回 `Verdict::Error` 后有意义）。
     pub fn last_error_data(&self) -> Option<&[u8]> {
         self.last_error_data.as_deref()
+    }
+
+    pub(super) fn response_started(&self) -> bool {
+        self.response_started
+    }
+
+    pub(super) fn last_error_is_explicit(&self) -> bool {
+        self.last_error_explicit
+    }
+
+    /// EOF 时解析缓冲区中尚未以空行结尾的残留帧，避免漏判已计量失败或伪终态。
+    pub(super) fn finish(&mut self) -> Verdict {
+        if self.scanned >= self.buffer.len() {
+            return Verdict::Pending;
+        }
+        let tail = String::from_utf8_lossy(&self.buffer[self.scanned..]).into_owned();
+        self.scanned = self.buffer.len();
+        if tail.trim().is_empty() {
+            return Verdict::Pending;
+        }
+        // EOF 残留尾帧没有空行收尾；除显式 error 事件外，data 缺失或 JSON 截断时
+        // 不能仅凭 event 行误判为 Semantic，避免后续清理截断尾帧后丢掉错误终态。
+        let parsed = crate::protocol::sse::parse_frame(&tail);
+        if parsed.event.as_deref() != Some("error")
+            && !parsed.is_done_marker()
+            && (parsed.data.is_empty()
+                || serde_json::from_str::<serde_json::Value>(&parsed.data).is_err())
+        {
+            return Verdict::Pending;
+        }
+        self.classify(&tail)
+    }
+
+    /// 命中错误帧后继续探测同缓冲区的后续帧是否已携带进度/正用量，
+    /// 避免把"错误帧在前、用量帧在后"的同块响应误判为未计量可重试请求。
+    /// 不推进 `self.scanned`，也不改动首个错误的负载与显式标记。
+    fn scan_trailing_responses_progress(&mut self) {
+        let mut cursor = self.scanned;
+        while let Some(end) = find_frame_end(&self.buffer, cursor) {
+            let frame = String::from_utf8_lossy(&self.buffer[cursor..end]);
+            cursor = end;
+            let parsed = crate::protocol::sse::parse_frame(&frame);
+            if !parsed.data.is_empty()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&parsed.data)
+                && response_frame_has_progress(&value)
+            {
+                self.response_started = true;
+                return;
+            }
+        }
+        if cursor < self.buffer.len() {
+            let tail = String::from_utf8_lossy(&self.buffer[cursor..]);
+            let parsed = crate::protocol::sse::parse_frame(&tail);
+            if !parsed.data.is_empty()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&parsed.data)
+                && response_frame_has_progress(&value)
+            {
+                self.response_started = true;
+            }
+        }
     }
 
     /// 喂入一块字节。
@@ -170,6 +238,12 @@ impl Sniffer {
             self.scanned = end;
             match self.classify(&frame) {
                 Verdict::Pending => continue,
+                verdict @ Verdict::Error(_) => {
+                    if self.protocol == Protocol::OpenAiResponses && !self.response_started {
+                        self.scan_trailing_responses_progress();
+                    }
+                    return verdict;
+                }
                 verdict => return verdict,
             }
         }
@@ -241,6 +315,7 @@ impl Sniffer {
             // 整条流已经到达 `[DONE]` 仍未产出任何语义内容：属于伪 200 空完结流，
             // 立即判错触发切号或在不泄露空完结帧的前提下按流内错误收尾。
             self.last_error_data = None;
+            self.last_error_explicit = false;
             return Verdict::Error("上游流式响应在产生内容前就结束".into());
         }
         let payload: Option<serde_json::Value> = if data.is_empty() {
@@ -249,16 +324,28 @@ impl Sniffer {
             serde_json::from_str(&data).ok()
         };
 
+        if self.protocol == Protocol::OpenAiResponses
+            && let Some(value) = &payload
+            && response_frame_has_progress(value)
+        {
+            self.response_started = true;
+        }
         if let Some(message) = error_message(event.as_deref(), payload.as_ref()) {
             self.last_error_data = (!data.is_empty()).then(|| data.into_bytes());
+            self.last_error_explicit = true;
             return Verdict::Error(message);
         }
-        match self.protocol {
+        let verdict = match self.protocol {
             Protocol::AnthropicMessages => anthropic(event.as_deref(), payload.as_ref()),
             Protocol::OpenAiChat => openai_chat(payload.as_ref()),
             Protocol::OpenAiResponses => openai_responses(event.as_deref(), payload.as_ref()),
             Protocol::Gemini => gemini_verdict(payload.as_ref()),
+        };
+        if matches!(verdict, Verdict::Error(_)) {
+            self.last_error_data = None;
+            self.last_error_explicit = false;
         }
+        verdict
     }
 }
 
@@ -487,6 +574,35 @@ fn openai_chat(payload: Option<&serde_json::Value>) -> Verdict {
         return Verdict::Semantic;
     }
     Verdict::Pending
+}
+
+/// 检查 Responses 帧或非流式响应体是否已包含实际计量或实质输出项。
+pub(super) fn response_frame_has_progress(value: &serde_json::Value) -> bool {
+    response_progress(value) || value.get("response").is_some_and(response_progress)
+}
+
+/// 零值占位或仅分配了响应 ID 还不能说明上游已经计量或执行工具。
+fn response_progress(value: &serde_json::Value) -> bool {
+    value.get("usage").is_some_and(|usage| {
+        [
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+        ]
+        .iter()
+        .any(|key| {
+            usage
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0)
+        }) || crate::protocol::cache_read_tokens(usage).is_some_and(|n| n > 0)
+            || crate::protocol::reasoning_tokens(usage).is_some_and(|n| n > 0)
+    }) || value
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(responses_output_item_has_content))
 }
 
 /// OpenAI Responses 的单个 output item 是否携带实质内容（避免空占位 message 绕过校验）。
@@ -734,8 +850,8 @@ impl GeminiRawUsage {
             self.thoughts = Some(v);
             component_updated = true;
         }
-        if let Some(v) = field("cachedContentTokenCount") {
-            self.cache_read = Some(v);
+        if meta.get("cachedContentTokenCount").is_some() {
+            self.cache_read = field("cachedContentTokenCount");
         }
         if let Some(v) = field("totalTokenCount") {
             self.total = Some(v);
@@ -1607,6 +1723,11 @@ impl StreamAccounting {
             self.usage.input = Some(input.saturating_add(cache));
             self.usage.cache_read = field("cache_read_input_tokens");
             self.usage.cache_write = field("cache_creation_input_tokens");
+        } else if usage
+            .get("cache_read_input_tokens")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            self.usage.cache_read = None;
         }
         // message_start 的 0/1 是开场占位，不是本轮的输出用量。
         // 中途断开仍保留真实输入，但输出未知，不能退款或计算虚假的速度。

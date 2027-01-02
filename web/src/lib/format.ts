@@ -93,6 +93,13 @@ export function routingFailure(record: Pick<RequestRecord, "http_status" | "erro
   price_filters?: RequestRecord["price_filters"];
   probe_delay?: RequestRecord["probe_delay"];
 }): { label: string; detail: string } | null {
+  const last = record.attempts_detail.at(-1);
+  if (record.http_status === 400 && last?.outcome === "responses_tools_required") {
+    return { label: "工具需要 Responses 线路", detail: "当前线路无法按原样处理这个型号和工具组合。请核对同组内支持 Responses 的线路，保留所需工具及历史。" };
+  }
+  if (record.http_status === 200 && record.error_code === "upstream_protocol_error" && last?.upstream_status === 200) {
+    return { label: "收到响应后失败", detail: "上游先返回 200，随后没有正常完成。请核对已接收内容和记录用量，避免重复提交。单凭状态码无法确认是参数、连接还是上游服务问题。" };
+  }
   if (record.http_status === 403 && record.attempts === 0 && !record.attempts_detail.length &&
     record.upstream_status === null && record.price_filters &&
     (record.error_code === "multiplier_exceeded" || record.error_code === "multiplier_unknown")) {
@@ -430,6 +437,8 @@ export function formatAttemptOutcome(outcome: string): string {
     history_rejected: "历史状态校验失败",
     history_unreadable: "上游无法处理消息历史",
     stream_required: "上游要求流式请求",
+    responses_tools_required: "工具需要 Responses 线路",
+    context_length_exceeded: "上下文超长",
     modality_rejected: "上游不支持该输入类型",
     content_filtered: "内容审核拒绝",
     session_unroutable: "会话不可路由",

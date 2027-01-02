@@ -95,15 +95,12 @@ const CODES: Record<string, ErrorCodeInfo> = {
   },
   content_filtered: {
     label: "内容审核拒绝",
-    hint:
-      "上游中转站自己的内容审核拒了这份输入（不是参数写错，也不是 Akhub 的判断）。" +
-      "Akhub 会先换一个渠道重试一次；仍然被拒才会返回这个错误。" +
-      "换一种说法或减少被拦的内容后重试，或把该账号从分组里摘掉。",
+    hint: "上游明确拒绝了请求内容。请核对服务的使用要求和本次输入。仅凭这条记录不能判断账号故障。",
     retryable: false,
   },
   upstream_protocol_error: {
-    label: "上游协议错误",
-    hint: "上游返回了无法解析为声明协议的响应。检查账号的首选协议与 Base URL 是否匹配。",
+    label: "上游响应异常",
+    hint: "上游返回的内容无法按预期处理，或在发送响应后报告失败。请先核对投递结果和用量，避免重复提交。",
     retryable: true,
   },
   upstream_access_denied: {

@@ -33,6 +33,16 @@ equal(formatDeliveryPath([]), "");
 equal(formatAttemptOutcome("modality_rejected"), "上游不支持该输入类型");
 equal(formatAttemptOutcome("history_unreadable"), "上游无法处理消息历史");
 equal(formatAttemptOutcome("stream_required"), "上游要求流式请求");
+equal(formatAttemptOutcome("responses_tools_required"), "工具需要 Responses 线路");
+equal(formatAttemptOutcome("context_length_exceeded"), "上下文超长");
+const toolRejection = { http_status: 400, upstream_status: 400, error_code: null, attempts: 1,
+  attempts_detail: [{upstream_status: 400, outcome: "responses_tools_required"}] };
+equal(routingFailure(toolRejection)?.label, "工具需要 Responses 线路");
+equal(routingFailure({...toolRejection, http_status:200}), null);
+equal(routingFailure({...toolRejection, http_status:200, upstream_status:200, error_code:"upstream_protocol_error",
+  attempts_detail: [{upstream_status:200,outcome:"failed"}]})?.label, "收到响应后失败");
+equal(routingFailure({...toolRejection, http_status:200, error_code:"upstream_protocol_error"}), null);
+equal(formatDeliveryPath([{upstream_status:400, outcome:"responses_tools_required"}, {upstream_status:200,outcome:"ok"}]), "400 工具需要 Responses 线路 → 200 成功");
 equal(formatDeliveryPath([
   { upstream_status: 403, outcome: "group_denied" },
   { upstream_status: null, outcome: "failed" },
