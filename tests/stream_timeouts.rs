@@ -940,6 +940,55 @@ async fn chat_partial_usage_before_stop_does_not_replace_the_final_counts() {
 }
 
 #[tokio::test]
+async fn translated_chat_stops_reading_after_the_late_final_usage() {
+    for downstream in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        for hang in [false, true] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let url = scripted_end(
+                Script {
+                    frames: vec![
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n".into(),
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n".into(),
+                    ],
+                    delay: Duration::from_millis(25),
+                    hang,
+                    hits: hits.clone(),
+                },
+                !hang,
+            )
+            .await;
+            let hub = spawn_akhub_with(
+                Settings {
+                    stream_idle_timeout: Duration::from_millis(250),
+                    ..Settings::default()
+                },
+                |_| {},
+            )
+            .await;
+            wire(&hub, &url, Protocol::OpenAiChat).await;
+            let reply = request(&hub, downstream, body(downstream, true)).await;
+            assert_eq!(reply.status(), 200);
+            let text = reply.text().await.unwrap();
+            let end = if downstream == Protocol::AnthropicMessages {
+                "event: message_stop"
+            } else {
+                "event: response.completed"
+            };
+            assert!(!text.contains("event: error"), "{downstream:?} hang={hang}");
+            assert_eq!(text.matches(end).count(), 1, "{text}");
+            let row = record(&hub).await;
+            assert_eq!(row.error_code, None);
+            assert_eq!(
+                (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+                (Some(100), Some(64), Some(20))
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn chat_done_without_usage_does_not_wait_for_an_open_connection() {
     let protocol = Protocol::OpenAiChat;
     for stopped in [true, false] {

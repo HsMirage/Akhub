@@ -376,7 +376,9 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
                     Some(&request_id),
                 ));
             }
-            if eof {
+            // 先检查本批剩余的错误帧。若提前到达的 [DONE] 已等到最终用量，
+            // 不再读取下一块，避免把回答结束后的连接故障算到本次请求上。
+            if eof || (chat_done_deadline.is_some() && !parser.awaiting_chat_usage()) {
                 break None;
             }
             // 与原生 Chat 共用同一结束规则。重复的标记和心跳不能延长期限。
