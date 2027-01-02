@@ -336,10 +336,17 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
         }
         let mut frames = pending;
         let mut eof = false;
+        let mut chat_done_deadline = None;
         let failure = 'read: loop {
             for frame in frames {
                 // [DONE] 和连接正常关闭都表示传输结束，不能替代工具调用的停止原因。
                 if frame.is_done_marker() {
+                    if parser.awaiting_chat_usage() {
+                        chat_done_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + stream::TRAILING_USAGE_WAIT
+                        });
+                        continue;
+                    }
                     break 'read None;
                 }
                 if let Some((code, message)) = frame_error_classified(&frame) {
@@ -372,7 +379,20 @@ fn continue_stream(plumbing: StreamPlumbing<'_>) -> Body {
             if eof {
                 break None;
             }
-            match read_upstream_chunk(&mut response, idle_timeout).await {
+            // 与原生 Chat 共用同一结束规则。重复的标记和心跳不能延长期限。
+            let read = read_upstream_chunk(&mut response, idle_timeout);
+            let next = if let Some(deadline) = chat_done_deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(next) => next,
+                    Err(_) => break None,
+                }
+            } else {
+                read.await
+            };
+            match next {
                 Ok(Some(chunk)) => frames = reader.push(&chunk),
                 Ok(None) => {
                     // 末帧可以没有空行，错误识别与普通帧一致。

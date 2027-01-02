@@ -880,6 +880,66 @@ async fn chat_done_follows_the_stop_and_usage_even_when_early_or_repeated() {
 }
 
 #[tokio::test]
+async fn chat_partial_usage_before_stop_does_not_replace_the_final_counts() {
+    let content = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n";
+    let progress =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1}}\n\n";
+    let stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    let done = "data: [DONE]\n\n";
+    let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n";
+    for (downstream, disconnect) in [
+        (Protocol::OpenAiChat, false),
+        (Protocol::OpenAiChat, true),
+        (Protocol::AnthropicMessages, false),
+        (Protocol::OpenAiResponses, false),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = scripted(Script {
+            frames: vec![
+                content.into(),
+                format!("{progress}{done}{stop}"),
+                usage.into(),
+            ],
+            delay: Duration::from_millis(if disconnect { 200 } else { 15 }),
+            hang: false,
+            hits: hits.clone(),
+        })
+        .await;
+        let hub = spawn_akhub_with(Settings::default(), |_| {}).await;
+        wire(&hub, &url, Protocol::OpenAiChat).await;
+        let mut payload = body(downstream, true);
+        if downstream == Protocol::OpenAiChat {
+            payload["stream_options"] = json!({"include_usage":true});
+        }
+        let mut reply = request(&hub, downstream, payload).await;
+        assert_eq!(reply.status(), 200);
+        if disconnect {
+            assert!(reply.chunk().await.unwrap().is_some());
+            drop(reply);
+        } else {
+            let text = reply.text().await.unwrap();
+            if downstream == Protocol::OpenAiChat {
+                assert_eq!(text, format!("{content}{progress}{stop}{usage}{done}"));
+            } else {
+                assert!(text.contains(r#""output_tokens":20"#), "{text}");
+                assert!(!text.contains("event: error"), "{text}");
+            }
+        }
+        let row = record(&hub).await;
+        assert_eq!(
+            row.error_code.as_deref(),
+            disconnect.then_some("client_gone")
+        );
+        assert_eq!(
+            (row.input_tokens, row.cache_read_tokens, row.output_tokens),
+            (Some(100), Some(64), Some(20)),
+            "{downstream:?}, disconnect={disconnect}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn chat_done_without_usage_does_not_wait_for_an_open_connection() {
     let protocol = Protocol::OpenAiChat;
     for stopped in [true, false] {

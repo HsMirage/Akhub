@@ -245,6 +245,10 @@ impl StreamParser {
         matches!(&self.inner, Inner::Chat(parser) if parser.has_unfinished_tools())
     }
 
+    pub(crate) fn awaiting_chat_usage(&self) -> bool {
+        matches!(&self.inner, Inner::Chat(parser) if !parser.final_usage)
+    }
+
     /// 已收到 Chat 的停止原因时，允许结算器在转换尚未交付收尾帧前取回最新用量。
     pub(crate) fn chat_finish_usage(&self) -> Option<canonical::Usage> {
         match &self.inner {

@@ -437,7 +437,7 @@ fn parse_finish(reason: &str, parts: &[Part]) -> StopReason {
     }
 }
 
-fn parse_usage(usage: Option<&Value>) -> Usage {
+pub(crate) fn parse_usage(usage: Option<&Value>) -> Usage {
     let Some(usage) = usage else {
         return Usage::default();
     };
@@ -840,6 +840,8 @@ pub struct StreamParser {
     /// 正文和内容块照常发出。结束原因后可能还有用量补充，收尾时交付最终计数。
     stop: Option<StopReason>,
     usage: Usage,
+    /// 只有停止帧或其后的用量块能确认最终计数。
+    pub(super) final_usage: bool,
 }
 
 /// 互斥的文本段。工具调用按自己的下标独立累计。
@@ -933,6 +935,9 @@ impl StreamParser {
                 self.close_all(&mut events);
                 self.stop = Some(parse_finish(reason, &[]));
             }
+        }
+        if self.stop.is_some() && usage.input.is_some_and(|n| n > 0) && usage.output.is_some() {
+            self.final_usage = true;
         }
         events
     }

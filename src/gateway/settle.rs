@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::app::SharedState;
 use crate::domain::Protocol;
 use crate::gateway::responses::{self, ChainPlan, PendingState};
-use crate::gateway::stream::StreamAccounting;
+use crate::gateway::stream::{StreamAccounting, TRAILING_USAGE_WAIT};
 use crate::health;
 use crate::routing::score;
 use crate::storage::store::RequestRecord;
@@ -309,13 +309,6 @@ struct UpstreamPump {
     pending_resource: Option<PendingStreamResource>,
 }
 
-/// 收到错误或提前到达的 Chat [DONE] 后，短暂等待迟到的停止原因与用量。
-///
-/// 正常上游发完错误帧立刻关连接（0ms 结束）；若上游在紧随其后的 TCP 分块里补发真实
-/// `usage`，这段短暂窗口能让「错误帧之前注入的用量帧」拿到真实用量而非估算，消除结果对
-/// TCP 分块边界的依赖。超时后立刻按纯输入估算下发错误并收尾，绝不长期占用准入名额。
-const TRAILING_USAGE_WAIT: Duration = Duration::from_millis(500);
-
 /// 跑完整条上游流：边读边转发、边累计用量，读完后按结局结算（§26.3）。
 async fn pump_upstream(pump: UpstreamPump) {
     let UpstreamPump {
@@ -445,7 +438,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                 let nothing_coming = bytes_read == 0 || heartbeat_only;
                 // 注意：这里是 select! 的分支体，`break` 只会跳出 select 内部块，
                 // 必须用显式标志退出外层循环。
-                if nothing_coming || settled_usage(&guard.accounting) {
+                if nothing_coming || guard.accounting.settled_usage() {
                     break 'pump;
                 }
                 // 下游走了：剩下的只读不发，继续累计用量直到上游收尾或超时。
@@ -527,7 +520,7 @@ async fn pump_upstream(pump: UpstreamPump) {
                     pending_error = None;
                     pending_after_error.clear();
                     // drain 只为拿用量：收尾与用量都到了就不再等上游关流。
-                    if settled_usage(&guard.accounting) {
+                    if guard.accounting.settled_usage() {
                         break;
                     }
                     continue;
@@ -805,15 +798,6 @@ async fn register_stream_resource(pending: PendingStreamResource, resource_id: S
             "流式写入上游资源定位记录失败"
         );
     }
-}
-
-/// 收尾信号与输出用量都已到手：drain 再读也不会多出可计费的东西。
-///
-/// 只看收尾不够：Chat 的 `finish_reason` 在 usage 块之前。三个协议的最终输出
-/// 用量都在收尾那一帧或其后（Anthropic 开场的 `output_tokens: 1` 早于收尾，
-/// 那时 `answer_completed` 还是假）。
-fn settled_usage(accounting: &StreamAccounting) -> bool {
-    accounting.answer_completed() && accounting.output_tokens().is_some()
 }
 
 /// 拦截空回答的成功事件，避免客户端在错误之前停止读取。
@@ -1167,11 +1151,7 @@ fn settle_one(
     // 下游先走但 drain 拿到了完整收尾与输出用量的，不动可靠性（不是上游的错），
     // 仍以 `TimingOnly` 计入性能与缓存样本；真正中途断流的走 `Excluded`。
     let kind = match ending {
-        Ending::Aborted
-            if accounting.answer_completed() && accounting.output_tokens().is_some() =>
-        {
-            score::SampleKind::TimingOnly
-        }
+        Ending::Aborted if accounting.settled_usage() => score::SampleKind::TimingOnly,
         Ending::Aborted => score::SampleKind::Excluded,
         Ending::Failed(
             "cyber_policy" | "content_filtered" | "context_length_exceeded" | "session_unroutable",

@@ -14,6 +14,9 @@ use futures::{Stream, StreamExt as _};
 
 use crate::domain::Protocol;
 
+/// 结束标记先于停止原因或用量到达时，允许上游短暂补发尾帧。
+pub(super) const TRAILING_USAGE_WAIT: Duration = Duration::from_millis(500);
+
 /// 在放弃嗅探前最多缓冲多少字节。
 ///
 /// 正常上游几百字节内就会给出第一个语义事件；缓冲上限存在只是为了防止某个
@@ -1360,6 +1363,19 @@ impl StreamAccounting {
         self.final_message_usage
     }
 
+    /// 客户端断开后仍需等最终用量。停止前的中间计数不能结束读取或参与测速。
+    pub(super) fn settled_usage(&self) -> bool {
+        match self.protocol {
+            Protocol::OpenAiChat | Protocol::AnthropicMessages => self.final_message_usage,
+            // Responses 有时只在终态给出输出量。断开后可据此测速，不必等输入量。
+            Protocol::OpenAiResponses => self
+                .finished_response()
+                .and_then(|r| r.pointer("/usage/output_tokens"))
+                .is_some_and(serde_json::Value::is_u64),
+            Protocol::Gemini => self.answer_completed() && self.output_tokens().is_some(),
+        }
+    }
+
     pub(super) fn message_started(&self) -> bool {
         self.message_started
     }
@@ -1494,8 +1510,14 @@ impl StreamAccounting {
                 self.message_stop = true;
             }
         }
+        // 判断是否可以提前结束时只看当前帧上报的数值。已累计的输入、输出
+        // 可能来自更早的进度帧，不能因为刚看到停止原因就升级为最终用量。
+        let after_stop = self.stop_signalled && self.error.is_none();
         match self.protocol {
-            Protocol::OpenAiChat => self.absorb_usage(&value),
+            Protocol::OpenAiChat => {
+                let complete = self.absorb_usage(&value);
+                self.final_message_usage |= after_stop && complete;
+            }
             Protocol::AnthropicMessages => {
                 // Anthropic 的输入用量在 `message_start.message.usage`，输出用量
                 // 在收尾的 `message_delta.usage`。
@@ -1511,6 +1533,10 @@ impl StreamAccounting {
                 };
                 if let Some(usage) = usage {
                     self.absorb_anthropic_usage(usage, kind != Some("message_start"));
+                    self.final_message_usage |= after_stop
+                        && kind != Some("message_start")
+                        && self.usage.input.is_some_and(|n| n > 0)
+                        && usage.get("output_tokens").is_some_and(|v| v.is_u64());
                 }
             }
             Protocol::OpenAiResponses => {
@@ -1537,18 +1563,6 @@ impl StreamAccounting {
                 }
             }
         }
-        // 同一块里可能先出现错误再出现用量。后者仍需在错误前补发。
-        if self.stop_signalled
-            && self.error.is_none()
-            && matches!(
-                self.protocol,
-                Protocol::OpenAiChat | Protocol::AnthropicMessages
-            )
-            && self.usage.input.is_some_and(|n| n > 0)
-            && self.usage.output.is_some()
-        {
-            self.final_message_usage = true;
-        }
     }
 
     /// 吸收一帧 Gemini `usageMetadata`：先按字段合并原始计数，再统一汇总输入与输出，
@@ -1560,38 +1574,26 @@ impl StreamAccounting {
         self.total_tokens = total;
     }
 
-    /// OpenAI 形状的 usage（Chat 收尾块与 Responses 共用字段名）。
-    fn absorb_usage(&mut self, container: &serde_json::Value) {
+    /// 合并 OpenAI 用量，并返回当前帧本身是否同时给出了输入与输出。
+    fn absorb_usage(&mut self, container: &serde_json::Value) -> bool {
         let usage = container.get("usage").unwrap_or(container);
-        if let Some(total) = usage
+        let total = usage
             .get("total_tokens")
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.total_tokens = Some(total);
+            .and_then(serde_json::Value::as_u64);
+        let counts = crate::protocol::openai_chat::parse_usage(Some(usage));
+        // 更新了分项却没给新合计时，不能继续用进度帧的旧合计归还额度。
+        if total.is_some() || counts.input.is_some() || counts.output.is_some() {
+            self.total_tokens = total;
         }
-        if let Some(input) = usage
-            .get("prompt_tokens")
-            .or_else(|| usage.get("input_tokens"))
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.usage.input = Some(input);
-        }
-        if let Some(output) = usage
-            .get("completion_tokens")
-            .or_else(|| usage.get("output_tokens"))
-            .and_then(serde_json::Value::as_u64)
-        {
-            self.usage.output = Some(output);
-        }
-        // 使用与非流式解析相同的缓存和思考用量规则。
+        self.usage.input = counts.input.or(self.usage.input);
+        self.usage.output = counts.output.or(self.usage.output);
         if crate::protocol::reports_cache_read(usage) {
-            self.usage.cache_read = crate::protocol::cache_read_tokens(usage);
+            self.usage.cache_read = counts.cache_read;
         }
         self.usage.cache_read =
             crate::protocol::checked_cache_read(self.usage.input, self.usage.cache_read);
-        if let Some(reasoning) = crate::protocol::reasoning_tokens(usage) {
-            self.usage.reasoning = Some(reasoning);
-        }
+        self.usage.reasoning = counts.reasoning.or(self.usage.reasoning);
+        counts.input.is_some_and(|n| n > 0) && counts.output.is_some()
     }
 
     /// Anthropic 的 `usage`：缓存读写单独上报，必须并入输入侧。
@@ -2141,6 +2143,19 @@ mod tests {
         assert_eq!(chat.cache_read, Some(640));
         assert_eq!(chat.reasoning, Some(16));
         assert_eq!(cache_hit_rate(chat), Some(0.64), "640/1000");
+    }
+
+    #[test]
+    fn chat_progress_does_not_close_the_stream_or_freeze_the_token_total() {
+        let mut accounting = StreamAccounting::new(Protocol::OpenAiChat);
+        accounting.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1,\"total_tokens\":101}}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
+        assert!(accounting.answer_completed());
+        assert!(!accounting.settled_usage());
+        assert_eq!(accounting.usage_tokens(), Some(101));
+        accounting.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n");
+        assert!(accounting.settled_usage());
+        assert_eq!(accounting.usage_tokens(), Some(120));
+        assert_eq!(accounting.usage_breakdown().cache_read, Some(64));
     }
 
     #[test]
