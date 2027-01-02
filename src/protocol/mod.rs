@@ -609,6 +609,87 @@ pub fn usage_only_frame(
     }
 }
 
+/// 内部跨协议失败结算专用的用量明细帧（保留 `cache_read`、`cache_write` 与 `reasoning`）。
+///
+/// 与 [`usage_only_frame`] 不同，本函数供已计量上游在失败收尾前向网关自身的
+/// `StreamAccounting` 传递完整分项用量，绝不携带终止信号。
+pub(crate) fn usage_detail_frames(
+    protocol: Protocol,
+    usage: &canonical::Usage,
+    responses_id: Option<&str>,
+) -> Vec<axum::body::Bytes> {
+    if usage.is_empty() {
+        return Vec::new();
+    }
+    match protocol {
+        Protocol::OpenAiChat => {
+            let value = serde_json::json!({
+                "id": "",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "",
+                "choices": [],
+                "usage": openai_chat::emit_usage(usage),
+            });
+            vec![sse::format_frame(None, &value.to_string())]
+        }
+        Protocol::AnthropicMessages => {
+            let mut frames = Vec::new();
+            let start = serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "",
+                    "content": [],
+                    "stop_reason": Value::Null,
+                    "usage": anthropic::emit_usage(usage),
+                },
+            });
+            frames.push(sse::format_frame(Some("message_start"), &start.to_string()));
+            if let Some(output) = usage.output {
+                let delta = serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {},
+                    "usage": { "output_tokens": output },
+                });
+                frames.push(sse::format_frame(Some("message_delta"), &delta.to_string()));
+            }
+            frames
+        }
+        Protocol::OpenAiResponses => {
+            let value = serde_json::json!({
+                "type": "response.in_progress",
+                "response": {
+                    "id": responses_id.unwrap_or_default(),
+                    "object": "response",
+                    "status": "in_progress",
+                    "output": [],
+                    "usage": openai_responses::emit_usage(usage),
+                },
+            });
+            vec![sse::format_frame(
+                Some("response.in_progress"),
+                &value.to_string(),
+            )]
+        }
+        Protocol::Gemini => {
+            let mut meta = gemini_usage_metadata(usage);
+            if let Some(read) = usage.cache_read
+                && let Some(obj) = meta.as_object_mut()
+            {
+                obj.insert("cachedContentTokenCount".into(), serde_json::json!(read));
+            }
+            let value = serde_json::json!({
+                "candidates": [],
+                "usageMetadata": meta,
+            });
+            vec![sse::format_frame(None, &value.to_string())]
+        }
+    }
+}
+
 /// 一帧是否是上游的错误事件；是则给出截断后的安全消息。
 ///
 /// 三个协议的错误帧形状不同，但都能由这三个信号之一识别：`event: error`、

@@ -140,6 +140,8 @@ pub struct Sniffer {
     scanned: usize,
     /// 最近一次判为 `Verdict::Error` 的 SSE 帧 `data` 原文（供外层识别结构化错误码）。
     last_error_data: Option<Vec<u8>>,
+    /// 原生 Responses 的错误可能先于首个文本增量到达，已经产生的用量仍需结算。
+    response_started: bool,
 }
 
 impl Sniffer {
@@ -149,12 +151,17 @@ impl Sniffer {
             buffer: Vec::with_capacity(4096),
             scanned: 0,
             last_error_data: None,
+            response_started: false,
         }
     }
 
     /// 最近一次错误事件帧的原始 JSON/文本负载（仅在 `push` 返回 `Verdict::Error` 后有意义）。
     pub fn last_error_data(&self) -> Option<&[u8]> {
         self.last_error_data.as_deref()
+    }
+
+    pub(super) fn response_started(&self) -> bool {
+        self.response_started
     }
 
     /// 喂入一块字节。
@@ -249,6 +256,12 @@ impl Sniffer {
             serde_json::from_str(&data).ok()
         };
 
+        if self.protocol == Protocol::OpenAiResponses
+            && let Some(value) = &payload
+            && response_frame_has_progress(value)
+        {
+            self.response_started = true;
+        }
         if let Some(message) = error_message(event.as_deref(), payload.as_ref()) {
             self.last_error_data = (!data.is_empty()).then(|| data.into_bytes());
             return Verdict::Error(message);
@@ -487,6 +500,35 @@ fn openai_chat(payload: Option<&serde_json::Value>) -> Verdict {
         return Verdict::Semantic;
     }
     Verdict::Pending
+}
+
+/// 检查 Responses 帧或非流式响应体是否已包含实际计量或实质输出项。
+pub(super) fn response_frame_has_progress(value: &serde_json::Value) -> bool {
+    response_progress(value) || value.get("response").is_some_and(response_progress)
+}
+
+/// 零值占位或仅分配了响应 ID 还不能说明上游已经计量或执行工具。
+fn response_progress(value: &serde_json::Value) -> bool {
+    value.get("usage").is_some_and(|usage| {
+        [
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+        ]
+        .iter()
+        .any(|key| {
+            usage
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0)
+        }) || crate::protocol::cache_read_tokens(usage).is_some_and(|n| n > 0)
+            || crate::protocol::reasoning_tokens(usage).is_some_and(|n| n > 0)
+    }) || value
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(responses_output_item_has_content))
 }
 
 /// OpenAI Responses 的单个 output item 是否携带实质内容（避免空占位 message 绕过校验）。

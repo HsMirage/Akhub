@@ -31,8 +31,8 @@ const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// 一次已提交的流式响应。
 pub struct Committed {
     pub body: Body,
-    /// 首个语义事件的延迟，用于评分。
-    pub first_token: Duration,
+    /// 首个语义事件的延迟，用于评分；已计量但未产出语义内容即失败时为 `None`。
+    pub first_token: Option<Duration>,
 }
 
 /// 转换失败的原因，由调用方决定是否切换目标。
@@ -106,18 +106,33 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
     let started = Instant::now();
     let mut reader = sse::FrameReader::new();
     let mut parser = protocol::StreamParser::new(upstream);
+    let metered_responses_id = responses_id.clone();
     let mut emitter = protocol::StreamEmitter::new(downstream, include_usage, responses_id);
     let mut prefix: Vec<Bytes> = Vec::new();
     let mut buffered = 0usize;
+    let mut response_started = false;
+    let mut seen_usage = protocol::canonical::Usage::default();
 
     loop {
         let chunk = match read_upstream_chunk(&mut response, idle_timeout).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
-                return Err(Failure::new(
-                    ErrorCode::UpstreamProtocolError,
-                    format!("账号「{account}」的流式响应在产生内容前就结束"),
-                ));
+                let message = format!("账号「{account}」的流式响应在产生内容前就结束");
+                if response_started {
+                    return Ok(Committed {
+                        first_token: None,
+                        body: metered_failure_body(
+                            downstream,
+                            metered_responses_id.as_deref(),
+                            prefix,
+                            (!seen_usage.is_empty()).then_some(seen_usage),
+                            ErrorCode::UpstreamProtocolError,
+                            "上游流式响应在产生内容前就结束",
+                            request_id,
+                        ),
+                    });
+                }
+                return Err(Failure::new(ErrorCode::UpstreamProtocolError, message));
             }
             Err(code) => {
                 let reason = if code == ErrorCode::UpstreamTimeout {
@@ -125,6 +140,20 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 } else {
                     "中断"
                 };
+                if response_started {
+                    return Ok(Committed {
+                        first_token: None,
+                        body: metered_failure_body(
+                            downstream,
+                            metered_responses_id.as_deref(),
+                            prefix,
+                            (!seen_usage.is_empty()).then_some(seen_usage),
+                            code,
+                            &format!("上游流式响应{reason}"),
+                            request_id,
+                        ),
+                    });
+                }
                 return Err(Failure::new(
                     code,
                     format!("账号「{account}」的流式响应{reason}"),
@@ -135,11 +164,59 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
         buffered += chunk.len();
         // 单帧超限说明上游不是在发 SSE。提交之前发现就还能换目标（§13.2）。
         if let Some(reason) = reader.overflow() {
+            if response_started {
+                return Ok(Committed {
+                    first_token: None,
+                    body: metered_failure_body(
+                        downstream,
+                        metered_responses_id.as_deref(),
+                        prefix,
+                        (!seen_usage.is_empty()).then_some(seen_usage),
+                        ErrorCode::UpstreamProtocolError,
+                        reason,
+                        request_id,
+                    ),
+                });
+            }
             return Err(Failure::new(ErrorCode::UpstreamProtocolError, reason));
         }
         let mut frames = reader.push(&chunk).into_iter();
         while let Some(frame) = frames.next() {
+            if upstream == Protocol::OpenAiResponses
+                && !frame.data.is_empty()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data)
+            {
+                if stream::response_frame_has_progress(&value) {
+                    response_started = true;
+                }
+                let container = value.get("response").unwrap_or(&value);
+                if let Some(raw_usage) = container.get("usage").or_else(|| value.get("usage")) {
+                    let parsed = protocol::openai_chat::parse_usage(Some(raw_usage));
+                    seen_usage.input = parsed.input.or(seen_usage.input);
+                    seen_usage.output = parsed.output.or(seen_usage.output);
+                    if protocol::reports_cache_read(raw_usage) {
+                        seen_usage.cache_read = parsed.cache_read;
+                    }
+                    seen_usage.cache_read =
+                        protocol::checked_cache_read(seen_usage.input, seen_usage.cache_read);
+                    seen_usage.reasoning = parsed.reasoning.or(seen_usage.reasoning);
+                }
+            }
             if let Some((code, message)) = frame_error_classified(&frame) {
+                if response_started {
+                    return Ok(Committed {
+                        first_token: None,
+                        body: metered_failure_body(
+                            downstream,
+                            metered_responses_id.as_deref(),
+                            prefix,
+                            (!seen_usage.is_empty()).then_some(seen_usage),
+                            code,
+                            &format!("上游流式响应报错：{message}"),
+                            request_id,
+                        ),
+                    });
+                }
                 return Err(Failure {
                     code,
                     message: format!("账号「{account}」的流式响应报错：{message}"),
@@ -157,7 +234,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                 // 生成的内容一起消失。
                 let pending: Vec<sse::Frame> = frames.collect();
                 return Ok(Committed {
-                    first_token: started.elapsed(),
+                    first_token: Some(started.elapsed()),
                     body: continue_stream(StreamPlumbing {
                         prefix,
                         report,
@@ -177,7 +254,7 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
 
         if buffered >= MAX_BUFFER_BYTES {
             return Ok(Committed {
-                first_token: started.elapsed(),
+                first_token: Some(started.elapsed()),
                 body: continue_stream(StreamPlumbing {
                     prefix,
                     report,
@@ -194,6 +271,33 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
             });
         }
     }
+}
+
+/// 跨协议转换提交前上游已计量或已产生成本时，原路提交用量明细与错误帧，避免重复投递。
+fn metered_failure_body(
+    downstream: Protocol,
+    responses_id: Option<&str>,
+    mut prefix: Vec<Bytes>,
+    usage: Option<protocol::canonical::Usage>,
+    code: ErrorCode,
+    message: &str,
+    request_id: &str,
+) -> Body {
+    if let Some(usage) = usage {
+        prefix.extend(protocol::usage_detail_frames(
+            downstream,
+            &usage,
+            responses_id,
+        ));
+    }
+    prefix.push(protocol::stream_error(
+        downstream,
+        code,
+        message,
+        Some(request_id),
+    ));
+    let stream = futures::stream::iter(prefix.into_iter().map(Ok::<Bytes, std::io::Error>));
+    Body::from_stream(stream)
 }
 
 /// 继续消费上游所需要的全部管道对象。
@@ -748,6 +852,21 @@ fn is_unrequested_usage_frame(raw: &[u8]) -> bool {
         Some(choices) => choices.is_empty(),
         None => true,
     }
+}
+
+/// 重写已缓冲的 Responses 前缀中所有事件的 `response.id`（超限时原样退回）。
+pub(crate) fn rewrite_responses_prefix(prefix: &[u8], gateway_id: &str) -> Bytes {
+    let mut rewriter = ResponseIdRewriter::new(gateway_id);
+    let mut out = Vec::new();
+    match rewriter.push(prefix) {
+        Ok(Some(bytes)) => out.extend_from_slice(&bytes),
+        Ok(None) => {}
+        Err(_) => return Bytes::copy_from_slice(prefix),
+    }
+    if let Some(bytes) = rewriter.finish() {
+        out.extend_from_slice(&bytes);
+    }
+    Bytes::from(out)
 }
 
 /// 同协议 Responses 流式转发：把上游响应 ID 替换为网关 ID。

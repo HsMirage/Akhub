@@ -492,6 +492,14 @@ enum TargetFault {
     ModelOutage,
 }
 
+struct MeteredFailure {
+    error: GatewayError,
+    upstream_status: Option<StatusCode>,
+    usage_tokens: Option<u64>,
+    usage_parts: (Option<u64>, Option<u64>),
+    usage_detail: Option<stream::UsageBreakdown>,
+}
+
 enum AttemptFailure {
     /// 廉价失败：上游未开始生成，可以切换（§13.1）。
     Switchable {
@@ -520,6 +528,8 @@ enum AttemptFailure {
         error: GatewayError,
         upstream_status: Option<StatusCode>,
     },
+    /// 非流式响应已报告实际用量或实质输出项但以失败结束：保留用量原路结算，禁止重复投递。
+    MeteredFailure(Box<MeteredFailure>),
     /// 上游拒绝了自适应思考的档位，但形状是对的（§14.6）。
     ///
     /// 这是**同一个目标**上的一次廉价失败：上游没有开始生成，而我们知道该改成
@@ -2768,6 +2778,48 @@ impl Walk<'_> {
                     error.into_response(),
                 )))
             }
+            Err(AttemptFailure::MeteredFailure(metered)) => {
+                let MeteredFailure {
+                    error,
+                    upstream_status,
+                    usage_tokens,
+                    usage_parts,
+                    usage_detail,
+                } = *metered;
+                tracing::warn!(
+                    request_id = self.forward.request_id,
+                    account = candidate.target.account.name,
+                    endpoint = self.forward.endpoint.as_str(),
+                    upstream_status = upstream_status.map(|status| status.as_u16()),
+                    detail = %error.message,
+                    "上游响应已产生用量或输出后失败，原路结算且不重复投递"
+                );
+                let code = error.code;
+                self.usage_parts = usage_parts;
+                self.usage_detail = usage_detail;
+                admission.settle(
+                    match code {
+                        ErrorCode::UpstreamTimeout
+                        | ErrorCode::CyberPolicy
+                        | ErrorCode::ContentFiltered
+                        | ErrorCode::ContextLengthExceeded
+                        | ErrorCode::SessionUnroutable => health::Outcome::Neutral,
+                        _ => health::Outcome::Fault,
+                    },
+                    usage_tokens,
+                );
+                self.telemetry.upstream_status = upstream_status;
+                self.note_attempt(candidate, started, "failed", Some(code), true);
+                let response = error.into_response();
+                let client_status = response.status();
+                Attempted::Done(Flow::Done(self.finish(
+                    Some(candidate),
+                    client_status,
+                    Some(code),
+                    upstream_status,
+                    response,
+                )))
+            }
             Err(AttemptFailure::Terminal {
                 error,
                 upstream_status,
@@ -2779,13 +2831,17 @@ impl Walk<'_> {
                     (ErrorCode::UnsupportedParameter, Some(_)) => None,
                     (code, _) => Some(code),
                 };
-                let outcome = if code == Some(ErrorCode::SessionUnroutable) {
-                    "session_unroutable"
-                } else {
-                    "failed"
+                let outcome = match code {
+                    Some(
+                        code @ (ErrorCode::SessionUnroutable
+                        | ErrorCode::ContextLengthExceeded
+                        | ErrorCode::ContentFiltered),
+                    ) => code.as_str(),
+                    _ => "failed",
                 };
                 let mut response = error.into_response();
-                if let Some(status) = upstream_status {
+                // 流式提交前收到的错误可能带 200。记录上游状态，客户端保留错误状态。
+                if let Some(status) = upstream_status.filter(|status| !status.is_success()) {
                     *response.status_mut() = status;
                 }
                 self.telemetry.upstream_status = upstream_status;
@@ -5544,9 +5600,14 @@ async fn commit_stream(
             .await
         });
         let grace = tokio::time::Instant::now() + pre_content_grace;
-        let (body, first_token, first_content) =
+        let (body, first_token, first_byte, first_content) =
             match tokio::time::timeout_at(grace, committing.as_mut()).await {
-                Ok(Ok(committed)) => (committed.body, Some(committed.first_token), None),
+                Ok(Ok(committed)) => (
+                    committed.body,
+                    committed.first_token,
+                    committed.first_token.map(|elapsed| headers_wait + elapsed),
+                    None,
+                ),
                 Ok(Err(failure)) => {
                     // 这次尝试作废：骨架记录跟着撤掉，换号后会用新的网关 ID。
                     if let Some(seed) = &stream_state {
@@ -5556,6 +5617,7 @@ async fn commit_stream(
                         return Err(classify_pre_commit_stream_error(
                             forward,
                             target,
+                            prepared,
                             status,
                             &redactor,
                             failure.raw_error_data.as_deref(),
@@ -5587,7 +5649,12 @@ async fn commit_stream(
                         clock.clone(),
                         headers_wait + started.elapsed(),
                     );
-                    (body, None, Some(clock))
+                    (
+                        body,
+                        None,
+                        Some(headers_wait + started.elapsed()),
+                        Some(clock),
+                    )
                 }
             };
         return Ok(Success {
@@ -5607,7 +5674,7 @@ async fn commit_stream(
                 ),
             ),
             first_token,
-            first_byte: Some(headers_wait + first_token.unwrap_or_else(|| started.elapsed())),
+            first_byte,
             first_content,
             output_tokens: None,
             usage_tokens: None,
@@ -5635,9 +5702,81 @@ async fn commit_stream(
             } else {
                 grace
             };
+            let commit_metered_responses_error =
+                |mut sniffer: stream::Sniffer,
+                 mut upstream_id: Option<String>,
+                 code: ErrorCode,
+                 message: &str| {
+                    let prefix = sniffer.take_buffer();
+                    if upstream_id.is_none() {
+                        upstream_id = stream::first_response_id(&prefix);
+                    }
+                    let gateway = responses::gateway_id();
+                    record_response_state(
+                        forward,
+                        target,
+                        prepared,
+                        &gateway,
+                        upstream_id
+                            .as_deref()
+                            .map(|id| serde_json::json!({"id": id}))
+                            .as_ref()
+                            .unwrap_or(&serde_json::Value::Null),
+                        None,
+                        upstream_protocol,
+                        credential,
+                        responses::Durability::MemoryOnly,
+                    );
+                    let rewritten = translate::rewrite_responses_prefix(&prefix, &gateway);
+                    let error_frame = crate::protocol::stream_error(
+                        Protocol::OpenAiResponses,
+                        code,
+                        message,
+                        Some(forward.request_id.as_str()),
+                    );
+                    let body = Body::from_stream(futures::stream::iter([
+                        Ok::<axum::body::Bytes, std::io::Error>(rewritten),
+                        Ok(error_frame),
+                    ]));
+                    let body = crate::gateway::error::private_stream(
+                        body,
+                        downstream,
+                        forward.request_id.as_str(),
+                        redactor.clone(),
+                    );
+                    Ok(Success {
+                        status,
+                        streamed: true,
+                        raw_streamed: false,
+                        response: build_response(forward, status, &headers, prepared, body),
+                        first_token: None,
+                        first_byte: None,
+                        first_content: None,
+                        output_tokens: None,
+                        usage_tokens: None,
+                        usage_parts: (None, None),
+                        usage_detail: None,
+                        stream_state: Some(StreamStateSeed {
+                            gateway_id: gateway,
+                            upstream_id,
+                            delayed_upstream_id: None,
+                            endpoint: prepared.endpoint.as_str().to_string(),
+                        }),
+                        upstream_activity: None,
+                        translation_report: None,
+                    })
+                };
             let next = match tokio::time::timeout_at(chunk_deadline, response.chunk()).await {
                 Ok(next) => next,
                 Err(_elapsed) if external_keepalive && tokio::time::Instant::now() < grace => {
+                    if sniffer.response_started() {
+                        return commit_metered_responses_error(
+                            sniffer,
+                            upstream_id,
+                            ErrorCode::UpstreamTimeout,
+                            "上游流式响应在首个语义内容前空闲超时",
+                        );
+                    }
                     return Err(AttemptFailure::switchable(
                         ErrorCode::UpstreamTimeout,
                         format!(
@@ -5712,7 +5851,24 @@ async fn commit_stream(
                     }
                     match sniffer.push(&chunk) {
                         stream::Verdict::Pending => continue,
-                        stream::Verdict::Semantic => {
+                        stream::Verdict::Error(message) if !sniffer.response_started() => {
+                            return Err(classify_pre_commit_stream_error(
+                                forward,
+                                target,
+                                prepared,
+                                status,
+                                &redactor,
+                                sniffer.last_error_data(),
+                                &message,
+                            ));
+                        }
+                        // 即使尚未吐字，已有实际用量或输出项的失败也要原路结算，
+                        // 避免重复投递和重复收费。错误到达时间不能冒充首字时间。
+                        verdict => {
+                            let first_token = match verdict {
+                                stream::Verdict::Semantic => first_token_of(started.elapsed()),
+                                _ => None,
+                            };
                             let prefix = sniffer.take_buffer();
                             if upstream_id.is_none() {
                                 upstream_id = stream::first_response_id(&prefix);
@@ -5752,8 +5908,8 @@ async fn commit_stream(
                                 streamed: true,
                                 raw_streamed: false,
                                 response: build_response(forward, status, &headers, prepared, body),
-                                first_token: first_token_of(started.elapsed()),
-                                first_byte: Some(headers_wait + started.elapsed()),
+                                first_token,
+                                first_byte: first_token.map(|elapsed| headers_wait + elapsed),
                                 first_content: None,
                                 output_tokens: None,
                                 usage_tokens: None,
@@ -5770,19 +5926,17 @@ async fn commit_stream(
                                 translation_report: None,
                             });
                         }
-                        stream::Verdict::Error(message) => {
-                            return Err(classify_pre_commit_stream_error(
-                                forward,
-                                target,
-                                status,
-                                &redactor,
-                                sniffer.last_error_data(),
-                                &message,
-                            ));
-                        }
                     }
                 }
                 Ok(None) => {
+                    if sniffer.response_started() {
+                        return commit_metered_responses_error(
+                            sniffer,
+                            upstream_id,
+                            ErrorCode::UpstreamProtocolError,
+                            "上游流式响应在产生内容前就结束",
+                        );
+                    }
                     return Err(AttemptFailure::switchable(
                         ErrorCode::UpstreamProtocolError,
                         format!(
@@ -5793,12 +5947,21 @@ async fn commit_stream(
                     .with_status(status));
                 }
                 Err(error) => {
+                    let code = if error.is_timeout() {
+                        ErrorCode::UpstreamTimeout
+                    } else {
+                        ErrorCode::UpstreamExhausted
+                    };
+                    if sniffer.response_started() {
+                        return commit_metered_responses_error(
+                            sniffer,
+                            upstream_id,
+                            code,
+                            &format!("上游流式响应中断：{}", safe_reason(&error)),
+                        );
+                    }
                     return Err(AttemptFailure::switchable(
-                        if error.is_timeout() {
-                            ErrorCode::UpstreamTimeout
-                        } else {
-                            ErrorCode::UpstreamExhausted
-                        },
+                        code,
                         format!(
                             "账号「{}」的流式响应中断：{}",
                             target.account.name,
@@ -5986,6 +6149,7 @@ async fn commit_stream(
                 return Err(classify_pre_commit_stream_error(
                     forward,
                     target,
+                    prepared,
                     status,
                     &redactor,
                     sniffer.last_error_data(),
@@ -6040,6 +6204,11 @@ async fn responses_ready(
                         ));
                     }
                     stream::Verdict::Error(message) => {
+                        if sniffer.response_started() {
+                            let prefix = sniffer.take_buffer();
+                            capture_id(&prefix);
+                            return Err(translate::rewrite_responses_prefix(&prefix, &gateway));
+                        }
                         let payload = sniffer
                             .last_error_data()
                             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
@@ -6052,12 +6221,32 @@ async fn responses_ready(
                 }
             }
             Ok(None) => {
-                return Err(failed(
+                let err_frame = failed(
                     ErrorCode::UpstreamProtocolError,
                     "上游流式响应在产生内容前就结束",
-                ));
+                );
+                if sniffer.response_started() {
+                    let prefix = sniffer.take_buffer();
+                    capture_id(&prefix);
+                    let mut combined =
+                        translate::rewrite_responses_prefix(&prefix, &gateway).to_vec();
+                    combined.extend_from_slice(&err_frame);
+                    return Err(axum::body::Bytes::from(combined));
+                }
+                return Err(err_frame);
             }
-            Err(_) => return Err(failed(ErrorCode::UpstreamExhausted, "上游流式响应中断")),
+            Err(_) => {
+                let err_frame = failed(ErrorCode::UpstreamExhausted, "上游流式响应中断");
+                if sniffer.response_started() {
+                    let prefix = sniffer.take_buffer();
+                    capture_id(&prefix);
+                    let mut combined =
+                        translate::rewrite_responses_prefix(&prefix, &gateway).to_vec();
+                    combined.extend_from_slice(&err_frame);
+                    return Err(axum::body::Bytes::from(combined));
+                }
+                return Err(err_frame);
+            }
         }
     }
 }
@@ -6135,10 +6324,24 @@ async fn commit_body(
         .as_array()
         .and_then(|arr| arr.first())
         .unwrap_or(&parsed);
-    if error_root
+    let has_error_object = error_root
         .get("error")
-        .is_some_and(|error| !error.is_null())
+        .is_some_and(|error| !error.is_null());
+    let has_failed_status = matches!(
+        parsed.get("status").and_then(serde_json::Value::as_str),
+        Some("failed" | "error")
+    );
+    if !guard_paid
+        && !spec.non_idempotent_paid_create
+        && prepared.endpoint == Endpoint::Responses
+        && (has_error_object || has_failed_status)
+        && let Some(failure) = classify_responses_body_failure(
+            forward, target, prepared, credential, status, &bytes, &parsed,
+        )
     {
+        return Err(failure);
+    }
+    if has_error_object {
         if guard_paid {
             return Err(AttemptFailure::AcceptedJob {
                 error: GatewayError::new(
@@ -6182,12 +6385,7 @@ async fn commit_body(
     // Responses 的非流式失败对象：HTTP 200 + `status: "failed"` 是上游表达
     // "这次回答失败"的另一种形状（§13.2 修订）。字节还没发给下游，可以换号；
     // 不可重放计费创建接口（视频/图片）除外，避免二次下单扣费。
-    if !spec.non_idempotent_paid_create
-        && matches!(
-            parsed.get("status").and_then(serde_json::Value::as_str),
-            Some("failed" | "error")
-        )
-    {
+    if !spec.non_idempotent_paid_create && has_failed_status {
         let message =
             upstream_error_message(&bytes).unwrap_or_else(|| "上游返回了失败响应".to_string());
         return Err(AttemptFailure::switchable(
@@ -6645,6 +6843,33 @@ async fn classify_upstream_error(
         .as_deref()
         .map(|text| text.chars().take(400).collect::<String>())
         .unwrap_or_else(|| format!("上游返回 {}", status.as_u16()));
+    let terminal = |code| {
+        let mut error = GatewayError::new(code, &message)
+            .with_protocol(forward.endpoint.protocol())
+            .with_request_id(forward.request_id.as_str())
+            .with_public_message(
+                crate::security::redact::ErrorRedactor::new(
+                    &target.account.name,
+                    &target.account.base_url,
+                    api_key,
+                )
+                .payload(&error_payload),
+            );
+        if let Some(seconds) = retry_after {
+            error = error.with_retry_after(seconds);
+        }
+        AttemptFailure::Terminal {
+            error,
+            upstream_status: Some(status),
+        }
+    };
+    // 明确的策略拒绝和超长输入无需换账号重发，也不影响后续同会话的缓存和健康。
+    if status == StatusCode::BAD_REQUEST
+        && Endpoint::INFERENCE.contains(&prepared.endpoint)
+        && let Some(code) = terminal_input_refusal(&error_payload)
+    {
+        return Err(terminal(code));
+    }
     // 请求已通过网关自身体量上限，上游返回 413 表明只是该上游反向代理限制更窄，
     // 未开始生成、未消耗 token，优先换到其他站点重试。
     if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -6888,25 +7113,20 @@ async fn classify_upstream_error(
     // 只在投递前台非流式推理且尚未接单时，把明确的模式限制当作线路能力差异。
     // 保持原请求模式和重试预算，不强制切成流式，也不影响该线路的流式健康分。
     let stream_only = rejects_nonstreaming(status, &error_payload)
-        && inference
-        && is_token_inference_request(forward, target)
-        && !target.upstream_price.has_any_call_price()
-        && forward.raw.is_none()
-        && forward.chain.reference.is_none()
-        && forward.chain.pinned.is_none()
-        && forward.chain.task_response.is_none()
+        && can_switch_mode_route(forward, target, prepared)
         && [forward.body.as_ref(), &prepared.body]
             .into_iter()
-            .all(|body| {
-                ["stream", "background"]
-                    .into_iter()
-                    .all(|key| body.get(key).is_none_or(|v| v == false))
-            });
+            .all(|body| body.get("stream").is_none_or(|v| v == false));
+    let tools_route = status == StatusCode::BAD_REQUEST
+        && plain_request_rejection(&error_payload).is_some_and(requires_responses_tools)
+        && can_switch_mode_route(forward, target, prepared)
+        && is_responses_tool_request(forward, prepared);
     // 上游明确拒收音频/多模态能力：与单条渠道或模型路由能力相关，换其他站点重试，
     // 不罚该渠道健康分（纯文本流量仍正常）。客户端自身损坏/超长音频已在谓词内排除。
     // 必须放在 `is_content_filtered` 等更高优先级分类之后，避免审核拒绝绕过单次换站限制。
     // 判定必须使用未截断的完整消息，避免截断点后的排除词被丢掉。
     if stream_only
+        || tools_route
         || (matches!(
             status,
             StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
@@ -6920,7 +7140,8 @@ async fn classify_upstream_error(
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
             stream_only,
-            "上游拒绝请求模式或输入模态，换渠道重试"
+            tools_route,
+            "上游拒绝请求模式、工具或输入类型，换渠道重试"
         );
         let public = crate::security::redact::ErrorRedactor::new(
             &target.account.name,
@@ -6931,6 +7152,8 @@ async fn classify_upstream_error(
         return Err(AttemptFailure::OpaqueRejection {
             outcome: if stream_only {
                 "stream_required"
+            } else if tools_route {
+                "responses_tools_required"
             } else {
                 "modality_rejected"
             },
@@ -7023,34 +7246,96 @@ async fn classify_upstream_error(
     }
     tracing::warn!(request_id = forward.request_id, account = target.account.name,
         upstream_status = status.as_u16(), detail = %message, "上游拒绝请求");
-    let mut error = GatewayError::new(ErrorCode::UnsupportedParameter, &message)
-        .with_public_message(
-            crate::security::redact::ErrorRedactor::new(
-                &target.account.name,
-                &target.account.base_url,
-                api_key,
-            )
-            .payload(&error_payload),
+    Err(terminal(ErrorCode::UnsupportedParameter))
+}
+
+/// 非流式 Responses 200 失败体的防重复投递与工具能力分类。
+#[allow(clippy::too_many_arguments)]
+fn classify_responses_body_failure(
+    forward: &Forward,
+    target: &Arc<TargetView>,
+    prepared: &Prepared,
+    credential: Option<&Arc<crate::credential::Credential>>,
+    status: StatusCode,
+    bytes: &[u8],
+    parsed: &serde_json::Value,
+) -> Option<AttemptFailure> {
+    let full_message = redacted_error_message(parsed).unwrap_or_default();
+    let display_message: String = if full_message.is_empty() {
+        "上游返回了失败响应".into()
+    } else {
+        full_message.chars().take(400).collect()
+    };
+    let api_key = credential.map(|c| c.secret.as_ref()).unwrap_or("");
+    let redactor = crate::security::redact::ErrorRedactor::new(
+        &target.account.name,
+        &target.account.base_url,
+        api_key,
+    );
+    if stream::response_frame_has_progress(parsed) {
+        let code = crate::gateway::error::classify_stream_error(Some(parsed), &full_message);
+        let error = GatewayError::new(
+            code,
+            format!(
+                "账号「{}」的响应失败：{display_message}",
+                target.account.name
+            ),
         )
+        .with_public_message(redactor.payload(parsed))
         .with_protocol(forward.endpoint.protocol())
         .with_request_id(forward.request_id.as_str());
-    if let Some(seconds) = retry_after {
-        error = error.with_retry_after(seconds);
+        return Some(AttemptFailure::MeteredFailure(Box::new(MeteredFailure {
+            error,
+            upstream_status: Some(status),
+            usage_tokens: stream::usage_tokens(parsed),
+            usage_parts: stream::usage_parts(parsed),
+            usage_detail: Some(stream::usage_breakdown(parsed)),
+        })));
     }
-    Err(AttemptFailure::Terminal {
-        error,
-        upstream_status: Some(status),
-    })
+    let quota_exhausted = is_quota_or_balance_exhausted_body(bytes);
+    let classified = crate::gateway::error::classify_stream_error(Some(parsed), &full_message);
+    if !quota_exhausted
+        && classified == ErrorCode::UpstreamProtocolError
+        && requires_responses_tools(&full_message)
+    {
+        if can_switch_mode_route(forward, target, prepared)
+            && is_responses_tool_request(forward, prepared)
+            && plain_tool_event(parsed)
+        {
+            tracing::warn!(
+                request_id = forward.request_id,
+                account = target.account.name,
+                model = target.target.upstream_model,
+                upstream_status = status.as_u16(),
+                "上游非流式 Responses 返回工具线路能力限制，换渠道重试"
+            );
+            return Some(AttemptFailure::OpaqueRejection {
+                outcome: "responses_tools_required",
+                status: StatusCode::BAD_REQUEST,
+                upstream_status: status,
+                message: display_message,
+                public: Some(redactor.payload(parsed)),
+            });
+        }
+        return Some(AttemptFailure::Terminal {
+            error: GatewayError::new(ErrorCode::UnsupportedParameter, "上游无法使用当前工具组合")
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+            upstream_status: Some(status),
+        });
+    }
+    None
 }
 
 /// 统一分类提交前 SSE 错误帧。
 ///
 /// 必须先消费结构化额度耗尽与安全策略/流式标准错误码（如 `cyber_policy`、
 /// `insufficient_quota`），仅在未被更明确信号归类时，才按未截断的完整消息判断是否
-/// 属于音频/多模态能力拒收（中性跨站切换）。
+/// 属于工具或输入模态能力拒收（中性跨站切换）。
 fn classify_pre_commit_stream_error(
     forward: &Forward,
     target: &Arc<TargetView>,
+    prepared: &Prepared,
     status: StatusCode,
     redactor: &crate::security::redact::ErrorRedactor,
     error_data: Option<&[u8]>,
@@ -7071,9 +7356,25 @@ fn classify_pre_commit_stream_error(
     } else {
         classified
     };
+    let tools_route =
+        code == ErrorCode::UpstreamProtocolError && requires_responses_tools(&full_message);
+    // 明确提及线路能力，但有状态、带用量、存在参数冲突或并非该工具请求时，
+    // 也不能再掉入通用的协议错误重试分支。
+    if tools_route
+        && !(can_switch_mode_route(forward, target, prepared)
+            && is_responses_tool_request(forward, prepared)
+            && error_payload.as_ref().is_some_and(plain_tool_event))
+    {
+        return AttemptFailure::Terminal {
+            error: GatewayError::new(ErrorCode::UnsupportedParameter, "上游无法使用当前工具组合")
+                .with_protocol(forward.endpoint.protocol())
+                .with_request_id(forward.request_id.as_str()),
+            upstream_status: Some(status),
+        };
+    }
     if !quota_exhausted
         && code == ErrorCode::UpstreamProtocolError
-        && is_upstream_audio_or_modality_unsupported(&full_message)
+        && (tools_route || is_upstream_audio_or_modality_unsupported(&full_message))
     {
         let display_message: String = full_message.chars().take(400).collect();
         let public = redactor.payload(error_payload.as_ref().unwrap_or(&serde_json::Value::Null));
@@ -7082,10 +7383,15 @@ fn classify_pre_commit_stream_error(
             account = target.account.name,
             model = target.target.upstream_model,
             upstream_status = status.as_u16(),
-            "上游流式响应拒绝该音频/模态输入，换渠道重试"
+            tools_route,
+            "上游流式响应拒绝工具或输入类型，换渠道重试"
         );
         return AttemptFailure::OpaqueRejection {
-            outcome: "modality_rejected",
+            outcome: if tools_route {
+                "responses_tools_required"
+            } else {
+                "modality_rejected"
+            },
             status: StatusCode::BAD_REQUEST,
             upstream_status: status,
             message: display_message,
@@ -7379,7 +7685,11 @@ fn plain_request_rejection(payload: &serde_json::Value) -> Option<&str> {
     if payload.as_object()?.len() != 1 {
         return None;
     }
-    let error = payload.get("error")?.as_object()?;
+    plain_error_message(payload.get("error")?)
+}
+
+fn plain_error_message(error: &serde_json::Value) -> Option<&str> {
+    let error = error.as_object()?;
     if !error.iter().all(|(key, v)| match key.as_str() {
         "message" => true,
         "param" => v.is_null() || v == "",
@@ -7391,6 +7701,78 @@ fn plain_request_rejection(payload: &serde_json::Value) -> Option<&str> {
         return None;
     }
     error.get("message")?.as_str().map(str::trim)
+}
+
+/// 仅识别明确的输入拒绝。不能仅凭 400、短关键词或厂商自定义代码推断。
+fn terminal_input_refusal(payload: &serde_json::Value) -> Option<ErrorCode> {
+    let message = plain_request_rejection(payload)?;
+    let lower = message.to_ascii_lowercase();
+    let safety = lower.starts_with("your request violates our safety policy.");
+    let context = lower
+        .strip_prefix("this model's maximum context length is ")
+        .and_then(|v| v.split_once(" tokens"))
+        .is_some_and(|(number, _)| number.parse::<u64>().is_ok_and(|n| n > 0));
+    if safety && !lower.contains("maximum context length") {
+        Some(ErrorCode::ContentFiltered)
+    } else if context && !lower.contains("safety policy") {
+        Some(ErrorCode::ContextLengthExceeded)
+    } else {
+        None
+    }
+}
+
+fn can_switch_mode_route(forward: &Forward, target: &TargetView, prepared: &Prepared) -> bool {
+    Endpoint::INFERENCE.contains(&prepared.endpoint)
+        && prepared.media_adapter.is_none()
+        && is_token_inference_request(forward, target)
+        && !target.upstream_price.has_any_call_price()
+        && forward.raw.is_none()
+        && forward.chain.reference.is_none()
+        && forward.chain.pinned.is_none()
+        && forward.chain.task_response.is_none()
+        && [forward.body.as_ref(), &prepared.body]
+            .into_iter()
+            .all(|body| body.get("background").is_none_or(|v| v == false))
+}
+
+fn plain_tool_event(payload: &serde_json::Value) -> bool {
+    let event = payload.get("response").unwrap_or(payload);
+    let error = event.get("error").and_then(plain_error_message);
+    error.is_some_and(requires_responses_tools)
+        && (payload.get("response").is_none() || payload.get("error").is_none())
+        && [payload, event].into_iter().all(|value| {
+            ["usage", "message", "param", "code"]
+                .into_iter()
+                .all(|k| value.get(k).is_none_or(serde_json::Value::is_null))
+                && value
+                    .get("output")
+                    .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+        })
+}
+
+fn is_responses_tool_request(forward: &Forward, prepared: &Prepared) -> bool {
+    forward.endpoint == Endpoint::Responses
+        && prepared.endpoint == Endpoint::Responses
+        && [forward.body.as_ref(), &prepared.body]
+            .into_iter()
+            .all(|body| {
+                body.get("tools")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+                    && ["previous_response_id", "conversation"]
+                        .into_iter()
+                        .all(|key| body.get(key).is_none_or(serde_json::Value::is_null))
+            })
+}
+
+/// 只有这一条明确要求另一条支持 Responses 的线路。不能放宽到普通工具参数报错。
+fn requires_responses_tools(message: &str) -> bool {
+    const NOTICE: &str = "the selected model and tools require a responses-capable route. use a group with responses support or omit the incompatible tools.";
+    message
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix(NOTICE)
+        .is_some_and(only_optional_request_id)
 }
 
 fn rejects_nonstreaming(status: StatusCode, payload: &serde_json::Value) -> bool {
@@ -7436,6 +7818,10 @@ fn named_model_unavailable(status: StatusCode, payload: &serde_json::Value, mode
     else {
         return false;
     };
+    only_optional_request_id(tail)
+}
+
+fn only_optional_request_id(tail: &str) -> bool {
     tail.is_empty()
         || tail
             .strip_prefix(" (request id: ")

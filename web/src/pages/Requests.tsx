@@ -865,6 +865,7 @@ export function Requests({
                 const failure = routingFailure(record);
                 const info = errorCodeInfo(record.error_code);
                 const errorLabel = failure?.label ?? info?.label ?? record.error_code;
+                const errorHint = failure?.detail ?? info?.hint;
                 const filterLabels = expanded ? record.filter_summary?.split(",") : undefined;
                 const filterDetails = expanded ? record.filter_details?.split("；")
                   .filter((part) => !filterLabels?.includes(part)).join("；") : null;
@@ -944,17 +945,17 @@ export function Requests({
                         {record.recovered && (
                           <div className="text-faint" style={{ fontSize: 12, marginTop: 2 }}>重试后成功</div>
                         )}
-                        {record.error_code && (
+                        {errorLabel && (
                           <div
-                            className="text-faint row" title={record.error_code}
+                            className="text-faint row" title={record.error_code ?? undefined}
                             style={{ fontSize: 12, marginTop: 2, gap: 4 }}
                           >
                             {errorLabel}
-                            {info && (
+                            {errorHint && (
                               <InfoTip label={`错误码说明：${errorLabel}`}>
                                 <b>{errorLabel}</b>
                                 <br />
-                                {failure?.detail ?? info.hint}
+                                {errorHint}
                               </InfoTip>
                             )}
                           </div>

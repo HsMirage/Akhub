@@ -79,12 +79,16 @@ bearer_token_env_var = "AKHUB_MCP_TOKEN"
 
 `stream_tps` 和 `cache_hit` 只统计参与调度并成功的请求。比较多条请求时用 `akhub_traffic` 查看持续速度中位数、总读取量占总输入的比例和各项有效样本数。费用还取决于具体读写价格、计费方式与折扣。
 
+原生 Responses 的上游即使返回 HTTP 200，也可能在输出前就以错误事件结束。已在失败之前或同帧报告正用量、有效输出项时，沿原请求结算，避免跨账号重复投递。此类失败的缓存读量可通过 `cache_read_tokens` 核对。成功统计仍然排除失败请求。
+
 ## 区分上游拒绝的原因
 
 用 `akhub_requests` 传入 `include_attempts=true`，按 `attempts_detail` 的顺序核对 `upstream_status` 和 `outcome`。筛选 `status=recovered` 还能看到换线成功前的拒绝。客户端收到的最终状态和某次投递的状态可能不同。
 
 | 尝试结果 | 核对重点 |
 |---|---|
+| `responses_tools_required` | 这组型号和工具要求支持 Responses 的线路。先查看后续投递结果，不要删除工具或修改历史 |
+| `content_filtered`、`context_length_exceeded` | 明确的内容审核或上下文长度拒绝。收到直接拒绝时会保留原始 400，先核对输入和服务限制 |
 | `access_denied` | 上游返回 403，具体原因未确认。单凭状态码不能认定密钥失效 |
 | `group_denied`、`model_denied` | 上游明确指出分组或型号的权限问题。检查该账号绑定的分组和型号范围 |
 | `region_denied`、`credential_denied` | 上游明确指出地区或凭据问题，分别核对服务范围和凭据状态 |

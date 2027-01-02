@@ -1912,3 +1912,56 @@ async fn local_probe_delays_have_fixed_categories_in_admin_and_mcp() {
         assert!(!out.contains(&up.base_url));
     }
 }
+
+#[tokio::test]
+async fn mcp_reports_a_recovered_responses_tool_refusal_without_upstream_details() {
+    let lab = Lab::new().await;
+    let a = FakeUpstream::spawn().await;
+    let b = FakeUpstream::spawn().await;
+    a.fallback(common::Behavior::Json(400,json!({"error":{"message":"The selected model and tools require a Responses-capable route. Use a group with Responses support or omit the incompatible tools. (request id: private-id)"}})));
+    for (name, site, priority) in [("front", &a, 90), ("other", &b, 50)] {
+        wire_target(
+            &lab.hub,
+            TargetSpec::new(
+                name,
+                &site.base_url,
+                Protocol::OpenAiResponses,
+                "demo",
+                "demo",
+                priority,
+            ),
+        )
+        .await;
+    }
+    let grant = lab.issue("read", Some(&lab.hub.group_id)).await;
+    let token = grant["token"].as_str().unwrap();
+    let reply=common::responses(&lab.hub,json!({"model":"demo","input":"private prompt","tools":[{"type":"function","name":"private_tool","parameters":{"type":"object","properties":{}}}]})).await;
+    assert_eq!(reply.status(), 200);
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    lab.hub.state.recorder.flush().await;
+    let data = lab
+        .call(
+            token,
+            "akhub_requests",
+            json!({"status":"recovered","include_attempts":true}),
+        )
+        .await;
+    let row = &data["result"]["structuredContent"]["items"][0];
+    assert_eq!(row["recovered"], true);
+    assert_eq!(
+        row["attempts_detail"][0]["outcome"],
+        "responses_tools_required"
+    );
+    assert_eq!(row["attempts_detail"][0]["upstream_status"], 400);
+    assert_eq!(row["attempts_detail"][1]["outcome"], "ok");
+    for secret in [
+        "private-id",
+        "private prompt",
+        "private_tool",
+        "incompatible tools",
+        a.base_url.as_str(),
+        token,
+    ] {
+        assert!(!data.to_string().contains(secret));
+    }
+}

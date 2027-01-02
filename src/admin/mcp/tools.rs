@@ -241,7 +241,7 @@ fn catalog(manage: bool) -> Vec<Tool> {
         ),
         tool::<Records>(
             "akhub_requests",
-            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。stream_tps 是末次成功投递的持续输出速度，output_tps 是全程平均速度，cache_hit 是输入中的缓存读取占比，缺少可靠数据时为空。recovered 表示重试后成功。price_filters 区分本地价格拦截，probe_delay 标明未投递时的暂缓原因。include_attempts 返回逐次上游状态和 outcome，access_denied 表示拒绝原因未确认，history_rejected 表示历史状态校验失败。不返回正文、原始错误或凭据。",
+            "查看分组近期请求或错误摘要。按历史原名查找请用 recorded_model。stream_tps 是末次成功投递的持续输出速度，output_tps 是全程平均速度，cache_hit 是输入中的缓存读取占比，缺少可靠数据时为空。recovered 表示重试后成功。price_filters 区分本地价格拦截，probe_delay 标明未投递时的暂缓原因。include_attempts 返回逐次上游状态和 outcome，access_denied 表示拒绝原因未确认，history_rejected 表示历史状态校验失败，responses_tools_required 表示型号和工具要求支持 Responses 的线路。上游 200 仍需核对 error_code 及实际用量。不返回正文、原始错误或凭据。",
             true,
             false,
         ),
