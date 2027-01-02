@@ -3360,9 +3360,17 @@ async fn cross_protocol_eof_incomplete_without_trailing_blank_line_preserves_sto
         assert!(!body.contains("\"error\""), "unexpected error: {body}");
         let frames = parse_sse_frames(&body);
         if is_anthropic {
-            let start_idx = frames
+            let starts: Vec<_> = frames
                 .iter()
-                .position(|(ev, _)| ev.as_deref() == Some("message_start"));
+                .enumerate()
+                .filter(|(_, (ev, _))| ev.as_deref() == Some("message_start"))
+                .collect();
+            assert_eq!(
+                starts.len(),
+                1,
+                "expected single message_start for reason={reason}: {body}"
+            );
+            let start_idx = starts[0].0;
             let delta_idx = frames.iter().position(|(ev, data)| {
                 ev.as_deref() == Some("message_delta")
                     && serde_json::from_str::<Value>(data).ok().is_some_and(|v| {
@@ -3375,10 +3383,10 @@ async fn cross_protocol_eof_incomplete_without_trailing_blank_line_preserves_sto
             let (Some(d), Some(s)) = (delta_idx, stop_idx) else {
                 panic!("missing message_delta({anth_stop})/message_stop: {body}");
             };
-            if let Some(st) = start_idx {
-                assert!(st < d, "message_start must precede message_delta: {body}");
-            }
-            assert!(d < s, "message_delta must precede message_stop: {body}");
+            assert!(
+                start_idx < d && d < s,
+                "expected message_start -> message_delta -> message_stop: {body}"
+            );
         } else {
             assert!(
                 frames.iter().any(|(_, data)| {
@@ -3404,4 +3412,114 @@ async fn cross_protocol_eof_incomplete_without_trailing_blank_line_preserves_sto
         );
         assert_eq!(rows[0].input_tokens, Some(100));
     }
+}
+
+#[tokio::test]
+async fn same_chunk_error_then_no_blank_usage_prevents_retry_cross_protocol() {
+    let chunk = format!(
+        "event: error\ndata: {}\n\nevent: response.in_progress\ndata: {}",
+        json!({"type":"error","code":null,"message":RESPONSES_TOOLS,"param":null}),
+        json!({"type":"response.in_progress","response":{"id":"resp_xp_noblank_err","status":"in_progress","usage":{"input_tokens":240,"output_tokens":8}}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![(0, chunk.into_bytes())]).await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::chat(
+        &hub,
+        json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "test_fn", "parameters": {"type": "object", "properties": {}}}}]
+        }),
+    )
+    .await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    assert!(body.contains("\"error\""), "{body}");
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].error_code.is_some());
+    assert_eq!(
+        (rows[0].input_tokens, rows[0].output_tokens),
+        (Some(240), Some(8))
+    );
+    assert!(rows[0].first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn same_chunk_empty_completed_then_no_blank_usage_prevents_retry_cross_protocol() {
+    let chunk = format!(
+        "event: response.completed\ndata: {}\n\nevent: response.usage\ndata: {}",
+        json!({"type":"response.completed","response":{"id":"resp_xp_noblank_done","status":"completed","output":[]}}),
+        json!({"type":"response.usage","usage":{"input_tokens":240,"output_tokens":8}})
+    );
+    let hub = spawn_akhub().await;
+    let (a_url, a_hits) = spawn_chunked_responses_upstream(vec![(0, chunk.into_bytes())]).await;
+    let b = FakeUpstream::spawn().await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-a", &a_url, RESPONSES, MODEL, MODEL, 90),
+    )
+    .await;
+    wire_target(
+        &hub,
+        TargetSpec::new("route-b", &b.base_url, RESPONSES, MODEL, MODEL, 50),
+    )
+    .await;
+    let reply = common::chat(
+        &hub,
+        json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    )
+    .await;
+    let body = reply.text().await.unwrap();
+    assert_eq!(a_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.requests(), 0);
+    let frames = parse_sse_frames(&body);
+    let err_idx = frames
+        .iter()
+        .position(|(ev, data)| {
+            ev.as_deref() == Some("error")
+                || serde_json::from_str::<Value>(data)
+                    .ok()
+                    .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+        })
+        .expect("expected error frame");
+    for (_, data) in &frames[..err_idx] {
+        assert_ne!(data, "[DONE]");
+        if let Ok(v) = serde_json::from_str::<Value>(data)
+            && let Some(choices) = v.get("choices").and_then(Value::as_array)
+        {
+            for choice in choices {
+                assert!(choice.get("finish_reason").is_none_or(Value::is_null));
+            }
+        }
+    }
+    hub.state.recorder.flush().await;
+    let rows = hub.state.store.list_request_records(5, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].error_code.is_some());
+    assert_eq!(
+        (rows[0].input_tokens, rows[0].output_tokens),
+        (Some(240), Some(8))
+    );
+    assert!(rows[0].first_token_ms.is_none());
 }

@@ -162,6 +162,13 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                         for event in parse_recorded(&mut parser, &last, &report) {
                             if !committed && is_commit_event(&event) {
                                 committed = true;
+                                ensure_anthropic_started(
+                                    downstream,
+                                    &mut anthropic_started,
+                                    &mut emitter,
+                                    &mut prefix,
+                                    &deferred_non_semantic,
+                                );
                                 for emitted in deferred_non_semantic.drain(..) {
                                     if emitted.starts_with(b"event: message_start") {
                                         anthropic_started = true;
@@ -304,6 +311,15 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
                             &mut seen_total,
                         );
                     }
+                    // 仅在尚未发现进度时消费残留尾帧；若已发现进度则保留分片缓冲供尾随等待续读。
+                    if !response_started && let Some(tail) = reader.finish() {
+                        observe_responses_frame(
+                            &tail,
+                            &mut response_started,
+                            &mut seen_usage,
+                            &mut seen_total,
+                        );
+                    }
                 }
                 if response_started {
                     let trailing_pending = if upstream == Protocol::OpenAiResponses {
@@ -339,6 +355,13 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
             for event in parse_recorded(&mut parser, &frame, &report) {
                 if !committed && is_commit_event(&event) {
                     committed = true;
+                    ensure_anthropic_started(
+                        downstream,
+                        &mut anthropic_started,
+                        &mut emitter,
+                        &mut prefix,
+                        &deferred_non_semantic,
+                    );
                     // 在发射提交事件之前先排空已暂存的开场/用量帧，保持事件顺序合法。
                     for emitted in deferred_non_semantic.drain(..) {
                         if emitted.starts_with(b"event: message_start") {
@@ -393,8 +416,16 @@ pub async fn commit_stream(request: StreamRequest<'_>) -> Result<Committed, Fail
             }
             if saw_done {
                 if upstream == Protocol::OpenAiResponses {
-                    // 返回前先扫描同块剩余帧，防止非标准顺序补报的正用量被当成未计量失败重试。
+                    // 返回前先扫描同块剩余帧及残留尾帧，防止非标准顺序补报的正用量被当成未计量失败重试。
                     for tail in frames {
+                        observe_responses_frame(
+                            &tail,
+                            &mut response_started,
+                            &mut seen_usage,
+                            &mut seen_total,
+                        );
+                    }
+                    if let Some(tail) = reader.finish() {
                         observe_responses_frame(
                             &tail,
                             &mut response_started,
@@ -463,6 +494,30 @@ struct MeteredFailureStream {
     message: String,
     request_id: String,
     trailing: Option<(sse::FrameReader, reqwest::Response, Vec<sse::Frame>)>,
+}
+
+/// Anthropic 下游在尚未发出 `message_start` 时先补发一次最小起始事件，确保完整帧与 EOF 路径顺序合法。
+fn ensure_anthropic_started(
+    downstream: Protocol,
+    anthropic_started: &mut bool,
+    emitter: &mut protocol::StreamEmitter,
+    prefix: &mut Vec<Bytes>,
+    deferred: &[Bytes],
+) {
+    if downstream == Protocol::AnthropicMessages
+        && !*anthropic_started
+        && !deferred
+            .iter()
+            .any(|bytes| bytes.starts_with(b"event: message_start"))
+    {
+        for start_bytes in emitter.push(&protocol::canonical::Event::Start {
+            id: String::new(),
+            model: String::new(),
+        }) {
+            prefix.push(start_bytes);
+        }
+        *anthropic_started = true;
+    }
 }
 
 /// 语义内容或合法空终态均可直接向客户端提交，避免被误判为损坏流或换线重试。
